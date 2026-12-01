@@ -1,12 +1,17 @@
 from __future__ import annotations
 import argparse
 import json
+import os
 from pathlib import Path
+from secrets import randbits
+import subprocess
 
 from game.cards.decks import ARENA_STARTERS, load_arena_starter
 from game.console.demo_game import ConsoleDecisionMaker
+from game.paths import ARTIFACTS_DIR, DATA_DIR
 from game.simulation.config import make_controller
 from game.simulation.match_runner import run_match
+from game.simulation.native_match import NATIVE_CONTROLLERS, NATIVE_SEARCH_CONTROLLERS, NATIVE_SELECTIONS, _agent
 
 
 AI_CONFIG = {
@@ -43,6 +48,47 @@ class ConsoleLLMSelector:
             self.fallbacks += 1
             print(f'Ollama fallback to heuristic: {self.last_error}', flush=True)
         return choice
+
+
+def play_native(args, parser):
+    """Launch the interactive console with the rules and search in the same C++ process."""
+    executable = args.native_executable
+    if executable is None:
+        name = "cards_native.exe" if os.name == "nt" else "cards_native"
+        build = ARTIFACTS_DIR / "cpp-priority-build"
+        executable = build / "Release" / name
+        if not executable.is_file() and (build / name).is_file():
+            executable = build / name
+    if not executable.is_file():
+        parser.error(f"Native executable missing at {executable}. Build Cards/native or pass --native-executable.")
+    seed = args.seed if args.seed is not None else randbits(32)
+    if not 0 <= seed <= 0xFFFFFFFF:
+        parser.error("Native seed must fit in an unsigned 32-bit integer")
+    try:
+        settings = json.loads(args.native_settings.read_text(encoding="utf-8-sig")) if args.native_settings else {}
+        if not isinstance(settings, dict) or "type" in settings:
+            raise ValueError("Native settings must be a JSON object without a controller type")
+        agent = _agent({"type": args.ai_agent, **settings})
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+    deck_folder = DATA_DIR / "decks" / "arena_anb"
+    decks = [deck_folder / f"{ARENA_STARTERS[color][1]}.txt" for color in (args.human_deck, args.ai_deck)]
+    model = ["--model", str(Path(settings["pooled_model"]).resolve())] if "pooled_model" in settings else []
+    search = [] if args.ai_agent == "native-modular" else [
+        "--selection", NATIVE_SELECTIONS[agent.selection], "--worlds", str(agent.worlds),
+        "--iterations", str(agent.iterations), "--depth", str(agent.depth),
+        "--settlement-steps", str(agent.settlement_steps), *model,
+    ]
+    try:
+        return subprocess.run([
+            str(executable.resolve()), "--decks", *map(str, decks), "--seed", str(seed),
+            "--starting-player", "1" if args.starting_player == "human" else "2",
+            "--max-turns", str(args.max_turns), "--max-decisions", str(args.max_decisions),
+            "--search", args.ai_agent.removeprefix("native-"), *search,
+        ], check=False).returncode
+    except OSError as exc:
+        parser.error(str(exc))
 
 
 def main(argv=None) -> int:
@@ -92,7 +138,7 @@ def main(argv=None) -> int:
         type=Path,
         default=None,
     )
-    parser.add_argument("--ai-agent", choices=("modular", "mcts", "ollama"), default="modular")
+    parser.add_argument("--ai-agent", choices=("modular", "mcts", "ollama", *NATIVE_CONTROLLERS), default="modular")
     parser.add_argument('--llm-settings', type=Path,
                         help='Ollama settings JSON; defaults to configs/ollama_play.json.')
     parser.add_argument('--llm-model', help='Override the local Ollama model name.')
@@ -106,10 +152,23 @@ def main(argv=None) -> int:
                         help='Override parallel_backend; processes can use multiple CPU cores.')
     parser.add_argument('--mcts-checkpoint', type=Path,
                         help='Load trained policy/value checkpoint (UCT uses value only).')
+    parser.add_argument('--native-executable', type=Path, help='Path to the compiled cards_native executable.')
+    parser.add_argument('--native-settings', type=Path, help='JSON search limits and selection for the native agent.')
 
     args = parser.parse_args(argv)
+    native = args.ai_agent in NATIVE_CONTROLLERS
     if args.ai_agent != 'ollama' and (args.llm_settings or args.llm_model is not None):
         parser.error('LLM flags require --ai-agent ollama')
+    if not native and (args.native_executable is not None or args.native_settings is not None):
+        parser.error("Native flags require native-ismcts, native-pimc, or native-modular")
+    if native:
+        if args.ai_agent in NATIVE_SEARCH_CONTROLLERS and not args.mcts_known_decks:
+            parser.error("Native search requires --mcts-known-decks")
+        if args.mcts_settings or args.mcts_workers is not None or args.mcts_parallel_backend or args.mcts_checkpoint:
+            parser.error("Native search settings belong in --native-settings")
+        if args.output is not None:
+            parser.error("Interactive native games do not support --output")
+        return play_native(args, parser)
     if args.ai_agent == "mcts" and not args.mcts_known_decks:
         parser.error("--ai-agent mcts requires --mcts-known-decks: both deck lists are an explicit model assumption")
     if args.ai_agent != "mcts" and (args.mcts_known_decks or args.mcts_settings

@@ -759,6 +759,7 @@ def run_tournament(
     log_matches=None,
     log_batch=None,
     collect_decision_stats: bool = True,
+    native_library: Path | None = None,
 ):
     """!
     @brief Run repeated matches between two tournament participants.
@@ -775,6 +776,7 @@ def run_tournament(
     @param log_matches Whether to create JSONL/TXT logs for individual matches.
     @param log_batch Whether to create aggregate tournament summaries.
     @param collect_decision_stats Enable optional decision telemetry in each match.
+    @param native_library Compiled library for a tournament between two native agents.
     @return List of individual match results.
     """
     # Supplying an output directory opts into logs. No destination means RAM.
@@ -797,10 +799,24 @@ def run_tournament(
     if seed is None:
         seed = secrets.randbits(31)
 
+    from game.simulation.native_match import native_agents, NativeTournament
+
+    native = None
+    participants = native_agents(players)
+    if any(participants):
+        if not all(participants) or native_library is None:
+            raise ValueError("Native tournaments require two native agents and a Cards library")
+        if not 0 <= seed <= seed + games - 1 <= 0xFFFFFFFF or max(max_turns, max_decisions) > 0x7FFFFFFF:
+            raise ValueError("Seed or run limits are outside the native integer range")
+        native = NativeTournament(Path(native_library), players)
+    elif native_library is not None:
+        raise ValueError("A native library requires native tournament agents")
+
     if log_matches or log_batch:
         output.mkdir(parents=True, exist_ok=False)
 
-    from game.simulation.config import make_controller
+    if native is None:
+        from game.simulation.config import make_controller
     
     names = tuple(player.name for player in players)
     decklists = tuple(player.deck for player in players)
@@ -814,6 +830,13 @@ def run_tournament(
         match_seed = seed + repeat
 
         for starting_player in (0, 1):
+            path = (output / (f"{_file_name(players[0].name)}-vs-{_file_name(players[1].name)}"
+                              f"-seed{match_seed}-start{starting_player}.jsonl") if log_matches else None)
+            if native is not None:
+                results.append(native.run(path, seed=match_seed, starting_player=starting_player,
+                                          max_turns=max_turns, max_decisions=max_decisions,
+                                          collect_decision_stats=collect_decision_stats))
+                continue
             origin = None
             if uses_mcts:
                 origin = GameOrigin(decklists, game_catalog, names=names,
@@ -826,17 +849,6 @@ def run_tournament(
                     search_origin=origin,
                 )
                 for index, player in enumerate(players)
-            )
-
-            path = (
-                output
-                / (
-                    f"{_file_name(players[0].name)}-vs-{_file_name(players[1].name)}"
-                    f"-seed{match_seed}"
-                    f"-start{starting_player}.jsonl"
-                )
-                if log_matches
-                else None
             )
 
             results.append(

@@ -131,6 +131,8 @@ class CardSubtype(Enum):
     FOREST = auto()
     AURA = auto()
     EQUIPMENT = auto()
+    THOPTER = auto()
+    GRIFFIN = auto()
 
 
 class ManaType(Enum):

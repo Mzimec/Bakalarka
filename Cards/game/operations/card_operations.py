@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ..enums import ZoneType, CardType, CounterType
+from ..enums import ZoneType, CardSubtype, CardType, CounterType
 from ..game_actions.data_structs.game_action import ResolutionContext
 from ..game_actions.data_structs.operation import Operation
 from ..game_actions.resolution.event_bus import GameEvent
@@ -33,6 +33,7 @@ class MoveCardOperation(Operation):
         self.entry_counters = {}
         self.entry_copy = None
         self.entry_prepared = False
+        self.entry_attachment_host = None
         self._entry_bindings = {}
 
     def entry_characteristics(self, state):
@@ -51,6 +52,44 @@ class MoveCardOperation(Operation):
         if cached is None:
             cached = self._entry_view = entry_projection(state, self)
         return cached
+
+    def prepare_entry_attachment(self, state):
+        definition = self.entry_copy or self.card.definition
+        if (self.destination != ZoneType.BATTLEFIELD or self.card.get_zone() == ZoneType.BATTLEFIELD
+                or CardSubtype.AURA not in definition.subtypes):
+            return True
+
+        from ..rules.permanents import attachment_legal
+
+        host = self.entry_attachment_host
+        if host is not None and (host._game_state is not state or host.get_zone() != ZoneType.BATTLEFIELD):
+            return False
+        incoming, projected = self.entry_characteristics(state)
+        if host is not None:
+            projected_host = projected._projected_cards.get(host.key)
+            return projected_host is not None and attachment_legal(projected, incoming, projected_host, entering=True)
+
+        candidates = tuple(
+            card for card in state.get_cards(from_zones=[ZoneType.BATTLEFIELD])
+            if card is not self.card and attachment_legal(
+                projected, incoming, projected._projected_cards[card.key], entering=True
+            )
+        )
+        if not candidates:
+            return False
+        if len(candidates) == 1:
+            self.entry_attachment_host = candidates[0]
+        else:
+            from ..game_actions.generation.decision_abstraction.requests import AbilityResolutionRequest
+
+            chooser = incoming.get_controller(projected)
+            request = AbilityResolutionRequest(state, chooser, self.context, candidates, 1, "attach_aura")
+            host, = chooser.decision_maker.decide(request).value.cards
+            if host not in candidates:
+                raise ValueError("Choose a legal permanent for the entering Aura.")
+            self.entry_attachment_host = host
+        self._entry_view = None
+        return True
 
     def _move(self, state):
         """!
@@ -71,6 +110,11 @@ class MoveCardOperation(Operation):
         origin = self.card.get_zone()
 
         if origin == self.destination or (self.card.is_token and self.card.token_left_battlefield):
+            return []
+
+        if not self.prepare_entry_attachment(state):
+            if origin == ZoneType.STACK:
+                return MoveCardOperation(self.context, self.card, ZoneType.GRAVEYARD).execute(state)
             return []
 
         # Preserve the previous controller for the emitted zone-change event.
@@ -100,6 +144,12 @@ class MoveCardOperation(Operation):
 
             state.notify_card_changed(self.card)
 
+        attached = self.destination == ZoneType.BATTLEFIELD and self.entry_attachment_host is not None
+        if attached and CardSubtype.AURA in self.card.get_subtypes(state):
+            self.card.attach(self.entry_attachment_host, state)
+        else:
+            attached = False
+
         if self.destination == ZoneType.STACK:
             # Preserve information needed while the spell remains on the stack.
             self.card.cast_origin = origin
@@ -118,7 +168,7 @@ class MoveCardOperation(Operation):
             else controller
         )
 
-        return [
+        events = [
             GameEvent(
                 "card_moved",
                 self.card,
@@ -131,6 +181,9 @@ class MoveCardOperation(Operation):
                 },
             )
         ]
+        if attached:
+            events.append(GameEvent("attached", self.card, event_controller, {"host": self.entry_attachment_host}))
+        return events
 
 
 class DamagePlayerOperation(Operation):

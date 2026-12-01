@@ -288,6 +288,38 @@ def test_last_known_visibility_survives_face_down_changes_and_cache_reuse():
     assert builder_for(game, 1).context.event(event)["observed"]["name"] == "Pacifism"
 
 
+
+def test_trigger_event_identifies_departed_public_source_from_captured_facts():
+    game = public_position((ModularAgent(), ModularAgent()))
+    source = add(game, "Charmed Stray", owner=1)
+    snapshot = capture_single_card(game.state, source)
+    source.state.face_down = True
+    private_snapshot = capture_single_card(game.state, source)
+    source.owner.remove_card(source)
+    context = builder_for(game).context
+
+    def life_gain(facts):
+        return GameEvent("life_gained", source, source.owner,
+                         {"amount": 1, "player": source.owner, "last_known": facts})
+
+    projected = context.event(life_gain(snapshot))
+    assert projected["source"] == {"card": source.command_id, "zone_revision": snapshot.zone_revision,
+                                   "name": "Charmed Stray"}
+    with pytest.raises(UnsupportedPlayerAction, match="identity is not visible"):
+        context.event(life_gain(private_snapshot))
+
+
+def test_entry_operation_projects_only_the_reviewed_attachment():
+    game = public_position((ModularAgent(), ModularAgent()))
+    source = add(game, "Pacifism", Z.HAND)
+    host = add(game, "Serra Angel", owner=1)
+    context = builder_for(game).context
+    entry = MoveCardOperation(ResolutionContext(controller=source.owner, source=source), source, Z.BATTLEFIELD)
+    assert "entry_attachment_host" not in context.operation(entry)
+    entry.entry_attachment_host = host
+    assert context.operation(entry)["entry_attachment_host"]["card"] == host.command_id
+
+
 def test_unknown_contexts_are_rejected_and_life_loss_identifies_target():
     game = public_position((ModularAgent(), ModularAgent()))
     player = game.state.players[0]

@@ -105,7 +105,7 @@ class DeepSetsPolicyValueModel(PolicyValueModel):
         self.cache.counts['inference_ms'] += (perf_counter()-started)*1000
         return self.cache.put(key,value,1)
 
-    def _forward(self, items):
+    def _forward(self, items, *, use_native=False):
         if not items:
             raise ValueError('Empty inference batch')
         H, w = self.hidden, self.weights
@@ -149,6 +149,23 @@ class DeepSetsPolicyValueModel(PolicyValueModel):
         def matrix(rows,width): return np.asarray(rows,dtype=np.float64).reshape((-1,width))
         def indexes(rows): return np.asarray(rows,dtype=np.int64)
         Xsem = np.concatenate(semmatrices,axis=0) if semmatrices else np.empty((0,self.semantic_size))
+        if use_native:
+            from game.ai.training.native_inference import _Rows, predict
+            parents = None
+            if 'wtree' in w:
+                parents = []
+                for _, actions in items:
+                    for action in actions:
+                        offset = len(parents)
+                        parents.extend(offset+parent if parent >= 0 else -1 for parent in action.argument_parents)
+            logits, values = predict(self, _Rows(matrix([state.globals for state, _ in items], self.global_size)),
+                _Rows(matrix(arows,self.action_size), owner=aowners, source=asource, bundle=abundles),
+                groups=self.groups, bundles=bundle_count, semantics=_Rows(Xsem, owner=semowners),
+                entities=_Rows(matrix(erows,self.entity_size), owner=egroups, bundle=ebundles),
+                relations=_Rows(matrix(rrows,self.relation_size), owner=rowners, source=rsource, target=rtarget),
+                arguments=_Rows(matrix(grows,self.argument_size), owner=gowners, source=gsource, target=gtarget,
+                                bundle=gbundles, parent=parents))
+            return {'counts': counts, 'logits': logits, 'values': values}
         semowners, ebundles, egroups = map(indexes,(semowners,ebundles,egroups))
         rsource,rtarget,rowners = map(indexes,(rsource,rtarget,rowners))
         asource,abundles,aowners = map(indexes,(asource,abundles,aowners))
@@ -192,7 +209,7 @@ class DeepSetsPolicyValueModel(PolicyValueModel):
             'wargument':data['Xg'].T@dz, 'bargument':dz.sum(axis=0)}
 
     def predict_batch(self, items):
-        data = self._forward(items)
+        data = self._forward(items, use_native=bool(getattr(self, '_native_library', None)))
         result, offset = [], 0
         for count,value in zip(data['counts'],data['values']):
             result.append((data['logits'][offset:offset+count].tolist(),float(value)))
@@ -200,7 +217,7 @@ class DeepSetsPolicyValueModel(PolicyValueModel):
         return result
 
     def value(self, state):
-        return float(self._forward([(state,())])['values'][0])
+        return float(self._forward([(state,())], use_native=bool(getattr(self, '_native_library', None)))['values'][0])
 
     def loss_gradients(self, batch, *, weight_decay=.0001, value_weight=1.):
         if not batch or any(not np.isfinite(v) or v < 0 for v in (weight_decay,value_weight)):

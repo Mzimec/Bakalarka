@@ -192,5 +192,7 @@ class ExecutionPlanPipeline(ExecutionPlanPipelineBase):
             # by the selected action-node option.
             if used_slots is None:
                 used_slots = subability.get_used_slots_in_esmap(option.effects)
+            if any(slot.slot.maximum_count_is_x for slot in used_slots):
+                used_slots = frozenset(slot.with_target_count(x_value) for slot in used_slots)
             yield PreparedExecutionPlan(option, effects, frozenset(used_slots), param_context, mana_solver_result)
 

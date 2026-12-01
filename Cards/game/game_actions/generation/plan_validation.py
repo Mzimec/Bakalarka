@@ -4,6 +4,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from typing import TYPE_CHECKING
 from ..data_structs.game_action import ResolutionContext
+from ...enums import SAVariableType
 
 if TYPE_CHECKING:
     from ..data_structs.ability import Ability
@@ -25,9 +26,11 @@ class ExecutionPlanValidator:
         @param is_cost Whether the plan represents a cost side.
         @return Error message, or `None` when legal.
         """
-        if not plan.binding.are_targets_valid(
-            ability.source, ability.controller, state, plan.effects.get_used_slots()
-        ):
+        slots = plan.effects.get_used_slots()
+        if any(slot.slot.maximum_count_is_x for slot in slots):
+            x = plan.param_context.x_variables.get(SAVariableType.X, 0) if plan.param_context else 0
+            slots = tuple(slot.with_target_count(x) for slot in slots)
+        if not plan.binding.are_targets_valid(ability.source, ability.controller, state, slots):
             return "Targets were no longer valid."
         if is_cost and plan.effects.sequence:
             context = ResolutionContext(source=ability.source, controller=ability.controller,
