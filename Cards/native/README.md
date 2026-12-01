@@ -9,13 +9,11 @@
 | [model/](model/) | Encodery stavu a akcí, načítání vah a inference |
 | [cli/](cli/) | Samostatný program a načítání balíčků |
 | [generated/](generated/) | Katalogy pravidel a vlastností pro modely |
-| [checks/](checks/) | Nativní testy, porovnání s Pythonem a společné testovací přípravky |
-| [tools/catalog/](tools/catalog/) | Generování katalogů z Pythonových definic |
-| [tools/compare/](tools/compare/) | Časová porovnání enginů a agentů |
+| [checks/](checks/) | Nativní C++ testy |
 
 CMake lze spustit z [kořene repozitáře](../../CMakeLists.txt) nebo přímo nad
 [nativním modulem](CMakeLists.txt). Příkaz pro build, generování
 katalogů a jednotlivé kontroly jsou v [průvodci C++ portem](../docs/MCTS_CPP_PORT.md).
 
-Skripty v `checks/` a `tools/` najdou engine v [odděleném checkoutu Python reference](../docs/PROJECT_STRUCTURE.md#python-reference).
+Generátory a testy parity jsou spolu s Python enginem v [referenčním checkoutu](../docs/PROJECT_STRUCTURE.md#python-reference).
 Běžné sestavení `cards_native` načítá verzované katalogy z `generated/`.

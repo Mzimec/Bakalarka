@@ -6,7 +6,7 @@ má číslované binární rozhraní ve verzi 36.
 
 Rozložení zdrojů popisuje [mapa složek C++ enginu](../native/README.md).
 
-Pro všechny Pythonové příkazy nejdřív nastav `$cardsReference` a `PYTHONPATH`
+Pro Pythonové příkazy nastav `$cardsReference`, `PYTHONPATH` a `CARDS_NATIVE_DIR`
 podle [návodu k oddělené referenci](PROJECT_STRUCTURE.md#python-reference).
 
 ## Co běží v C++
@@ -279,9 +279,9 @@ tento rozdíl v algoritmu a reprezentaci.
 Reprodukce z kořene pracovní kopie větve:
 
 ```powershell
-$env:PYTHONPATH = "$cardsReference;$(Resolve-Path Cards)"
+$env:PYTHONPATH = $cardsReference
 $env:PYTHONHASHSEED='0'
-python -B Cards/native/tools/compare/search_comparison.py Cards/artifacts/cpp-priority-build/Release/cards_priority.dll
+python -B -m native.tools.compare.search_comparison Cards/artifacts/cpp-priority-build/Release/cards_priority.dll
 ```
 
 ### Celá partie s IS-MCTS na obou stranách
@@ -313,9 +313,9 @@ pozorovatele. Posloupnost akcí kontroluje samostatný nativní průchod.
 Python zaznamenává vybrané akce a čítače v paměti.
 
 ```powershell
-$env:PYTHONPATH = "$cardsReference;$(Resolve-Path Cards)"
+$env:PYTHONPATH = $cardsReference
 $env:PYTHONHASHSEED='0'
-python -B Cards/native/tools/compare/match_comparison.py Cards/artifacts/cpp-priority-build/Release/cards_priority.dll
+python -B -m native.tools.compare.match_comparison Cards/artifacts/cpp-priority-build/Release/cards_priority.dll
 ```
 
 Diferenciální kontrola herního běhu prochází 5&nbsp;391 hran ve 120 scénářích.
@@ -420,15 +420,15 @@ Azoriusu. Všechny zahrnovaly boj.
 Referenční měření nativního UCT lze zopakovat s volitelným výběrem `--case`.
 
 ```powershell
-$env:PYTHONPATH = "$cardsReference;$(Resolve-Path Cards)"
-python -B Cards/native/checks/differential.py Cards/artifacts/cpp-priority-build/Release/cards_priority.dll --repeat 1001
+$env:PYTHONPATH = $cardsReference
+python -B -m native.checks.differential Cards/artifacts/cpp-priority-build/Release/cards_priority.dll --repeat 1001
 ```
 
 Přehrání celých partií lze spustit samostatně.
 
 ```powershell
-python -B Cards/native/checks/setup_differential.py Cards/artifacts/cpp-priority-build/Release/cards_priority.dll --duels
-python -B Cards/native/checks/setup_differential.py Cards/artifacts/cpp-priority-build/Release/cards_priority.dll --duel-matrix
+python -B -m native.checks.setup_differential Cards/artifacts/cpp-priority-build/Release/cards_priority.dll --duels
+python -B -m native.checks.setup_differential Cards/artifacts/cpp-priority-build/Release/cards_priority.dll --duel-matrix
 ```
 
 Rozšířená matice porovnala všech 36 uspořádaných dvojic pěti starter
@@ -449,7 +449,7 @@ které sníží jeho hráči životy pod nulu.
 Z kořene pracovní kopie po sestavení Release:
 
 ```powershell
-$env:PYTHONPATH = "$cardsReference;$(Resolve-Path Cards)"
+$env:PYTHONPATH = $cardsReference
 python -B -m game.bin.tournament --native-library Cards/artifacts/cpp-priority-build/Release/cards_priority.dll --agent1 native-ismcts --deck1 green --agent2 native-pimc --deck2 blue --mcts-known-decks --rounds 3 --seed 13
 ```
 
@@ -825,8 +825,8 @@ python -B -m game.ai.training.export_native_checkpoint runs/self-play-20261025/v
 Pro `game.bin.play` lze volby předat přes `--native-settings` s obsahem
 `{"selection":"neural_puct","pooled_model":"artifacts/policy-v1.pv"}`.
 Odvozenou tabulku ověřuje test CTest `cards_native_encoder`. Ručně
-lze z adresáře `Cards` nastavit `$env:PYTHONPATH = "$cardsReference;$(Resolve-Path .)"` a spustit
-`python -B native/tools/catalog/generate_encoder_catalog.py --check`.
+lze z adresáře `Cards` nastavit `$env:PYTHONPATH = $cardsReference` a spustit
+`python -B -m native.tools.catalog.generate_encoder_catalog --check`.
 
 Test se stejným checkpointem porovnává vektory, logity a hodnoty
 na 20 pozicích včetně skrytých karet, Counterspellu, více cílů a placení
@@ -877,8 +877,8 @@ vynechá. Interaktivní hra a turnaj používají v nastavení
 argumentů a numerické výsledky na 19 pozicích pro každé schéma 2 až 4.
 Pokrývá i změnu skrytých karet, pořadí logitů přes hranici dávky a
 odmítnutí zaměněných decklistů. Pro změny definic lze z `Cards`
-nastavit `$env:PYTHONPATH = "$cardsReference;$(Resolve-Path .)"` a spustit
-`python -B native/tools/catalog/generate_entity_catalog.py --check`.
+nastavit `$env:PYTHONPATH = $cardsReference` a spustit
+`python -B -m native.tools.catalog.generate_entity_catalog --check`.
 
 Nativní graf podporuje prioritní akce, krokové deklarace v boji, scry,
 volitelné efekty a výběr jedné odhazované karty. Při výpočtu akce a hodnoty
@@ -989,7 +989,7 @@ událostí a návrat po undo patří do společného diferenciálního replay.
 Python a C++ nyní používají [stejný typovaný popis karet](../game/cards/rule_catalog.py)
 pro celý kontrolní katalog. Popis odděluje kartu, cenu, cíle, režim,
 instrukci a trigger. [Python adapter](../game/cards/control_cards.py)
-z něj skládá existující schopnosti a operace. [Překladač pro C++](../native/tools/catalog/generate_rule_catalog.py)
+z něj skládá existující schopnosti a operace. Překladač `native.tools.catalog.generate_rule_catalog` na větvi `python`
 generuje neměnné tabulky a pořadí nových ID. C++ simulace pracuje přímo
 s těmito tabulkami. Existující ID a binární formát ABI 28 se zachovávají.
 
@@ -1013,10 +1013,10 @@ Po úpravě z adresáře `Cards` spusť generátory. CTest kontroluje také
 aktuálnost obou vygenerovaných pravidlových souborů.
 
 ```powershell
-$env:PYTHONPATH = "$cardsReference;$(Resolve-Path .)"
-python -B native/tools/catalog/generate_rule_catalog.py
-python -B native/tools/catalog/generate_encoder_catalog.py
-python -B native/tools/catalog/generate_entity_catalog.py
+$env:PYTHONPATH = $cardsReference
+python -B -m native.tools.catalog.generate_rule_catalog
+python -B -m native.tools.catalog.generate_encoder_catalog
+python -B -m native.tools.catalog.generate_entity_catalog
 ```
 
 ## Společné přesuny mezi zónami

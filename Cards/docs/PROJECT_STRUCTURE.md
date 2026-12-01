@@ -1,49 +1,47 @@
 # Struktura projektu
 
-V?tev `main` obsahuje nativn? C++ engine. Pravidla, simulace, agenti
-a interaktivn? hra b??? v `cards_native`. CMake se spou?t? z ko?ene.
+Větev `main` obsahuje nativní C++ engine. Pravidla, simulace, agenti
+a interaktivní hra běží v `cards_native`. CMake se spouští z kořene.
 
 ```text
 CMakeLists.txt
 Cards/
   native/
-    api/             Rozhran? knihovny a ??zen? z?pas?
-    engine/          Hern? stav, tahy, priorita a undo
+    api/             Rozhraní knihovny a řízení zápasů
+    engine/          Herní stav, tahy, priorita a undo
     rules/           Katalog karet, schopnosti, boj a efekty
-    ai/              IS-MCTS, PIMC a heuristick? agent
-    model/           Nativn? encodery a inference
-    cli/             Hra a na??t?n? bal??k?
-    generated/       Verzovan? katalogy pou??van? p?i kompilaci
-    checks/          Nativn? testy a voliteln? porovn?n? s Pythonem
-    tools/           Generov?n? katalog? a porovn?n? engin?
-  data/              Bal??ky a data karet
-  docs/              N?vody a technick? dokumentace
-  report/            M??en? a v?vojov? z?znamy
-  artifacts/         Lok?ln? buildy a v?stupy
+    ai/              IS-MCTS, PIMC a heuristický agent
+    model/           Nativní encodery a inference
+    cli/             Hra a načítání balíčků
+    generated/       Verzované katalogy používané při kompilaci
+    checks/          Nativní C++ testy
+  data/              Balíčky a data karet
+  docs/              Návody a technická dokumentace
+  report/            Měření a vývojové záznamy
+  artifacts/         Lokální buildy a výstupy
 ```
 
-[Spu?t?n? hry](RUN_CONTROLS.md) ? [Mapa nativn?ho k?du](../native/README.md) ?
+[Spuštění hry](RUN_CONTROLS.md) · [Mapa nativního kódu](../native/README.md) ·
 [Rozsah C++ portu](MCTS_CPP_PORT.md)
 
 ## Python reference
 
-Python engine, jeho testy, konfigurace, tr?nov?n? a export model? jsou na
-v?tvi `python`. Pro generov?n? katalog? nebo ov??en? parity lze ob? v?tve
-otev??t ve dvou checkoutech. Stejn? referen?n? checkout lze pou??t i pro
-Pythonov? obal nativn?ch turnaj?.
+Na větvi `python` jsou engine, trénování, export modelů a také skripty v
+`Cards/native/checks` a `Cards/native/tools`. Ty porovnávají oba enginy
+a vytvářejí katalogy, které zůstávají verzované na `main`.
 
-Z ko?ene `main` lze vytvo?it referen?n? checkout takto. Pokud u? checkout
-v?tve `python` existuje, jeho cestu uk??e `git worktree list`.
+Z kořene `main` lze vytvořit referenční checkout takto. Pokud už checkout
+větve `python` existuje, jeho cestu ukáže `git worktree list`.
 
 ```powershell
 git worktree add --detach ../Bakalarka-python python
 $cardsReference = (Resolve-Path ../Bakalarka-python/Cards).Path
 ```
 
-Z?vislosti Pythonu se instaluj? podle `requirements.txt` a pro testy
-encoder? podle `requirements-training.txt` z referen?n?ho adres??e
-`Cards`. N?sleduj?c? p??kazy z ko?ene `main` zapnou voliteln? kontroly
-s interpretem z p?ipraven?ho prost?ed?.
+Závislosti Pythonu se instalují podle `requirements.txt` a pro testy
+encoderů podle `requirements-training.txt` z referenčního adresáře
+`Cards`. Následující příkazy z kořene `main` zapnou volitelné kontroly
+s interpretem z připraveného prostředí.
 
 ```powershell
 $cardsPython = (Get-Command python).Source
@@ -52,14 +50,15 @@ cmake --build Cards/artifacts/cpp-priority-build --config Release
 ctest --test-dir Cards/artifacts/cpp-priority-build -C Release --output-on-failure
 ```
 
-Pro ru?n? spu?t?n? gener?tor? mus? Python vid?t referen?n? engine i nativn?
-n?stroje z `main`. P??kazy z ko?ene repozit??e ve Windows:
+Pro ruční spouštění z kořene `main` nastav cestu k Pythonovým modulům
+a cestu k nativnímu katalogu.
 
 ```powershell
-$env:PYTHONPATH = "$cardsReference;$(Resolve-Path Cards)"
-python -B Cards/native/tools/catalog/generate_rule_catalog.py --check
-python -B Cards/native/tools/catalog/generate_encoder_catalog.py --check
-python -B Cards/native/tools/catalog/generate_entity_catalog.py --check
+$env:PYTHONPATH = $cardsReference
+$env:CARDS_NATIVE_DIR = (Resolve-Path Cards/native).Path
+python -B -m native.tools.catalog.generate_rule_catalog --check
+python -B -m native.tools.catalog.generate_encoder_catalog --check
+python -B -m native.tools.catalog.generate_entity_catalog --check
 ```
 
-Vynech?n?m `--check` se katalogy p?egeneruj? v `Cards/native/generated`.
+Vynecháním `--check` se katalogy přegenerují v `Cards/native/generated`.

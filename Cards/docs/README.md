@@ -22,7 +22,7 @@
 - [Úklid AI architektury](../report/AI_ARCHITECTURE_CLEANUP_20261110.md) a [inventura všech modulů](../report/generated/AI_MODULES_20261110.md).
 - [Tok simulace](../report/MCTS_SEARCH_FLOW_20261106.md): diagram, okolí náročných funkcí a životnost objektů. Časové tabulky jsou označené historické série.
 - [Bezeztrátová abstrakce](../report/MCTS_EXACT_ABSTRACTION.md), [kandidáti útoku](../report/MCTS_ATTACK_CANDIDATES.md) a [ekvivalence boje](../report/MCTS_COMBAT_EQUIVALENCE.md).
-- [Nativní porovnání enginů](../native/tools/compare/). Samostatné starší benchmarky Pythonu jsou na větvi `python`.
+- [Porovnání C++ a Pythonu](MCTS_CPP_PORT.md#c-a-python-ze-stejné-pozice). Porovnávací skripty a starší Python benchmarky jsou na větvi `python`.
 
 ## Měření a vývojové reporty
 

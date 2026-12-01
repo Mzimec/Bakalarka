@@ -51,12 +51,14 @@ if(BUILD_TESTING)
         if(NOT EXISTS "${CARDS_PYTHON_REFERENCE_DIR}/game/cards/rule_catalog.py")
             message(FATAL_ERROR "CARDS_PYTHON_REFERENCE_DIR must point to Cards on the compatible python branch")
         endif()
-        set(cards_python_paths "${CARDS_PYTHON_REFERENCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/..")
-        cmake_path(CONVERT "${cards_python_paths}" TO_NATIVE_PATH_LIST cards_python_path NORMALIZE)
+        if(NOT EXISTS "${CARDS_PYTHON_REFERENCE_DIR}/native/tools/catalog/generate_rule_catalog.py")
+            message(FATAL_ERROR "The Python reference checkout must contain the native checks and catalog tools")
+        endif()
         function(cards_add_python_check name script)
             add_test(NAME "${name}"
-                COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${cards_python_path}"
-                    "${CARDS_PYTHON_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/${script}" ${ARGN})
+                COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${CARDS_PYTHON_REFERENCE_DIR}"
+                    "CARDS_NATIVE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+                    "${CARDS_PYTHON_EXECUTABLE}" -B "${CARDS_PYTHON_REFERENCE_DIR}/native/${script}" ${ARGN})
         endfunction()
 
         cards_add_python_check(cards_shared_rule_catalog tools/catalog/generate_rule_catalog.py --check)
