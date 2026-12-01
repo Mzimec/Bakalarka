@@ -112,7 +112,8 @@ def immutable_world_values(state, *, stable_handles=()):
 
 
 def copy_world(state, knowledge, *, immutable_values=(), dictionary_plans=None,
-               fast_copy=True, scalar_fields=False, retain_index_projections=True):
+               fast_copy=True, scalar_fields=False, retain_index_projections=True,
+               record_plans=False):
     """!
     @brief Copy ownership graph and repair Python-identity indexes, not stable IDs.
 
@@ -120,14 +121,17 @@ def copy_world(state, knowledge, *, immutable_values=(), dictionary_plans=None,
     survive unchanged. Derived caches are reset except for proven invariant
     native index rows rebound through the same ownership memo. Actual effects
     and callbacks are copied together into the new world.
+
+    Record plans may be collected only for a never-executed sampled template.
+    They specialize future copies while retaining the same ownership memo.
     """
     from game.game_state.card_snapshot_cache import CardSnapshotCache
     from game.mana.source_cache import StaticManaSourceCache
     from game.game_state.registers.layer_candidate_register import LayerCandidateRegister
     from game.ai.simulation.simulation_clone import SimulationClone
+    from game.ai.simulation.runtime_clone import IdentityBindings
     from game.game_actions.triggers.trigger_registry import NativeTriggerRegistry
 
-    replacements = dict(immutable_values)
     objects = [(p.controller, None) for p in state.players if p.controller is not None]
     objects.extend(((state._card_snapshots, CardSnapshotCache()),
                     (state._mana_source_cache, StaticManaSourceCache()),
@@ -143,12 +147,17 @@ def copy_world(state, knowledge, *, immutable_values=(), dictionary_plans=None,
         # immutable facts/digests and are revalidated against the copied world.
         objects.append((readers, ObservationReaders(readers.seeds)))
     if fast_copy:
-        clone = SimulationClone(replacements, object_replacements=objects, dictionary_plans=dictionary_plans,
+        clone = SimulationClone(immutable_values, object_replacements=objects, dictionary_plans=dictionary_plans,
                                 scalar_fields=scalar_fields)
     else:
+        replacements = (immutable_values.new_memo() if type(immutable_values) is IdentityBindings
+                        else dict(immutable_values))
         replacements.update((id(old), new) for old, new in objects)
         clone = RuntimeClone(replacements, dictionary_plans=dictionary_plans)
     copied, memories = clone.copy((state, knowledge))
+    if (fast_copy and record_plans and dictionary_plans is not None and dictionary_plans.collecting
+            and clone.dictionary_plans is dictionary_plans):
+        dictionary_plans.prepare_records(clone)
     if retain_index_projections:
         copied._card_snapshots.restore_index_projections(state._card_snapshots, state, clone)
     rebind_replacement_instances(copied)

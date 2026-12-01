@@ -94,6 +94,17 @@ class DecisionAddress:
     observation_digest: str
 
 
+def _decision_digests(descriptors, views, information, *, structured):
+    # Singleton replay addresses use only the actor's information and action.
+    if structured and information is not None and len(descriptors) == 1:
+        return structural_key(descriptors[0].data), structural_key(information.current.identity)
+    # Bindings retain the actual descriptors even when enumeration order changes.
+    menu = sorted((descriptor.data for descriptor in descriptors), key=repr)
+    if structured:
+        return structural_key(menu), structural_key(views)
+    return sha256(repr(menu).encode()).hexdigest(), sha256(repr(views).encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class RecordedChoice:
     """!
@@ -541,11 +552,6 @@ class _Replay:
             self.simulator.projection_cache_hits += 1
             self.simulator.record_stage('cached_projection', started)
             return self._select(request, options, descriptors, address, views, bindings, information)
-        # Sort only the fingerprint: regenerated enumeration order may differ,
-        # but binding always uses the actual descriptor, never its list index.
-        menu = sorted((d.data for d in descriptors), key=repr)
-        digest = (structural_key(menu) if self.simulator.structured_records
-                  else sha256(repr(menu).encode()).hexdigest())
         if runtime_reads:
             prior_recall = self.recalls[actor]
             projected, views = project_decision(self, request, options, model)
@@ -553,10 +559,8 @@ class _Replay:
             descriptors_by_id = {id(option): descriptor for option, descriptor in zip(options, descriptors)}
             bindings = tuple((action, descriptors_by_id[id(option)]) for action, option in projected._bindings)
             self.recalls[actor] = information.recall
-            address = DecisionAddress(*header, digest, structural_key(views))
-            if len(descriptors) == 1:
-                address = DecisionAddress(*header, structural_key(descriptors[0].data),
-                                          structural_key(information.current.identity))
+            digests = _decision_digests(descriptors, views, information, structured=True)
+            address = DecisionAddress(*header, *digests)
             if len(cache) < self.simulator.projection_cache_size:
                 cache.setdefault(cache_key, _Projection(header, descriptors, address, views,
                     prior_recall, information, bindings))
@@ -593,13 +597,8 @@ class _Replay:
         views = tuple((p, StructuredJSON(v, self.simulator.value_store) if self.simulator.structured_records
                        else json.dumps(v, sort_keys=(state is not None or
                        (self.simulator.track_information and p == actor)))) for p, v in view_data)
-        address = DecisionAddress(type(request).__name__, request.player.idx,
-                                  state.turn.number if state is not None else None,
-                                  state.turn.phase.name if state is not None else None, digest,
-                                  structural_key(views) if self.simulator.structured_records else sha256(repr(views).encode()).hexdigest())
-        if self.simulator.structured_records and len(descriptors) == 1 and information is not None:
-            address = DecisionAddress(address.kind, address.player, address.turn, address.phase,
-                                      structural_key(descriptors[0].data), structural_key(information.current.structured))
+        digests = _decision_digests(descriptors, views, information, structured=self.simulator.structured_records)
+        address = DecisionAddress(*header, *digests)
         self.simulator.record_stage('views_and_address_storage', started)
         if information is not None and len(cache) < self.simulator.projection_cache_size:
             cache.setdefault(cache_key, _Projection(header, descriptors, address, views, prior_recall, information, bindings))
@@ -913,13 +912,8 @@ class SearchSimulator:
         bindings = tuple((a, d) for a, d in node._action_bindings if d in admitted)
         information = replace(info, actions=tuple(a for a, _ in bindings), candidate_width=limit,
                               menu_complete=info.menu_complete and len(order) <= limit)
-        menu = sorted((d.data for d in descriptors), key=repr)
-        digest = structural_key(menu) if self.structured_records else sha256(repr(menu).encode()).hexdigest()
-        observation_digest = (structural_key(node._views) if self.structured_records
-                              else sha256(repr(node._views).encode()).hexdigest())
-        if self.structured_records and len(descriptors) == 1:
-            digest = structural_key(descriptors[0].data)
-            observation_digest = structural_key(information.current.identity)
+        digest, observation_digest = _decision_digests(descriptors, node._views, information,
+                                                       structured=self.structured_records)
         address = replace(node.decision, menu_digest=digest, observation_digest=observation_digest)
         return replace(node, decision=address, choices=tuple(sorted(descriptors, key=lambda d: repr(d.data))),
                        _action_bindings=bindings, _projected_information=information, _candidate_order=descriptors)

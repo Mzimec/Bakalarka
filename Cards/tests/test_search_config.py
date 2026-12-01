@@ -24,6 +24,7 @@ def explicit_config(**overrides):
     {"type": "simple", "mcts": {}}, {**explicit_config(), "auto_pass": True},
     explicit_config(max_attempts=0), explicit_config(worlds=True), explicit_config(history_exploration=float("nan")),
     explicit_config(typo=1), explicit_config(condition_draws="false"), explicit_config(condition_opening_reveal="false"),
+    explicit_config(heuristic_trigger_order="true"),
     explicit_config(world_backend="unknown"),
     explicit_config(checkpoint_limit=-1), explicit_config(checkpoint_limit=True),
     explicit_config(world_backend="history", checkpoint_limit=8),
@@ -42,6 +43,8 @@ def test_explicit_deck_context_required_and_match_seed_not_used_for_search():
     assert a.seed == b.seed == 7001
     assert a.world_provider is not b.world_provider
     assert a.max_decisions == 100 and not a.search_setup
+    own = make_controller(explicit_config(heuristic_trigger_order=True), seed=42, max_decisions=100, search_origin=origin)
+    assert own.heuristic_trigger_order and not a.heuristic_trigger_order
 
 
 def test_full_history_backend_remains_an_explicit_reference():

@@ -9,7 +9,7 @@ from itertools import islice
 from random import Random
 from time import perf_counter, process_time
 
-from game.ai.agents.decision_maker import (DecisionMaker, DecisionResult)
+from game.ai.agents.decision_maker import (DecisionMaker, DecisionResult, TriggerOrderRequest)
 from game.ai.search.information_set_search import InformationSetSearch
 from game.ai.search.contracts import SampledRootMismatch
 from game.ai.information.knowledge import (PlayerKnowledge, PlayerEvent)
@@ -20,6 +20,7 @@ from game.ai.simulation.search_simulator import SimulationBudgetExceeded
 from game.ai.search.search_statistics import SearchStatistics
 from game.ai.decisions.generation_candidates import CandidateFrontier
 from game.ai.information.structured_values import ValueStore
+from game.game_actions.generation.decision_abstraction.order_frames import OrderNextRequest
 
 
 class MCTSAgent(DecisionMaker):
@@ -43,7 +44,8 @@ class MCTSAgent(DecisionMaker):
     """
     def __init__(self, *, world_provider, search=None, fallback=None, policy_for=None,
                  seed=0, max_options=4096, max_decisions=10000, search_setup=True,
-                 allow_incomplete_menu_fallback=False, policy_only=False, semantic_encoder=None):
+                 allow_incomplete_menu_fallback=False, policy_only=False,
+                 heuristic_trigger_order=False, semantic_encoder=None):
         if type(policy_only) is not bool:
             raise ValueError('policy_only must be boolean')
         if policy_only and (world_provider is not None or search is not None or fallback is None):
@@ -60,8 +62,11 @@ class MCTSAgent(DecisionMaker):
             raise TypeError("search_setup must be boolean")
         if type(allow_incomplete_menu_fallback) is not bool:
             raise TypeError("allow_incomplete_menu_fallback must be boolean")
+        if type(heuristic_trigger_order) is not bool:
+            raise TypeError("heuristic_trigger_order must be boolean")
         self.allow_incomplete_menu_fallback = allow_incomplete_menu_fallback
         self.policy_only = policy_only
+        self.heuristic_trigger_order = heuristic_trigger_order
         self.semantic_encoder = semantic_encoder
         self.max_decisions, self.search_setup = max_decisions, search_setup
         self.on_search_decision = None
@@ -239,6 +244,10 @@ class MCTSAgent(DecisionMaker):
             reason = "setup"
         elif not self.search_setup and info.current.request_kind in {"MulliganRequest", "MulliganBottomRequest"}:
             reason = "setup_policy"
+        elif self.heuristic_trigger_order and (
+                type(request) is TriggerOrderRequest
+                or (type(request) is OrderNextRequest and request.frame.kind == "TriggerOrderRequest")):
+            reason = "trigger_order_policy"
         else:
             stage_started = perf_counter()
             prepare = getattr(self.world_provider, "prepare", None)
@@ -300,7 +309,8 @@ class MCTSAgent(DecisionMaker):
                       if self.last_search is not None and self.last_search.metrics.parallel_backend == 'process' else 0.0)
         detail = {
             "reason": reason, "used_search": search_attempted,
-            "used_fallback": reason not in {"searched", "forced_choice", "combat_plan", "combat_plan_policy", "policy"},
+            "used_fallback": reason not in {"searched", "forced_choice", "combat_plan",
+                                             "combat_plan_policy", "policy", "trigger_order_policy"},
             "options": len(info.actions), "information_key": info.key,
             "information_contract": 3 if info.candidate_model else 2,
             "knowledge_key": info.knowledge_key, "menu_digest": info.menu_digest,

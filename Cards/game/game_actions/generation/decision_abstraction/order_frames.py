@@ -60,8 +60,14 @@ class OrderNextPipeline:
     def generate(self, request, policy):
         if policy.pruning is not None:
             raise ValueError("Prefix pruning requires a dedicated candidate-space contract")
+        seen = set()
         for index in request.frame.remaining:
-            yield OrderNextOption(index)
+            # Either occurrence of one native item leaves the same remaining
+            # multiset. Keep each occurrence in the final permutation.
+            identity = id(request.frame.candidates[index])
+            if identity not in seen:
+                seen.add(identity)
+                yield OrderNextOption(index)
 
 
 def choose_order(request, decide):

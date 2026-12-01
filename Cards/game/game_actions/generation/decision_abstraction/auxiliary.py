@@ -260,8 +260,31 @@ class FullOrderStrategy:
         @param request Decision request.
         @return Iterator over generated options.
         """
-        for ordered in permutations(request.candidates):
+        candidates = request.candidates
+        distinct = len({id(candidate) for candidate in candidates})
+        if distinct <= 1:
+            yield request.option_type(candidates)
+            return
+        if distinct == len(candidates):
+            orderings = permutations(candidates)
+        else:
+            orderings = self._distinct_orders(tuple(candidates))
+        for ordered in orderings:
             yield request.option_type(ordered)
+
+    def _distinct_orders(self, remaining):
+        if not remaining:
+            yield ()
+            return
+        seen = set()
+        for index, candidate in enumerate(remaining):
+            identity = id(candidate)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            others = remaining[:index] + remaining[index + 1:]
+            for order in self._distinct_orders(others):
+                yield (candidate, *order)
 
 
 class FullBooleanStrategy:

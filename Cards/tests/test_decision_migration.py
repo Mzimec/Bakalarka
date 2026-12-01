@@ -59,6 +59,24 @@ def test_auxiliary_strategies_cannot_add_or_duplicate_candidates(state):
     ]
 
 
+def test_order_permutations_skip_only_identical_occurrences(state):
+    first, second = [], []  # Equal Python values, distinct native objects.
+    request = TriggerOrderRequest(state, state.active_player, (first, second, first))
+    assert [tuple(map(id, option.items)) for option in request.options] == [
+        (id(first), id(second), id(first)),
+        (id(first), id(first), id(second)),
+        (id(second), id(first), id(first)),
+    ]
+
+    from game.game_actions.generation.decision_abstraction.order_frames import (
+        OrderDecisionFrame, OrderNextRequest,
+    )
+    frame = OrderDecisionFrame("TriggerOrderRequest", request.candidates)
+    assert [option.index for option in OrderNextRequest(state, state.active_player, frame).options] == [0, 1]
+    frame = frame.advance(0)
+    assert [option.index for option in OrderNextRequest(state, state.active_player, frame).options] == [1, 2]
+
+
 def test_scry_options_preserve_order_and_do_not_move_cards(state):
     player = state.active_player
     cards = tuple(Card(CardDefinition(str(i)), player) for i in range(2))

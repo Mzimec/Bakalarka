@@ -50,6 +50,7 @@ class SearchAgentConfig:
     staged_priority: bool = False
     staged_ability: bool = False
     sequential_combat: bool | str = False
+    heuristic_trigger_order: bool = False
     structured_records: bool = True
     runtime_observations: bool = False
     native_forced: bool = True
@@ -107,6 +108,8 @@ class SearchAgentConfig:
                              'and no information caches/checkpoints/tree reuse')
         if type(self.runtime_observations) is not bool:
             raise ValueError('runtime_observations must be boolean')
+        if type(self.heuristic_trigger_order) is not bool:
+            raise ValueError('heuristic_trigger_order must be boolean')
         if self.runtime_observations and (self.simulator_views != 'search' or not self.structured_records
                 or self.parallel_workers != 1 or self.world_backend != 'current'
                 or self.value_model != 'heuristic' or self.prior not in {'uniform', 'heuristic'}):

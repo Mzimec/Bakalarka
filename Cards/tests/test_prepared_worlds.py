@@ -73,6 +73,39 @@ def test_template_does_not_share_cards_registry_rng_or_knowledge_with_branches()
     assert all(p.controller.knowledge._game_token is b.knowledge_token for p in b.players)
 
 
+def test_planned_sampled_world_copies_keep_siblings_and_memories_independent():
+    from game.ai.information.observation import observation
+    from game.ai.simulation.runtime_clone import DictionaryCopyPlans, IdentityBindings
+
+    origin, live = position()
+    _, _, snapshot = prepare(origin, live)
+    template = _PreparedWorld(snapshot, 123)
+    template.materialize(controllers())
+    plans = DictionaryCopyPlans(template.immutable_values)
+    constants = IdentityBindings(template.immutable_values)
+
+    first, memories = copy_world(template.state, template.knowledge, immutable_values=constants,
+                                 dictionary_plans=plans, record_plans=True)
+    assert plans.records
+    plans.collecting = False
+
+    first.players[0].health = 1
+    next(iter(first.players[0].hand.values())).state.damage_marked = 99
+    memories[0].events.append({"changed": True})
+    first.rng.random()
+
+    sibling, sibling_memories = copy_world(template.state, template.knowledge,
+                                           immutable_values=constants, dictionary_plans=plans)
+    reference, reference_memories = copy_world(template.state, template.knowledge,
+                                               immutable_values=template.immutable_values)
+    assert sibling.rng.getstate() == reference.rng.getstate()
+    for player, expected in zip(sibling.players, reference.players):
+        assert observation(sibling, player, update_knowledge=False) == observation(
+            reference, expected, update_knowledge=False)
+    assert [memory.view() for memory in sibling_memories] == [memory.view() for memory in reference_memories]
+    assert {"changed": True} not in sibling_memories[0].events
+
+
 def test_templates_are_per_simulator_even_for_the_same_seed_and_config_can_disable():
     origin, live = position()
     _, info, snapshot = prepare(origin, live)

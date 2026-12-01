@@ -29,6 +29,80 @@ def request(game):
     return PriorityDecisionRequest(game.state, game.state.players[0])
 
 
+@pytest.mark.parametrize("count", [2, 6, 8])
+def test_heuristic_trigger_order_skips_search_and_keeps_every_trigger(count):
+    from game.ai.agents.decision_maker import TriggerOrderRequest, ReplacementOrderRequest
+    from game.ai.decisions.generation_policy import SearchGenerationPolicy
+    from game.cards.catalog import game_catalog
+    from game.enums import ZoneType
+    from game.game_actions.data_structs.game_action import ResolutionContext
+    from game.game_actions.life_effects import GainLifeOperation
+    from game.game_state import Card
+
+    proposals = []
+    own = MCTSAgent(world_provider=lambda info: proposals.append(info), search=search(),
+                    policy_for=SearchGenerationPolicy(progressive_candidates=True),
+                    heuristic_trigger_order=True)
+    game = tactical_scenario("lethal_shock")((own, agent()))
+    player = game.state.players[0]
+    definition = game_catalog()["Impassioned Orator"]
+    trigger = next(iter(definition.triggers))
+    pending = []
+    for _ in range(count):
+        source = Card(definition, player)
+        player.add_card(source, ZoneType.BATTLEFIELD)
+        pending.append(trigger.to_ability(source, player))
+
+    outcomes = []
+    own.on_search_decision = lambda request, detail: outcomes.append(detail)
+    rng = own._rng.getstate()
+    result = own.decide(TriggerOrderRequest(game.state, player, tuple(pending)))
+    assert sorted(map(id, result.value.items)) == sorted(map(id, pending))
+    assert not proposals and own.last_search is None
+    assert own._rng.getstate() == rng
+    assert own.recall.entries[-1].kind == "action"
+    assert any(detail["reason"] == "trigger_order_policy" for detail in outcomes)
+    assert all(not detail["used_search"] and not detail["used_fallback"] for detail in outcomes)
+    if count == 6:
+        assert not outcomes[-1]["menu_complete"]
+
+    operations = tuple(GainLifeOperation(ResolutionContext(controller=player), amount) for amount in (1, 2))
+    own.decide(ReplacementOrderRequest(game.state, player, operations))
+    assert len(proposals) == 1
+
+
+@pytest.mark.parametrize("count", [6, 8])
+def test_repeated_native_order_is_forced_without_preparing_worlds(count):
+    from game.ai.agents.decision_maker import ReplacementOrderRequest
+    from game.ai.decisions.generation_policy import SearchGenerationPolicy
+    from game.game_actions.data_structs.game_action import ResolutionContext
+    from game.game_actions.life_effects import GainLifeOperation
+    from game.game_actions.resolution.event_bus import EventBus
+    from game.game_actions.resolution.operation_executor import OperationExecutor
+    from game.game_actions.resolution.resolution_engine import ResolutionEngine
+
+    def provider(info):
+        pytest.fail("An identical ordering must not prepare sampled worlds")
+
+    own = MCTSAgent(world_provider=provider, search=search(),
+                    policy_for=SearchGenerationPolicy(progressive_candidates=True))
+    game = tactical_scenario("lethal_shock")((own, agent()))
+    player = game.state.players[0]
+    operation = GainLifeOperation(ResolutionContext(controller=player), 1)
+    outcomes = []
+    own.on_search_decision = lambda request, detail: outcomes.append(detail)
+    result = own.decide(ReplacementOrderRequest(game.state, player, (operation,) * count))
+    assert len(result.value.items) == count
+    assert all(item is operation for item in result.value.items)
+    assert outcomes and all(detail["reason"] == "forced_choice" for detail in outcomes)
+    assert own.recall.entries[-1].kind == "action"
+    health = player.health
+    engine = ResolutionEngine(OperationExecutor(), EventBus())
+    execution = engine.resolve_simultaneous(game.state, (operation,) * count)
+    assert player.health == health + count
+    assert sum(event.key == "life_gained" for event in execution.generated_events) == count
+
+
 def test_live_root_matches_simulator_and_search_returns_live_card_without_playing_it():
     recipe = tactical_scenario("lethal_shock")
     expected = SearchSimulator(recipe, policy_for=tactical_policy, track_information=True).start().player_information()

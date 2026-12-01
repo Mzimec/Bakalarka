@@ -1,13 +1,40 @@
 """Differential checks against strict replay, including observations and memory."""
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
+from game.ai.decisions.search_descriptors import ChoiceDescriptor
+from game.ai.information.search_observation import ActingPlayerObservation
+from game.ai.information.structured_values import StructuredJSON, structural_key
+from game.ai.simulation import search_simulator
 from game.ai.simulation.search_simulator import (SearchSimulator, starter_scenario)
 from game.ai.reference.prefix_replay_simulator import PrefixReplaySimulator
 from game.ai.reference.perfect_information_search import (PerfectInformationSearch, SearchBudget)
 from benchmarks.search_simulator import diagnostic_choice
 from benchmarks.search_tactics import tactical_scenario, tactical_policy, CASES
+
+
+def test_singleton_replay_digests_use_only_the_actor_and_action(monkeypatch):
+    descriptor = ChoiceDescriptor("Pass", ("pass",))
+    current = ActingPlayerObservation(0, "PriorityDecisionRequest", StructuredJSON({"self": 0}))
+    information = SimpleNamespace(current=current)
+    views = ((0, current.structured), (1, StructuredJSON({"self": 1})))
+    hashed = []
+
+    def record(value):
+        hashed.append(value)
+        return structural_key(value)
+
+    monkeypatch.setattr(search_simulator, "structural_key", record)
+    keys = search_simulator._decision_digests((descriptor,), views, information, structured=True)
+    assert keys == (structural_key(descriptor.data), structural_key(current.structured))
+    assert hashed == [descriptor.data, current.structured]
+
+    hashed.clear()
+    keys = search_simulator._decision_digests((descriptor,), views, None, structured=True)
+    assert keys == (structural_key([descriptor.data]), structural_key(views))
+    assert hashed == [[descriptor.data], views]
 
 
 def test_longer_prefix_preserves_every_decision_menu_view_and_memory():

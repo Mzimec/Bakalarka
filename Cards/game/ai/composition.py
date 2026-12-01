@@ -71,6 +71,7 @@ class SearchAgentBuilder:
         return MCTSAgent(world_provider=provider, search=search, fallback=policy,
             policy_for=generation, seed=self.settings.search_seed, max_options=self.settings.max_options,
             max_decisions=self.max_decisions, search_setup=False, allow_incomplete_menu_fallback=True,
+            heuristic_trigger_order=self.settings.heuristic_trigger_order,
             semantic_encoder=getattr(model,'semantic_encoder',None))
 
     def _policy(self):
