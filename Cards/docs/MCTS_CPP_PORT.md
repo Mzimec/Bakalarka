@@ -6,6 +6,9 @@ má číslované binární rozhraní ve verzi 36.
 
 Rozložení zdrojů popisuje [mapa složek C++ enginu](../native/README.md).
 
+Pro všechny Pythonové příkazy nejdřív nastav `$cardsReference` a `PYTHONPATH`
+podle [návodu k oddělené referenci](PROJECT_STRUCTURE.md#python-reference).
+
 ## Co běží v C++
 
 | Oblast | Pokrytí |
@@ -276,7 +279,7 @@ tento rozdíl v algoritmu a reprezentaci.
 Reprodukce z kořene pracovní kopie větve:
 
 ```powershell
-$env:PYTHONPATH='Cards'
+$env:PYTHONPATH = "$cardsReference;$(Resolve-Path Cards)"
 $env:PYTHONHASHSEED='0'
 python -B Cards/native/tools/compare/search_comparison.py Cards/artifacts/cpp-priority-build/Release/cards_priority.dll
 ```
@@ -310,7 +313,7 @@ pozorovatele. Posloupnost akcí kontroluje samostatný nativní průchod.
 Python zaznamenává vybrané akce a čítače v paměti.
 
 ```powershell
-$env:PYTHONPATH='Cards'
+$env:PYTHONPATH = "$cardsReference;$(Resolve-Path Cards)"
 $env:PYTHONHASHSEED='0'
 python -B Cards/native/tools/compare/match_comparison.py Cards/artifacts/cpp-priority-build/Release/cards_priority.dll
 ```
@@ -386,7 +389,7 @@ diferenciální test musí `python` používat prostředí se závislostmi Cards
 
 ```powershell
 $cardsPython = (Get-Command python).Source
-cmake -S . -B Cards/artifacts/cpp-priority-build -G "Visual Studio 17 2022" -A x64 "-DCARDS_PYTHON_EXECUTABLE=$cardsPython"
+cmake -S . -B Cards/artifacts/cpp-priority-build -G "Visual Studio 17 2022" -A x64 "-DCARDS_PYTHON_EXECUTABLE=$cardsPython" "-DCARDS_PYTHON_REFERENCE_DIR=$cardsReference"
 cmake --build Cards/artifacts/cpp-priority-build --config Release
 ctest --test-dir Cards/artifacts/cpp-priority-build -C Release --output-on-failure
 Cards/artifacts/cpp-priority-build/Release/cards_native.exe --auto
@@ -417,7 +420,7 @@ Azoriusu. Všechny zahrnovaly boj.
 Referenční měření nativního UCT lze zopakovat s volitelným výběrem `--case`.
 
 ```powershell
-$env:PYTHONPATH = "Cards"
+$env:PYTHONPATH = "$cardsReference;$(Resolve-Path Cards)"
 python -B Cards/native/checks/differential.py Cards/artifacts/cpp-priority-build/Release/cards_priority.dll --repeat 1001
 ```
 
@@ -446,8 +449,8 @@ které sníží jeho hráči životy pod nulu.
 Z kořene pracovní kopie po sestavení Release:
 
 ```powershell
-$env:PYTHONPATH = "Cards"
-python -B -m game.bin.tournament --agent1 native-ismcts --deck1 green --agent2 native-pimc --deck2 blue --mcts-known-decks --rounds 3 --seed 13
+$env:PYTHONPATH = "$cardsReference;$(Resolve-Path Cards)"
+python -B -m game.bin.tournament --native-library Cards/artifacts/cpp-priority-build/Release/cards_priority.dll --agent1 native-ismcts --deck1 green --agent2 native-pimc --deck2 blue --mcts-known-decks --rounds 3 --seed 13
 ```
 
 Každý seed se odehraje dvakrát a hráči se vystřídají na začátku. C++
@@ -763,7 +766,7 @@ se sdíleným štítem. Druhá varianta zahrnuje další rozhodnutí a replay.
 Z adresáře `Cards` v pracovní kopii `cpp-mcts`:
 
 ```powershell
-python -m game.bin.play --ai-agent native-ismcts --mcts-known-decks --human-deck green --ai-deck black
+python -m game.bin.play --native-executable artifacts/cpp-priority-build/Release/cards_native.exe --ai-agent native-ismcts --mcts-known-decks --human-deck green --ai-deck black
 ```
 
 Příkaz spustí sestavený program `cards_native`. `native-pimc` přepne
@@ -822,7 +825,7 @@ python -B -m game.ai.training.export_native_checkpoint runs/self-play-20261025/v
 Pro `game.bin.play` lze volby předat přes `--native-settings` s obsahem
 `{"selection":"neural_puct","pooled_model":"artifacts/policy-v1.pv"}`.
 Odvozenou tabulku ověřuje test CTest `cards_native_encoder`. Ručně
-lze z adresáře `Cards` nastavit `$env:PYTHONPATH='.'` a spustit
+lze z adresáře `Cards` nastavit `$env:PYTHONPATH = "$cardsReference;$(Resolve-Path .)"` a spustit
 `python -B native/tools/catalog/generate_encoder_catalog.py --check`.
 
 Test se stejným checkpointem porovnává vektory, logity a hodnoty
@@ -874,7 +877,7 @@ vynechá. Interaktivní hra a turnaj používají v nastavení
 argumentů a numerické výsledky na 19 pozicích pro každé schéma 2 až 4.
 Pokrývá i změnu skrytých karet, pořadí logitů přes hranici dávky a
 odmítnutí zaměněných decklistů. Pro změny definic lze z `Cards`
-nastavit `$env:PYTHONPATH='.'` a spustit
+nastavit `$env:PYTHONPATH = "$cardsReference;$(Resolve-Path .)"` a spustit
 `python -B native/tools/catalog/generate_entity_catalog.py --check`.
 
 Nativní graf podporuje prioritní akce, krokové deklarace v boji, scry,
@@ -1010,7 +1013,7 @@ Po úpravě z adresáře `Cards` spusť generátory. CTest kontroluje také
 aktuálnost obou vygenerovaných pravidlových souborů.
 
 ```powershell
-$env:PYTHONPATH='.'
+$env:PYTHONPATH = "$cardsReference;$(Resolve-Path .)"
 python -B native/tools/catalog/generate_rule_catalog.py
 python -B native/tools/catalog/generate_encoder_catalog.py
 python -B native/tools/catalog/generate_entity_catalog.py
@@ -1391,8 +1394,8 @@ proti nativnímu IS-MCTS a PIMC.
 Z adresáře `Cards` na větvi `main`:
 
 ```powershell
-python -B -m game.bin.play --ai-agent native-modular --human-deck green --ai-deck white
-python -B -m game.bin.tournament --agent1 native-modular --deck1 white --agent2 native-ismcts --deck2 blue --mcts-known-decks --rounds 3 --seed 13
+python -B -m game.bin.play --native-executable artifacts/cpp-priority-build/Release/cards_native.exe --ai-agent native-modular --human-deck green --ai-deck white
+python -B -m game.bin.tournament --native-library artifacts/cpp-priority-build/Release/cards_priority.dll --agent1 native-modular --deck1 white --agent2 native-ismcts --deck2 blue --mcts-known-decks --rounds 3 --seed 13
 ```
 
 ## Rozsah shody s Pythonem

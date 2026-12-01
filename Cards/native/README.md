@@ -17,6 +17,5 @@ CMake lze spustit z [kořene repozitáře](../../CMakeLists.txt) nebo přímo na
 [nativním modulem](CMakeLists.txt). Příkaz pro build, generování
 katalogů a jednotlivé kontroly jsou v [průvodci C++ portem](../docs/MCTS_CPP_PORT.md).
 
-Soubory v `generated/` se vytvářejí pomocí skriptů v `tools/catalog/`. Skripty
-v `checks/` a `tools/` potřebují `Cards` na `PYTHONPATH`, stejně jako při
-spuštění nativních kontrol přes CTest.
+Skripty v `checks/` a `tools/` najdou engine v [odděleném checkoutu Python reference](../docs/PROJECT_STRUCTURE.md#python-reference).
+Běžné sestavení `cards_native` načítá verzované katalogy z `generated/`.

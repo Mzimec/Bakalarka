@@ -45,11 +45,17 @@ if(BUILD_TESTING)
     add_test(NAME cards_priority_test COMMAND cards_priority_test)
     add_test(NAME cards_native_demo COMMAND cards_native --auto)
 
-    set(CARDS_PYTHON_EXECUTABLE "" CACHE FILEPATH "Python executable for the optional rules differential test")
-    if(CARDS_PYTHON_EXECUTABLE)
+    set(CARDS_PYTHON_EXECUTABLE "" CACHE FILEPATH "Python executable for optional reference checks")
+    set(CARDS_PYTHON_REFERENCE_DIR "" CACHE PATH "Cards directory in a separate Python reference checkout")
+    if(CARDS_PYTHON_EXECUTABLE AND CARDS_PYTHON_REFERENCE_DIR)
+        if(NOT EXISTS "${CARDS_PYTHON_REFERENCE_DIR}/game/cards/rule_catalog.py")
+            message(FATAL_ERROR "CARDS_PYTHON_REFERENCE_DIR must point to Cards on the compatible python branch")
+        endif()
+        set(cards_python_paths "${CARDS_PYTHON_REFERENCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/..")
+        cmake_path(CONVERT "${cards_python_paths}" TO_NATIVE_PATH_LIST cards_python_path NORMALIZE)
         function(cards_add_python_check name script)
             add_test(NAME "${name}"
-                COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/.."
+                COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${cards_python_path}"
                     "${CARDS_PYTHON_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/${script}" ${ARGN})
         endfunction()
 

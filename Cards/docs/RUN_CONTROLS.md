@@ -30,12 +30,13 @@ samostatný strom pro každý vzorkovaný svět. Formát balíčku je napříkla
 
 ## Turnaj nativních agentů
 
-Pythonový obal připraví balíčky a rozpis zápasů. Oba agenty i zápasy provádí
+Pythonový obal v [referenčním checkoutu](PROJECT_STRUCTURE.md#python-reference)
+připraví balíčky a rozpis zápasů. Oba agenty i zápasy provádí
 nativní knihovna.
 
 ```powershell
-$env:PYTHONPATH = "Cards"
-python -B -m game.bin.tournament --agent1 native-modular --deck1 white --agent2 native-ismcts --deck2 blue --mcts-known-decks --rounds 3 --seed 13
+$env:PYTHONPATH = $cardsReference
+python -B -m game.bin.tournament --native-library Cards/artifacts/cpp-priority-build/Release/cards_priority.dll --agent1 native-modular --deck1 white --agent2 native-ismcts --deck2 blue --mcts-known-decks --rounds 3 --seed 13
 ```
 
 [Port do C++](MCTS_CPP_PORT.md) popisuje nastavení turnaje, export modelů,

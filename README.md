@@ -18,8 +18,7 @@ Cards/artifacts/cpp-priority-build/Release/cards_native.exe --auto --search modu
 [Rozsah portu a ověření proti Pythonu](Cards/docs/MCTS_CPP_PORT.md)
 
 Samostatná Python verze a její historické benchmarky jsou na větvi `python`.
-Tato větev repozitáře obsahuje referenční Python engine, generátory katalogů,
-export modelů a nástroje pro porovnání s C++.
+Generátory katalogů a kontroly parity v C++ používají [oddělený checkout Python reference](Cards/docs/PROJECT_STRUCTURE.md#python-reference).
 
 ## Téma
 

@@ -18,7 +18,7 @@
 ## AI a MCTS
 
 - [Aktuální architektura AI](AI_SEARCH.md): hráčské informace, světy, strom, cache a runtime I/O.
-- [Mapa zdrojových modulů](../game/ai/README.md): kde změnu provést a jaké hranice zachovat.
+- [Oddělený checkout Python reference](PROJECT_STRUCTURE.md#python-reference): nastavení generátorů a ověření parity.
 - [Úklid AI architektury](../report/AI_ARCHITECTURE_CLEANUP_20261110.md) a [inventura všech modulů](../report/generated/AI_MODULES_20261110.md).
 - [Tok simulace](../report/MCTS_SEARCH_FLOW_20261106.md): diagram, okolí náročných funkcí a životnost objektů. Časové tabulky jsou označené historické série.
 - [Bezeztrátová abstrakce](../report/MCTS_EXACT_ABSTRACTION.md), [kandidáti útoku](../report/MCTS_ATTACK_CANDIDATES.md) a [ekvivalence boje](../report/MCTS_COMBAT_EQUIVALENCE.md).
