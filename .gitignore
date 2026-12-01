@@ -23,6 +23,45 @@ experiments/
 benchmarks/
 tests/
 
+# CMake and native build outputs
+build/
+cmake-build-*/
+.vs/
+CMakeFiles/
+CMakeCache.txt
+CMakeUserPresets.json
+cmake_install.cmake
+CTestTestfile.cmake
+DartConfiguration.tcl
+Testing/
+install_manifest.txt
+compile_commands.json
+build.ninja
+rules.ninja
+.ninja_deps
+.ninja_log
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.dylib
+*.so
+*.so.*
+*.exe
+*.pdb
+*.exp
+*.ilk
+*.vcxproj.user
+
 # Generated artifacts and local run outputs
 artifacts/
 runs/
+
+# Local logs, profiler output and exported model checkpoints
+*.log
+*.prof
+*.pstats
+*.pv
+checkpoint.npz
+checkpoint-*.npz

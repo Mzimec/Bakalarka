@@ -36,6 +36,7 @@ Cards/
     decks/arena_anb/  The five counted decklists
     *.json           Offline card characteristics and rules text
   docs/              Current guides and specifications
+  report/            Measurements, development reports and inventories
     experiments/mcts/ Dated measurements and development reports
     generated/       Large generated diagnostic tables
   benchmarks/        Maintained profiling and regression tools
@@ -80,7 +81,7 @@ use the new module paths listed below; old flat module paths were removed.
 
 The AI source layout was organized on 2026-11-10. For every module's owner,
 classes and importing callers, see the [AI map](../game/ai/README.md) and
-[static inventory](generated/AI_MODULES_20261110.md). Python imports now use
+[static inventory](../report/generated/AI_MODULES_20261110.md). Python imports now use
 the owner package, for example `game.ai.information.runtime_digest`.
 Search JSON settings and the `game.bin` entry points remain unchanged.
 

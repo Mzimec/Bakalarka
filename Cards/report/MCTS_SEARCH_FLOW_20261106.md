@@ -492,7 +492,7 @@ se stejným guardem. Statický inventář lze reprodukovat takto; tento příkaz
 záměrně vytváří právě dokument inventáře:
 
 ```powershell
-.venv/Scripts/python.exe -B -m benchmarks.mcts_allocation_sites --output Cards/docs/generated/MCTS_ALLOCATION_SITES_20261106.md
+.venv/Scripts/python.exe -B -m benchmarks.mcts_allocation_sites --output Cards/report/generated/MCTS_ALLOCATION_SITES_20261106.md
 ```
 
 Tento dokument a inventář alokačních míst jsou záměrně vytvořená dokumentace

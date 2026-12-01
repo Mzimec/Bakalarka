@@ -5,19 +5,19 @@ agent vybírá z nabídek, které engine vytvořil nebo ověřil. Numerické enc
 pro model nejsou náhradou přesného simulovaného stavu.
 
 Mapa implementace je v [AI modulech](../game/ai/README.md), nástroje měření
-v [benchmarkech](../benchmarks/README.md). [Tok simulace](MCTS_SEARCH_FLOW_20261106.md)
+v [benchmarkech](../benchmarks/README.md). [Tok simulace](../report/MCTS_SEARCH_FLOW_20261106.md)
 popisuje okolí funkcí a životnost objektů; jeho časy jsou historické série.
-Datované výsledky mají vlastní [index experimentů](experiments/mcts/README.md).
+Datované výsledky mají vlastní [index experimentů](../report/experiments/mcts/README.md).
 
 Od 2026-11-10 jsou implementace rozdělené podle vlastníků do podbalíčků
 `agents`, `decisions`, `information`, `evaluation`, `search`, `simulation`,
 `sampling`, `training`, `experiments` a `reference`. Společné search DTO
 patří do `game.ai.search.contracts`; sestavení objektů vlastní
-`game.ai.composition.SearchAgentBuilder`. [Rozsah úklidu a ověření](AI_ARCHITECTURE_CLEANUP_20261110.md).
+`game.ai.composition.SearchAgentBuilder`. [Rozsah úklidu a ověření](../report/AI_ARCHITECTURE_CLEANUP_20261110.md).
 
-[Rozbor XMage a MageZero](experiments/mcts/MCTS_XMAGE_COMPARISON_20261107.md)
+[Rozbor XMage a MageZero](../report/experiments/mcts/MCTS_XMAGE_COMPARISON_20261107.md)
 odděluje jejich skutečné kopírování a strukturu stromu od návrhů pro Cards.
-[Zkoušky dalších cache identity](experiments/mcts/MCTS_IDENTITY_CACHE_TRIALS_20261107.md)
+[Zkoušky dalších cache identity](../report/experiments/mcts/MCTS_IDENTITY_CACHE_TRIALS_20261107.md)
 zůstávají explicitními experimenty; samotný pokles počtu renderů není přijetí optimalizace.
 
 ## Současné režimy a vlastnictví
@@ -27,14 +27,14 @@ Na větvi `feat/pimc-sampled-worlds` přibyl explicitní
 vytvoří úplné hypotetické světy bez simulační knowledge/recall. PIMC
 vybírá přes samostatné stromy stavových cest, nikoli přes hráčské
 informační identity. Výchozí `information_set` se nemění.
-[Architektura, zapnutí, omezení a měření](experiments/mcts/MCTS_PIMC_MEMORY_BOUNDARY_20261109.md).
+[Architektura, zapnutí, omezení a měření](../report/experiments/mcts/MCTS_PIMC_MEMORY_BOUNDARY_20261109.md).
 Volitelné `pimc_leaf_policy="first_leaf"` ukončuje trajektorii na prvním
 novém listu s dořešeným stackem a bojem; výchozí `"horizon"` se nemění.
-[Algoritmus a srovnání](experiments/mcts/MCTS_FIRST_LEAF_20261109.md).
+[Algoritmus a srovnání](../report/experiments/mcts/MCTS_FIRST_LEAF_20261109.md).
 Také IS-MCTS podporuje explicitní `information_set_leaf_policy="first_leaf"`:
 ukončuje rollout na prvním novém dořešeném listu při zachování informačních
 uzlů, paměti a actor-filtered policy. Výchozí hodnota je `"horizon"`.
-[Přesný kontrakt a měření před/po](experiments/mcts/MCTS_IS_FIRST_LEAF_20261109.md).
+[Přesný kontrakt a měření před/po](../report/experiments/mcts/MCTS_IS_FIRST_LEAF_20261109.md).
 Kontrakty hráčských informací níže se vztahují ke stávajícímu IS-MCTS;
 PIMC je explicitní aproximace s úplnou znalostí sampled světa.
 
@@ -52,19 +52,19 @@ V presetu `configs/mcts_play_128_native.json` je `reuse_world=true`, což samo
 nezapíná vratný worker ani živé observations. Při změně režimu se uplatní
 validace v `game.simulation.search_config`. Poslední měření odstranila kopie
 publikovaných definic; stabilní zrychlení celého search ani cíl 2× neprokázala.
-Podmínky a čísla jsou ve [zprávě o definicích](experiments/mcts/MCTS_IMMUTABLE_DEFINITIONS_20261107.md)
-a [inventuře objektů](experiments/mcts/MCTS_OBJECT_INVENTORY_20261107.md).
+Podmínky a čísla jsou ve [zprávě o definicích](../report/experiments/mcts/MCTS_IMMUTABLE_DEFINITIONS_20261107.md)
+a [inventuře objektů](../report/experiments/mcts/MCTS_OBJECT_INVENTORY_20261107.md).
 
-[Nový exkluzivní profil](experiments/mcts/MCTS_RUNTIME_PROFILE_20261107.md)
+[Nový exkluzivní profil](../report/experiments/mcts/MCTS_RUNTIME_PROFILE_20261107.md)
 měří současnou živou cestu s běžným kopírováním při 128 / 4 / 8. Reference
 trvaly 44,70 / 41,69 s; v instrumentovaných průchodech dominuje informační
 identita a čtení, potom GC a kopie světa. Vratný worker tato série neměří.
 
-[Detail funkcí identity a cache](experiments/mcts/MCTS_IDENTITY_DETAIL_20261107.md)
+[Detail funkcí identity a cache](../report/experiments/mcts/MCTS_IDENTITY_DETAIL_20261107.md)
 odděluje čtení a validaci před hitem od samotného skládání hashů. Obsahuje
 diagram, počty volání, pomocné objekty a pořadí navržených optimalizací.
 
-[Bezeztrátová abstrakce](MCTS_EXACT_ABSTRACTION.md) odděluje přesné klíče
+[Bezeztrátová abstrakce](../report/MCTS_EXACT_ABSTRACTION.md) odděluje přesné klíče
 světa/search od dostatečných vstupů vestavěné heuristiky. Volitelně sdílí
 hodnocení a pořadí akcí, včetně konzistentního přejmenování fyzických ID;
 automaticky neslučuje návštěvy ani výsledky různých světů.
@@ -133,13 +133,13 @@ Volitelná `candidate_attack_risk` nad nativní generací řadí návrhy útoků
 veřejného statického rizika blokování. Nabízí all-in, bezpečnější skupiny,
 žádný útok a omezené prefixy před beam/úplným pokračováním. Neprořezává
 pravidlově legální akce ani neslučuje návštěvy různých karet. Kontrakt,
-omezení a měření jsou v [MCTS_ATTACK_CANDIDATES.md](MCTS_ATTACK_CANDIDATES.md).
+omezení a měření jsou v [MCTS_ATTACK_CANDIDATES.md](../report/MCTS_ATTACK_CANDIDATES.md).
 
 `candidate_combat_equivalence` přidává proud reprezentantů aktuálních bojových
 rolí před konkrétní výčet. Útoky se generují přes počty bytostí ve skupině,
 blokování přes uspořádané balíky počtů blokerů. Původní úplné deklarace
 zůstávají později dostupné a statistiky různých ID se neslučují. Podrobnosti
-jsou v [MCTS_COMBAT_EQUIVALENCE.md](MCTS_COMBAT_EQUIVALENCE.md).
+jsou v [MCTS_COMBAT_EQUIVALENCE.md](../report/MCTS_COMBAT_EQUIVALENCE.md).
 
 ## Vlastnictví trajektorií
 
@@ -166,7 +166,7 @@ Neuložená hranice se později přehraje nativním replay; nemění se pravidla
 recall ani logický rozpočet. Přímé edge-by-edge volání zachovává původní
 admission. Preset `configs/mcts_play_128_native.json` používá `"resumed"`.
 Rozpad projekcí, ověření a omezení měření jsou v
-[auditu projekcí a checkpointů](experiments/mcts/MCTS_PROJECTION_ADMISSION_20261028.md).
+[auditu projekcí a checkpointů](../report/experiments/mcts/MCTS_PROJECTION_ADMISSION_20261028.md).
 
 ## Pozorování a cache
 
@@ -174,7 +174,7 @@ Volitelný `position_world=True` nyní znovu používá stabilní handles také
 u ověřených bojových continuation kořenů. Stále kopíruje dynamické komponenty
 při obnově; nejde o obecné undo. `runtime_observation.project_actor` je společný
 producer přesné actor informace. Cache rozpisů map a přímé připojení observer
-hodnocení zůstávají explicitní experimenty; [výsledky a testy](experiments/mcts/MCTS_RUNTIME_STEPS_20261108.md)
+hodnocení zůstávají explicitní experimenty; [výsledky a testy](../report/experiments/mcts/MCTS_RUNTIME_STEPS_20261108.md)
 popisují jejich nejistý časový přínos a užší replay kontrakt.
 
 `PlayerObservationBuilder` provádí viditelnost a popis pravidlových údajů.
@@ -691,6 +691,10 @@ a nemusí zahrnovat všechny živé kroky před jeho zavoláním. Výchozí jede
 zachovává sériový search; více workerů používá nezávislé kořenové stromy se
 sloučením statistik, nikoli nové vlákno pro každý stromový uzel.
 
+Volba `"heuristic_trigger_order": true` v MCTS JSON použije současnou
+hráčskou policy pro živé řazení triggerů. Výchozí hodnota je `false`.
+Diagnostika zkratku eviduje jako `trigger_order_policy`.
+
 ## Styl a úklid
 
 AI/MCTS používá pojmenované datové záznamy pro skutečné doménové hodnoty
@@ -704,13 +708,13 @@ Odstraněna byla stará funkční rozhraní `action_path`, `candidate_order`,
 benchmarkové adaptéry a testy používají nové objekty. Mana solver patří přímo
 do `game.mana.mana_solver`; starý AI importní shim byl odstraněn.
 
-Projektové návody a reporty patří do `docs`; lokální README v AI a benchmarkech
+Projektové návody patří do `docs` a reporty do `report`; lokální README v AI a benchmarkech
 slouží jako mapy zdrojů. Historické reporty mimo tuto strukturu,
 jednorázové Python skripty a kopie zdrojů v `runs` byly odstraněny. Naměřené
 JSON/JSONL/TXT výsledky zůstaly zachované. Nainstalované závislosti v `.venv`
 jsou mimo úklid zdrojových souborů.
 
-Datované výkonnostní a validační výsledky patří do `docs/experiments/mcts`;
-rozsáhlé generované tabulky do `docs/generated`. Historická čísla testů
-předchozí reorganizace jsou v [samostatném záznamu](experiments/mcts/REPOSITORY_LAYOUT_HISTORY.md).
-Aktuální kontrolu úklidu popisuje [záznam z 2026-11-07](REPOSITORY_CLEANUP_20261107.md).
+Datované výkonnostní a validační výsledky patří do `report/experiments/mcts`;
+rozsáhlé generované tabulky do `report/generated`. Historická čísla testů
+předchozí reorganizace jsou v [samostatném záznamu](../report/experiments/mcts/REPOSITORY_LAYOUT_HISTORY.md).
+Kontrolu tehdejšího úklidu popisuje [záznam z 2026-11-07](../report/REPOSITORY_CLEANUP_20261107.md).

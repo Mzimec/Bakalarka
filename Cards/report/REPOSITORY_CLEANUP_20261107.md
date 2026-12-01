@@ -2,15 +2,15 @@
 
 ## Rozdělení dokumentace
 
-- [Hlavní index](README.md) začíná aktuálními návody a architekturou.
-- [AI_SEARCH](AI_SEARCH.md) shrnuje dnešní režimy a vlastnictví. Chronologii
+- [Hlavní index](../docs/README.md) začíná aktuálními návody a architekturou.
+- [AI_SEARCH](../docs/AI_SEARCH.md) shrnuje dnešní režimy a vlastnictví. Chronologii
   experimentů nahradila tabulka současných kontraktů; staré výsledky testů
   předchozí reorganizace mají vlastní historický záznam.
 - **33 datovaných reportů** se přesunulo do [experiments/mcts](experiments/mcts/README.md).
   Výsledky a negativní měření zůstávají zachované.
-- **Dvě generované přílohy** jsou v [generated](generated/README.md), oddělené
+- **Dvě generované přílohy** měly samostatnou složku [generated](generated/README.md), oddělené
   od ručně udržovaných návodů. Čísla historických měření se nepřepočítávala.
-- [Tok search](MCTS_SEARCH_FLOW_20261106.md) zůstává na původní cestě jako
+- [Tok search](MCTS_SEARCH_FLOW_20261106.md) tehdy zůstal na původní cestě jako
   přehledový vstup. Relativní odkazy a explicitní cesty reprodukce sledují přesuny.
 
 ## AI a nástroje

@@ -1,7 +1,7 @@
 # Generované diagnostické tabulky
 
 Tyto soubory jsou podpůrné přílohy historických měření. Běžná dokumentace
-začíná v [hlavním indexu](../README.md) a [toku MCTS](../MCTS_SEARCH_FLOW_20261106.md).
+začíná v [hlavním indexu](../../docs/README.md) a [toku MCTS](../MCTS_SEARCH_FLOW_20261106.md).
 
 | Tabulka | Význam a obnova |
 | --- | --- |
@@ -13,7 +13,7 @@ Obnova statického indexu z kořene repozitáře:
 ```powershell
 $env:PYTHONPATH='Cards'
 $env:PYTHONDONTWRITEBYTECODE='1'
-.venv/Scripts/python.exe -B -m benchmarks.mcts_allocation_sites --output Cards/docs/generated/MCTS_ALLOCATION_SITES_20261106.md
+.venv/Scripts/python.exe -B -m benchmarks.mcts_allocation_sites --output Cards/report/generated/MCTS_ALLOCATION_SITES_20261106.md
 ```
 
 Bez `--output` jde Markdown pouze na stdout. Generátor odvozuje relativní

@@ -3,7 +3,7 @@
 Pravidla hry vlastní engine; AI vybírá z jeho legálních nabídek. Složky
 odpovídají odpovědnostem a životnosti objektů. Podrobný kontrakt informací
 je v [AI_SEARCH](../../docs/AI_SEARCH.md), seznam **všech modulů, jejich tříd
-a použití** v [inventuře](../../docs/generated/AI_MODULES_20261110.md).
+a použití** v [inventuře](../../report/generated/AI_MODULES_20261110.md).
 
 ## Propojení objektů
 
@@ -128,49 +128,49 @@ V `experiments` jsou explicitní prototypy:
 
 - `mutation_positions`, `mutation_player_rows`: společný záznam prvních zápisů
   pro hybridní obnovu workeru a revizní veřejné hráčské řádky.
-  [Rozsah a měření](../../docs/experiments/mcts/MCTS_MUTATION_PROTOCOL_20261118.md).
+  [Rozsah a měření](../../report/experiments/mcts/MCTS_MUTATION_PROTOCOL_20261118.md).
   `mutation_world` rozšiřuje explicitní režim na nativní atributy, bitsety,
   registry, stack, boj, historii a knowledge; schéma vlastní simulation.
-  [Rozšíření světa](../../docs/experiments/mcts/MCTS_WORLD_MUTATIONS_20261118.md).
-  [Levnější příprava a zápisové bariéry](../../docs/experiments/mcts/MCTS_MUTATION_OVERHEAD_20261118.md)
+  [Rozšíření světa](../../report/experiments/mcts/MCTS_WORLD_MUTATIONS_20261118.md).
+  [Levnější příprava a zápisové bariéry](../../report/experiments/mcts/MCTS_MUTATION_OVERHEAD_20261118.md)
   oddělují undo preimages od revizí a zachovávají kontrolní variantu.
-  [Dočasné bitsety a volba obnovy](../../docs/experiments/mcts/MCTS_MUTATION_TEMPORARIES_20261118.md)
+  [Dočasné bitsety a volba obnovy](../../report/experiments/mcts/MCTS_MUTATION_TEMPORARIES_20261118.md)
   porovnávají kopie výsledků dotazů a úplné preimages malých bitsetů;
   přínos je smíšený, přepínače zůstávají explicitní.
   `mutation_masks` vyhodnocuje nativní dotazy uvnitř registru nad `int`;
-  veřejné `Query.eval` zachovává. [Implementace a měření](../../docs/experiments/mcts/MCTS_NATIVE_MASKS_20261118.md).
-  [Připravené dotazy](../../docs/experiments/mcts/MCTS_PREPARED_QUERIES_20261118.md)
+  veřejné `Query.eval` zachovává. [Implementace a měření](../../report/experiments/mcts/MCTS_NATIVE_MASKS_20261118.md).
+  [Připravené dotazy](../../report/experiments/mcts/MCTS_PREPARED_QUERIES_20261118.md)
   vážou ověření na přijatý loan a revize indexů (`world_plans`).
   `direct_selectors` používá doménové nativní výběry karet a hráčů bez Query
-  stromů; [profil a ablace GC](../../docs/experiments/mcts/MCTS_DIRECT_SELECTORS_20261119.md).
+  stromů; [profil a ablace GC](../../report/experiments/mcts/MCTS_DIRECT_SELECTORS_20261119.md).
   Resource kontext `automatic_gc_disabled` vypíná automatický cyklický collector
-  v izolovaném procesu; [no-GC srovnání](../../docs/experiments/mcts/MCTS_NO_GC_20261119.md).
+  v izolovaném procesu; [no-GC srovnání](../../report/experiments/mcts/MCTS_NO_GC_20261119.md).
   `native_identity_parts` zlevňuje Mapping dispatch a skládání podotisků polí
-  po nativním headeru; [kontrakt a měření](../../docs/experiments/mcts/MCTS_IDENTITY_HITS_20261119.md).
+  po nativním headeru; [kontrakt a měření](../../report/experiments/mcts/MCTS_IDENTITY_HITS_20261119.md).
   Navazující `native_rule_receipts` vrací čtyři uložené rule podotisky po
-  ověření jejich field-cache plánů; [kontrakt a měření](../../docs/experiments/mcts/MCTS_NATIVE_RULE_RECEIPTS_20261119.md).
+  ověření jejich field-cache plánů; [kontrakt a měření](../../report/experiments/mcts/MCTS_NATIVE_RULE_RECEIPTS_20261119.md).
   Jeho režim `pooled=True` sdílí čistá `RuleFieldValues` ve stávajícím
-  search-local `rule_groups` poolu; [životnost a měření](../../docs/experiments/mcts/MCTS_SHARED_RULE_BUNDLES_20261119.md).
+  search-local `rule_groups` poolu; [životnost a měření](../../report/experiments/mcts/MCTS_SHARED_RULE_BUNDLES_20261119.md).
   Volba `member_keys=True` rozpozná nové nativní kontejnery stejných definic,
   ale zachovává vlastní kontroly kolekcí každého řádku;
-  [kapacitní ablace a klíče](../../docs/experiments/mcts/MCTS_RULE_BUNDLE_KEYS_20261119.md).
+  [kapacitní ablace a klíče](../../report/experiments/mcts/MCTS_RULE_BUNDLE_KEYS_20261119.md).
   `shallow_aliases=True` navíc odvozuje čistotu nového nativního obalu z
   ověřených členů a jeho vlastního tvaru; aktuální kolekce řádku se dál kontrolují.
   `knowledge_groups.knowledge_reads` zkouší opakované použití celých datových
   polí paměti místo lookupu každého listu; obsah zdrojů se stále ověřuje
-  při čtení. [Rozpad mappingu a skupinová cache](../../docs/experiments/mcts/MCTS_KNOWLEDGE_GROUPS_20261119.md).
+  při čtení. [Rozpad mappingu a skupinová cache](../../report/experiments/mcts/MCTS_KNOWLEDGE_GROUPS_20261119.md).
 - `persistent_recall`, `compiled_dependencies`, `public_players`, `weak_fact_views`,
   `search_resources`, `combat_checkpoints`, `mana_payments`, `static_catalog`:
   sdílení immutable dat, závislosti, continuations a bounded cache. Import nic
   neaktivuje; kontexty nahrazující metody patří pouze do izolovaného sériového
   procesu. Rozsah a měření všech C01–C30 uvádí
-  [implementační průchod katalogem](../../docs/experiments/mcts/MCTS_CATALOG_IMPLEMENTATIONS_20261116.md).
+  [implementační průchod katalogem](../../report/experiments/mcts/MCTS_CATALOG_IMPLEMENTATIONS_20261116.md).
 - `actor_identity_cache`, `actor_identity_parts` obsahují alternativní přípravu
   identity. Odvozené skóre a nezávislé ratings nyní vlastní
   [evaluation/prepared_products](evaluation/prepared_products.py).
-  [Původní experiment](../../docs/experiments/mcts/MCTS_ACTOR_PREPARATION_20261109.md).
+  [Původní experiment](../../report/experiments/mcts/MCTS_ACTOR_PREPARATION_20261109.md).
 - `runtime_card_fields`, `runtime_knowledge`: sdružené cache polí a knowledge
-  řádků; [výsledek](../../docs/experiments/mcts/MCTS_IDENTITY_CACHE_TRIALS_20261107.md).
+  řádků; [výsledek](../../report/experiments/mcts/MCTS_IDENTITY_CACHE_TRIALS_20261107.md).
 - `compiled_rule_descriptions`, `observation_mana`: úzce ověřované projekční
   cache aktivované benchmarky; samy se do běžného search nezapínají.
 
@@ -192,7 +192,7 @@ se přesunem zdrojů nestávají novým měřením výkonu.
 Inventuru obnovíš z `Cards`:
 
 ```powershell
-python -B -m benchmarks.ai_architecture --output docs/generated/AI_MODULES_20261110.md
+python -B -m benchmarks.ai_architecture --output report/generated/AI_MODULES_20261110.md
 ```
 
 Bez `--output` jde výstup do stdout, žádná simulace se nespouští. Nový stav

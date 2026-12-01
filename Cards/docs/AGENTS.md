@@ -7,7 +7,7 @@ ensemble over sampled worlds. Real-player memory belongs to the live
 controller/sampler boundary; its simulation controllers do not own knowledge
 or recall. It does not replace the default information-set search or the
 tactical minimax reference. See
-[PIMC architecture and limits](experiments/mcts/MCTS_PIMC_MEMORY_BOUNDARY_20261109.md).
+[PIMC architecture and limits](../report/experiments/mcts/MCTS_PIMC_MEMORY_BOUNDARY_20261109.md).
 
 Implementation ownership is grouped under `game.ai`: agents, decisions,
 information, evaluation, search, simulation, sampling, training, experiments
