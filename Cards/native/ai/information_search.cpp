@@ -1,0 +1,1191 @@
+/*!
+ * @file information_search.cpp
+ * @brief Run information-set search across reversible sampled positions.
+ * Search keys use the acting player's observable facts and recall.
+ */
+#include "engine/priority_state.hpp"
+#include "model/encoder.hpp"
+
+#include <cmath>
+#include <memory>
+#include <new>
+#include <optional>
+#include <tuple>
+#include <unordered_map>
+
+namespace cards::detail {
+namespace {
+using Index = std::uint32_t;
+using ActionKey = std::array<Word, 8>;
+constexpr Word private_hand = 1 << 22;
+constexpr Word viewed_top = 1 << 20;
+constexpr Word player_address = viewed_top - 2;
+
+/*!
+ * @brief Combine ordered facts into a compact search key.
+ */
+struct Digest {
+    std::uint64_t first = 14695981039346656037ULL;
+    std::uint64_t second = 0x9e3779b97f4a7c15ULL;
+
+    void add(Word value) noexcept {
+        const auto word = static_cast<std::uint32_t>(value);
+        first = (first ^ word) * 1099511628211ULL;
+        second = std::rotl(second ^ (word + 0x9e3779b97f4a7c15ULL), 23) * 0x94d049bb133111ebULL;
+    }
+    void add(Digest value) noexcept {
+        for (const auto half : {value.first, value.second}) {
+            add(std::bit_cast<Word>(static_cast<std::uint32_t>(half)));
+            add(std::bit_cast<Word>(static_cast<std::uint32_t>(half >> 32)));
+        }
+    }
+    bool operator==(const Digest&) const = default;
+};
+
+struct DigestHash {
+    std::size_t operator()(Digest value) const noexcept {
+        return static_cast<std::size_t>(value.first ^ std::rotl(value.second, 31));
+    }
+};
+
+/*!
+ * @brief Accumulate changes to one stream of visible observations.
+ */
+struct History {
+    Digest previous, recall;
+    bool started = false;
+    void observe(Digest current) noexcept {
+        if (!started || current != previous) {
+            recall.add(current);
+            previous = current;
+            started = true;
+        }
+    }
+};
+
+/*!
+ * @brief Carry public and per-player private recall into a trajectory.
+ */
+struct RecallPrefix {
+    Digest public_recall;
+    std::array<Digest, 2> private_recall;
+};
+
+}
+
+// Scratch state for one trajectory. Reads the live flat state without exporting it.
+/*!
+ * @brief Read observable facts directly from the live position and maintain recall for the trajectory.
+ */
+struct InformationView {
+    explicit InformationView(SearchKnowledge knowledge, Word observer) : known(knowledge) {
+        if (player(observer)) known.library_top[1 - observer] = known.library_bottom[1 - observer] = 0;
+        library_count.fill(-1);
+    }
+
+    RecallPrefix prefix() const noexcept {
+        return {public_history.recall, {private_history[0].recall, private_history[1].recall}};
+    }
+
+    /*!
+     * @brief Restore public recall and the private recall permitted for this observer.
+     */
+    void inherit(const RecallPrefix& previous, Word observer) noexcept {
+        public_history.recall = previous.public_recall;
+        for (Word actor = 0; actor < 2; ++actor) {
+            if (observer == no_target || actor == observer) private_history[actor].recall = previous.private_recall[actor];
+        }
+    }
+
+    /*!
+     * @brief Use the opponent's own recall and library knowledge from the sampled path.
+     */
+    void inherit_sampled_opponent(const InformationView& sampled, Word opponent) noexcept {
+        private_history[opponent] = sampled.private_history[opponent];
+        known.library_top[opponent] = sampled.known.library_top[opponent];
+        known.library_bottom[opponent] = sampled.known.library_bottom[opponent];
+    }
+
+    /*!
+     * @brief Read the current public state and each side's own visible facts into recall.
+     */
+    void observe(const PriorityPosition& position) {
+        const auto& f = position.fields;
+        const Word count = f[card_count];
+        std::array<Word, 2> next_libraries{}, new_library_top{}, hands{};
+        std::array<Word, cards_capacity> revealed{};
+        Word revealed_count = 0;
+        address.fill(0);
+
+        for (Word slot = 0; slot < count; ++slot) {
+            const auto previous = zones[slot];
+            const Zone zone = position.definition_id(slot) ? position.zone_of(slot) : Zone::absent;
+            zones[slot] = zone;
+            if (zone == Zone::absent) continue;
+            const Word owner = position.owner_of(slot);
+            if (zone == Zone::library) {
+                ++next_libraries[owner];
+                if (previous != Zone::absent && previous != Zone::library) ++new_library_top[owner];
+            }
+            if (zone == Zone::hand) ++hands[owner];
+            if (zone == Zone::hand && public_zone(previous)) known.public_hand[block(slot)] |= bit(slot);
+            if (zone != Zone::hand) known.public_hand[block(slot)] &= ~bit(slot);
+            if (slot >= position.layout.roster && f[position.layout.revisions + slot] != token_revision[slot]) {
+                public_id[slot] = 0;
+                token_revision[slot] = f[position.layout.revisions + slot];
+            }
+            if ((public_zone(zone) || known_hand(slot)) && !public_id[slot]) revealed[revealed_count++] = slot;
+        }
+        std::sort(revealed.begin(), revealed.begin() + revealed_count, [&](Word a, Word b) {
+            return std::tuple{zones[a], position.owner_of(a), position.definition_id(a), a}
+                 < std::tuple{zones[b], position.owner_of(b), position.definition_id(b), b};
+        });
+        for (Word i = 0; i < revealed_count; ++i) public_id[revealed[i]] = ++last_public;
+
+        std::array<std::array<Word, catalog.size()>, 2> anonymous{};
+        for (Word slot = 0; slot < count; ++slot) {
+            if (zones[slot] == Zone::hand && !known_hand(slot)) {
+                const Word owner = position.owner_of(slot), kind = position.definition_id(slot);
+                address[slot] = private_hand + kind * (cards_capacity + 1) + anonymous[owner][kind - 1]++;
+            } else if (public_zone(zones[slot]) || known_hand(slot)) {
+                address[slot] = public_id[slot];
+            }
+        }
+
+        Digest visible;
+        // Include rule state needed to distinguish current public transitions.
+        for (const auto offset : {active, priority, passes, phase, turn, decision, decision_remaining, had_attackers,
+                                  trigger_player, cast_resume_player, life_lost_this_turn, failed_draw_players,
+                                  damage_source, program_counter, skip_first_draw, resolving_controller_override}) {
+            visible.add(offset == damage_source ? public_ref(f[offset] - 1) : f[offset]);
+        }
+        visible.add(public_ref(f[resolving_card] - 1));
+        visible.add(public_ref(f[resolving_target] - 1));
+        if (f[layer_change_count]) {
+            visible.add(-1);
+            visible.add(f[layer_change_count]);
+        }
+        for (Word i = 0; i < f[layer_change_count]; ++i) {
+            const auto layer = position.layer_change(i);
+            visible.add(bound_ref(position, layer.target - 1, layer.revision));
+            visible.add(layer.until_cleanup);
+            visible.add(static_cast<Word>(layer.change.layer));
+            visible.add(layer.change.power);
+            visible.add(layer.change.toughness);
+            visible.add(layer.change.grant);
+            visible.add(layer.change.remove);
+            visible.add(std::bit_cast<Word>(layer.change.tag));
+            visible.add(std::bit_cast<Word>(layer.change.dependencies));
+            visible.add(layer.base_controller);
+            visible.add(layer.dependency_group);
+            visible.add(layer.required_types);
+            visible.add(layer.excluded_types);
+            visible.add(layer.selector_controller);
+        }
+        if (f[resolving_facts]) {
+            visible.add(-2);
+            for (std::size_t i = 0; i < trigger_fact_words; ++i) visible.add(f[resolving_facts + i]);
+        }
+        const auto append_provider = [&](const ReplacementSource& provider) {
+            visible.add(public_ref(provider.slot - 1));
+            visible.add(std::bit_cast<Word>(provider.active_zones));
+        };
+        const auto append_program = [&](const EventProgram& program) {
+            for (Word i = 0; i < program.size; ++i) {
+                const auto step = position.event_instruction(program.offset + i);
+                visible.add(static_cast<Word>(step.op));
+                visible.add(step.input);
+                const bool bound_slot = step.op == EventOp::attach_entry || (step.op == EventOp::copy_into && step.value);
+                visible.add(bound_slot ? public_ref(step.value - 1) : step.value);
+            }
+            visible.add(0);
+        };
+        for (Word i = 0; i < f[zone_replacement_count]; ++i) {
+            const auto rule = position.zone_replacement(i);
+            if (!rule.uses) continue;
+            visible.add(code(rule.requested));
+            visible.add(code(rule.destination));
+            visible.add(rule.controller);
+            visible.add(rule.uses);
+            visible.add(rule.priority);
+            visible.add(rule.optional);
+            visible.add(rule.source_zone);
+            visible.add(static_cast<Word>(rule.transform));
+            visible.add(rule.transform == ZoneMoveTransform::copy_entry ? public_ref(rule.amount - 1) : rule.amount);
+            append_provider(rule.provider);
+            const auto& entry = rule.entry_condition;
+            visible.add(entry.required_types);
+            visible.add(entry.excluded_types);
+            visible.add(entry.minimum_counters);
+            visible.add(entry.maximum_counters_plus_one);
+            visible.add(static_cast<Word>(entry.tap));
+            visible.add(entry.self_only);
+            append_program(rule.program);
+        }
+        visible.add(-1);
+        if (f[player_replacement_count]) {
+            visible.add(f[player_replacement_count]);
+            for (Word i = 0; i < f[player_replacement_count]; ++i) {
+                const auto rule = position.player_replacement(i);
+                if (!rule.uses || !rule.budget) {
+                    visible.add(0);
+                    continue;
+                }
+                for (const auto field : {static_cast<Word>(rule.transform),
+                         rule.player, rule.amount, rule.uses, rule.budget, rule.priority, rule.optional, rule.expires_turn}) {
+                    visible.add(field);
+                }
+                visible.add(public_ref(rule.creature - 1));
+                visible.add(rule.creature ? f[position.layout.revisions + rule.creature - 1] - rule.creature_revision : 0);
+                append_provider(rule.provider);
+                visible.add(rule.condition.minimum);
+                visible.add(rule.condition.maximum);
+                visible.add(static_cast<Word>(rule.condition.origin));
+                visible.add(static_cast<Word>(rule.condition.controller));
+                visible.add(static_cast<Word>(rule.damage_targets));
+                append_program(rule.program);
+            }
+            visible.add(-1);
+        }
+        const auto choice = position.current_decision();
+        if (choice == Decision::spell_target) {
+            visible.add(position.definition_id(f[draft_spell] - 1));
+            visible.add(f[draft_mode]);
+            visible.add(f[draft_count]);
+            for (Word i = 0; i < f[draft_count]; ++i) {
+                const auto binding = f[position.layout.draft_bindings + i];
+                visible.add(bound_ref(position, event_subject(binding), event_revision(binding)));
+            }
+        }
+        if (f[replacement_decision]) {
+            // Rules and ordering selections are public. The underlying action
+            // may still be in its former zone while it waits to be replayed.
+            for (const auto field : {replacement_decision, replacement_actor, replacement_zone, replacement_origin,
+                                     replacement_rule, replacement_player_event, replacement_event_amount}) {
+                visible.add(f[field]);
+            }
+            if (f[replacement_damage_target]) visible.add(public_ref(f[replacement_damage_target] - 1));
+            const auto append_slot = [&](Word slot) {
+                if (slot >= 0 && slot < count && zones[slot] == Zone::hand) {
+                    visible.add(private_hand + position.definition_id(slot) * (cards_capacity + 1));
+                } else {
+                    const Word reference = public_ref(slot);
+                    const bool transient_slot = slot >= 0 && slot < cards_capacity;
+                    visible.add(reference ? reference : transient_slot ? player_address - cards_capacity + slot : 0);
+                }
+            };
+            append_slot(f[replacement_card]);
+            if (f[replacement_other_damage_source]) append_slot(f[replacement_other_damage_source] - 1);
+            const auto origin = static_cast<ReplacementOrigin>(f[replacement_origin]);
+            if (origin == ReplacementOrigin::action) {
+                const auto kind = static_cast<ActionKind>(f[replacement_action]);
+                visible.add(code(kind));
+                if (kind == ActionKind::cast || kind == ActionKind::activate) {
+                    append_slot(f[replacement_action + 1]);
+                    append_slot(f[replacement_action + 2]);
+                    visible.add(f[replacement_action + 3]);
+                    append_slot(f[replacement_action + 4]);
+                    append_slot(f[replacement_action + 5]);
+                } else if (kind == ActionKind::attack || kind == ActionKind::block || kind == ActionKind::target_trigger
+                        || kind == ActionKind::sacrifice || kind == ActionKind::skip_combat_card) {
+                    append_slot(f[replacement_action + 1]);
+                    append_slot(f[replacement_action + 2]);
+                } else if (kind == ActionKind::assign_damage) {
+                    append_slot(f[replacement_action + 1]);
+                    visible.add(f[replacement_action + 2]);
+                } else if (kind == ActionKind::order_trigger && f[replacement_action + 2] >= 0
+                        && f[replacement_action + 2] < f[pending_size]) {
+                    for (const Word value : action(position, {code(kind), f[replacement_action + 1],
+                                                             f[replacement_action + 2]})) visible.add(value);
+                }
+            } else {
+                append_slot(f[replacement_action + 1]);
+                visible.add(f[replacement_action + 2]);
+                if (origin == ReplacementOrigin::move) {
+                    for (int i = 0; i < 4; ++i) visible.add(f[replacement_entry + i]);
+                    append_slot(f[replacement_entry + 4]);
+                }
+            }
+            visible.add(f[replacement_count]);
+            for (Word i = 0; i < f[replacement_count]; ++i) {
+                visible.add((static_cast<Mask>(f[replacement_choices + i / 4]) >> (8 * (i % 4))) & 255U);
+            }
+            for (int b = 0; b < block_count; ++b) {
+                for (Mask options = position.mask(replacement_options + b); options; options &= options - 1) {
+                    const Word option = b * block_bits + std::countr_zero(options);
+                    if (choice == Decision::replacement_order || choice == Decision::damage_order || choice == Decision::entry_copy || choice == Decision::entry_attachment) append_slot(option);
+                    else visible.add(option);
+                }
+            }
+            visible.add(-1);
+        }
+        if (choice == Decision::attackers || choice == Decision::blockers || choice == Decision::combat_damage) {
+            visible.add(public_ref(f[decision_card] - 1));
+        } else if (choice == Decision::trigger_target) {
+            visible.add(f[decision_card]);
+        }
+        for (Word owner = 0; owner < 2; ++owner) {
+            visible.add(f[life + owner]);
+            visible.add(f[lands_played + owner]);
+            visible.add(f[mulligans + owner]);
+            visible.add(hands[owner]);
+            visible.add(next_libraries[owner]);
+            for (Word color = 0; color < color_count; ++color) visible.add(f[mana + 2 * color + owner]);
+        }
+
+        // Traverse public cards by their visible address, independent of hidden slot assignment.
+        std::array<Word, cards_capacity> public_slots{};
+        Word public_count = 0;
+        for (Word slot = 0; slot < count; ++slot) {
+            if (public_zone(zones[slot]) || known_hand(slot)) public_slots[public_count++] = slot;
+        }
+        std::sort(public_slots.begin(), public_slots.begin() + public_count, [&](Word a, Word b) {
+            return public_id[a] < public_id[b];
+        });
+        visible.add(public_count);
+        for (Word i = 0; i < public_count; ++i) append_card(visible, position, public_slots[i], public_slots, public_count);
+        append_stack(visible, position);
+        public_history.observe(visible);
+
+        for (Word owner = 0; owner < 2; ++owner) {
+            auto& top = known.library_top[owner];
+            auto& bottom = known.library_bottom[owner];
+            const Word size = next_libraries[owner];
+            if (new_library_top[owner]) top = 0;
+            else if (library_count[owner] >= 0) top = std::max(0, top - std::max(0, library_count[owner] - size));
+            top = std::clamp(top, Word{0}, size);
+            bottom = std::clamp(bottom, Word{0}, size - top);
+            library_count[owner] = size;
+
+            Digest personal;
+            for (Word kind = 0; kind < static_cast<Word>(catalog.size()); ++kind) {
+                if (!anonymous[owner][kind]) continue;
+                personal.add(kind);
+                personal.add(anonymous[owner][kind]);
+            }
+            personal.add(-1);
+            const bool scrying = choice == Decision::scry && position.actor() == owner;
+            const Word seen_top = scrying ? std::max(top, f[decision_remaining]) : top;
+            const Word seen_bottom = std::min(bottom, size - seen_top);
+            personal.add(seen_top);
+            personal.add(seen_bottom);
+            if (seen_top || seen_bottom) {
+                Word slot = f[library_top + owner];
+                for (Word i = 0; i < (seen_bottom ? size : seen_top); ++i) {
+                    if (i < seen_top || i >= size - seen_bottom) personal.add(position.definition_id(slot));
+                    if (scrying && i < seen_top) address[slot] = viewed_top + i;
+                    slot = f[position.layout.library_next + slot] - 1;
+                }
+            }
+            if ((choice == Decision::discard || choice == Decision::choose_move) && position.actor() == owner) {
+                personal.add(ref(f[decision_card] - 1));
+                std::array<Word, cards_capacity> drafted{};
+                Word total = 0;
+                for (Word slot = 0; slot < count; ++slot) {
+                    if (position.has_bit(position.layout.discarded, slot)) drafted[total++] = ref(slot);
+                }
+                std::sort(drafted.begin(), drafted.begin() + total);
+                for (Word i = 0; i < total; ++i) personal.add(drafted[i]);
+            }
+            private_history[owner].observe(personal);
+        }
+    }
+
+    ActionKey action(const PriorityPosition& position, PriorityAction move) const noexcept {
+        const auto kind = static_cast<ActionKind>(move.kind);
+        if (kind == ActionKind::order_damage_packet) {
+            return {move.kind, public_ref(move.second_target), public_ref(move.target)};
+        }
+        if (kind == ActionKind::choose_starter) return {move.kind, 0, ref(move.target)};
+        if (kind == ActionKind::keep || kind == ActionKind::mulligan || kind == ActionKind::concede) return {move.kind};
+        if (kind == ActionKind::order_trigger) {
+            const auto row = position.pending_trigger(move.target);
+            return {move.kind, public_ref(row.card), row.ability, bound_ref(position, row.event_subject, row.event_revision),
+                    position.fields[position.layout.revisions + row.card] - row.source_revision,
+                    position.trigger_controller(row)};
+        }
+        if (kind == ActionKind::choose_replacement || kind == ActionKind::order_zone_move
+                || kind == ActionKind::accept_replacement || kind == ActionKind::decline_replacement
+                || kind == ActionKind::order_player_damage) {
+            const Word subject = public_ref(move.card);
+            return {move.kind, subject ? subject : player_address - cards_capacity + move.card,
+                    kind == ActionKind::order_player_damage ? public_ref(move.target) : move.target};
+        }
+        const bool scalar_target = kind == ActionKind::assign_damage || kind == ActionKind::scry_order;
+        return {move.kind, ref(move.card), scalar_target ? move.target : ref(move.target),
+                move.ability, ref(move.second_target), ref(move.cost_card)};
+    }
+
+    static std::optional<ActionKey> announcement(PriorityAction move, ActionKey key) noexcept {
+        const auto type = static_cast<ActionKind>(move.kind);
+        switch (type) {
+        case ActionKind::pass: case ActionKind::cast: case ActionKind::play_land: case ActionKind::activate:
+        case ActionKind::order_trigger: case ActionKind::target_trigger: case ActionKind::accept_effect:
+        case ActionKind::decline_effect: case ActionKind::attack: case ActionKind::block:
+        case ActionKind::skip_combat_card: case ActionKind::assign_damage: case ActionKind::tap_mana:
+        case ActionKind::sacrifice: case ActionKind::choose_starter: case ActionKind::keep:
+        case ActionKind::mulligan: case ActionKind::concede: case ActionKind::bind_spell_target: case ActionKind::choose_entry_copy: case ActionKind::choose_entry_attachment:
+            break;
+        default:
+            return std::nullopt;
+        }
+        for (std::size_t field = 1; field < key.size(); ++field) {
+            if (key[field] < private_hand) continue;
+            // The cast card, its discarded cost, and a played land are announced by name.
+            const bool revealed = (field == 1 && (type == ActionKind::cast || type == ActionKind::play_land))
+                || (field == 5 && type == ActionKind::cast);
+            key[field] = revealed
+                ? private_hand + (key[field] - private_hand) / (cards_capacity + 1) * (cards_capacity + 1) : 0;
+        }
+        return key;
+    }
+
+    /*!
+     * @brief Append an action to the actor's private recall and record its public announcement when present.
+     */
+    void record(const PriorityPosition& position, PriorityAction move, const ActionKey& key) noexcept {
+        const Word actor = position.actor();
+        for (const Word entry : key) private_history[actor].recall.add(entry);
+        if (const auto visible = announcement(move, key)) {
+            Digest announced;
+            announced.add(actor);
+            for (const Word entry : *visible) announced.add(entry);
+            public_history.recall.add(announced);
+        }
+        if (position.current_decision() != Decision::scry) return;
+        const auto type = static_cast<ActionKind>(move.kind);
+        const Word viewed = position.fields[decision_remaining];
+        const Word kept = type == ActionKind::scry_order ? move.target % (viewed + 1)
+            : static_cast<Word>(type == ActionKind::scry_keep);
+        auto& top = known.library_top[actor];
+        auto& bottom = known.library_bottom[actor];
+        top = std::max(0, top - viewed) + kept;
+        bottom = std::min(bottom, library_count[actor] - viewed) + viewed - kept;
+    }
+
+    /*!
+     * @brief Combine public recall with the current actor and that actor's private recall.
+     * The result identifies the decision's information set across compatible sampled worlds.
+     */
+    Digest identity(Word actor) const noexcept {
+        Digest key = public_history.recall;
+        key.add(actor);
+        key.add(private_history[actor].recall);
+        return key;
+    }
+
+    const SearchKnowledge& encoder_knowledge() const noexcept { return known; }
+
+private:
+    bool known_hand(Word slot) const noexcept {
+        return zones[slot] == Zone::hand && (known.public_hand[block(slot)] & bit(slot));
+    }
+    Word ref(Word id) const noexcept {
+        if (id == no_target) return id;
+        if (player_target(id)) return player_address + id - first_player_target;
+        return id >= 0 && id < cards_capacity ? address[id] : 0;
+    }
+    Word public_ref(Word id) const noexcept {
+        if (id == no_target) return id;
+        if (player_target(id)) return player_address + id - first_player_target;
+        return id >= 0 && id < cards_capacity ? public_id[id] : 0;
+    }
+    Word bound_ref(const PriorityPosition& p, Word id, Word revision) const noexcept {
+        if (id >= 0 && id < cards_capacity && (!p.valid_card(id) || p.fields[p.layout.revisions + id] != revision)) return -2;
+        return public_ref(id);
+    }
+
+    void append_card(Digest& visible, const PriorityPosition& p, Word slot,
+                     const std::array<Word, cards_capacity>& public_slots, Word public_count) const noexcept {
+        visible.add(public_id[slot]);
+        visible.add(p.owner_of(slot));
+        visible.add(p.definition_id(slot));
+        if (p.copied_kind(slot)) visible.add(-p.physical_definition_id(slot));
+        visible.add(code(zones[slot]));
+        if (zones[slot] != Zone::battlefield) return;
+        visible.add(p.controller_of(slot));
+        const auto& l = p.layout;
+        const auto& f = p.fields;
+        for (const auto field : {l.tapped, l.attackers, l.blocked, l.early_damage}) visible.add(p.has_bit(field, slot));
+        visible.add(l.attack_group_storage && p.has_bit(l.declared_attackers, slot));
+        visible.add(l.untap_storage && p.has_bit(l.skip_untap, slot));
+        for (const auto field : {l.damage, l.controlled, l.assignment, l.counters, l.temporary}) visible.add(f[field + slot]);
+        visible.add(p.temporary_keywords(slot));
+        visible.add(p.temporary_toughness(slot));
+        visible.add(public_ref(f[l.attached + slot] - 1));
+        visible.add(public_ref(f[l.blocking + slot] - 1));
+        if (p.damage_rows[slot]) {
+            const auto history = l.damage_history + (p.damage_rows[slot] - 1) * l.blocks;
+            for (Word i = 0; i < public_count; ++i) {
+                if (p.has_bit(history, public_slots[i])) visible.add(public_id[public_slots[i]]);
+            }
+            visible.add(0);
+        }
+    }
+
+    void append_stack(Digest& visible, const PriorityPosition& p) const noexcept {
+        const auto& f = p.fields;
+        const auto& l = p.layout;
+        visible.add(f[stack_size]);
+        for (Word i = 0; i < f[stack_size]; ++i) {
+            const Word row = f[l.stack + i];
+            const auto kind = stack_kind(row);
+            const Word source = p.stack_card(i);
+            visible.add(public_ref(source));
+            visible.add(code(kind));
+            Word ability_or_payment = stack_ability(row);
+            if (kind == StackKind::spell && l.stores_sources()) ability_or_payment = f[l.stack_sources + i];
+            if (kind == StackKind::activated && l.stores_activation_payments()) {
+                ability_or_payment = activation_key(ability_or_payment, f[l.stack_payments + i]);
+            }
+            visible.add(ability_or_payment);
+            visible.add(bound_ref(p, unpack_target(row), f[l.stack_revisions + i]));
+            const Word second = l.stores_second_targets() ? f[l.stack_second + i] : 0;
+            visible.add(bound_ref(p, event_subject(second), event_revision(second)));
+            if (kind == StackKind::spell && l.extra_bindings) {
+                const auto count = std::max(0, p.definition(source).spell_binding_count(ability_or_payment) - 2);
+                for (Word j = 0; j < count; ++j) {
+                    const auto binding = f[l.bindings(i) + j];
+                    visible.add(bound_ref(p, event_subject(binding), event_revision(binding)));
+                }
+            }
+            if (kind == StackKind::activated && p.stack_source_kind(i)) visible.add(-p.stack_source_kind(i));
+            if (kind != StackKind::spell) {
+                visible.add(f[l.revisions + source] - f[l.stack_sources + i]);
+                visible.add(p.stack_controller(row));
+            }
+            if (kind == StackKind::triggered) {
+                const Word event = f[l.stack_events + i];
+                visible.add(bound_ref(p, event_subject(event), event_revision(event)));
+                if (l.stores_trigger_facts()) {
+                    const auto base = l.stack_facts + i * trigger_fact_words;
+                    if (f[base]) {
+                        visible.add(-2);
+                        for (std::size_t j = 0; j < trigger_fact_words; ++j) visible.add(f[base + j]);
+                    }
+                }
+            }
+        }
+        visible.add(f[pending_size]);
+        // Native pending order uses slot IDs. Its public identity is an unordered multiset.
+        std::array<std::array<Word, 5 + trigger_fact_words>, cards_capacity> pending;
+        for (Word i = 0; i < f[pending_size]; ++i) {
+            const auto row = p.pending_trigger(i);
+            pending[i] = {public_ref(row.card), row.ability, bound_ref(p, row.event_subject, row.event_revision),
+                          f[l.revisions + row.card] - row.source_revision, p.trigger_controller(row)};
+            if (l.stores_trigger_facts()) {
+                const auto facts = std::bit_cast<std::array<Word, trigger_fact_words>>(row.source_facts);
+                std::copy(facts.begin(), facts.end(), pending[i].begin() + 5);
+            }
+        }
+        std::sort(pending.begin(), pending.begin() + f[pending_size]);
+        for (Word i = 0; i < f[pending_size]; ++i) {
+            for (const auto entry : std::span(pending[i]).first(5)) visible.add(entry);
+            if (pending[i][5]) {
+                visible.add(-2);
+                for (const auto entry : std::span(pending[i]).subspan(5)) visible.add(entry);
+            }
+        }
+    }
+
+    SearchKnowledge known;
+    std::array<Word, 2> library_count;
+    std::array<Zone, cards_capacity> zones{};
+    std::array<Word, cards_capacity> public_id{}, address{}, token_revision{};
+    Word last_public = 0;
+    History public_history;
+    std::array<History, 2> private_history{};
+};
+
+namespace {
+constexpr int history_length = 6;
+constexpr int history_attempts_per_world = 4;
+
+/*!
+ * @brief Describe how a recorded priority pass affects the replayed library prefix.
+ */
+struct DrawStep {
+    bool continues_prefix = false;
+    Word owner = no_target;
+    Word kind = 0;
+};
+
+/*!
+ * @brief Store a move and evidence used to check its replay.
+ */
+struct RecordedMove {
+    Word actor;
+    ActionKey own_action;
+    std::optional<ActionKey> public_action;
+    std::array<Digest, 2> next;
+    DrawStep draw;
+};
+}
+}
+
+/*!
+ * @brief Track a replay anchor and a bounded action sequence for the current real game.
+ */
+struct SearchHistory {
+    const PriorityPosition* position = nullptr;
+    std::uint64_t position_key = 0;
+    cards::detail::InformationView view{{}, no_target};
+    PositionImage anchor{};
+    SearchKnowledge anchor_knowledge{};
+    cards::detail::RecallPrefix anchor_prefix{};
+    std::array<cards::detail::RecordedMove, cards::detail::history_length> moves{};
+    int size = 0;
+    bool anchored = false;
+
+    bool matches(const PriorityPosition& current) const noexcept {
+        return position == &current && position_key == current.key;
+    }
+};
+
+namespace cards::detail {
+namespace {
+bool can_observe_history(const PriorityPosition& position) noexcept {
+    return !position.fields[closed] && !position.fields[replacement_decision];
+}
+
+/*!
+ * @brief Check whether this priority boundary can be saved as a replay anchor.
+ */
+bool can_anchor_history(const PriorityPosition& position) noexcept {
+    return can_observe_history(position) && position.fields[phase] != code(Phase::pregame)
+        && position.current_decision() == Decision::priority;
+}
+
+DrawStep draw_step(const PositionImage& before, PriorityAction action, const PositionImage& after) noexcept {
+    if (action != pass_action || before.decision != code(Decision::priority)
+            || before.stack_size || before.pending_size) return {};
+    // Only fall-through priority and turn windows with a known library contract
+    // may extend the anchor prefix. An observed unchanged order alone is insufficient.
+    if ((before.passes | (1 << before.priority)) != 3) return {true};
+    switch (static_cast<Phase>(before.phase)) {
+    case Phase::upkeep: {
+        if (after.phase != code(Phase::draw)) return {after.phase == code(Phase::precombat_main)};
+        if (before.player_replacement_count) return {};
+        const Word who = before.active;
+        const Word card = before.library_top[who];
+        if (card == no_target || after.cards[card].zone != code(Zone::hand)
+                || after.library_top[who] != before.cards[card].next_in_library) return {};
+        return {true, who, before.cards[card].kind};
+    }
+    case Phase::draw:
+    case Phase::precombat_main:
+    case Phase::postcombat_main:
+    case Phase::end_step:
+        return {true};
+    default:
+        return {};
+    }
+}
+
+struct Candidate {
+    ActionKey key;
+    PriorityAction move;
+    Index edge = 0;
+    float prior = 0;
+};
+
+/*!
+ * @brief Collect the concrete legal actions for the current sampled position.
+ */
+void collect_menu(std::vector<Candidate>& menu, const PriorityPosition& position) {
+    menu.clear();
+    position.enumerate_sampled_search([&](PriorityAction action) {
+        menu.push_back({{}, action});
+    });
+}
+
+/*!
+ * @brief Map concrete actions to keys suitable for sharing statistics across worlds.
+ */
+void identify_menu(std::vector<Candidate>& menu, const PriorityPosition& position, const InformationView& view) {
+    for (auto& candidate : menu) candidate.key = view.action(position, candidate.move);
+    if (menu.size() < 2) return;
+    std::sort(menu.begin(), menu.end(), [](const Candidate& a, const Candidate& b) {
+        return std::tie(a.key, a.move.card, a.move.target, a.move.second_target, a.move.cost_card)
+             < std::tie(b.key, b.move.card, b.move.target, b.move.second_target, b.move.cost_card);
+    });
+    menu.erase(std::unique(menu.begin(), menu.end(), [](const Candidate& a, const Candidate& b) {
+        return a.key == b.key;
+    }), menu.end());
+}
+
+/*!
+ * @brief Score and normalize the current menu with the rules-based policy.
+ */
+void prepare_priors(std::vector<Candidate>& menu, const PriorityPosition& position, std::vector<float>& scores) {
+    if (menu.size() <= 1) return;
+    scores.clear();
+    for (const auto& row : menu) scores.push_back(static_cast<float>(position.prior_score(row.move)));
+    normalize_priors(scores);
+    for (std::size_t i = 0; i < menu.size(); ++i) menu[i].prior = scores[i];
+}
+
+std::unique_ptr<PriorityPosition> replay_history(const SearchHistory& history, Word observer,
+        const SampledSearchConfig& config, std::uint32_t& cursor, InformationView& view,
+        std::vector<Candidate>& menu, std::vector<float>& scores, SampledSearchResult& summary,
+        std::span<const Word> observed_draws) {
+    auto image = history.anchor;
+    auto proposal = config;
+    proposal.knowledge = history.anchor_knowledge;
+    ++summary.history_attempts;
+    if (!sample_hidden_cards(image, observer, proposal, cursor, observed_draws)) return {};
+    auto world = std::make_unique<PriorityPosition>(image);
+    view = InformationView(proposal.knowledge, observer);
+    view.inherit(history.anchor_prefix, observer);
+    view.observe(*world);
+
+    for (int i = 0; i < history.size; ++i) {
+        const auto& step = history.moves[i];
+        if (world->actor() != step.actor) return {};
+        menu.clear();
+        // The live menu also admits explicit mana actions and concessions.
+        world->enumerate([&](PriorityAction action) { menu.push_back({{}, action}); });
+        identify_menu(menu, *world, view);
+        auto chosen = menu.end();
+        if (step.actor == observer) {
+            chosen = std::find_if(menu.begin(), menu.end(), [&](const Candidate& row) {
+                return row.key == step.own_action;
+            });
+        } else if (step.public_action) {
+            chosen = std::find_if(menu.begin(), menu.end(), [&](const Candidate& row) {
+                return InformationView::announcement(row.move, row.key) == step.public_action;
+            });
+        } else {
+            // Sample a private decision from the rules and the sampled actor's view.
+            // A positive uniform component leaves every compatible choice possible.
+            std::erase_if(menu, [](const Candidate& row) { return InformationView::announcement(row.move, row.key).has_value(); });
+            if (menu.size() == 1) {
+                chosen = menu.begin();
+            } else if (menu.size() > 1) {
+                prepare_priors(menu, *world, scores);
+                const auto chance = bounded_random(config.seed, cursor, 1000000);
+                double draw = chance / 1000000.0;
+                const double uniform = 0.2 / menu.size();
+                chosen = menu.end() - 1;
+                for (auto it = menu.begin(); it != chosen; ++it) {
+                    draw -= uniform + 0.8 * it->prior;
+                    if (draw < 0) { chosen = it; break; }
+                }
+            }
+        }
+        if (chosen == menu.end()) return {};
+        view.record(*world, chosen->move, chosen->key);
+        world->apply_legal(chosen->move);
+        ++summary.history_advances;
+        if (!can_observe_history(*world)) return {};
+        view.observe(*world);
+        if (view.identity(observer) != step.next[observer]) return {};
+    }
+    world->changes.clear();
+    return world;
+}
+
+/*!
+ * @brief Check the writes since a mark for the fast path between priority decisions.
+ */
+bool only_priority_changed(const PriorityPosition& position, std::size_t mark) noexcept {
+    return std::all_of(position.changes.begin() + mark, position.changes.end(), [](const Change& change) {
+        const auto field = change.field;
+        return field == priority || field == passes || field == phase || field == main_phase
+            || (field >= mana && field < mana + 2 * color_count);
+    });
+}
+
+struct Edge {
+    double total = 0;
+    int visits = 0, available = 0;
+};
+
+/*!
+ * @brief Identify shared action statistics by parent node and canonical action.
+ */
+struct EdgeKey {
+    Index parent;
+    ActionKey action;
+    bool operator==(const EdgeKey&) const = default;
+};
+
+struct EdgeKeyHash {
+    std::size_t operator()(const EdgeKey& key) const noexcept {
+        Digest digest;
+        digest.add(std::bit_cast<Word>(key.parent));
+        for (const Word word : key.action) digest.add(word);
+        return DigestHash{}(digest);
+    }
+};
+
+using EdgeDirectory = std::unordered_map<EdgeKey, Index, EdgeKeyHash>;
+
+struct Node {
+    Word actor;
+    int visits = 0;
+    std::uint64_t worlds = 0;
+};
+
+/*!
+ * @brief Select an edge among the actions available in the current sampled world.
+ */
+Candidate pick(Index parent, const Node& node, std::vector<Edge>& edges, EdgeDirectory& edge_directory,
+               std::vector<Candidate>& menu, SearchSelection selection, Word observer) {
+    for (auto& candidate : menu) {
+        const auto [entry, inserted] = edge_directory.try_emplace(
+            EdgeKey{parent, candidate.key}, static_cast<Index>(edges.size()));
+        if (inserted) edges.emplace_back();
+        candidate.edge = entry->second;
+        ++edges[candidate.edge].available;
+    }
+    const double sign = node.actor == observer ? 1.0 : -1.0;
+    const bool weighted = selection == SearchSelection::heuristic_puct || selection == SearchSelection::neural_puct;
+    const double exploration = std::sqrt(2.0 * node.visits) / (weighted ? 1.0 : static_cast<double>(menu.size()));
+    if (weighted) {
+        const Candidate* unexplored = nullptr;
+        for (const auto& candidate : menu) {
+            if (!edges[candidate.edge].visits && (!unexplored || candidate.prior > unexplored->prior)) unexplored = &candidate;
+        }
+        if (unexplored) return *unexplored;
+    }
+    double best = -std::numeric_limits<double>::infinity();
+    Candidate chosen = menu.front();
+    for (const auto& candidate : menu) {
+        const auto& edge = edges[candidate.edge];
+        if (!edge.visits) return candidate;
+        const double bonus = selection != SearchSelection::uct ? exploration * (weighted ? candidate.prior : 1.0) / (1 + edge.visits)
+            : std::sqrt(2.0 * std::log(edge.available) / edge.visits);
+        const double score = sign * edge.total / edge.visits + bonus;
+        if (score > best) {
+            chosen = candidate;
+            best = score;
+        }
+    }
+    return chosen;
+}
+
+} // namespace
+
+/*!
+ * @brief Reuse sampled runtime positions to search a shared information-set tree.
+ * Try to condition sampled worlds on recorded evidence and restore each world with its undo journal after use.
+ */
+bool information_search(const PriorityPosition& position, const SampledSearchConfig& config,
+                        InformationSearchResult& output, std::vector<RootActionStatistics>* rows) {
+    if (position.fields[closed] || position.fields[phase] == code(Phase::isolated)
+            || position.fields[phase] == code(Phase::pregame)) return false;
+    PositionImage original;
+    position.export_image(original);
+    const Word observer = position.actor();
+    const auto* history = config.history && config.history->matches(position) ? config.history : nullptr;
+    InformationView root_view(config.knowledge, observer);
+    const auto prefix = history ? history->view.prefix() : RecallPrefix{};
+    root_view.inherit(prefix, observer);
+    root_view.observe(position);
+    const auto root_key = root_view.identity(observer);
+    std::vector<Candidate> root_menu;
+    collect_menu(root_menu, position);
+    identify_menu(root_menu, position, root_view);
+
+    std::vector<std::unique_ptr<PriorityPosition>> worlds;
+    std::vector<InformationView> initial_views;
+    std::vector<std::vector<Candidate>> initial_menus;
+    worlds.reserve(config.worlds);
+    initial_views.reserve(config.worlds);
+    initial_menus.reserve(config.worlds);
+    std::vector<Candidate> menu;
+    std::vector<float> scores;
+    std::vector<PriorityAction> inference_menu;
+    const auto inference = config.model ? std::make_unique<PooledInference>() : nullptr;
+    InformationSearchResult result{};
+    auto& summary = result.summary;
+    const bool weighted = config.selection == SearchSelection::heuristic_puct || config.model;
+    const auto priors = [&](std::vector<Candidate>& candidates, const PriorityPosition& world, const InformationView& view) {
+        if (!weighted || candidates.size() <= 1) return;
+        if (config.model) {
+            inference_menu.clear();
+            for (const auto& row : candidates) inference_menu.push_back(row.move);
+            if (inference->predict(*config.model, world, world.actor(), view.encoder_knowledge(), inference_menu)) {
+                const double maximum = *std::max_element(inference->logits.begin(), inference->logits.end());
+                double total = 0.;
+                for (double& logit : inference->logits) {
+                    logit = std::exp(logit - maximum);
+                    total += logit;
+                }
+                if (total > 0 && std::isfinite(total)) {
+                    for (std::size_t i = 0; i < candidates.size(); ++i) {
+                        candidates[i].prior = static_cast<float>(inference->logits[i] / total);
+                    }
+                    ++summary.neural_priors;
+                    return;
+                }
+            }
+        }
+        if (config.model) ++summary.heuristic_priors;
+        prepare_priors(candidates, world, scores);
+    };
+    const auto evaluate = [&](const PriorityPosition& world, const InformationView& view) {
+        if (config.model && !world.fields[lost_players]) {
+            if ((config.model->schema >= 2 || world.current_decision() == Decision::priority)
+                    && inference->predict(*config.model, world, observer, view.encoder_knowledge(), {})
+                    && std::isfinite(inference->value)) {
+                ++summary.neural_values;
+                return inference->value;
+            }
+            ++summary.heuristic_values;
+        }
+        return world.material_value(observer);
+    };
+    const auto admit_world = [&](std::unique_ptr<PriorityPosition> world, const InformationView* replayed) {
+        InformationView view(config.knowledge, observer);
+        if (replayed) {
+            // Public hand slot IDs can differ from the live position after replay.
+            auto knowledge = config.knowledge;
+            std::copy_n(replayed->encoder_knowledge().public_hand, cards_capacity / 32, knowledge.public_hand);
+            view = InformationView(knowledge, observer);
+        }
+        view.inherit(prefix, observer);
+        view.observe(*world);
+        collect_menu(menu, *world);
+        identify_menu(menu, *world, view);
+        if (view.identity(observer) != root_key || menu.size() != root_menu.size()
+                || !std::equal(menu.begin(), menu.end(), root_menu.begin(),
+                               [](const Candidate& a, const Candidate& b) { return a.key == b.key; })) return false;
+        if (replayed) view.inherit_sampled_opponent(*replayed, 1 - observer);
+        initial_views.push_back(view);
+        initial_menus.push_back(menu);
+        worlds.push_back(std::move(world));
+        return true;
+    };
+    if (history && history->anchored && history->size) {
+        std::array<Word, history_length> draws{};
+        if (config.history_options & condition_history_draws) {
+            for (int i = 0; i < history->size; ++i) {
+                const auto& evidence = history->moves[i].draw;
+                if (!evidence.continues_prefix) break;
+                if (evidence.owner == observer) draws[summary.history_draws++] = evidence.kind;
+            }
+        }
+        const auto observed_draws = std::span{draws}.first(summary.history_draws);
+        std::uint32_t cursor = 0;
+        InformationView replayed({}, observer);
+        const int attempts = history_attempts_per_world * config.worlds;
+        for (int i = 0; i < attempts && worlds.size() < static_cast<std::size_t>(config.worlds); ++i) {
+            auto world = replay_history(*history, observer, config, cursor, replayed, menu, scores, summary, observed_draws);
+            if (world) admit_world(std::move(world), &replayed);
+        }
+        summary.history_candidates = static_cast<Word>(worlds.size());
+        // A partial set reuses its validated worlds without mixing in untested
+        // worlds or counting the same sample as multiple independent ones.
+        if ((config.history_options & use_partial_history) || summary.history_candidates == config.worlds) {
+            summary.history_worlds = summary.history_candidates;
+        } else {
+            worlds.clear();
+            initial_views.clear();
+            initial_menus.clear();
+        }
+    }
+    if (worlds.empty()) {
+        std::uint32_t cursor = 0;
+        for (int index = 0; index < config.worlds; ++index) {
+            auto image = original;
+            if (!sample_hidden_cards(image, observer, config, cursor)
+                    || !admit_world(std::make_unique<PriorityPosition>(image), nullptr)) return false;
+        }
+    }
+    const auto world_count = static_cast<Word>(worlds.size());
+    if (config.model) priors(root_menu, position, root_view);
+    for (int index = 0; index < world_count; ++index) {
+        auto& candidates = initial_menus[index];
+        if (config.model) {
+            for (std::size_t i = 0; i < candidates.size(); ++i) candidates[i].prior = root_menu[i].prior;
+        } else {
+            priors(candidates, *worlds[index], initial_views[index]);
+        }
+    }
+    summary.worlds = world_count;
+    summary.root_actions = static_cast<Word>(root_menu.size());
+    std::unordered_map<Digest, Index, DigestHash> lookup;
+    lookup.emplace(root_key, 0);
+    std::vector<Node> nodes{{observer}};
+    std::vector<Edge> edges;
+    EdgeDirectory edge_directory;
+    nodes.reserve(config.iterations + 1);
+    edges.reserve(2 * config.iterations);
+    std::array<std::pair<Index, Index>, search_depth_limit + search_settlement_limit> path;
+    const int limit = config.depth + config.settlement_steps;
+    for (int iteration = 0; iteration < config.iterations; ++iteration) {
+        const int sample = iteration % world_count;
+        auto& world = *worlds[sample];
+        const auto saved_key = world.key;
+        auto view = initial_views[sample];
+        int path_size = 0;
+        bool frontier = false, evaluated_early = false, current_view = true;
+        double early = 0;
+        for (int step = 0; step < limit && !world.fields[closed]; ++step) {
+            if (step == 0) {
+                menu = initial_menus[sample];
+            } else {
+                collect_menu(menu, world);
+                const bool forced_pass = menu.size() == 1 && menu.front().move == pass_action;
+                if (!current_view && !forced_pass) view.observe(world);
+                identify_menu(menu, world, view);
+                priors(menu, world, view);
+            }
+            if (menu.empty()) return false;
+            auto move = menu.front();
+            const Word actor = world.actor();
+            if (step == 0 || menu.size() > 1) {
+                const auto key = view.identity(actor);
+                const auto [entry, inserted] = lookup.try_emplace(key, static_cast<Index>(nodes.size()));
+                if (inserted) nodes.push_back({actor});
+                auto& node = nodes[entry->second];
+                node.worlds |= std::uint64_t{1} << sample;
+                move = pick(entry->second, node, edges, edge_directory, menu, config.selection, observer);
+                frontier |= !edges[move.edge].visits;
+                path[path_size++] = {entry->second, move.edge};
+            }
+            view.record(world, move.move, move.key);
+            const auto mark = world.changes.size();
+            world.apply_legal(move.move);
+            ++summary.search.advances;
+            const bool settled = world.settled_for_search();
+            const bool stop = world.fields[closed] || (settled && (frontier || step + 1 >= config.depth));
+            // Pass was already recorded. Only defer the next projection while every
+            // intervening pass leaves card identities, public rules and private facts intact.
+            current_view = move.move != pass_action || !only_priority_changed(world, mark);
+            if (current_view && ((!stop && step + 1 < limit) || (config.model && !world.fields[lost_players]))) {
+                view.observe(world);
+            }
+            // If the neural evaluation would read the same final position twice, use it once.
+            if (settled && !evaluated_early && (!config.model || (!stop && step + 1 < limit))) {
+                early = evaluate(world, view);
+                evaluated_early = true;
+            }
+            if (stop) break;
+        }
+        double score = evaluate(world, view);
+        if (evaluated_early && !world.fields[lost_players]) score = 0.75 * score + 0.25 * early;
+        for (int i = 0; i < path_size; ++i) {
+            const auto [parent, chosen] = path[i];
+            ++nodes[parent].visits;
+            ++edges[chosen].visits;
+            edges[chosen].total += score;
+        }
+        summary.search.max_undo = std::max(summary.search.max_undo, static_cast<Word>(world.changes.size()));
+        world.restore(0, saved_key);
+    }
+
+    const Edge* best = nullptr;
+    if (rows) rows->reserve(root_menu.size());
+    for (const auto& move : root_menu) {
+        const auto found = edge_directory.find({0, move.key});
+        const Edge* edge = found == edge_directory.end() ? nullptr : &edges[found->second];
+        const int visits = edge ? edge->visits : 0;
+        if (rows) rows->push_back({move.move, visits, visits ? edge->total / visits : 0.0});
+        if (!visits) continue;
+        ++summary.covered_actions;
+        if (!best || visits > best->visits || (visits == best->visits && edge->total > best->total)) {
+            best = edge;
+            summary.search.choice = move.move;
+        }
+    }
+    if (!best) return false;
+    summary.search.trajectories = config.iterations;
+    summary.search.nodes = static_cast<Word>(nodes.size());
+    summary.mean_value = best->total / best->visits;
+    for (std::size_t i = 0; i < nodes.size(); ++i) {
+        if (std::popcount(nodes[i].worlds) > 1) {
+            ++result.shared_nodes;
+            result.shared_non_root_nodes += i != 0;
+        }
+        result.opponent_nodes += nodes[i].actor != observer;
+    }
+    output = result;
+    return true;
+}
+}
+
+SearchHistory* cards_priority_history_create() noexcept {
+    return new (std::nothrow) SearchHistory;
+}
+
+void cards_priority_history_destroy(SearchHistory* history) noexcept {
+    delete history;
+}
+
+/*!
+ * @brief Commit a real game action and update the optional history and player knowledge.
+ */
+int cards_priority_apply_with_history(PriorityPosition* position, PriorityAction action,
+        SearchHistory* history, SearchKnowledge* knowledge, const PositionImage* before, PositionImage* after) noexcept {
+    using namespace cards::detail;
+    if (!position || !knowledge || !before || !after || before == after) return 0;
+    if (!history) {
+        if (!cards_priority_apply(position, action)) return 0;
+        position->export_image(*after);
+        cards_priority_update_knowledge(knowledge, before, action, after);
+        return 1;
+    }
+
+    if (!position->legal(action)) return 0;
+    const auto previous_knowledge = *knowledge;
+    const bool continuing = history->matches(*position);
+    const bool observable = can_observe_history(*position);
+    const bool new_anchor = can_anchor_history(*position)
+        && (!continuing || !history->anchored || history->size == history_length);
+    const auto prior = continuing ? history->view.prefix() : RecallPrefix{};
+    auto view = continuing ? history->view : InformationView(previous_knowledge, no_target);
+    if (new_anchor || !continuing) {
+        view = InformationView(previous_knowledge, no_target);
+        view.inherit(prior, no_target);
+        if (observable) view.observe(*position);
+    }
+    RecordedMove step{};
+    if (observable) {
+        const auto key = view.action(*position, action);
+        step = {position->actor(), key, InformationView::announcement(action, key), {}, {}};
+        view.record(*position, action, key);
+    }
+    const auto mark = position->changes.size();
+    const auto before_key = position->key;
+    try {
+        position->apply_legal(action);
+    } catch (...) {
+        position->restore(mark, before_key);
+        return 0;
+    }
+    position->export_image(*after);
+    cards_priority_update_knowledge(knowledge, before, action, after);
+    const bool next_observable = can_observe_history(*position);
+    if (next_observable) view.observe(*position);
+
+    if (new_anchor) {
+        history->anchor = *before;
+        history->anchor_knowledge = previous_knowledge;
+        history->anchor_prefix = prior;
+        history->size = 0;
+    }
+    history->anchored = observable && next_observable
+        && (new_anchor || (continuing && history->anchored && history->size < history_length));
+    if (history->anchored) {
+        step.next = {view.identity(0), view.identity(1)};
+        step.draw = draw_step(*before, action, *after);
+        history->moves[history->size++] = step;
+    }
+    history->view = view;
+    history->position = position;
+    history->position_key = position->key;
+    return 1;
+}
+
+int cards_priority_information_search(const PriorityPosition* position, const SampledSearchConfig* config,
+                                      InformationSearchResult* output) noexcept {
+    if (!position || !config || !output || !cards::detail::valid_sampled_search_config(*config)) return 0;
+    try {
+        return cards::detail::information_search(*position, *config, *output, nullptr);
+    } catch (...) {
+        return 0;
+    }
+}

@@ -1,0 +1,1020 @@
+/*!
+ * @file priority_test.cpp
+ * @brief Exercise native game snapshots, undo, search and interactions between rules.
+ */
+#include "priority.hpp"
+
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <utility>
+
+namespace {
+constexpr PriorityAction pass{0, -1, -1};
+constexpr PriorityAction shock{1, 1, first_player_target + 1};
+constexpr PriorityAction counter{1, 4, 1};
+
+void require(bool condition, const char* description) {
+    if (condition) return;
+    std::cerr << description << '\n';
+    std::exit(EXIT_FAILURE);
+}
+
+PositionImage position_image(bool answered) {
+    PositionImage image{};
+    image.life[0] = 20;
+    image.life[1] = 2;
+    image.main_phase = 1;
+    image.library_top[0] = image.library_top[1] = no_target;
+    image.card_count = answered ? 5 : 2;
+    image.cards[0] = {1, 0, 3, 0, 1, 0, no_target, no_target}; // Mountain
+    image.cards[1] = {3, 0, 2, 0, 1, 0, no_target, no_target}; // Shock
+    if (answered) {
+        image.cards[2] = {2, 1, 3, 0, 1, 0, no_target, no_target}; // Island
+        image.cards[3] = {2, 1, 3, 0, 1, 0, no_target, no_target}; // Island
+        image.cards[4] = {4, 1, 2, 0, 1, 0, no_target, no_target}; // Counterspell
+    }
+    return image;
+}
+
+using Position = std::unique_ptr<PriorityPosition, decltype(&cards_priority_destroy)>;
+
+PositionImage view(const PriorityPosition* position) {
+    PositionImage image;
+    cards_priority_image(position, &image);
+    return image;
+}
+
+void apply(PriorityPosition* position, PriorityAction action) {
+    require(cards_priority_apply(position, action), "expected a legal action");
+    require(cards_priority_hash(position) == cards_priority_recompute_hash(position), "incremental hash mismatch");
+}
+
+void check_undo(PriorityPosition* position, std::size_t mark, const PositionImage& before, std::uint64_t hash) {
+    require(cards_priority_undo(position, mark), "undo mark rejected");
+    const auto after = view(position);
+    require(std::memcmp(&before, &after, sizeof before) == 0, "undo changed position bytes");
+    require(cards_priority_hash(position) == hash, "undo changed hash");
+}
+
+void test_cleanup_import() {
+    PositionImage image{};
+    image.life[0] = image.life[1] = 20;
+    image.library_top[0] = image.library_top[1] = no_target;
+    image.turn = 2;
+    image.phase = static_cast<int>(Phase::cleanup);
+    image.passes = 3;
+    image.decision = static_cast<int>(Decision::discard);
+    image.decision_remaining = 1;
+    image.card_count = 9;
+    image.cards[0] = {static_cast<int>(CardKind::serra_angel), 0, static_cast<int>(Zone::battlefield),
+                      0, 1, 4, no_target, no_target};
+    image.cards[0].temporary_power = 2;
+    image.cards[0].temporary_toughness = 2;
+    for (int slot = 1; slot < image.card_count; ++slot) {
+        image.cards[slot] = {static_cast<int>(CardKind::plains), 0, static_cast<int>(Zone::hand),
+                             0, 1, 0, no_target, no_target};
+    }
+    image.cards[1].kind = static_cast<int>(CardKind::tactical_advantage);
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "legacy cleanup position rejected");
+    const auto before = view(position.get());
+    require(before.cards[0].temporary_power == 0 && before.cards[0].temporary_toughness == 0
+            && before.cards[0].damage == 4,
+            "cleanup must expire the bonus before removing damage");
+    const auto hash = cards_priority_hash(position.get());
+    apply(position.get(), {static_cast<int>(ActionKind::discard), 1, no_target});
+    const auto after = view(position.get());
+    require(after.turn == 3 && after.cards[0].zone == static_cast<int>(Zone::battlefield) && after.cards[0].damage == 0,
+            "cleanup removed a creature instead of its marked damage");
+    check_undo(position.get(), 0, before, hash);
+}
+
+void test_token_slots() {
+    PositionImage image{};
+    image.life[0] = image.life[1] = 20;
+    image.library_top[0] = image.library_top[1] = no_target;
+    image.phase = static_cast<int>(Phase::declare_attackers);
+    image.turn = 2;
+    image.priority = 1;
+    image.had_attackers = 1;
+    image.card_count = 4;
+    image.cards[0] = {static_cast<int>(CardKind::serra_angel), 0, 3, 0, 1, 0, no_target, no_target, 0, CombatFlag::attacking};
+    image.cards[1] = {static_cast<int>(CardKind::shock), 1, 4, 0, 1, 0, no_target, no_target};
+    image.cards[2] = {static_cast<int>(CardKind::confront_the_assault), 1, 2, 0, 1, 0, no_target, no_target};
+    image.cards[3].revision = 2;
+    image.stack_size = 1;
+    image.stack[0] = {1, 3, 1, 0}; // Targets the former token at revision 1.
+    image.mana[static_cast<int>(Color::white)][1] = 5;
+    constexpr PriorityAction create_spirits{static_cast<int>(ActionKind::cast), 2, no_target};
+
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "an old target bound to an absent token failed to import");
+    const auto hash = cards_priority_hash(position.get());
+    apply(position.get(), create_spirits);
+    apply(position.get(), pass);
+    apply(position.get(), pass);
+    const auto reused = view(position.get());
+    require(reused.card_count == 6 && reused.cards[3].revision == 3
+            && reused.cards[3].kind == static_cast<int>(CardKind::spirit_token), "first free slot was not reused");
+    Position imported(cards_priority_create(&reused), &cards_priority_destroy);
+    require(imported && cards_priority_hash(imported.get()) == cards_priority_hash(position.get()),
+            "a reused token slot failed to round-trip");
+    apply(position.get(), pass);
+    apply(position.get(), pass);
+    require(view(position.get()).cards[3].zone == static_cast<int>(Zone::battlefield),
+            "a spell resolved against a different token incarnation");
+    check_undo(position.get(), 0, image, hash);
+
+    // Creating three tokens with one slot left must roll back the partial batch.
+    image.card_count = cards_capacity;
+    for (int card = 3; card < cards_capacity - 1; ++card) {
+        image.cards[card] = {static_cast<int>(CardKind::plains), 0, 5, 0, 1, 0, no_target, no_target};
+    }
+    image.cards[cards_capacity - 1].revision = 2;
+    image.stack[0].target = cards_capacity - 1;
+    Position saturated(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(saturated), "saturated token test position failed to import");
+    apply(saturated.get(), create_spirits);
+    apply(saturated.get(), pass);
+    const auto before = view(saturated.get());
+    const auto before_mark = cards_priority_mark(saturated.get());
+    const auto before_hash = cards_priority_hash(saturated.get());
+    require(!cards_priority_apply(saturated.get(), pass), "token capacity overflow accepted");
+    require(cards_priority_mark(saturated.get()) == before_mark, "failed token batch left undo rows");
+    check_undo(saturated.get(), before_mark, before, before_hash);
+}
+
+void test_two_abilities_on_one_source() {
+    PositionImage image{};
+    image.life[0] = image.life[1] = 20;
+    image.library_top[0] = image.library_top[1] = no_target;
+    image.phase = static_cast<int>(Phase::declare_attackers);
+    image.turn = 2;
+    image.had_attackers = 1;
+    image.passes = 3;
+    image.decision = static_cast<int>(Decision::trigger_order);
+    image.card_count = 3;
+    image.cards[0] = {static_cast<int>(CardKind::siege_dragon), 0, 3, 1, 1, 0, no_target, no_target, 0, CombatFlag::attacking};
+    image.cards[1] = {static_cast<int>(CardKind::wall_of_runes), 1, 3, 0, 1, 0, no_target, no_target};
+    image.cards[2] = {static_cast<int>(CardKind::nest_robber), 1, 3, 0, 1, 0, no_target, no_target};
+    image.pending_size = 2;
+    image.pending[0] = {0, 0, no_target, 1, 0};
+    image.pending[1] = {0, 1, first_player_target + 1, 1, 0};
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "valid position with two trigger identities rejected");
+    const auto hash = cards_priority_hash(position.get());
+    std::array<PriorityAction, 2> options;
+    require(cards_priority_actions(position.get(), options.data(), options.size()) == 2
+            && options[0] != options[1] && options[0].card == options[1].card, "ability order was collapsed to card identity");
+    for (int order = 0; order < 2; ++order) {
+        apply(position.get(), options[order]);
+        const auto stacked = view(position.get());
+        require(stacked.stack_size == 2 && stacked.stack[0].ability == order
+                && stacked.stack[1].ability == 1 - order && stacked.pending_size == 0, "wrong abilities on stack");
+        Position imported(cards_priority_create(&stacked), &cards_priority_destroy);
+        require(imported && cards_priority_hash(imported.get()) == cards_priority_hash(position.get()),
+                "stack ability identity failed to round-trip");
+        for (int i = 0; i < 4; ++i) apply(position.get(), pass);
+        const auto after = view(position.get());
+        require(after.cards[1].zone == static_cast<int>(Zone::graveyard)
+                && after.cards[2].zone == static_cast<int>(order ? Zone::graveyard : Zone::battlefield),
+                "ability order did not affect the conditional damage");
+        check_undo(position.get(), 0, image, hash);
+    }
+}
+/*!
+ * @brief Verify priority progression and reversible spell and ability execution.
+ */
+void test_priority() {
+    const auto root = position_image(true);
+    Position position(cards_priority_create(&root), &cards_priority_destroy);
+    require(static_cast<bool>(position), "valid root rejected");
+    const auto initial_hash = cards_priority_hash(position.get());
+    std::array<PriorityAction, 3> options;
+    options.fill(counter);
+    require(cards_priority_actions(position.get(), options.data(), 2) == 3 && options[0] == counter,
+            "short output buffer was written");
+    require(cards_priority_actions(position.get(), options.data(), options.size()) == 3 &&
+            options[0] == pass && options[2] == shock, "wrong root menu");
+    require(!cards_priority_apply(position.get(), counter), "illegal action accepted");
+    require(!cards_priority_undo(position.get(), 1), "future undo mark accepted");
+    check_undo(position.get(), 0, root, initial_hash);
+
+    apply(position.get(), shock);
+    apply(position.get(), pass);
+    const auto after_shock = view(position.get());
+    const auto after_shock_hash = cards_priority_hash(position.get());
+    const auto after_shock_mark = cards_priority_mark(position.get());
+    require(after_shock.priority == 1 && after_shock.cards[0].tapped && after_shock.stack_size == 1,
+            "casting or passing changed the wrong fields");
+    PrioritySearchResult nested{};
+    require(cards_priority_search(position.get(), 16, 8, &nested), "search from a non-root mark failed");
+    require(cards_priority_mark(position.get()) == after_shock_mark, "search changed the existing undo history");
+    check_undo(position.get(), after_shock_mark, after_shock, after_shock_hash);
+    apply(position.get(), counter);
+    apply(position.get(), pass);
+    apply(position.get(), pass);
+    const auto answered = view(position.get());
+    require(answered.life[1] == 2 && answered.stack_size == 0 && answered.cards[2].tapped &&
+            answered.cards[3].tapped && answered.cards[1].zone == 5 && answered.cards[4].zone == 5,
+            "countered spell resolved or stayed on the stack");
+    check_undo(position.get(), after_shock_mark, after_shock, after_shock_hash);
+    apply(position.get(), pass);
+    const auto lethal = view(position.get());
+    require(lethal.closed && lethal.life[1] == 0, "unanswered lethal spell failed");
+    check_undo(position.get(), 0, root, initial_hash);
+
+    const auto lethal_root = position_image(false);
+    Position lethal_position(cards_priority_create(&lethal_root), &cards_priority_destroy);
+    require(static_cast<bool>(lethal_position), "valid lethal root rejected");
+    const auto lethal_hash = cards_priority_hash(lethal_position.get());
+    PrioritySearchResult result{};
+    require(cards_priority_search(lethal_position.get(), 128, 8, &result) && result.choice == shock &&
+            result.trajectories == 128 && result.nodes > 1 && result.advances >= 128 && result.max_undo > 0,
+            "search missed lethal or reported invalid work");
+    require(cards_priority_mark(lethal_position.get()) == 0, "search retained undo history");
+    check_undo(lethal_position.get(), 0, lethal_root, lethal_hash);
+
+    auto invalid = root;
+    invalid.cards[0].owner = 2;
+    require(cards_priority_create(&invalid) == nullptr, "invalid owner accepted");
+
+    // Exercise the last card bit in a zone, a mana payment and a packed target.
+    auto full = root;
+    full.card_count = cards_capacity;
+    for (int i = 5; i < cards_capacity; ++i) full.cards[i] = {2, 0, 1, 0, 1, 0, no_target, no_target};
+    std::swap(full.cards[1], full.cards[cards_capacity - 1]); // Counterspell's target.
+    std::swap(full.cards[cards_capacity - 2], full.cards[3]); // The second Island for the payment.
+    Position full_position(cards_priority_create(&full), &cards_priority_destroy);
+    require(static_cast<bool>(full_position), "full position rejected");
+    const auto full_hash = cards_priority_hash(full_position.get());
+    apply(full_position.get(), {1, cards_capacity - 1, first_player_target + 1});
+    apply(full_position.get(), pass);
+    apply(full_position.get(), {1, 4, cards_capacity - 1});
+    require(view(full_position.get()).cards[cards_capacity - 2].tapped, "high-slot Island did not pay mana");
+    apply(full_position.get(), pass);
+    apply(full_position.get(), pass);
+    require(view(full_position.get()).cards[cards_capacity - 1].zone == 5, "high-slot spell was not countered");
+    check_undo(full_position.get(), 0, full, full_hash);
+}
+
+void test_library() {
+    auto draw = position_image(false);
+    draw.phase = static_cast<int>(Phase::upkeep);
+    draw.turn = 2;
+    draw.main_phase = 0;
+    draw.card_count = 4;
+    draw.cards[2] = {2, 0, 1, 0, 1, 0, no_target, no_target};
+    draw.cards[3] = {5, 0, 1, 0, 1, 0, no_target, 2};
+    draw.library_top[0] = 3;
+    auto cycle = draw;
+    cycle.cards[2].next_in_library = 3;
+    require(cards_priority_create(&cycle) == nullptr, "cyclic library accepted");
+    auto reordered = draw;
+    reordered.library_top[0] = 2;
+    reordered.cards[2].next_in_library = 3;
+    reordered.cards[3].next_in_library = no_target;
+    Position ordered(cards_priority_create(&draw), &cards_priority_destroy);
+    Position reverse_order(cards_priority_create(&reordered), &cards_priority_destroy);
+    require(ordered && reverse_order, "valid ordered library rejected");
+    const auto draw_hash = cards_priority_hash(ordered.get());
+    require(draw_hash != cards_priority_hash(reverse_order.get()), "library order missing from hash");
+    apply(ordered.get(), pass);
+    apply(ordered.get(), pass);
+    const auto drawn = view(ordered.get());
+    require(drawn.phase == static_cast<int>(Phase::draw) && drawn.cards[3].zone == 2 &&
+            drawn.library_top[0] == 2 && drawn.cards[3].next_in_library == no_target,
+            "draw did not consume the top card");
+    check_undo(ordered.get(), 0, draw, draw_hash);
+}
+
+void test_removed_trigger_source() {
+    PositionImage triggered{};
+    triggered.life[0] = triggered.life[1] = 20;
+    triggered.main_phase = 1;
+    triggered.card_count = 4;
+    triggered.library_top[0] = triggered.library_top[1] = no_target;
+    triggered.mana[static_cast<int>(Color::white)][0] = 5;
+    triggered.mana[static_cast<int>(Color::red)][1] = 2;
+    triggered.mana[static_cast<int>(Color::blue)][1] = 2;
+    triggered.cards[0] = {static_cast<int>(CardKind::spiritual_guardian), 0, 2, 0, 1, 0, no_target, no_target};
+    triggered.cards[1] = {static_cast<int>(CardKind::shock), 1, 2, 0, 1, 0, no_target, no_target};
+    triggered.cards[2] = triggered.cards[1];
+    triggered.cards[3] = {static_cast<int>(CardKind::counterspell), 1, 2, 0, 1, 0, no_target, no_target};
+    Position guardian(cards_priority_create(&triggered), &cards_priority_destroy);
+    require(static_cast<bool>(guardian), "guardian root rejected");
+    const auto guardian_hash = cards_priority_hash(guardian.get());
+    apply(guardian.get(), {1, 0, no_target});
+    apply(guardian.get(), pass);
+    apply(guardian.get(), pass);
+    require(view(guardian.get()).life[0] == 20 && view(guardian.get()).stack[0].kind == 1,
+            "enter trigger should wait on stack");
+    apply(guardian.get(), pass);
+    require(!cards_priority_apply(guardian.get(), {1, 3, 0}), "Counterspell targeted a trigger");
+    apply(guardian.get(), {1, 1, 0});
+    apply(guardian.get(), {1, 2, 0});
+    for (int i = 0; i < 4; ++i) apply(guardian.get(), pass);
+    const auto pending = view(guardian.get());
+    require(pending.cards[0].zone == static_cast<int>(Zone::graveyard) && pending.stack_size == 1 &&
+            pending.stack[0].kind == 1 && pending.life[0] == 20, "trigger did not survive source removal");
+    Position restored_trigger(cards_priority_create(&pending), &cards_priority_destroy);
+    require(restored_trigger && cards_priority_hash(restored_trigger.get()) == cards_priority_hash(guardian.get()),
+            "pending trigger failed to import");
+    apply(guardian.get(), pass);
+    apply(guardian.get(), pass);
+    require(view(guardian.get()).life[0] == 24, "guardian trigger did not resolve");
+    check_undo(guardian.get(), 0, triggered, guardian_hash);
+}
+
+void test_setup() {
+    GameConfig decks{98, 0, 20, 7, 60, 4, {60, 60}, {}, 0};
+    for (int i = 0; i < 120; ++i) {
+        decks.definitions[i] = static_cast<int>(i < 60 ? CardKind::mountain : CardKind::island);
+    }
+    Position first_deal(cards_start_game(&decks), &cards_priority_destroy);
+    Position same_deal(cards_start_game(&decks), &cards_priority_destroy);
+    require(first_deal && same_deal, "valid decklists rejected");
+    const auto first_opening = view(first_deal.get());
+    const auto same_opening = view(same_deal.get());
+    require(std::memcmp(&first_opening, &same_opening, sizeof first_opening) == 0
+            && cards_priority_hash(first_deal.get()) == cards_priority_hash(same_deal.get()),
+            "setup is not deterministic");
+    decks.deck_size[0] = 59;
+    require(cards_start_game(&decks) == nullptr, "undersized deck accepted");
+    decks.deck_size[0] = 60;
+    decks.definitions[0] = 0;
+    require(cards_start_game(&decks) == nullptr, "unknown definition accepted");
+    decks.definitions[0] = static_cast<int>(CardKind::goblin_token);
+    require(cards_start_game(&decks) == nullptr, "token accepted as a deck card");
+    for (int i = 0; i < 5; ++i) decks.definitions[i] = static_cast<int>(CardKind::shock);
+    require(cards_start_game(&decks) == nullptr, "fifth nonbasic copy accepted");
+}
+
+/*!
+ * @brief Verify sampled search results and preservation of the live position.
+ */
+void test_sampled_search() {
+    auto image = position_image(true);
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 2;
+    image.card_count = 8;
+    image.cards[5] = {static_cast<int>(CardKind::mountain), 1, 1, 0, 0, 0, no_target, no_target};
+    image.cards[6] = {static_cast<int>(CardKind::plains), 0, 1, 0, 0, 0, no_target, 7};
+    image.cards[7] = {static_cast<int>(CardKind::serra_angel), 0, 1, 0, 0, 0, no_target, no_target};
+    image.library_top[0] = 6;
+    image.library_top[1] = 5;
+    auto alternative = image;
+    std::swap(alternative.cards[4].zone, alternative.cards[5].zone);
+    std::swap(alternative.cards[4].revision, alternative.cards[5].revision);
+    alternative.library_top[0] = 7;
+    alternative.cards[7].next_in_library = 6;
+    alternative.cards[6].next_in_library = no_target;
+    alternative.library_top[1] = 4;
+    alternative.random_seed = 2026;
+    alternative.random_cursor = 9;
+    Position first(cards_priority_create(&image), &cards_priority_destroy);
+    Position second(cards_priority_create(&alternative), &cards_priority_destroy);
+    require(first && second, "sampled roots rejected");
+    const auto before = cards_priority_hash(first.get());
+    const SampledSearchConfig config{103, 4, 128, 8, {}};
+    SampledSearchResult a{}, b{};
+    require(cards_priority_sampled_search(first.get(), &config, &a)
+            && cards_priority_sampled_search(second.get(), &config, &b), "sampled search failed");
+    require(a.worlds == 4 && a.search.trajectories == 128 && a.root_actions == 3 && a.covered_actions == 3,
+            "sampled search work and root coverage");
+    require(a.search.choice == b.search.choice && a.mean_value == b.mean_value
+            && a.search.advances == b.search.advances && a.search.nodes == b.search.nodes,
+            "search used unseen hand, library order or real random stream");
+    require(cards_priority_hash(first.get()) == before && cards_priority_mark(first.get()) == 0,
+            "sampled search modified the live position");
+    check_undo(first.get(), 0, image, before);
+    auto puct = config;
+    puct.selection = SearchSelection::uniform_puct;
+    require(cards_priority_sampled_search(first.get(), &puct, &a) && a.covered_actions == 3
+            && a.search.trajectories == 128, "sampled PUCT failed");
+
+    InformationSearchResult shared_a{}, shared_b{};
+    require(cards_priority_information_search(first.get(), &config, &shared_a)
+            && cards_priority_information_search(second.get(), &config, &shared_b),
+            "information-set search failed");
+    require(shared_a.summary.worlds == 4 && shared_a.summary.search.trajectories == 128
+            && shared_a.summary.root_actions == 3 && shared_a.summary.covered_actions == 3
+            && shared_a.shared_nodes > 0 && shared_a.shared_non_root_nodes > 0 && shared_a.opponent_nodes > 0,
+            "shared information tree did not cover the root and opponent choices");
+    require(shared_a.summary.search.choice == shared_b.summary.search.choice
+            && shared_a.summary.mean_value == shared_b.summary.mean_value
+            && shared_a.summary.search.advances == shared_b.summary.search.advances
+            && shared_a.shared_nodes == shared_b.shared_nodes,
+            "information tree used unseen cards or the real random stream");
+    check_undo(first.get(), 0, image, before);
+
+    require(cards_priority_information_search(first.get(), &puct, &shared_a)
+            && shared_a.summary.covered_actions == 3 && shared_a.summary.search.trajectories == 128,
+            "information-set PUCT failed");
+    puct.selection = SearchSelection::heuristic_puct;
+    require(cards_priority_sampled_search(first.get(), &puct, &a)
+            && cards_priority_sampled_search(second.get(), &puct, &b)
+            && a.search.choice == b.search.choice && a.covered_actions == 3
+            && a.search.advances == b.search.advances && a.mean_value == b.mean_value,
+            "heuristic PIMC used the real hidden hand or failed to cover the root");
+    require(cards_priority_information_search(first.get(), &puct, &shared_a)
+            && cards_priority_information_search(second.get(), &puct, &shared_b)
+            && shared_a.summary.search.choice == shared_b.summary.search.choice
+            && shared_a.summary.search.advances == shared_b.summary.search.advances
+            && shared_a.summary.mean_value == shared_b.summary.mean_value
+            && shared_a.summary.covered_actions == 3, "heuristic IS-MCTS used hidden assignments");
+    for (const auto backend : {SearchBackend::ismcts, SearchBackend::pimc}) {
+        std::array<RootActionStatistics, 3> rows{};
+        std::size_t count = 0;
+        require(cards_priority_search_report(first.get(), &puct, backend, &a, rows.data(), rows.size(), &count)
+                && count == rows.size(), "root report rejected");
+        int visits = 0;
+        bool reported_choice = false;
+        for (const auto& row : rows) {
+            visits += row.visits;
+            if (row.action == a.search.choice) reported_choice = row.visits > 0 && row.mean_value == a.mean_value;
+        }
+        require(visits == a.search.trajectories && reported_choice, "root report disagrees with search totals");
+    }
+    check_undo(first.get(), 0, image, before);
+}
+
+void test_sampled_scry() {
+    auto image = position_image(false);
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 2;
+    image.card_count = 4;
+    image.cards[0].kind = static_cast<int>(CardKind::island);
+    image.cards[1].kind = static_cast<int>(CardKind::opt);
+    image.cards[2] = {static_cast<int>(CardKind::plains), 0, 1, 0, 0, 0, no_target, 3};
+    image.cards[3] = {static_cast<int>(CardKind::serra_angel), 0, 1, 0, 0, 0, no_target, no_target};
+    image.library_top[0] = 2;
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "Opt root rejected");
+    apply(position.get(), {static_cast<int>(ActionKind::cast), 1, no_target});
+    apply(position.get(), pass);
+    apply(position.get(), pass);
+    const auto scry = view(position.get());
+    require(scry.decision == static_cast<int>(Decision::scry), "Opt failed to reach scry");
+    SampledSearchConfig config{19, 4, 32, 6, {}};
+    SampledSearchResult result{};
+    require(cards_priority_sampled_search(position.get(), &config, &result) && result.search.choice.card == 2,
+            "sampling replaced a card visible during scry");
+    InformationSearchResult shared{};
+    require(cards_priority_information_search(position.get(), &config, &shared) && shared.summary.search.choice.card == 2
+            && shared.summary.covered_actions == 2, "information tree lost the visible scry choices");
+    const PriorityAction bottom{static_cast<int>(ActionKind::scry_bottom), 2, no_target};
+    apply(position.get(), bottom);
+    const auto after = view(position.get());
+    cards_priority_update_knowledge(&config.knowledge, &scry, bottom, &after);
+    require(after.library_top[0] == 2 && config.knowledge.library_top[0] == 0
+            && config.knowledge.library_bottom[0] == 1, "scry knowledge after immediate draw");
+}
+
+struct RecordedGame {
+    Position position;
+    PositionImage image;
+    SearchKnowledge knowledge{};
+    std::unique_ptr<SearchHistory, decltype(&cards_priority_history_destroy)> history{
+        cards_priority_history_create(), &cards_priority_history_destroy};
+
+    explicit RecordedGame(const PositionImage& origin)
+        : position(cards_priority_create(&origin), &cards_priority_destroy), image(origin) {
+        require(position && history, "history fixture rejected");
+    }
+
+    void play(PriorityAction action) {
+        PositionImage after;
+        require(cards_priority_apply_with_history(position.get(), action, history.get(), &knowledge, &image, &after),
+                "recorded move failed");
+        cards_priority_clear_undo(position.get());
+        image = after;
+    }
+
+    SampledSearchResult search(bool use_history = true, std::uint32_t options = default_history_options) const {
+        SampledSearchConfig config{19, 4, 32, 4, knowledge};
+        if (use_history) config.history = history.get();
+        config.history_options = options;
+        InformationSearchResult result{};
+        const auto key = cards_priority_hash(position.get());
+        require(cards_priority_actor(position.get()) == 0, "fixture did not return priority to the observer");
+        require(cards_priority_information_search(position.get(), &config, &result)
+                && result.summary.search.trajectories == 32, "search with recorded history failed");
+        check_undo(position.get(), 0, image, key);
+        return result.summary;
+    }
+};
+
+bool same_search(const SampledSearchResult& a, const SampledSearchResult& b) {
+    return a.search.choice == b.search.choice && a.mean_value == b.mean_value
+        && a.search.advances == b.search.advances && a.search.nodes == b.search.nodes;
+}
+
+/*!
+ * @brief Check that sampled trajectories can reproduce public actions from real history.
+ */
+void test_history_replays_public_actions() {
+    auto image = position_image(true);
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 2;
+    image.active = image.priority = 1;
+    image.cards[4].kind = static_cast<int>(CardKind::mountain);
+    image.library_top[1] = 5;
+    const PriorityAction land{static_cast<int>(ActionKind::play_land), 4, no_target};
+    const auto add_islands = [&](int count) {
+        image.card_count = 5 + count;
+        for (int i = 5; i < image.card_count; ++i) {
+            image.cards[i] = {static_cast<int>(CardKind::island), 1, static_cast<int>(Zone::library),
+                              0, 0, 0, no_target, i + 1 == image.card_count ? no_target : i + 1};
+        }
+    };
+    add_islands(1);
+    RecordedGame compatible(image);
+    compatible.play(land);
+    compatible.play(pass);
+    const auto accepted = compatible.search();
+    require(accepted.history_worlds == 4 && accepted.history_attempts > 4 && accepted.history_advances == 8,
+            "worlds without the announced land were not rejected before replaying the public action");
+
+    add_islands(5);
+    RecordedGame partial(image);
+    partial.play(land);
+    partial.play(pass);
+    const auto strict = partial.search(true, 0);
+    const auto retained = partial.search(true, use_partial_history);
+    require(strict.history_candidates > 0 && strict.history_candidates < 4
+            && strict.history_worlds == 0 && strict.worlds == 4
+            && retained.history_candidates == strict.history_candidates
+            && retained.history_worlds == strict.history_candidates && retained.worlds == retained.history_worlds
+            && retained.history_attempts == strict.history_attempts
+            && retained.history_advances == strict.history_advances,
+            "partial history should keep exactly its validated worlds with the same replay work");
+
+    add_islands(59);
+    RecordedGame rare(image);
+    rare.play(land);
+    rare.play(pass);
+    const auto fallback = rare.search(true, 0);
+    const auto current = rare.search(false);
+    require(fallback.history_worlds == 0 && fallback.history_attempts == 16
+            && current.history_attempts == 0 && same_search(fallback, current),
+            "history exhaustion did not fall back to the current-position prior");
+}
+
+/*!
+ * @brief Check that sampling respects the observer's recorded draw evidence.
+ */
+void test_history_conditions_own_draw() {
+    auto image = position_image(false);
+    image.phase = static_cast<int>(Phase::upkeep);
+    image.main_phase = 0;
+    image.turn = 2;
+    image.card_count = 62;
+    image.library_top[0] = 2;
+    for (int i = 2; i < image.card_count; ++i) {
+        image.cards[i] = {static_cast<int>(CardKind::island), 0, static_cast<int>(Zone::library),
+                          0, 0, 0, no_target, i + 1 == image.card_count ? no_target : i + 1};
+    }
+    image.cards[2].kind = static_cast<int>(CardKind::serra_angel);
+    image.cards[3].kind = static_cast<int>(CardKind::plains);
+    RecordedGame first(image);
+    std::swap(image.cards[3].kind, image.cards[12].kind);
+    RecordedGame reordered(image);
+    for (auto* game : {&first, &reordered}) {
+        game->play(pass);
+        game->play(pass);
+        require(game->image.phase == static_cast<int>(Phase::draw)
+                && game->image.cards[2].zone == static_cast<int>(Zone::hand), "fixture did not draw the observed card");
+    }
+    const auto strict = first.search(true, 0);
+    const auto pinned = first.search(true, condition_history_draws);
+    const auto alternative = reordered.search(true, condition_history_draws);
+    require(strict.history_worlds == 0 && strict.history_attempts == 16 && strict.history_draws == 0
+            && pinned.history_worlds == 4 && pinned.history_attempts == 4 && pinned.history_advances == 8
+            && pinned.history_draws == 1 && first.knowledge.library_top[0] == 0,
+            "draw evidence should condition the proposal without granting library knowledge");
+    require(alternative.history_draws == pinned.history_draws
+            && alternative.history_worlds == pinned.history_worlds && same_search(pinned, alternative),
+            "draw conditioning used the unseen live library order");
+
+    image.active = image.priority = 1;
+    image.library_top[0] = no_target;
+    image.library_top[1] = 2;
+    for (int i = 2; i < image.card_count; ++i) image.cards[i].owner = 1;
+    RecordedGame opponent_draw(image);
+    std::swap(image.cards[2].kind, image.cards[12].kind);
+    RecordedGame opponent_alternative(image);
+    for (auto* game : {&opponent_draw, &opponent_alternative}) {
+        game->play(pass);
+        game->play(pass);
+        game->play(pass);
+    }
+    const auto opponent_a = opponent_draw.search();
+    const auto opponent_b = opponent_alternative.search();
+    require(opponent_a.history_draws == 0 && opponent_b.history_draws == 0
+            && opponent_a.history_worlds == 4 && opponent_b.history_worlds == 4 && same_search(opponent_a, opponent_b),
+            "draw conditioning used an unseen opponent draw");
+}
+
+/*!
+ * @brief Check that reconstruction does not expose the opponent's private scry choices.
+ */
+void test_history_hides_opponent_scry() {
+    auto image = position_image(false);
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 2;
+    image.active = image.priority = 1;
+    image.card_count = 6;
+    image.cards[2] = {static_cast<int>(CardKind::island), 1, static_cast<int>(Zone::battlefield),
+                      0, 1, 0, no_target, no_target};
+    image.cards[3] = {static_cast<int>(CardKind::opt), 1, static_cast<int>(Zone::hand),
+                      0, 1, 0, no_target, no_target};
+    image.cards[4] = {static_cast<int>(CardKind::island), 1, static_cast<int>(Zone::library),
+                      0, 0, 0, no_target, 5};
+    image.cards[5] = {static_cast<int>(CardKind::counterspell), 1, static_cast<int>(Zone::library),
+                      0, 0, 0, no_target, no_target};
+    image.library_top[1] = 4;
+    RecordedGame keep(image);
+    image.random_seed = 140;
+    RecordedGame bottom(image);
+    for (auto* game : {&keep, &bottom}) {
+        game->play({static_cast<int>(ActionKind::cast), 3, no_target});
+        game->play(pass);
+        game->play(pass);
+        require(game->image.decision == static_cast<int>(Decision::scry), "private history fixture did not reach scry");
+        const auto choice = game == &keep ? ActionKind::scry_keep : ActionKind::scry_bottom;
+        game->play({static_cast<int>(choice), 4, no_target});
+        game->play(pass);
+    }
+    require(keep.image.library_top[1] != bottom.image.library_top[1], "private scry outcomes must differ");
+    const auto a = keep.search();
+    const auto b = bottom.search();
+    require(a.history_worlds == 4 && a.history_draws == 0 && b.history_draws == 0 && a.history_attempts == b.history_attempts
+            && a.history_advances == b.history_advances && a.history_worlds == b.history_worlds && same_search(a, b),
+            "replay or search used the opponent's actual private scry and draw");
+}
+
+void test_exile_knowledge() {
+    auto image = position_image(false);
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 3;
+    image.card_count = 4;
+    image.cards[2] = {static_cast<int>(CardKind::island), 1, static_cast<int>(Zone::library),
+                      0, 0, 0, no_target, no_target};
+    image.cards[3] = {static_cast<int>(CardKind::counterspell), 1, static_cast<int>(Zone::exile),
+                      0, 2, 0, no_target, no_target};
+    image.library_top[1] = 2;
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "exile root rejected");
+    require(cards_priority_move_card(position.get(), 3, Zone::hand), "cannot move a revealed card from exile");
+    const auto hand = view(position.get());
+    SearchKnowledge knowledge{};
+    knowledge.library_top[1] = 1;
+    cards_priority_update_knowledge(&knowledge, &image, pass, &hand);
+    require((knowledge.public_hand[0] & (1U << 3)) && knowledge.library_top[1] == 1,
+            "exile-to-hand movement lost the public card or the existing library prefix");
+    const SampledSearchConfig config{19, 4, 32, 3, knowledge};
+    InformationSearchResult result{};
+    require(cards_priority_information_search(position.get(), &config, &result)
+            && result.summary.search.trajectories == 32, "native search rejected publicly known hand");
+    require(cards_priority_move_card(position.get(), 3, Zone::library), "cannot move a hand card to the library");
+    const auto library = view(position.get());
+    cards_priority_update_knowledge(&knowledge, &hand, pass, &library);
+    require(!(knowledge.public_hand[0] & (1U << 3)) && knowledge.library_top[1] == 0,
+            "an inserted library card inherited the previous position's knowledge");
+}
+
+/*!
+ * @brief Exercise replacement choices for simultaneous zone moves.
+ */
+void test_simultaneous_zone_replacements() {
+    auto image = position_image(false);
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 3;
+    image.life[1] = 20;
+    image.card_count = 4;
+    image.mana[static_cast<int>(Color::white)][0] = 3;
+    image.mana[static_cast<int>(Color::blue)][0] = 1;
+    image.cards[0] = {static_cast<int>(CardKind::hallowed_priest), 1, static_cast<int>(Zone::battlefield),
+                      0, 1, 0, no_target, no_target};
+    image.cards[1].kind = static_cast<int>(CardKind::supreme_verdict);
+    image.cards[2] = {static_cast<int>(CardKind::hallowed_priest), 0, static_cast<int>(Zone::battlefield),
+                      0, 1, 0, no_target, no_target};
+    image.cards[3] = {static_cast<int>(CardKind::serra_angel), 1, static_cast<int>(Zone::exile),
+                      0, 2, 0, no_target, no_target};
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "replacement test position rejected");
+    const ZoneReplacement first{Zone::graveyard, Zone::exile, no_target, 1, 4};
+    const ZoneReplacement second{Zone::exile, Zone::hand, 0, 1, 4};
+    require(cards_priority_install_zone_replacement(position.get(), &first)
+            && cards_priority_install_zone_replacement(position.get(), &second), "replacement install failed");
+    auto saved = std::make_unique<PositionImage>();
+    auto observed = std::make_unique<PositionImage>();
+    cards_priority_image(position.get(), saved.get());
+    const auto key = cards_priority_hash(position.get());
+    const auto mark = cards_priority_mark(position.get());
+    apply(position.get(), {static_cast<int>(ActionKind::cast), 1, no_target});
+    apply(position.get(), pass);
+    apply(position.get(), pass);
+    cards_priority_image(position.get(), observed.get());
+    const auto& resolved = *observed;
+    require(resolved.cards[2].zone == static_cast<int>(Zone::hand)
+            && resolved.cards[0].zone == static_cast<int>(Zone::graveyard),
+            "simultaneous replacements failed to use active-player order and chain successive destinations");
+    require(!resolved.zone_replacements[0].uses && !resolved.zone_replacements[1].uses,
+            "replacement uses were not consumed");
+    require(cards_priority_install_zone_replacement(position.get(), &first), "expired replacements could not be reclaimed");
+    cards_priority_image(position.get(), observed.get());
+    const auto& compacted = *observed;
+    require(compacted.zone_replacement_count == 1 && compacted.zone_replacements[0] == first
+            && compacted.zone_replacements[1] == ZoneReplacement{}, "expired replacement records were retained");
+    check_undo(position.get(), mark, *saved, key);
+
+    const ZoneReplacement alternative{Zone::graveyard, Zone::hand, no_target, 1, 4, 1};
+    require(cards_priority_install_zone_replacement(position.get(), &alternative), "equal-priority rule install failed");
+    apply(position.get(), {static_cast<int>(ActionKind::cast), 1, no_target});
+    apply(position.get(), pass);
+    apply(position.get(), pass);
+    cards_priority_image(position.get(), saved.get());
+    const auto pending_hash = cards_priority_hash(position.get());
+    const auto pending_mark = cards_priority_mark(position.get());
+    require(saved->replacement.decision == static_cast<int>(Decision::replacement), "no pending replacement choice");
+    const SampledSearchConfig config{17, 4, 16, 3, {}};
+    InformationSearchResult result{};
+    require(cards_priority_information_search(position.get(), &config, &result)
+            && result.summary.search.trajectories == 16
+            && result.summary.search.choice.kind == static_cast<int>(ActionKind::choose_replacement),
+            "sampled IS-MCTS could not search a pending replacement decision");
+    check_undo(position.get(), pending_mark, *saved, pending_hash);
+    apply(position.get(), {static_cast<int>(ActionKind::choose_replacement), 2, 2});
+    cards_priority_image(position.get(), saved.get());
+    const auto acceptance_mark = cards_priority_mark(position.get());
+    const auto acceptance_hash = cards_priority_hash(position.get());
+    require(saved->replacement.decision == static_cast<int>(Decision::replacement_acceptance),
+            "chosen optional replacement did not ask for consent");
+    require(cards_priority_information_search(position.get(), &config, &result)
+            && result.summary.search.trajectories == 16 && result.summary.root_actions == 2,
+            "sampled IS-MCTS could not search acceptance");
+    check_undo(position.get(), acceptance_mark, *saved, acceptance_hash);
+    apply(position.get(), {static_cast<int>(ActionKind::decline_replacement), 2, 2});
+    cards_priority_image(position.get(), observed.get());
+    const auto& second_offer = *observed;
+    require(second_offer.replacement.decision == static_cast<int>(Decision::replacement_acceptance)
+            && second_offer.replacement.card == 0 && second_offer.replacement.actor == 1,
+            "decline did not preserve the optional rule for the second card");
+    apply(position.get(), {static_cast<int>(ActionKind::accept_replacement), 0, 2});
+    cards_priority_image(position.get(), observed.get());
+    const auto& chosen = *observed;
+    require(chosen.cards[2].zone == static_cast<int>(Zone::hand)
+            && chosen.cards[0].zone == static_cast<int>(Zone::hand)
+            && !chosen.zone_replacements[0].uses && !chosen.zone_replacements[1].uses
+            && !chosen.zone_replacements[2].uses,
+            "acceptance consumed the wrong zone replacement");
+}
+
+void test_combat_player_damage_replacement() {
+    auto image = std::make_unique<PositionImage>();
+    image->life[0] = image->life[1] = 20;
+    image->library_top[0] = image->library_top[1] = no_target;
+    image->phase = static_cast<int>(Phase::declare_blockers);
+    image->turn = 2;
+    image->had_attackers = 1;
+    image->card_count = 2;
+    image->cards[0] = {static_cast<int>(CardKind::charmed_stray), 0, static_cast<int>(Zone::battlefield),
+                       1, 1, 0, no_target, no_target, 0, CombatFlag::attacking};
+    image->cards[1] = {static_cast<int>(CardKind::serra_angel), 0, static_cast<int>(Zone::battlefield),
+                       0, 1, 0, no_target, no_target, 0, CombatFlag::attacking};
+    Position position(cards_priority_create(image.get()), &cards_priority_destroy);
+    require(static_cast<bool>(position), "combat test position was rejected");
+    const PlayerEventReplacement shield{PlayerEventTransform::prevent_damage, 1, 1, -1, 1};
+    require(cards_priority_install_player_replacement(position.get(), &shield), "combat shield was rejected");
+    apply(position.get(), pass);
+    apply(position.get(), pass);
+    cards_priority_image(position.get(), image.get());
+    require(image->replacement.decision == static_cast<int>(Decision::damage_order) && image->replacement.actor == 1,
+            "affected player was not asked which packet uses the shield");
+    const auto hash = cards_priority_hash(position.get());
+    const auto mark = cards_priority_mark(position.get());
+    const SampledSearchConfig config{17, 4, 16, 4, {}};
+    InformationSearchResult result{};
+    require(cards_priority_information_search(position.get(), &config, &result)
+            && result.summary.search.trajectories == 16 && result.summary.root_actions == 2
+            && result.summary.search.choice.kind == static_cast<int>(ActionKind::order_player_damage),
+            "IS-MCTS could not search the combat replacement boundary");
+    check_undo(position.get(), mark, *image, hash);
+    for (int source = 0; source < 2; ++source) {
+        apply(position.get(), {static_cast<int>(ActionKind::order_player_damage), source, first_player_target + 1});
+        const auto settled = view(position.get());
+        require(settled.life[1] == 16 && settled.life[0] == 20 + source
+                && !settled.player_replacements[0].budget,
+                "shared shield did not affect the selected damage and lifelink packet");
+        check_undo(position.get(), mark, *image, hash);
+    }
+}
+
+void test_draw_replacement_expires() {
+    auto image = std::make_unique<PositionImage>();
+    image->life[0] = image->life[1] = 20;
+    image->library_top[0] = no_target;
+    image->library_top[1] = 0;
+    image->phase = static_cast<int>(Phase::end_step);
+    image->turn = 2;
+    image->card_count = 1;
+    image->cards[0] = {static_cast<int>(CardKind::island), 1, static_cast<int>(Zone::library),
+                       0, 1, 0, no_target, no_target};
+    Position position(cards_priority_create(image.get()), &cards_priority_destroy);
+    require(static_cast<bool>(position), "draw replacement test position was rejected");
+    const PlayerEventReplacement expiring{PlayerEventTransform::exile_draw, 1, 0, -1, -1, 4, 0, 2};
+    require(cards_priority_install_player_replacement(position.get(), &expiring), "expiring draw replacement was rejected");
+    cards_priority_image(position.get(), image.get());
+    const auto hash = cards_priority_hash(position.get());
+    const auto mark = cards_priority_mark(position.get());
+    for (int step = 0; step < 4; ++step) apply(position.get(), pass);
+    const auto drawn = view(position.get());
+    require(drawn.turn == 3 && drawn.phase == static_cast<int>(Phase::draw)
+            && drawn.cards[0].zone == static_cast<int>(Zone::hand) && !drawn.player_replacements[0].uses,
+            "expired draw replacement affected a later draw");
+    check_undo(position.get(), mark, *image, hash);
+
+    const PlayerEventReplacement skip{PlayerEventTransform::skip_draw, 1, 0, 1, -1, 4, 1};
+    require(cards_priority_install_player_replacement(position.get(), &skip), "optional draw cancellation was rejected");
+    for (int step = 0; step < 4; ++step) apply(position.get(), pass);
+    cards_priority_image(position.get(), image.get());
+    require(image->replacement.decision == static_cast<int>(Decision::replacement_acceptance)
+            && image->replacement.player_event == PlayerEvent::draw && image->replacement.card == no_target,
+            "draw choice exposed a library card");
+    const auto pending = cards_priority_mark(position.get());
+    const auto pending_hash = cards_priority_hash(position.get());
+    const SampledSearchConfig config{17, 4, 16, 2, {}};
+    InformationSearchResult result{};
+    require(cards_priority_information_search(position.get(), &config, &result)
+            && result.summary.search.trajectories == 16 && result.summary.root_actions == 2,
+            "IS-MCTS could not search the pending draw replacement");
+    check_undo(position.get(), pending, *image, pending_hash);
+    apply(position.get(), {static_cast<int>(ActionKind::accept_replacement), no_target, 1});
+    const auto skipped = view(position.get());
+    require(skipped.phase == static_cast<int>(Phase::draw) && skipped.library_top[1] == 0
+            && skipped.cards[0].zone == static_cast<int>(Zone::library) && !skipped.player_replacements[1].uses,
+            "skipped draw moved the library top or failed to consume its use");
+}
+
+/*!
+ * @brief Check that information-set search respects shared replacement budgets.
+ */
+void test_shared_budget_in_information_search() {
+    PositionImage image{};
+    image.life[0] = image.life[1] = 20;
+    image.library_top[0] = image.library_top[1] = no_target;
+    image.phase = static_cast<int>(Phase::declare_blockers);
+    image.turn = 3;
+    image.had_attackers = 1;
+    image.card_count = 2;
+    image.cards[0] = {static_cast<int>(CardKind::rampaging_brontodon), 0, static_cast<int>(Zone::battlefield),
+                      1, 1, 0, no_target, no_target, 0, CombatFlag::attacking | CombatFlag::blocked};
+    image.cards[1] = {static_cast<int>(CardKind::sworn_guardian), 1, static_cast<int>(Zone::battlefield),
+                      0, 1, 0, no_target, no_target};
+    image.cards[1].blocking_card = 1;
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "shared combat position rejected");
+    PlayerEventReplacement shield{PlayerEventTransform::prevent_damage, 1, 3, -1, 3, 4};
+    shield.damage_targets = DamageTargets::players_and_creatures;
+    require(cards_priority_install_player_replacement(position.get(), &shield), "shared shield rejected");
+    apply(position.get(), pass);
+    apply(position.get(), pass);
+    apply(position.get(), {static_cast<int>(ActionKind::assign_damage), 1, 3});
+    const auto before = view(position.get());
+    const auto mark = cards_priority_mark(position.get());
+    const auto key = cards_priority_hash(position.get());
+    const SampledSearchConfig config{17, 4, 16, 3, {}};
+    InformationSearchResult result{};
+    require(cards_priority_information_search(position.get(), &config, &result)
+            && result.summary.search.trajectories == 16 && result.summary.root_actions == 2
+            && result.summary.covered_actions == 2
+            && result.summary.search.choice.kind == static_cast<int>(ActionKind::order_damage_packet),
+            "shared shield branches failed in IS-MCTS");
+    check_undo(position.get(), mark, before, key);
+}
+
+void test_creature_shield_follows_incarnation() {
+    auto image = position_image(false);
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 3;
+    image.card_count = 3;
+    image.cards[2] = {static_cast<int>(CardKind::sworn_guardian), 1, static_cast<int>(Zone::battlefield),
+                      0, 1, 0, no_target, no_target};
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "creature shield fixture rejected");
+    const PlayerEventReplacement shield{
+        PlayerEventTransform::prevent_damage, no_target, 1, -1, 1, 4, 0, 0, 3, 1
+    };
+    require(cards_priority_install_player_replacement(position.get(), &shield), "creature shield rejected");
+    require(cards_priority_move_card(position.get(), 2, Zone::library), "creature could not leave the battlefield");
+    const SampledSearchConfig config{17, 4, 16, 3, {}};
+    InformationSearchResult result{};
+    require(cards_priority_information_search(position.get(), &config, &result)
+            && result.summary.search.trajectories == 16, "expired shield kept a hidden card bound in search");
+    require(cards_priority_move_card(position.get(), 2, Zone::battlefield), "creature could not return");
+    require(!cards_priority_install_player_replacement(position.get(), &shield), "stale incarnation bound a new shield");
+    apply(position.get(), {static_cast<int>(ActionKind::cast), 1, 2});
+    apply(position.get(), pass);
+    apply(position.get(), pass);
+    const auto after = view(position.get());
+    require(after.cards[2].damage == 2 && after.player_replacements[0].budget == 1
+            && !after.player_replacements[0].uses,
+            "the old shield prevented damage to a new incarnation");
+}
+
+void test_payment_choices_in_search() {
+    auto image = position_image(false);
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 3;
+    image.card_count = 3;
+    image.cards[1].kind = static_cast<int>(CardKind::mutagenic_growth);
+    image.cards[2] = {static_cast<int>(CardKind::forest), 0, static_cast<int>(Zone::battlefield),
+                      0, 1, 0, no_target, no_target};
+    // Mutagenic Growth needs a creature target.
+    image.cards[0].kind = static_cast<int>(CardKind::sworn_guardian);
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "payment search fixture rejected");
+    const SampledSearchConfig config{17, 4, 48, 2, {}, SearchSelection::heuristic_puct};
+    for (const auto backend : {SearchBackend::ismcts, SearchBackend::pimc}) {
+        SampledSearchResult result{};
+        std::array<RootActionStatistics, 3> rows{};
+        std::size_t count = 0;
+        require(cards_priority_search_report(position.get(), &config, backend, &result, rows.data(), rows.size(), &count)
+                && count == rows.size(), "search merged payment alternatives");
+        for (const int payment : {0, 1}) {
+            bool found = false;
+            for (const auto& row : rows) {
+                found |= row.action.kind == static_cast<int>(ActionKind::cast)
+                    && row.action.ability == payment && row.visits > 0;
+            }
+            require(found, "search omitted a legal payment alternative");
+        }
+    }
+    check_undo(position.get(), 0, image, cards_priority_recompute_hash(position.get()));
+}
+
+void test_bound_provider_in_information_search() {
+    auto image = position_image(false);
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 3;
+    image.card_count = 3;
+    image.cards[2] = {static_cast<int>(CardKind::sworn_guardian), 1, static_cast<int>(Zone::battlefield),
+                      0, 1, 0, no_target, no_target};
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "replacement provider fixture rejected");
+    const ReplacementSource provider{3, 1, 1U << static_cast<unsigned>(Zone::battlefield)};
+    const PlayerEventReplacement shield{
+        PlayerEventTransform::prevent_damage, replacement_provider_controller, 1, -1, -1, 4, 0, 0, 0, 0, provider
+    };
+    const ZoneReplacement exile{
+        Zone::graveyard, Zone::exile, replacement_provider_controller, -1, 4, 0, provider
+    };
+    require(cards_priority_install_player_replacement(position.get(), &shield)
+            && cards_priority_install_zone_replacement(position.get(), &exile), "could not install bound replacements");
+    const SampledSearchConfig config{17, 4, 16, 3, {}};
+    for (const bool leaving : {false, true}) {
+        if (leaving) require(cards_priority_move_card(position.get(), 2, Zone::library), "provider could not leave");
+        const auto before = view(position.get());
+        const auto key = cards_priority_hash(position.get());
+        const auto mark = cards_priority_mark(position.get());
+        InformationSearchResult result{};
+        require(cards_priority_information_search(position.get(), &config, &result)
+                && result.summary.search.trajectories == 16, "provider binding prevented sampled search");
+        check_undo(position.get(), mark, before, key);
+    }
+    const auto after = view(position.get());
+    require(!after.player_replacements[0].uses && !after.zone_replacements[0].uses,
+            "a bound replacement remained active after its provider left");
+}
+}
+
+/*!
+ * @brief Run the native assertions registered with CTest.
+ */
+int main() {
+    test_priority();
+    test_cleanup_import();
+    test_library();
+    test_removed_trigger_source();
+    test_token_slots();
+    test_two_abilities_on_one_source();
+    test_setup();
+    test_sampled_search();
+    test_sampled_scry();
+    test_history_replays_public_actions();
+    test_history_conditions_own_draw();
+    test_history_hides_opponent_scry();
+    test_exile_knowledge();
+    test_simultaneous_zone_replacements();
+    test_combat_player_damage_replacement();
+    test_draw_replacement_expires();
+    test_shared_budget_in_information_search();
+    test_creature_shield_follows_incarnation();
+    test_bound_provider_in_information_search();
+    test_payment_choices_in_search();
+}

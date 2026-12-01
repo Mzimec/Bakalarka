@@ -360,6 +360,7 @@ class TemporaryModifierOperation(Operation):
         targets: object,
         modifiers: object,
         key: str = "starter-temporary",
+        *, targeting=None,
     ) -> None:
         """!
         @brief Initialize this object.
@@ -368,6 +369,8 @@ class TemporaryModifierOperation(Operation):
         self.targets = tuple(targets)
         self.modifiers = {stat: list(values) for stat, values in modifiers.items()}
         self.effect_key = f"{key}:{uuid4().hex}"
+        self.depends_on = frozenset()
+        self.targeting = targeting
 
     def execute(self, state: object) -> list[object]:
         """!
@@ -379,10 +382,9 @@ class TemporaryModifierOperation(Operation):
             duration=TimeStampDuration(TimeStamp(state.turn.number, TurnPhase.CLEANUP)),
             source=self.context.source,
             created_at=state.time_stamp,
-            targeting=DynamicTargetingStrategy(
-                CardIncarnationsSpec(incarnations)
-            ),
+            targeting=self.targeting or DynamicTargetingStrategy(CardIncarnationsSpec(incarnations)),
             modifiers=self.modifiers,
+            depends_on=self.depends_on,
         )
         state.add_continuous_effect(
             ContinuousEffect(self.effect_key, definition, ContinuousEffectState(set()))
@@ -680,18 +682,21 @@ class DestroyEffect(Effect):
 
 
 class ReturnSourceEffect(Effect):
-    """!
-    @brief ReturnSourceEffect declarative effect.
-    """
+    """Return the graveyard incarnation bound to the effect."""
+
+    def __init__(self, key: str, *, zone_changes: int = 1) -> None:
+        super().__init__(key)
+        self.zone_changes = zone_changes
+
     def to_operations(self, state: object, context: object) -> object:
         """!
         @brief Generate the operations for this effect and its bound context.
         """
-        # Follow only the battlefield-to-graveyard transition that caused
-        # this dies trigger, never a later visit to the same graveyard.
+        # Dies triggers bind the earlier battlefield incarnation. An ability
+        # activated in the graveyard binds the graveyard incarnation directly.
         if (
             context.source.get_zone() == ZoneType.GRAVEYARD
-            and context.matches_source_incarnation(zone_changes=1)
+            and context.matches_source_incarnation(zone_changes=self.zone_changes)
         ):
             yield MoveCardOperation(context, context.source, ZoneType.HAND)
 
@@ -1127,9 +1132,7 @@ class _CombatCreatureSpec(PredicateTargetSpec):
             lambda card, source, controller, state: CardType.CREATURE in card.get_types(state)
             and card.get_controller(state) is controller
             and (
-                card in state.combat.attackers
-                or card in state.combat.blockers
-                or card in state.combat.blocked
+                card in state.combat.blockers or card in state.combat.blocked
             ),
             query=lambda source, controller, state: EqQuery(IK_TYPE, CardType.CREATURE) & EqQuery(IK_CONTROLLER, controller)
         )

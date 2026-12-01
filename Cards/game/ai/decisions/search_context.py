@@ -95,7 +95,15 @@ class SearchContextBuilder:
             if ability is not None and not isinstance(ability, AbilityDefinition):
                 raise UnsupportedPlayerAction("Event ability needs an immutable definition")
             payload[definition.ability_field] = ability.key if ability is not None else None
-        return {"kind": event.key, "source": self.known_source(event.source),
+        source = event.source
+        snapshot = event.payload.get("last_known")
+        if (type(snapshot) is CardLastKnownInformation and snapshot.card is source
+                and self.view.knows_last_known(snapshot) and not self.view.knows_identity(source)):
+            source_ref = {"card": snapshot.card.command_id, "zone_revision": snapshot.zone_revision,
+                          "name": snapshot.name}
+        else:
+            source_ref = self.known_source(source)
+        return {"kind": event.key, "source": source_ref,
                 "controller": self.builder.encode(event.controller),
                 "payload": payload}
 
@@ -161,7 +169,7 @@ class SearchContextBuilder:
             fields = ("card", "destination", "entry_controller", "entry_tapped", "entry_counters", "entry_prepared")
             if kind is TokenEntryOperation:
                 fields += ("creation_index",)
-            ignored = {"entry_copy", "_entry_bindings", "_entry_view"}
+            ignored = {"entry_copy", "_entry_bindings", "_entry_view", "entry_attachment_host"}
             if operation.entry_copy is not None:
                 raise UnsupportedPlayerAction("Copied entry operation needs a visible copy adapter")
         elif kind in (DamagePlayerOperation, DamageCreatureOperation):
@@ -206,6 +214,8 @@ class SearchContextBuilder:
                     "replacement_effects": self.view.describe(definition.replacement_effects)}
             else:
                 result[name] = self.builder.encode(getattr(operation, name))
+        if kind in (MoveCardOperation, TokenEntryOperation) and operation.entry_attachment_host is not None:
+            result["entry_attachment_host"] = self.builder.encode(operation.entry_attachment_host)
         if kind in (DamagePlayerOperation, DamageCreatureOperation):
             result["defer_lifelink"] = bool(getattr(operation, "_defer_lifelink", False))
         return result

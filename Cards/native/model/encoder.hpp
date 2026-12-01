@@ -1,0 +1,119 @@
+/*!
+ * @file encoder.hpp
+ * @brief Expose the native search encoder and model inference interfaces.
+ */
+#pragma once
+
+#include "policy_value.hpp"
+
+#include <array>
+#include <span>
+#include <vector>
+
+// Python evaluation/search_encoding.py and training/training_features.py, schema 1.
+inline constexpr std::size_t pooled_state_width = 587, pooled_action_width = 3276;
+
+/*!
+ * @brief Store deck-conditioned card roles and links loaded with a model.
+ */
+struct DeckModelProfile {
+    struct Card {
+        int kind, copies, unknowns, missing;
+        std::array<int, 12> roles;
+        std::vector<std::pair<int, int>> additions; // Printed ability index and role.
+    };
+    struct Link {
+        int source, target, mechanic, requirements;
+    };
+    std::vector<Card> cards;
+    std::vector<Link> links;
+};
+
+/*!
+ * @brief Own model weights, cached semantic embeddings and deck profiles.
+ * The weights view points into storage owned by this model.
+ */
+struct PooledModel {
+    std::vector<double> storage;
+    PolicyValueWeights weights{};
+    int schema = 1;
+    std::vector<double> semantic_embeddings;
+    std::array<DeckModelProfile, 2> decks;
+};
+
+extern "C" {
+// Use -1 for known_locations to count the native actor's evidence.
+/*!
+ * @brief Write schema-1 state and action features into caller-owned buffers.
+ */
+CARDS_API int cards_encode_pooled_v1(const PriorityPosition* position, const SearchKnowledge* knowledge,
+    int known_locations, const PriorityAction* actions, std::size_t count, double* state, double* action_rows) noexcept;
+/*!
+ * @brief Load a model from a UTF-8 path.
+ * @return An owned model handle, or null if the file cannot be loaded.
+ */
+CARDS_API PooledModel* cards_pooled_model_load(const char* utf8_path) noexcept;
+/*!
+ * @brief Release the model returned by cards_pooled_model_load.
+ */
+CARDS_API void cards_pooled_model_destroy(PooledModel* model) noexcept;
+CARDS_API int cards_pooled_predict_v1(const PooledModel* model, const PriorityPosition* position,
+    const SearchKnowledge* knowledge, const PriorityAction* actions, std::size_t count, double* logits, double* value) noexcept;
+CARDS_API int cards_native_model_schema(const PooledModel* model) noexcept;
+/*!
+ * @brief Check model compatibility with the game's deck configuration.
+ */
+CARDS_API int cards_native_model_matches_game(const PooledModel* model, const GameConfig* config) noexcept;
+/*!
+ * @brief Write action logits and a position value using the model's schema.
+ */
+CARDS_API int cards_native_predict(const PooledModel* model, const PriorityPosition* position,
+    const SearchKnowledge* knowledge, const PriorityAction* actions, std::size_t count, double* logits, double* value) noexcept;
+using EntityFeatureVisitor = void (*)(void*, const PolicyValueBatch*, const double*, std::size_t);
+// Columns and the model's semantic embedding matrix are borrowed until the visitor returns.
+/*!
+ * @brief Expose encoded entity features to a synchronous visitor.
+ */
+CARDS_API int cards_visit_entity_features(const PooledModel* model, const PriorityPosition* position,
+    const SearchKnowledge* knowledge, const PriorityAction* actions, std::size_t count,
+    EntityFeatureVisitor visit, void* context) noexcept;
+}
+
+namespace cards::detail {
+
+/*!
+ * @brief Read an actor's visible position and encode state and action features.
+ */
+struct PooledEncoder {
+    using Node = std::array<int, 68>;
+    PooledEncoder(const PriorityPosition& position, int viewer, const SearchKnowledge& knowledge,
+                  int known_locations = -1, bool pool = true);
+    bool encode_action(PriorityAction action, std::span<double, pooled_action_width> output) const;
+
+    std::array<double, pooled_state_width> state{};
+    bool supported = true;
+
+private:
+    friend struct EntityEncoder;
+    const Node& node(int reference) const noexcept;
+    bool payment(PriorityAction action, double* row, double* sources, int* source_indices = nullptr) const;
+    const PriorityPosition& position;
+    int viewer;
+    std::array<Node, cards_capacity + 2> nodes{};
+};
+
+/*!
+ * @brief Reuse inference scratch buffers and dispatch to the model's feature schema.
+ */
+struct PooledInference {
+    bool predict(const PooledModel& model, const PriorityPosition& position, int viewer,
+                 const SearchKnowledge& knowledge, std::span<const PriorityAction> menu);
+    std::vector<double> logits;
+    double value = 0;
+
+private:
+    std::array<double, pooled_action_width> action_row;
+    std::vector<double> hidden;
+};
+
+}

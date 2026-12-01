@@ -137,12 +137,12 @@ class MinMaxTegetSelector(TargetSelector):
         from math import comb
 
         n = sum(1 for _ in candidates)
-        total = 0
-
+        total = int(self.min_target_count == 0)
         for count in range(max(1, self.min_target_count), self.max_target_count + 1):
-            if count <= n:
+            if self.is_target_repeatable and n:
+                total += comb(n + count - 1, count)
+            elif count <= n:
                 total += comb(n, count)
-
         return total
 
 

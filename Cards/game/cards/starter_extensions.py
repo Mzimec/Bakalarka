@@ -616,7 +616,7 @@ def extension_catalog() -> dict:
             _activated_ability(
                 "return_skeleton",
                 mana_cost="{2}{B}",
-                action_effects=(ReturnSourceEffect("skeleton_return"),),
+                action_effects=(ReturnSourceEffect("skeleton_return", zone_changes=0),),
             ),
             allowed_zones=frozenset({Z.GRAVEYARD}),
         ),

@@ -1,0 +1,915 @@
+/*!
+ * @file card_rules.hpp
+ * @brief Immutable native instructions and definitions for the supported card catalog.
+ * Rule records describe requirements, targets and operations. PriorityPosition
+ * supplies each action's runtime bindings and executes those instructions.
+ */
+#pragma once
+
+#include "priority.hpp"
+
+#include <array>
+#include <span>
+#include <string_view>
+
+namespace cards {
+
+enum class Effect : std::uint8_t { none, command, counter, creature, aura, program, permanent, modal };
+enum class Target : std::uint8_t { none, player, player_or_creature, spell, creature, artifact, enchantment, card };
+enum class Relation : std::uint8_t { any, own, opposing };
+constexpr unsigned zone_bit(Zone zone) noexcept { return 1U << static_cast<unsigned>(zone); }
+inline constexpr unsigned hand_zone = zone_bit(Zone::hand);
+inline constexpr unsigned battlefield_zone = zone_bit(Zone::battlefield);
+inline constexpr std::array permission_zones{Zone::hand, Zone::graveyard, Zone::exile};
+/*!
+ * @brief Definition-level match for one legal target.
+ * Expresses the object type, zone and relationship to the actor.
+ */
+struct TargetSpec {
+    constexpr TargetSpec(Target type = Target::none, Relation relation = Relation::any,
+                         std::int8_t maximum_power = -1, bool blocking_or_blocked = false, Zone zone = Zone::battlefield)
+        : type(type), relation(relation), maximum_power(maximum_power), blocking_or_blocked(blocking_or_blocked), zone(zone) {}
+    Target type;
+    Relation relation;
+    std::int8_t maximum_power;
+    bool blocking_or_blocked;
+    Zone zone;
+};
+enum Keyword : std::uint16_t {
+    flying = 1, reach = 2, vigilance = 4, haste = 8, first_strike = 16, double_strike = 32, deathtouch = 64,
+    trample = 128, lifelink = 256, defender = 512, unblockable = 1024, indestructible = 2048, hexproof = 4096, cant_block = 8192,
+    forced_block = 16384
+};
+inline constexpr std::uint16_t all_keywords = (forced_block << 1) - 1;
+enum class Event : std::uint8_t {
+    self_enters, other_creature_enters, life_gained, becomes_blocked, attacks, own_creature_attacks,
+    self_dies, opposing_creature_dies, upkeep, end_step, noncreature_cast, own_attack_group, any_creature_attacks,
+    combat_damage_player, damaged_creature_dies
+};
+enum class Subtype : std::uint8_t { none, wall, goblin, soldier, dragon, thopter, griffin, elf, shaman };
+constexpr unsigned subtype_bit(Subtype subtype) noexcept { return 1U << static_cast<unsigned>(subtype); }
+enum class PlayerSelector : std::uint8_t { opponent, bound_player, controller, both };
+enum class EventBinding : std::uint8_t { none, player, creature };
+enum class Op : std::uint8_t {
+    none, gain_life, plus_counter, modify_self, scry, draw, damage, destroy, move_target, counter_and_untap, drain_life,
+    create_tokens, create_tokens_from_graveyard_count, create_attacking_tokens, modify_group, return_self,
+    destroy_group, damage_group, damage_event_subject, modify_event_creature, modify_target, modify_target_by_graveyard_count,
+    tap_attached, tap_group, counter_group, modify_self_by_land_count, return_dead_source, creature_deals_damage,
+    mill, return_lands, damage_by_land_count, fight_target, force_discard, force_sacrifice, both_lose_life, destroy_permanent,
+    change_control, apply_layers
+};
+
+constexpr bool reads_library(Op op) { return op == Op::draw || op == Op::scry || op == Op::mill; }
+
+struct CreatureFilter {
+    Subtype subtype = Subtype::none;
+    std::uint16_t excluded_keywords = 0;
+};
+
+/*!
+ * @brief Select recipients for an untargeted group effect.
+ * A bound player can constrain the group without targeting its members.
+ */
+struct CreatureGroup {
+    PlayerSelector player = PlayerSelector::opponent;
+    CreatureFilter members{};
+    Subtype unless_controls = Subtype::none;
+    bool exclude_source = false;
+    bool same_definition = false;
+    bool skip_next_untap = false;
+    bool declared_attackers_only = false;
+};
+
+enum class PredicateOp : std::uint8_t { compare, all, any, negate };
+enum class PredicateField : std::uint8_t {
+    controller_life, opponent_life, turn, phase, target_power, target_toughness, target_damage,
+    target_counters, target_controller, target_tapped
+};
+enum class SourceCharacteristic : std::uint8_t { none, power, toughness, counters };
+enum class Comparison : std::uint8_t { equal, at_least, at_most };
+
+/*!
+ * @brief Definition-time boolean expression evaluated on the live rules state.
+ */
+struct RulePredicate {
+    PredicateOp op = PredicateOp::compare;
+    PredicateField field{};
+    Comparison comparison{};
+    std::int32_t value = 0;
+    std::span<const RulePredicate> children{};
+};
+
+struct TypeSelector {
+    std::int32_t required, excluded;
+    Relation controller = Relation::any;
+};
+
+/*!
+ * @brief Ordered continuous changes and their optional dynamic recipient filter.
+ */
+struct LayerProgram {
+    std::span<const LayerChange> changes;
+    bool until_cleanup = true;
+    const TypeSelector* selector = nullptr;
+};
+
+/*!
+ * @brief One immutable rules instruction with its parameters and recipients.
+ * Stable references point to static predicates and layer programs.
+ */
+struct Command {
+    Op op = Op::none;
+    std::int32_t amount = 0;
+    CardKind token{};
+    CreatureGroup group{};
+    std::uint16_t granted_keywords = 0;
+    std::int8_t toughness_delta = 0;
+    Zone destination = Zone::absent;
+    bool use_second_target = false;
+    SourceCharacteristic source_amount = SourceCharacteristic::none;
+    const LayerProgram* layers = nullptr;
+    const RulePredicate* condition = nullptr;
+
+    constexpr bool creates_tokens() const { return token != CardKind{}; }
+};
+
+enum class GrantedTrigger : std::uint8_t { none, opposing_death_counter, count };
+
+/*!
+ * @brief Effects granted or imposed by a supported battlefield attachment.
+ */
+struct AuraRule {
+    Command modifier{};
+    bool restrict_combat = false;
+    bool skip_untap = false;
+    GrantedTrigger grant = GrantedTrigger::none;
+};
+
+/*!
+ * @brief Event subscription, source conditions and executable trigger instructions.
+ */
+struct Trigger {
+    Event event;
+    Command command{};
+    EventBinding binding = EventBinding::none;
+    std::int16_t maximum_event_power = -1;
+    std::uint16_t required_event_keywords = 0;
+    bool allow_own_entry = false;
+    std::uint8_t own_creature_minimum_power = 0;
+    bool requires_opponent_life_loss = false;
+    // Additional synchronous operations share the original binding and resolution.
+    std::span<const Command> continuation{};
+    bool optional = false;
+    TargetSpec target{};
+
+    constexpr bool reads_source_facts() const noexcept {
+        if (command.source_amount != SourceCharacteristic::none) return true;
+        for (const auto& step : continuation) if (step.source_amount != SourceCharacteristic::none) return true;
+        return false;
+    }
+};
+
+inline constexpr std::array granted_triggers{
+    Trigger{Event::opposing_creature_dies, {Op::plus_counter, 1}},
+};
+inline constexpr int first_granted_ability = 8;
+static_assert(granted_triggers.size() + 1 == static_cast<int>(GrantedTrigger::count));
+
+constexpr const Trigger* granted_ability(int index) noexcept {
+    const int offset = index - first_granted_ability;
+    if (offset < 0 || offset / 2 >= static_cast<int>(granted_triggers.size())) return nullptr;
+    return &granted_triggers[offset / 2];
+}
+
+constexpr int encode_granted_ability(GrantedTrigger grant, int owner) noexcept {
+    return first_granted_ability + 2 * (static_cast<int>(grant) - 1) + owner;
+}
+
+/*!
+ * @brief Native mana requirement after decoding the printed or alternative cost.
+ */
+struct ManaCost {
+    Color color;
+    std::uint8_t colored = 0;
+    std::uint16_t generic = 0;
+    std::array<std::uint8_t, color_count> extra{};
+    constexpr bool multicolored() const { return extra != std::array<std::uint8_t, color_count>{}; }
+    constexpr int required(int index) const { return extra[index] + (index == static_cast<int>(color) ? colored : 0); }
+};
+
+// Compiled alternatives contain the complete mana price for each form.
+/*!
+ * @brief One supported alternative payment, including its life and X components.
+ */
+struct PaymentForm {
+    ManaCost mana;
+    std::uint8_t life = 0;
+    std::uint8_t generic_per_x = 0;
+    std::int16_t effect_bonus = 0;
+};
+
+inline constexpr int payment_form_bits = 5;
+inline constexpr int payment_form_limit = 1 << payment_form_bits;
+inline constexpr int payment_x_limit = (1 << (16 - payment_form_bits)) - 1;
+
+constexpr int payment_key(int form, int x) noexcept { return (x << payment_form_bits) | form; }
+constexpr int payment_form(int key) noexcept { return key & (payment_form_limit - 1); }
+constexpr int payment_bits = 16;
+constexpr int mode_choice_limit = 32767;
+constexpr int cast_key(int mode, int payment) noexcept { return (mode << payment_bits) | payment; }
+constexpr int cast_mode(int key) noexcept { return key >> payment_bits; }
+constexpr int cast_payment(int key) noexcept { return key & ((1 << payment_bits) - 1); }
+constexpr int payment_x(int key) noexcept { return cast_payment(key) >> payment_form_bits; }
+constexpr int activation_key(int index, int payment) noexcept { return (payment << 5) | index; }
+constexpr int activation_index(int key) noexcept { return key & 31; }
+constexpr int activation_payment(int key) noexcept { return key >> 5; }
+
+constexpr bool accepts_payment(std::span<const PaymentForm> forms, int key) noexcept {
+    if (forms.empty()) return key == 0;
+    if (key < 0 || key != cast_payment(key) || payment_form(key) >= static_cast<int>(forms.size())) return false;
+    return !payment_x(key) || forms[payment_form(key)].generic_per_x != 0;
+}
+
+constexpr ManaCost payment_cost(ManaCost fixed, std::span<const PaymentForm> forms, int key) noexcept {
+    if (forms.empty()) return fixed;
+    const auto& form = forms[payment_form(key)];
+    auto cost = form.mana;
+    cost.generic = static_cast<std::uint16_t>(cost.generic + form.generic_per_x * payment_x(key));
+    return cost;
+}
+
+constexpr int payment_life(std::span<const PaymentForm> forms, int key) noexcept {
+    return forms.empty() ? 0 : forms[payment_form(key)].life;
+}
+
+constexpr Command payment_command(Command command, std::span<const PaymentForm> forms, int key, bool add_x) noexcept {
+    if (!forms.empty()) {
+        command.amount += forms[payment_form(key)].effect_bonus;
+        if (add_x) command.amount += static_cast<std::int16_t>(payment_x(key));
+    }
+    return command;
+}
+
+/*!
+ * @brief Two directly encoded target specifications and their distinctness rule.
+ */
+struct SpellTargets {
+    TargetSpec first{}, second{};
+    bool distinct = false;
+};
+
+/*!
+ * @brief Selectable spell mode with static conditions and its effect program.
+ */
+struct SpellMode {
+    std::string_view name;
+    SpellTargets targets;
+    std::span<const Command> commands;
+    const RulePredicate* condition = nullptr;
+};
+
+struct ManaProduction {
+    Color color = Color::count;
+    std::uint8_t amount = 1;
+    std::uint8_t power_threshold = 0;
+    std::uint8_t enhanced_amount = 0;
+    constexpr explicit operator bool() const { return color != Color::count; }
+};
+
+/*!
+ * @brief Definition of an activated ability, including timing and payment data.
+ */
+struct Activation {
+    ManaCost cost{Color::white};
+    Command command{};
+    unsigned zones = battlefield_zone;
+    TargetSpec target{};
+    bool tap = false;
+    ManaProduction mana{};
+    Subtype sacrifice_subtype = Subtype::none;
+    std::span<const PaymentForm> payments{};
+    bool add_x_to_command = false;
+};
+
+enum class StaticRecipient : std::uint8_t { self, other_own_creatures, own_creature_spells };
+/*!
+ * @brief Supported continuous modifier evaluated from battlefield facts.
+ */
+struct StaticRule {
+    StaticRecipient recipient = StaticRecipient::self;
+    std::uint8_t minimum_life = 0; // Zero means no life requirement.
+    std::uint16_t required_keywords = 0;
+    std::int8_t power_delta = 0, toughness_delta = 0;
+    std::uint8_t generic_discount = 0;
+    Color per_basic_land = Color::count;
+    Subtype required_subtype = Subtype::none;
+    bool characteristic_defining = false;
+};
+
+/*!
+ * @brief Shared immutable metadata and executable instructions for one card kind.
+ * Runtime cards identify a definition by ID and store their own mutable fields.
+ */
+struct Definition {
+    Color color;
+    std::uint8_t colored_cost = 0;
+    std::uint8_t generic_cost = 0;
+    Effect effect = Effect::none;
+    TargetSpec target{};
+    std::uint8_t power = 0;
+    std::uint8_t toughness = 0;
+    bool instant = false;
+    std::uint16_t keywords = 0;
+    std::span<const Trigger> triggers{};
+    std::span<const Activation> activations{};
+    std::span<const StaticRule> continuous{};
+    std::uint8_t gain_replacement_bonus = 0;
+    std::span<const Command> spell_commands{};
+    Command immediate{};
+    bool uncounterable = false;
+    bool requires_attacker = false;
+    bool token = false;
+    std::uint8_t own_flying_discount = 0;
+    Subtype subtype = Subtype::none;
+    AuraRule aura{};
+    std::array<std::uint8_t, color_count> extra_mana{};
+    TargetSpec second_target{};
+    bool discard_cost = false;
+    bool artifact = false;
+    std::span<const PaymentForm> payments{};
+    bool add_x_to_immediate = false;
+    std::span<const SpellMode> modes{};
+    bool non_aura_enchantment = false;
+    unsigned cast_zones = hand_zone;
+    unsigned additional_subtypes = 0;
+    using ModeCombination = std::span<const std::uint16_t>;
+    std::span<const ModeCombination> mode_combinations{};
+    std::uint16_t minimum_targets = 0, maximum_targets = 0;
+    bool target_maximum_is_x = false;
+
+    constexpr int target_limit(int key) const noexcept {
+        return target_maximum_is_x ? std::min<int>(maximum_targets, payment_x(key)) : maximum_targets;
+    }
+
+    constexpr bool has_target_range() const noexcept { return maximum_targets != 0; }
+
+    constexpr int selected_target_count(int key) const noexcept {
+        return minimum_targets + cast_mode(key) - 1;
+    }
+
+    constexpr bool has_subtype(Subtype value) const noexcept {
+        return subtype == value || (additional_subtypes & subtype_bit(value));
+    }
+
+    /*!
+     * @brief Validate a packed mode, payment and optional target count against this definition.
+     */
+    constexpr bool accepts_cast(int key) const noexcept {
+        if (key < 0 || !cards::accepts_payment(payments, cast_payment(key))) return false;
+        const int selected = cast_mode(key);
+        if (has_target_range()) return selected > 0 && selected_target_count(key) <= target_limit(key);
+        return modes.empty() ? selected == 0 : selected > 0 && selected <= mode_count();
+    }
+
+    constexpr int mode_count() const noexcept {
+        if (has_target_range()) return maximum_targets - minimum_targets + 1;
+        return static_cast<int>(mode_combinations.empty() ? modes.size() : mode_combinations.size());
+    }
+
+    /*!
+     * @brief Visit selected modes in definition order with their target-slot offset.
+     */
+    template<class Consumer>
+    constexpr void for_each_selected_mode(int key, Consumer consume) const {
+        const int selected = cast_mode(key) - 1;
+        if (mode_combinations.empty()) {
+            consume(modes[selected], 0);
+            return;
+        }
+        int binding = 0;
+        for (const auto i : mode_combinations[selected]) {
+            const auto& mode = modes[i];
+            consume(mode, binding);
+            if (mode.targets.first.type != Target::none) ++binding;
+        }
+    }
+
+    /*!
+     * @brief Return the first two target specifications for a cast key.
+     */
+    constexpr SpellTargets spell_targets(int key) const noexcept {
+        if (has_target_range()) {
+            const auto count = selected_target_count(key);
+            return {count > 0 ? target : TargetSpec{}, count > 1 ? target : TargetSpec{}, count > 1};
+        }
+        if (modes.empty()) return {target, second_target};
+        if (mode_combinations.empty()) return modes[cast_mode(key) - 1].targets;
+        SpellTargets targets;
+        for_each_selected_mode(key, [&](const SpellMode& mode, int binding) {
+            if (mode.targets.first.type != Target::none) {
+                if (binding == 1) targets.second = mode.targets.first;
+                else if (!binding) targets.first = mode.targets.first;
+            }
+        });
+        return targets;
+    }
+
+    /*!
+     * @brief Count bindings for a compound mode or variable target group.
+     */
+    constexpr int spell_binding_count(int key) const noexcept {
+        if (has_target_range()) return selected_target_count(key);
+        if (mode_combinations.empty()) return 0;
+        int count = 0;
+        for_each_selected_mode(key, [&](const SpellMode& mode, int) { count += mode.targets.first.type != Target::none; });
+        return count;
+    }
+
+    constexpr TargetSpec spell_binding(int key, int slot) const noexcept {
+        if (has_target_range()) return target;
+        TargetSpec spec;
+        for_each_selected_mode(key, [&](const SpellMode& mode, int binding) {
+            if (mode.targets.first.type != Target::none && binding == slot) spec = mode.targets.first;
+        });
+        return spec;
+    }
+
+    /*!
+     * @brief Tell whether casting needs a sequence of target choices before payment.
+     */
+    constexpr bool uses_target_draft(int key) const noexcept {
+        return spell_binding_count(key) > (has_target_range() ? 0 : 2);
+    }
+
+    constexpr int maximum_extra_bindings() const noexcept {
+        if (has_target_range()) return std::max(0, maximum_targets - 2);
+        int maximum = 0;
+        for (int choice = 1; !mode_combinations.empty() && choice <= mode_count(); ++choice) {
+            const auto extra = spell_binding_count(cast_key(choice, 0)) - 2;
+            if (extra > maximum) maximum = extra;
+        }
+        return maximum;
+    }
+
+    constexpr bool has_second_target() const noexcept {
+        if (maximum_targets > 1) return true;
+        if (second_target.type != Target::none) return true;
+        if (!mode_combinations.empty()) {
+            for (int choice = 1; choice <= mode_count(); ++choice) {
+                if (spell_targets(cast_key(choice, 0)).second.type != Target::none) return true;
+            }
+        }
+        for (const auto& mode : modes) {
+            if (mode.targets.second.type != Target::none) return true;
+        }
+        return false;
+    }
+
+    constexpr bool enchantment() const noexcept {
+        return effect == Effect::aura || non_aura_enchantment;
+    }
+
+    /*!
+     * @brief Inspect commands from this definition to derive required runtime features.
+     */
+    template<class Predicate>
+    constexpr bool any_command(Predicate matches) const noexcept {
+        if (matches(immediate)) return true;
+        for (const auto& trigger : triggers) {
+            if (matches(trigger.command)) return true;
+            for (const auto& command : trigger.continuation) if (matches(command)) return true;
+        }
+        for (const auto& ability : activations) if (matches(ability.command)) return true;
+        for (const auto& command : spell_commands) if (matches(command)) return true;
+        for (const auto& mode : modes) {
+            for (const auto& command : mode.commands) if (matches(command)) return true;
+        }
+        return false;
+    }
+
+    constexpr Command paid_command(int key) const noexcept {
+        return payment_command(immediate, payments, key, add_x_to_immediate);
+    }
+
+    constexpr bool land() const { return effect == Effect::none; }
+    constexpr ManaCost cost() const { return {color, colored_cost, generic_cost, extra_mana}; }
+    constexpr bool requires_library() const {
+        return any_command([](Command cmd) { return reads_library(cmd.op); });
+    }
+    constexpr bool creates_tokens() const {
+        return any_command([](Command cmd) { return cmd.creates_tokens(); });
+    }
+    constexpr bool can_grant_keywords() const {
+        return any_command([](Command cmd) { return cmd.granted_keywords != 0; });
+    }
+    constexpr bool can_modify_toughness() const {
+        return any_command([](Command cmd) { return cmd.toughness_delta != 0; });
+    }
+};
+
+inline constexpr Trigger guardian_triggers[]{{Event::self_enters, {Op::gain_life, 4}}};
+inline constexpr Trigger priest_triggers[]{{Event::life_gained, {Op::plus_counter, 1}}};
+inline constexpr Trigger orator_triggers[]{{Event::other_creature_enters, {Op::gain_life, 1}}};
+inline constexpr Trigger seer_triggers[]{{Event::self_enters, {Op::draw, 1}}};
+inline constexpr Trigger gang_leader_triggers[]{{Event::self_enters, {Op::create_tokens, 2, CardKind::goblin_token}}};
+inline constexpr Trigger cadet_triggers[]{{Event::becomes_blocked, {Op::create_tokens, 1, CardKind::goblin_token}}};
+inline constexpr Trigger warleader_triggers[]{
+    {Event::attacks, {Op::create_attacking_tokens, 2, CardKind::cat_token}, EventBinding::player}
+};
+inline constexpr Trigger siege_dragon_triggers[]{
+    {Event::self_enters, {.op = Op::destroy_group, .group = {.members = {.subtype = Subtype::wall}}}},
+    {Event::attacks, {.op = Op::damage_group, .amount = 2, .group = {
+        PlayerSelector::bound_player, {.excluded_keywords = flying}, Subtype::wall}}, EventBinding::player},
+};
+inline constexpr Trigger runes_triggers[]{{Event::self_enters, {Op::scry, 1}}};
+inline constexpr Trigger octoprophet_triggers[]{{Event::self_enters, {Op::scry, 2}}};
+inline constexpr Trigger windreader_triggers[]{
+    {.event = Event::any_creature_attacks, .command = {Op::draw, 1},
+        .required_event_keywords = flying, .optional = true},
+};
+inline constexpr Trigger world_shaper_triggers[]{
+    {.event = Event::attacks, .command = {Op::mill, 3}, .optional = true},
+    {Event::self_dies, {Op::return_lands}},
+};
+inline constexpr Trigger archer_triggers[]{
+    {.event = Event::self_enters, .command = {Op::damage, 1}, .target = Target::player_or_creature},
+};
+inline constexpr Trigger rakshasa_triggers[]{
+    {.event = Event::self_enters, .command = {Op::damage_by_land_count}, .target = {Target::player, Relation::opposing}},
+};
+inline constexpr Trigger riddlemaster_triggers[]{
+    {.event = Event::self_enters, .command = {.op = Op::move_target, .destination = Zone::hand},
+        .optional = true, .target = {Target::creature, Relation::opposing}},
+};
+inline constexpr Trigger indrik_triggers[]{
+    {.event = Event::self_enters, .command = {Op::fight_target}, .optional = true, .target = {Target::creature, Relation::opposing}},
+};
+inline constexpr Trigger demon_triggers[]{
+    {Event::combat_damage_player, {Op::force_sacrifice, 1}, EventBinding::player},
+};
+inline constexpr Trigger sengir_triggers[]{
+    {Event::damaged_creature_dies, {Op::plus_counter, 1}},
+};
+inline constexpr StaticRule trashmaster_rules[]{
+    {.recipient = StaticRecipient::other_own_creatures, .power_delta = 1, .toughness_delta = 1,
+        .required_subtype = Subtype::goblin},
+};
+inline constexpr Activation trashmaster_abilities[]{
+    {.command = {Op::destroy_permanent}, .target = Target::artifact, .sacrifice_subtype = Subtype::goblin},
+};
+inline constexpr Trigger raid_triggers[]{{Event::own_creature_attacks, {Op::damage_event_subject, 1}, EventBinding::player, 2}};
+inline constexpr Trigger battledriver_triggers[]{
+    {Event::other_creature_enters, {.op = Op::modify_event_creature, .amount = 2, .granted_keywords = haste},
+        EventBinding::creature}
+};
+inline constexpr Trigger waterknot_triggers[]{{Event::self_enters, {Op::tap_attached}}};
+inline constexpr Activation delver_abilities[]{{{Color::green, 1, 3}, {Op::plus_counter, 1}}};
+inline constexpr Activation ravager_abilities[]{{{Color::red, 1, 0}, {Op::modify_self, 1}}};
+inline constexpr Activation opportunist_abilities[]{{{Color::black, 1, 6}, {Op::drain_life, 2}}};
+inline constexpr Activation skeleton_abilities[]{{{Color::black, 1, 2}, {Op::return_self}, zone_bit(Zone::graveyard)}};
+inline constexpr Activation inquisitor_abilities[]{{{Color::white, 1, 2}, {.op = Op::modify_self, .granted_keywords = first_strike}}};
+inline constexpr Activation tunneler_abilities[]{
+    {.command = {.op = Op::modify_target, .granted_keywords = unblockable},
+     .target = {Target::creature, Relation::any, 2}, .tap = true}
+};
+inline constexpr Activation serpent_abilities[]{{{Color::blue, 2, 5}, {.op = Op::modify_self, .granted_keywords = unblockable}}};
+inline constexpr Activation mystic_abilities[]{{.tap = true, .mana = {Color::green}}};
+inline constexpr auto caryatid_abilities = [] {
+    std::array<Activation, color_count> abilities{};
+    for (int c = 0; c < color_count; ++c) {
+        abilities[c].tap = true;
+        abilities[c].mana = {static_cast<Color>(c), 1, 4, 2};
+    }
+    return abilities;
+}();
+inline constexpr Trigger stray_triggers[]{
+    {Event::self_enters, {.op = Op::counter_group, .amount = 1,
+        .group = {.player = PlayerSelector::controller, .exclude_source = true, .same_definition = true}}},
+};
+inline constexpr Trigger packhunter_triggers[]{
+    {Event::self_enters, {.op = Op::counter_group, .amount = 2,
+        .group = {.player = PlayerSelector::controller, .exclude_source = true, .same_definition = true}}},
+};
+inline constexpr Trigger ceratops_triggers[]{
+    {Event::attacks, {.op = Op::modify_group, .group = {.player = PlayerSelector::controller, .exclude_source = true},
+        .granted_keywords = double_strike}},
+};
+inline constexpr Trigger shaman_triggers[]{
+    {.event = Event::other_creature_enters, .command = {.op = Op::modify_self, .amount = 1, .toughness_delta = 1},
+     .required_event_keywords = flying, .allow_own_entry = true},
+};
+inline constexpr Trigger brontodon_triggers[]{
+    {Event::attacks, {.op = Op::modify_self_by_land_count, .amount = 1, .toughness_delta = 1}},
+};
+inline constexpr Trigger phoenix_triggers[]{{Event::self_dies, {Op::return_dead_source}}};
+inline constexpr Trigger cullblade_triggers[]{{Event::opposing_creature_dies, {Op::plus_counter, 1}}};
+inline constexpr Trigger majesty_triggers[]{
+    {.event = Event::upkeep, .command = {Op::draw, 1}, .own_creature_minimum_power = 4},
+};
+inline constexpr Command commander_followup[]{{Op::draw, 1}};
+inline constexpr Trigger commander_triggers[]{
+    {.event = Event::other_creature_enters, .command = {Op::gain_life, 1}, .maximum_event_power = 2,
+     .continuation = commander_followup},
+};
+inline constexpr Trigger djinn_triggers[]{
+    {Event::noncreature_cast, {.op = Op::modify_group, .amount = 1, .group = {.player = PlayerSelector::controller},
+        .toughness_delta = 1}},
+};
+inline constexpr Trigger gorger_triggers[]{
+    {.event = Event::end_step, .command = {Op::plus_counter, 1}, .requires_opponent_life_loss = true},
+};
+inline constexpr Trigger angelic_guardian_triggers[]{
+    {Event::own_attack_group, {.op = Op::modify_group,
+        .group = {.player = PlayerSelector::controller, .declared_attackers_only = true}, .granted_keywords = indestructible}},
+};
+inline constexpr StaticRule vitality_rules[]{{.minimum_life = 25, .power_delta = 2, .toughness_delta = 2}};
+inline constexpr StaticRule nightmare_rules[]{
+    {.power_delta = 1, .toughness_delta = 1, .per_basic_land = Color::black, .characteristic_defining = true},
+};
+inline constexpr StaticRule drake_rules[]{
+    {.recipient = StaticRecipient::other_own_creatures, .required_keywords = flying, .power_delta = 1},
+};
+inline constexpr StaticRule warden_rules[]{
+    {.recipient = StaticRecipient::own_creature_spells, .required_keywords = flying, .generic_discount = 1},
+};
+
+inline constexpr Command storm_strike_commands[]{
+    {.op = Op::modify_target, .amount = 1, .granted_keywords = first_strike}, {Op::scry, 1},
+};
+inline constexpr Command bond_of_discipline_commands[]{
+    {Op::tap_group}, {.op = Op::modify_group, .group = {.player = PlayerSelector::controller}, .granted_keywords = lifelink},
+};
+inline constexpr Command bad_deal_commands[]{{Op::draw, 2}, {Op::force_discard, 2}, {Op::both_lose_life, 2}};
+
+#include "generated/rule_definitions.inc"
+
+inline constexpr std::array<Definition, static_cast<int>(CardKind::count) - 1> catalog{{
+    {Color::red},                                                   // Mountain
+    {Color::blue},                                                  // Island
+    {.color = Color::red, .colored_cost = 1, .effect = Effect::command,
+        .target = Target::player_or_creature, .instant = true, .immediate = {Op::damage, 2}},
+    rule_counterspell,
+    {Color::white},                                                 // Plains
+    {Color::black},                                                 // Swamp
+    {Color::green},                                                 // Forest
+    {Color::white, 2, 3, Effect::creature, Target::none, 4, 4, false, flying | vigilance},
+    {.color = Color::white, .colored_cost = 1, .generic_cost = 1, .effect = Effect::aura, .target = Target::creature,
+        .aura = {.restrict_combat = true}},
+    {Color::blue, 1, 1, Effect::creature, Target::none, 1, 3},        // Sworn Guardian
+    {Color::red, 1, 1, Effect::creature, Target::none, 2, 1, false, haste},
+    {Color::green, 2, 3, Effect::creature, Target::none, 4, 4, false, reach | vigilance},
+    {Color::white, 1, 1, Effect::creature, Target::none, 1, 1, false, double_strike},
+    {Color::black, 1, 0, Effect::creature, Target::none, 1, 1, false, deathtouch},
+    {Color::white, 2, 3, Effect::creature, Target::none, 3, 4, false, 0,
+        guardian_triggers},
+    {Color::white, 1, 1, Effect::creature, Target::none, 1, 1, false, 0,
+        priest_triggers},
+    {Color::white, 1, 1, Effect::creature, Target::none, 2, 2, false, 0,
+        orator_triggers},
+    {Color::white, 1, 2, Effect::creature, Target::none, 2, 2, false, flying, {}, {}, vitality_rules, 1},
+    {Color::green, 1, 0, Effect::creature, Target::none, 1, 1, false, 0, {},
+        delver_abilities},
+    {Color::red, 1, 2, Effect::creature, Target::none, 0, 4, false, 0, {},
+        ravager_abilities},
+    rule_opt,
+    {Color::green, 1, 2, Effect::creature, Target::none, 4, 2, false, trample},
+    {Color::red, 2, 4, Effect::creature, Target::none, 4, 4, false, flying | haste},
+    {Color::green, 5, 0, Effect::creature, Target::none, 10, 10},
+    {Color::green, 2, 2, Effect::creature, Target::none, 4, 4},
+    {.color = Color::blue, .colored_cost = 1, .effect = Effect::command, .target = Target::creature,
+        .instant = true, .immediate = {.op = Op::move_target, .destination = Zone::hand}},
+    {.color = Color::black, .colored_cost = 2, .generic_cost = 1, .effect = Effect::command,
+        .target = Target::creature, .instant = true, .immediate = {Op::destroy}},
+    {.color = Color::black, .colored_cost = 1, .generic_cost = 1, .effect = Effect::command,
+        .target = {Target::creature, Relation::any, 2}, .instant = true, .immediate = {Op::destroy}},
+    {.color = Color::green, .colored_cost = 1, .effect = Effect::command, .target = {Target::creature, Relation::own},
+        .instant = true, .immediate = {Op::counter_and_untap, 1}},
+    {.color = Color::red, .colored_cost = 2, .generic_cost = 4, .effect = Effect::command,
+        .target = Target::player_or_creature, .instant = true, .immediate = {Op::damage, 6}, .uncounterable = true},
+    {.color = Color::blue, .colored_cost = 1, .generic_cost = 2, .effect = Effect::creature,
+        .power = 2, .toughness = 1, .keywords = flying, .triggers = seer_triggers},
+    {.color = Color::black, .colored_cost = 1, .generic_cost = 1, .effect = Effect::creature,
+        .power = 2, .toughness = 1, .activations = opportunist_abilities},
+    {.color = Color::red, .colored_cost = 2, .generic_cost = 2, .effect = Effect::creature,
+        .power = 2, .toughness = 2, .triggers = gang_leader_triggers, .subtype = Subtype::goblin},
+    {.color = Color::red, .colored_cost = 1, .generic_cost = 2, .effect = Effect::command,
+        .immediate = {Op::create_tokens_from_graveyard_count, 2, CardKind::goblin_token}},
+    {.color = Color::red, .colored_cost = 1, .effect = Effect::creature, .power = 1, .toughness = 1,
+        .triggers = cadet_triggers, .subtype = Subtype::goblin},
+    {.color = Color::white, .colored_cost = 1, .generic_cost = 4, .effect = Effect::command, .instant = true,
+        .immediate = {Op::create_tokens, 3, CardKind::spirit_token}, .requires_attacker = true},
+    {.color = Color::red, .effect = Effect::creature, .power = 1, .toughness = 1, .token = true, .subtype = Subtype::goblin},
+    {.color = Color::white, .effect = Effect::creature, .power = 1, .toughness = 1, .keywords = flying, .token = true},
+    {.color = Color::white, .colored_cost = 2, .generic_cost = 2, .effect = Effect::creature, .power = 4, .toughness = 4,
+        .triggers = warleader_triggers},
+    {.color = Color::white, .effect = Effect::creature, .power = 1, .toughness = 1, .keywords = lifelink, .token = true},
+    {.color = Color::red, .colored_cost = 1, .generic_cost = 2, .effect = Effect::command, .instant = true,
+        .immediate = {.op = Op::modify_group, .amount = 2, .group = {.player = PlayerSelector::controller}}},
+    {.color = Color::blue, .colored_cost = 1, .generic_cost = 2, .effect = Effect::command,
+        .immediate = {Op::draw, 2}, .own_flying_discount = 1},
+    {.color = Color::blue, .colored_cost = 3, .generic_cost = 4, .effect = Effect::command, .target = Target::player,
+        .immediate = {Op::draw, 7}},
+    {.color = Color::black, .colored_cost = 1, .effect = Effect::creature, .power = 1, .toughness = 2,
+        .activations = skeleton_abilities},
+    {.color = Color::red, .colored_cost = 2, .generic_cost = 5, .effect = Effect::creature, .power = 5, .toughness = 5,
+        .keywords = flying, .triggers = siege_dragon_triggers},
+    {.color = Color::blue, .colored_cost = 1, .effect = Effect::creature, .toughness = 4, .keywords = defender,
+        .triggers = runes_triggers, .subtype = Subtype::wall},
+    {.color = Color::red, .colored_cost = 1, .generic_cost = 2, .effect = Effect::permanent, .triggers = raid_triggers, .non_aura_enchantment = true},
+    {.color = Color::red, .colored_cost = 2, .generic_cost = 2, .effect = Effect::creature, .power = 3, .toughness = 3,
+        .triggers = battledriver_triggers},
+    {.color = Color::white, .colored_cost = 1, .generic_cost = 1, .effect = Effect::creature, .power = 2, .toughness = 2,
+        .activations = inquisitor_abilities},
+    {.color = Color::red, .colored_cost = 1, .generic_cost = 1, .effect = Effect::creature, .power = 1, .toughness = 1,
+        .activations = tunneler_abilities, .subtype = Subtype::goblin},
+    {.color = Color::blue, .colored_cost = 2, .generic_cost = 4, .effect = Effect::creature, .power = 4, .toughness = 6,
+        .activations = serpent_abilities},
+    {.color = Color::white, .colored_cost = 1, .effect = Effect::command,
+        .target = {Target::creature, Relation::own, -1, true}, .instant = true,
+        .immediate = {.op = Op::modify_target, .amount = 2, .toughness_delta = 2}},
+    {.color = Color::blue, .colored_cost = 1, .generic_cost = 1, .effect = Effect::command,
+        .target = {Target::creature, Relation::own}, .instant = true,
+        .immediate = {.op = Op::modify_target, .granted_keywords = hexproof, .toughness_delta = 3}},
+    {.color = Color::black, .colored_cost = 1, .generic_cost = 1, .effect = Effect::command, .target = Target::creature,
+        .instant = true, .immediate = {.op = Op::modify_target, .amount = 2, .granted_keywords = indestructible}},
+    {.color = Color::black, .colored_cost = 1, .effect = Effect::command, .target = Target::creature,
+        .instant = true, .immediate = {.op = Op::modify_target_by_graveyard_count, .amount = -1, .toughness_delta = -1}},
+    {.color = Color::red, .colored_cost = 1, .effect = Effect::program, .target = Target::creature, .instant = true,
+        .spell_commands = storm_strike_commands},
+    {.color = Color::white, .colored_cost = 2, .generic_cost = 3, .effect = Effect::aura, .target = Target::creature,
+        .aura = {.modifier = {.amount = 3, .granted_keywords = flying, .toughness_delta = 3}}},
+    {.color = Color::green, .colored_cost = 2, .generic_cost = 4, .effect = Effect::aura, .target = Target::creature,
+        .instant = true, .aura = {.modifier = {.amount = 5, .granted_keywords = trample, .toughness_delta = 5}}},
+    {.color = Color::blue, .colored_cost = 2, .generic_cost = 1, .effect = Effect::aura, .target = Target::creature,
+        .triggers = waterknot_triggers, .aura = {.skip_untap = true}},
+    {.color = Color::white, .colored_cost = 1, .effect = Effect::creature, .power = 1, .toughness = 1,
+        .keywords = lifelink, .triggers = stray_triggers},
+    {.color = Color::green, .colored_cost = 1, .generic_cost = 3, .effect = Effect::creature, .power = 3, .toughness = 3,
+        .keywords = trample, .triggers = packhunter_triggers},
+    {.color = Color::white, .colored_cost = 2, .generic_cost = 5, .effect = Effect::creature, .power = 3, .toughness = 3,
+        .keywords = double_strike, .triggers = ceratops_triggers},
+    {.color = Color::white, .colored_cost = 1, .generic_cost = 4, .effect = Effect::program,
+        .spell_commands = bond_of_discipline_commands},
+    rule_supreme_verdict,
+    {.color = Color::green, .colored_cost = 1, .generic_cost = 1, .effect = Effect::creature, .power = 1, .toughness = 1,
+        .activations = mystic_abilities},
+    {.color = Color::green, .colored_cost = 1, .generic_cost = 1, .effect = Effect::creature, .power = 1, .toughness = 1,
+        .activations = caryatid_abilities},
+    {.color = Color::black, .colored_cost = 1, .generic_cost = 5, .effect = Effect::creature, .keywords = flying,
+        .continuous = nightmare_rules},
+    {.color = Color::blue, .colored_cost = 1, .generic_cost = 4, .effect = Effect::creature, .power = 3, .toughness = 3,
+        .keywords = flying, .continuous = drake_rules},
+    {.color = Color::blue, .colored_cost = 1, .generic_cost = 2, .effect = Effect::creature, .power = 2, .toughness = 2,
+        .keywords = flying, .continuous = warden_rules},
+    {.color = Color::blue, .colored_cost = 1, .generic_cost = 1, .effect = Effect::creature, .power = 2, .toughness = 1,
+        .triggers = shaman_triggers},
+    {.color = Color::green, .colored_cost = 2, .generic_cost = 5, .effect = Effect::creature, .power = 7, .toughness = 7,
+        .keywords = trample, .triggers = brontodon_triggers},
+    {.color = Color::blue, .colored_cost = 2, .generic_cost = 2, .effect = Effect::command, .target = Target::player,
+        .immediate = {.op = Op::tap_group, .group = {.player = PlayerSelector::bound_player, .skip_next_untap = true}}},
+    {.color = Color::green, .colored_cost = 1, .generic_cost = 3, .effect = Effect::creature, .power = 2, .toughness = 2,
+        .keywords = forced_block},
+    {.color = Color::red, .colored_cost = 2, .generic_cost = 4, .effect = Effect::creature, .power = 5, .toughness = 3,
+        .keywords = flying, .triggers = phoenix_triggers},
+    {.color = Color::black, .colored_cost = 1, .generic_cost = 1, .effect = Effect::creature,
+        .power = 1, .toughness = 1, .triggers = cullblade_triggers},
+    {.color = Color::green, .colored_cost = 1, .generic_cost = 2, .effect = Effect::permanent, .triggers = majesty_triggers, .non_aura_enchantment = true},
+    {.color = Color::white, .colored_cost = 2, .generic_cost = 4, .effect = Effect::creature, .power = 1, .toughness = 4,
+        .triggers = commander_triggers},
+    {.color = Color::blue, .colored_cost = 2, .generic_cost = 3, .effect = Effect::creature, .power = 4, .toughness = 3,
+        .keywords = flying, .triggers = djinn_triggers},
+    {.color = Color::black, .colored_cost = 2, .generic_cost = 1, .effect = Effect::creature, .power = 1, .toughness = 1,
+        .keywords = flying, .triggers = gorger_triggers},
+    {.color = Color::white, .colored_cost = 2, .generic_cost = 4, .effect = Effect::creature, .power = 5, .toughness = 5,
+        .keywords = flying, .triggers = angelic_guardian_triggers},
+    {.color = Color::blue, .colored_cost = 1, .generic_cost = 3, .effect = Effect::creature, .power = 3, .toughness = 3,
+        .triggers = octoprophet_triggers},
+    {.color = Color::green, .colored_cost = 1, .generic_cost = 1, .effect = Effect::command,
+        .target = {Target::creature, Relation::own}, .immediate = {Op::creature_deals_damage},
+        .second_target = {Target::creature, Relation::opposing}},
+    {.color = Color::black, .colored_cost = 2, .generic_cost = 1, .effect = Effect::creature, .power = 5, .toughness = 5,
+        .discard_cost = true},
+    {.color = Color::blue, .colored_cost = 2, .generic_cost = 5, .effect = Effect::creature, .power = 3, .toughness = 7,
+        .keywords = flying, .triggers = windreader_triggers},
+    {.color = Color::green, .colored_cost = 1, .generic_cost = 3, .effect = Effect::creature, .power = 3, .toughness = 3,
+        .triggers = world_shaper_triggers},
+    {.color = Color::black, .colored_cost = 1, .generic_cost = 3, .effect = Effect::creature, .power = 3, .toughness = 3,
+        .triggers = archer_triggers},
+    {.color = Color::black, .colored_cost = 2, .generic_cost = 3, .effect = Effect::creature, .power = 5, .toughness = 5,
+        .keywords = cant_block, .triggers = rakshasa_triggers},
+    {.color = Color::blue, .colored_cost = 2, .generic_cost = 4, .effect = Effect::creature, .power = 5, .toughness = 5,
+        .keywords = flying, .triggers = riddlemaster_triggers},
+    {.color = Color::green, .colored_cost = 1, .generic_cost = 5, .effect = Effect::creature, .power = 4, .toughness = 4,
+        .triggers = indrik_triggers},
+    {.color = Color::black, .colored_cost = 2, .generic_cost = 4, .effect = Effect::program,
+        .spell_commands = bad_deal_commands},
+    {.color = Color::black, .colored_cost = 2, .generic_cost = 5, .effect = Effect::creature, .power = 7, .toughness = 7,
+        .keywords = flying | trample, .triggers = demon_triggers},
+    {.color = Color::red, .colored_cost = 2, .generic_cost = 2, .effect = Effect::creature, .power = 3, .toughness = 3,
+        .activations = trashmaster_abilities, .continuous = trashmaster_rules, .subtype = Subtype::goblin},
+    {.color = Color::black, .colored_cost = 1, .generic_cost = 1, .effect = Effect::aura, .target = Target::creature,
+        .aura = {.modifier = {.granted_keywords = lifelink}, .grant = GrantedTrigger::opposing_death_counter}},
+    {.color = Color::black, .colored_cost = 2, .generic_cost = 3, .effect = Effect::creature, .power = 4, .toughness = 4,
+        .keywords = flying, .triggers = sengir_triggers},
+#define CARDS_SHARED_CARD(id) rule_##id,
+#include "generated/rule_card_order.inc"
+#undef CARDS_SHARED_CARD
+}};
+
+constexpr bool valid_payment_forms(std::span<const PaymentForm> forms, Command command, bool add_x) {
+    if (forms.size() > payment_form_limit) return false;
+    for (const auto& form : forms) {
+        if (form.mana.generic + payment_x_limit * form.generic_per_x > 65535) return false;
+        const int amount = command.amount + form.effect_bonus;
+        if (amount < -32768 || amount + (add_x ? payment_x_limit : 0) > 32767) return false;
+    }
+    return true;
+}
+
+static_assert([] {
+    for (const auto& card : catalog) {
+        constexpr auto castable = hand_zone | zone_bit(Zone::graveyard) | zone_bit(Zone::exile);
+        if (!card.cast_zones || (card.cast_zones & ~castable) || (card.land() && card.cast_zones != hand_zone)) return false;
+        if (card.payments.size() > payment_form_limit || card.mode_count() > mode_choice_limit
+                || (card.effect == Effect::modal) == card.modes.empty()) return false;
+        if (card.has_target_range() && (card.target.type != Target::creature || !card.modes.empty()
+                || card.second_target.type != Target::none || card.discard_cost
+                || card.minimum_targets > card.maximum_targets || card.maximum_targets > spell_binding_capacity
+                || card.effect != Effect::command || card.immediate.op != Op::modify_target)) return false;
+        if (card.discard_cost && card.mode_count() > 31) return false;
+        for (const auto members : card.mode_combinations) {
+            if (members.empty()) return false;
+            int bindings = 0, previous = -1;
+            for (const auto i : members) {
+                if (i >= card.modes.size() || i <= previous) return false;
+                previous = i;
+                if (card.modes[i].targets.second.type != Target::none) return false;
+                bindings += card.modes[i].targets.first.type != Target::none;
+            }
+            if (bindings > spell_binding_capacity || (bindings > 2 && card.discard_cost)) return false;
+        }
+        for (const auto& mode : card.modes) {
+            if (mode.commands.empty()) return false;
+            for (const auto& command : mode.commands) {
+                if (command.op == Op::scry || command.op == Op::force_discard || command.op == Op::force_sacrifice) return false;
+                if (command.use_second_target && mode.targets.second.type == Target::none) return false;
+            }
+        }
+        if (card.effect == Effect::program && (card.spell_commands.empty() || !card.payments.empty())) return false;
+        if (!valid_payment_forms(card.payments, card.immediate, card.add_x_to_immediate)) return false;
+        for (const auto& ability : card.activations) {
+            if (!ability.zones || (ability.zones & ~(battlefield_zone | castable))
+                    || ((ability.tap || ability.mana || ability.sacrifice_subtype != Subtype::none)
+                        && ability.zones != battlefield_zone)
+                    || (ability.mana && !ability.payments.empty())
+                    || !valid_payment_forms(ability.payments, ability.command, ability.add_x_to_command)) return false;
+        }
+        if (card.triggers.size() > first_granted_ability || card.activations.size() > 32) return false;
+    }
+    return true;
+}());
+
+constexpr std::int32_t printed_permanent_types(const Definition& def) noexcept {
+    return (def.effect == Effect::creature ? creature_type : 0) | (def.land() ? land_type : 0)
+        | (def.artifact ? artifact_type : 0) | (def.enchantment() ? enchantment_type : 0);
+}
+
+constexpr const Definition& definition(int id) { return catalog[id - 1]; }
+constexpr bool valid_definition(int id) { return id > 0 && id < static_cast<int>(CardKind::count); }
+constexpr bool observes_damage(const Definition& card) {
+    for (const auto& trigger : card.triggers) if (trigger.event == Event::damaged_creature_dies) return true;
+    return false;
+}
+
+inline constexpr std::array<std::string_view, catalog.size()> names{
+    "Mountain", "Island", "Shock", rule_counterspell_name, "Plains", "Swamp", "Forest",
+    "Serra Angel", "Pacifism", "Sworn Guardian", "Nest Robber", "Sentinel Spider", "Fencing Ace", "Typhoid Rats",
+    "Spiritual Guardian", "Hallowed Priest", "Impassioned Orator", "Angel of Vitality", "Jungle Delver",
+    "Molten Ravager", rule_opt_name,
+    "Wildwood Patrol", "Volcanic Dragon", "Gigantosaurus", "Rumbling Baloth",
+    "Unsummon", "Murder", "Cruel Cut", "Stony Strength", "Inescapable Blaze", "Cloudkin Seer", "Vampire Opportunist",
+    "Goblin Gang Leader", "Goblin Gathering", "Tin Street Cadet", "Confront the Assault", "Goblin", "Spirit",
+    "Leonin Warleader", "Cat",
+    "Burn Bright", "Winged Words", "Overflowing Insight", "Sanitarium Skeleton",
+    "Siege Dragon", "Wall of Runes", "Raid Bombardment", "Ogre Battledriver", "Moorland Inquisitor",
+    "Goblin Tunneler", "Frilled Sea Serpent", "Tactical Advantage", "Glint", "Unlikely Aid", "Compound Fracture",
+    "Storm Strike", "Angelic Reward", "Epic Proportions", "Waterknot",
+    "Charmed Stray", "Baloth Packhunter", "Goring Ceratops", "Bond of Discipline", rule_supreme_verdict_name,
+    "Woodland Mystic", "Ilysian Caryatid",
+    "Nightmare", "Windstorm Drake", "Warden of Evos Isle", "Waterkin Shaman", "Rampaging Brontodon",
+    "Sleep", "Prized Unicorn",
+    "Immortal Phoenix", "Malakir Cullblade", "Colossal Majesty", "Inspiring Commander",
+    "Soulblade Djinn", "Savage Gorger", "Angelic Guardian",
+    "Octoprophet",
+    "Rabid Bite", "Mardu Outrider",
+    "Windreader Sphinx", "World Shaper",
+    "Skeleton Archer", "Soulhunter Rakshasa", "Riddlemaster Sphinx", "Affectionate Indrik",
+    "Bad Deal", "Demon of Loathing",
+    "Goblin Trashmaster",
+    "Eternal Thirst",
+    "Sengir Vampire",
+#define CARDS_SHARED_CARD(id) rule_##id##_name,
+#include "generated/rule_card_order.inc"
+#undef CARDS_SHARED_CARD
+};
+}

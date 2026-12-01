@@ -7,6 +7,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from math import sqrt, isfinite
+from pathlib import Path
 from time import perf_counter
 
 import numpy as np
@@ -130,7 +131,15 @@ class PolicyValueModel:
             digest.update(value.tobytes())
         return digest.hexdigest()
 
-    def _forward(self, items):
+    def use_native_inference(self, library):
+        """Enable C++ inference with the current checkpoint and encoder."""
+        from game.ai.training.native_inference import load_forward
+        library = str(Path(library).resolve(strict=True))
+        load_forward(library)
+        self._native_library = library
+        self.invalidate_cache()
+
+    def _batch_inputs(self, items):
         if not items:
             raise ValueError('Empty inference batch')
         states = np.asarray([s for s,a in items], dtype=np.float64)
@@ -141,6 +150,10 @@ class PolicyValueModel:
         if not np.isfinite(states).all() or not np.isfinite(actions).all():
             raise ValueError('Nonfinite model input')
         owners = np.repeat(np.arange(len(items)), counts)
+        return states, actions, counts, owners
+
+    def _forward(self, items):
+        states, actions, counts, owners = self._batch_inputs(items)
         w = self.weights
         hs, ha = np.tanh(states@w['ws']+w['bs']), np.tanh(actions@w['wa']+w['ba'])
         logits = ha@w['wp'] + np.sum(ha*hs[owners], axis=1)/sqrt(self.hidden)
@@ -151,7 +164,12 @@ class PolicyValueModel:
         """!
         @brief Evaluate a batch of detached numeric policy/value inputs.
         """
-        *_, counts, owners, hs, ha, logits, values = self._forward(items)
+        if getattr(self, '_native_library', None):
+            from game.ai.training.native_inference import _Rows, predict
+            states, actions, counts, owners = self._batch_inputs(items)
+            logits, values = predict(self, _Rows(states), _Rows(actions, owner=owners))
+        else:
+            *_, counts, _, _, _, logits, values = self._forward(items)
         result, offset = [], 0
         for count,value in zip(counts, values):
             result.append((logits[offset:offset+count].tolist(), float(value)))
@@ -165,6 +183,10 @@ class PolicyValueModel:
         state = np.asarray(features, dtype=np.float64)
         if state.shape != (STATE_SIZE,) or not np.isfinite(state).all():
             raise ValueError('Incompatible value input')
+        if getattr(self, '_native_library', None):
+            from game.ai.training.native_inference import _Rows, predict
+            _, values = predict(self, _Rows(state[None, :]), _Rows(np.empty((0, ACTION_SIZE))))
+            return float(values[0])
         w = self.weights
         return float(np.tanh(np.tanh(state@w['ws']+w['bs'])@w['wv']+w['bv'][0]))
 

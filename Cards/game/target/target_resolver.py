@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from immutabledict import immutabledict
 from abc import ABC
 from collections.abc import Mapping, Iterable, Set, Iterator
@@ -146,6 +146,7 @@ class TargetSlot:
     key: str
     target_resolver: TargetResolver
     distinct_from: frozenset[str]
+    maximum_count_is_x: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,6 +160,14 @@ class RepetitionTargetSlotWrapper:
 
     runtime_key: str
     slot: TargetSlot
+
+    def with_target_count(self, x: int) -> RepetitionTargetSlotWrapper:
+        if not self.slot.maximum_count_is_x:
+            return self
+        resolver = self.slot.target_resolver
+        selector = resolver.target_selector
+        selector = replace(selector, max_target_count=min(x, selector.max_target_count))
+        return replace(self, slot=replace(self.slot, target_resolver=replace(resolver, target_selector=selector)))
 
     def get_reserved_objs(self, binding: TargetBindingBase) -> frozenset[RuntimeObject]:
         """!

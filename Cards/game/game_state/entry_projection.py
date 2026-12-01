@@ -134,6 +134,7 @@ def entry_projection(state, operation):
         host = clones[attached_host.key]
         incoming.attached_to = host
         incoming.last_attach_at = state.time_stamp
+        incoming.attachment_order = projected._cont_effect_manager.next_order()
         host.state.attached[incoming.key] = incoming
 
     # Registration evaluates base/indexed characteristics. Suppress recursive

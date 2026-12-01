@@ -1,54 +1,411 @@
-"""First executable cards from the supplied Azorius Control deck."""
+"""Build the Python catalog from shared immutable rule definitions."""
 
 from __future__ import annotations
-from dataclasses import replace
+
+from dataclasses import dataclass, fields, replace
 from functools import lru_cache
+
 from immutabledict import immutabledict
 
-from game.cards.starter_cards import _spell, _slot
-from game.cards.starter_support import RuleEffect, ScryOperation
-from game.enums import CardType, ManaType
-from game.game_actions.control_effects import (
-    SpellTargetSpec, CounterSpellEffect, DestroyAllCreaturesEffect,
+from game.cards.rule_catalog import (
+    CharacteristicLayer, Comparison, Duration, Event, Op, PredicateField, PredicateOp, RULE_CARDS,
+    RecipientController, SourceCharacteristic, Target,
 )
-from game.operations.card_operations import DrawCardOperation
+from game.cards.starter_cards import (
+    DamageTargetEffect, DestroyEffect, DrawCardsEffect, TemporaryModifierEffect, TemporaryModifierOperation,
+    _activated_ability, _creature, _slot, _spell, _trigger,
+)
+from game.cards.starter_support import ScryEffect, targets
+from game.enums import CardType, CounterType, SAVariableType, ZoneType
+from game.game_actions.control_effects import CounterSpellEffect, DestroyAllCreaturesEffect, SpellTargetSpec
+from game.game_actions.data_structs.ability import CastSpellAbilityDefinition
+from game.game_actions.data_structs.action_node import EffectActionNode, ImmutableEffectToSlotMap, OrActionNode
+from game.game_actions.data_structs.effect import Effect
+from game.game_actions.life_effects import GainLifeOperation
+from game.game_actions.triggers.trigger_condition import DiesCondition, EntersBattlefieldCondition
+from game.game_state.layers import SwitchPowerToughness, lose_all_abilities_modifiers
+from game.game_state.modifier import (
+    AddIntModifier, AddSetModifier, DynamicTargetingStrategy, MultiplyIntModifier, RemoveSetModifier, SetModifier,
+)
+from game.game_state.registers.card_register import IK_CONTROLLER, IK_TYPE, IK_ZONE
+from game.mana.mana_value import ImmutableManaValue
+from game.operations.card_operations import DamageCreatureOperation, DamagePlayerOperation, MoveCardOperation
+from game.stat_type import STAT_CONTROLLER, STAT_KEYWORDS, STAT_POWER, STAT_TOUGHNESS, STAT_TYPES
+from game.target.target_selector import MinMaxTegetSelector
+from game.target.target_spec import QueryTargetSpec
+from helper.query_system.query import DifferenceQuery, EqQuery
 
 
-def opt_operations(state: object, context: object) -> object:
-    """!
-    @brief Finish scrying before drawing from the newly ordered library.
-    """
-    yield ScryOperation(context, 1)
-    yield DrawCardOperation(context)
+_TARGET_TYPES = {
+    Target.CREATURE: CardType.CREATURE,
+    Target.ARTIFACT: CardType.ARTIFACT,
+    Target.ENCHANTMENT: CardType.ENCHANTMENT,
+}
+
+
+def _target_slot(program):
+    target = program.target
+    if target is Target.ANY_DAMAGEABLE:
+        return _slot(program.slot)
+    if target is Target.SPELL:
+        return _slot(program.slot, SpellTargetSpec())
+    if target is Target.GRAVEYARD_CARD:
+        query = EqQuery(IK_ZONE, ZoneType.GRAVEYARD)
+    elif target is Target.BATTLEFIELD_PERMANENT:
+        query = EqQuery(IK_ZONE, ZoneType.BATTLEFIELD)
+    elif target in _TARGET_TYPES:
+        query = EqQuery(IK_ZONE, ZoneType.BATTLEFIELD) & EqQuery(IK_TYPE, _TARGET_TYPES[target])
+    else:
+        raise ValueError(f"unsupported target {target!r}")
+    return _slot(program.slot, QueryTargetSpec(query))
+
+
+class _VariableDamageEffect(Effect):
+    def __init__(self, key, slot, amount):
+        super().__init__(key)
+        self.slot_key, self.amount = slot, amount
+
+    def to_operations(self, state, context):
+        amount = self.amount + context.param_ctx.x_variables.get(SAVariableType.X, 0)
+        for target in targets(context, self.slot_key):
+            operation = DamagePlayerOperation if target in state.players else DamageCreatureOperation
+            yield operation(context, target, amount)
+
+    def get_info(self):
+        return "Deal X damage to any target."
+
+
+class _ExileTargetEffect(Effect):
+    def __init__(self, key, slot):
+        super().__init__(key)
+        self.slot_key = slot
+
+    def to_operations(self, state, context):
+        for card in targets(context, self.slot_key):
+            yield MoveCardOperation(context, card, ZoneType.EXILE)
+
+    def get_info(self):
+        return "Exile the selected card."
+
+
+class _SequenceEffect(Effect):
+    def __init__(self, key, commands, slot, description):
+        super().__init__(key)
+        self.commands, self.slot_key, self.description = commands, slot, description
+
+    def to_operations(self, state, context):
+        for command in self.commands:
+            yield from command.to_operations(state, context)
+
+    def get_info(self):
+        return self.description or " Then ".join(command.get_info() for command in self.commands)
+
+
+def _matches(rule, state, controller, target=None):
+    match rule.op:
+        case PredicateOp.ALL:
+            return all(_matches(child, state, controller, target) for child in rule.children)
+        case PredicateOp.ANY:
+            return any(_matches(child, state, controller, target) for child in rule.children)
+        case PredicateOp.NEGATE:
+            return not _matches(rule.children[0], state, controller, target)
+    match rule.field:
+        case PredicateField.CONTROLLER_LIFE:
+            value = controller.health
+        case PredicateField.OPPONENT_LIFE:
+            value = state.players[1 - controller.idx].health
+        case PredicateField.TURN:
+            value = state.turn.number
+        case PredicateField.PHASE:
+            value = state.turn.phase.value
+        case _:
+            if target is None or target in state.players or target.zone is not ZoneType.BATTLEFIELD:
+                return False
+            match rule.field:
+                case PredicateField.TARGET_POWER:
+                    value = target.get_power(state)
+                case PredicateField.TARGET_TOUGHNESS:
+                    value = target.get_toughness(state)
+                case PredicateField.TARGET_DAMAGE:
+                    value = target.state.damage_marked
+                case PredicateField.TARGET_COUNTERS:
+                    value = target.state.counters.get(CounterType.PLUS_ONE, 0)
+                case PredicateField.TARGET_CONTROLLER:
+                    value = target.get_controller(state).idx
+                case PredicateField.TARGET_TAPPED:
+                    value = target.is_tapped
+            if value is None:
+                return False
+    match rule.comparison:
+        case Comparison.EQUAL:
+            return value == rule.value
+        case Comparison.AT_LEAST:
+            return value >= rule.value
+        case Comparison.AT_MOST:
+            return value <= rule.value
+
+
+@dataclass(frozen=True)
+class _ConditionalCast(CastSpellAbilityDefinition):
+    conditions: tuple = ()
+
+    def validation_error(self, source, controller, state):
+        error = super().validation_error(source, controller, state)
+        if error is None and not all(_matches(condition, state, controller) for condition in self.conditions):
+            return "The selected spell modes are unavailable in this position."
+        return error
+
+
+class _ConditionalEffect(Effect):
+    def __init__(self, effect, rule, slot):
+        super().__init__(effect.key)
+        self.effect, self.rule, self.slot_key = effect, rule, slot
+
+    def to_operations(self, state, context):
+        target = next(iter(targets(context, self.slot_key)), None) if self.slot_key else None
+        if _matches(self.rule, state, context.controller, target):
+            yield from self.effect.to_operations(state, context)
+
+    def get_info(self):
+        return self.effect.get_info()
+
+
+class _GainLife(Effect):
+    def __init__(self, key, amount, source_amount):
+        super().__init__(key)
+        self.amount, self.source_amount = amount, source_amount
+
+    def to_operations(self, state, context):
+        amount = self.amount
+        if self.source_amount:
+            facts = context.source_last_known
+            live = context.matches_source_incarnation()
+            source = context.source
+            match self.source_amount:
+                case SourceCharacteristic.POWER:
+                    amount = source.get_power(state) if live else facts.power if facts is not None else 0
+                case SourceCharacteristic.TOUGHNESS:
+                    amount = source.get_toughness(state) if live else facts.toughness if facts is not None else 0
+                case SourceCharacteristic.COUNTERS:
+                    counters = source.state.counters if live else facts.counters if facts is not None else {}
+                    amount = counters.get(CounterType.PLUS_ONE, 0)
+        if amount and amount > 0:
+            yield GainLifeOperation(context, amount)
+
+    def get_info(self):
+        if self.source_amount:
+            return f"Gain life using the source's {self.source_amount.name.lower()}."
+        return f"Gain {self.amount} life."
+
+
+def _layer_modifiers(layers, state, controller):
+    result = {STAT_POWER: [], STAT_TOUGHNESS: [], STAT_KEYWORDS: []}
+    numeric = {CharacteristicLayer.SET_PT: SetModifier, CharacteristicLayer.ADD_PT: AddIntModifier,
+               CharacteristicLayer.MULTIPLY_PT: MultiplyIntModifier}
+    for change in layers:
+        if change.layer is CharacteristicLayer.KEYWORD:
+            if change.grant:
+                result[STAT_KEYWORDS].append(AddSetModifier(frozenset(change.grant)))
+            if change.remove:
+                result[STAT_KEYWORDS].append(RemoveSetModifier(frozenset(change.remove)))
+        elif change.layer is CharacteristicLayer.TYPE:
+            modifiers = result.setdefault(STAT_TYPES, [])
+            if change.add_types:
+                modifiers.append(AddSetModifier(frozenset(change.add_types)))
+            if change.remove_types:
+                modifiers.append(RemoveSetModifier(frozenset(change.remove_types)))
+        elif change.layer is CharacteristicLayer.CONTROL:
+            who = state.players[1 - controller.idx] if change.power else controller
+            result.setdefault(STAT_CONTROLLER, []).append(SetModifier(who))
+        elif change.layer is CharacteristicLayer.SUPPRESS_ABILITIES:
+            for stat, modifiers in lose_all_abilities_modifiers().items():
+                result.setdefault(stat, []).extend(modifiers)
+        elif change.layer is CharacteristicLayer.SWITCH_PT:
+            result[STAT_POWER].append(SwitchPowerToughness())
+            result[STAT_TOUGHNESS].append(SwitchPowerToughness())
+        else:
+            modifier = numeric[change.layer]
+            result[STAT_POWER].append(modifier(change.power))
+            result[STAT_TOUGHNESS].append(modifier(change.toughness))
+    return {stat: tuple(mods) for stat, mods in result.items() if mods}
+
+
+class _LayerEffect(Effect):
+    def __init__(self, key, slot, changes, selector):
+        super().__init__(key)
+        self.slot_key, self.changes, self.selector = slot, changes, selector
+
+    def to_operations(self, state, context):
+        targeting = None
+        if self.selector:
+            selector = self.selector
+            query = EqQuery(IK_ZONE, ZoneType.BATTLEFIELD) & tuple(EqQuery(IK_TYPE, kind) for kind in selector.required)
+            if selector.controller is not RecipientController.ANY:
+                who = (context.controller if selector.controller is RecipientController.OWN
+                       else state.players[1 - context.controller.idx])
+                query &= EqQuery(IK_CONTROLLER, who)
+            if selector.excluded:
+                query = DifferenceQuery(query, tuple(EqQuery(IK_TYPE, kind) for kind in selector.excluded))
+            targeting = DynamicTargetingStrategy(QueryTargetSpec(query))
+            chosen = ()
+        else:
+            chosen = tuple(card for card in targets(context, self.slot_key) if card.zone is ZoneType.BATTLEFIELD)
+            if not chosen:
+                return
+        if not any(change.tag or change.depends_on for change in self.changes):
+            modifiers = _layer_modifiers(self.changes, state, context.controller)
+            yield TemporaryModifierOperation(context, chosen, modifiers, self.key, targeting=targeting)
+            return
+        operations = [
+            TemporaryModifierOperation(context, chosen, _layer_modifiers((change,), state, context.controller),
+                                       self.key, targeting=targeting)
+            for change in self.changes
+        ]
+        keys = {change.tag: operation.effect_key for change, operation in zip(self.changes, operations) if change.tag}
+        for change, operation in zip(self.changes, operations):
+            operation.depends_on = frozenset(keys[tag] for tag in change.depends_on)
+            yield operation
+
+    def get_info(self):
+        return "Apply layered changes until cleanup."
+
+
+def _command(spec, key, slot):
+    effect = _unconditional_command(spec, key, slot)
+    return _ConditionalEffect(effect, spec.condition, slot) if spec.condition else effect
+
+
+def _unconditional_command(spec, key, slot):
+    match spec.op:
+        case Op.DAMAGE:
+            if spec.adds_x:
+                return _VariableDamageEffect(key, slot, spec.amount)
+            return DamageTargetEffect(key, spec.amount, slot)
+        case Op.ADJUST_STATS:
+            if spec.duration is not Duration.UNTIL_CLEANUP:
+                raise ValueError(f"unsupported stat modifier duration {spec.duration!r}")
+            modifiers = {
+                stat: (AddIntModifier(delta),)
+                for stat, delta in ((STAT_POWER, spec.amount), (STAT_TOUGHNESS, spec.toughness))
+                if delta
+            }
+            return TemporaryModifierEffect(key, modifiers, slot_key=slot)
+        case Op.DESTROY:
+            return DestroyEffect(key, slot)
+        case Op.EXILE:
+            return _ExileTargetEffect(key, slot)
+        case Op.SCRY:
+            return ScryEffect(key, spec.amount)
+        case Op.DRAW:
+            return DrawCardsEffect(key, spec.amount)
+        case Op.COUNTER:
+            return CounterSpellEffect(key)
+        case Op.DESTROY_ALL_CREATURES:
+            return DestroyAllCreaturesEffect(key)
+        case Op.APPLY_LAYERS:
+            if spec.duration is not Duration.UNTIL_CLEANUP:
+                raise ValueError("unsupported layer duration")
+            return _LayerEffect(key, slot, spec.layers, spec.type_selector)
+        case Op.GAIN_LIFE:
+            return _GainLife(key, spec.amount, spec.source_amount)
+        case _:
+            raise ValueError(f"unsupported operation {spec.op!r}")
+
+
+def _program(spec):
+    if spec is None:
+        raise ValueError("missing spell program")
+    slots = (_target_slot(spec),) if spec.target is not None else ()
+    if spec.target_range is not None:
+        slot, = slots
+        selector = MinMaxTegetSelector(*spec.target_range, is_target_repeatable=False)
+        resolver = replace(slot.target_resolver, target_selector=selector)
+        slots = (replace(slot, target_resolver=resolver, maximum_count_is_x=spec.target_maximum_is_x),)
+    slot = spec.slot if slots else None
+    if len(spec.commands) == 1:
+        return _command(spec.commands[0], spec.key, slot), slots
+    if not spec.commands:
+        raise ValueError(f"program {spec.key!r} must contain an operation")
+    steps = tuple(_command(command, f"{spec.key}:{index}", slot) for index, command in enumerate(spec.commands))
+    return _SequenceEffect(spec.key, steps, slot, spec.description), slots
+
+
+def _build_card(rule):
+    try:
+        if rule.kind is CardType.CREATURE:
+            activations = []
+            for activation in rule.activations:
+                effect, slots = _program(activation.program)
+                activations.append(_activated_ability(
+                    activation.program.key, mana_cost=ImmutableManaValue(activation.mana),
+                    action_effects=(effect,), slots=slots,
+                ))
+            triggers = []
+            for trigger in rule.triggers:
+                condition = {Event.SELF_ENTERS: EntersBattlefieldCondition, Event.SELF_DIES: DiesCondition}[trigger.event]
+                effect, slots = _program(trigger.program)
+                triggers.append(_trigger(trigger.program.key, condition(source_only=True), (effect,), slots))
+            card = _creature(
+                rule.name, rule.mana, rule.subtypes, rule.power, rule.toughness,
+                keywords=rule.keywords, abilities=activations, triggers=triggers, color=rule.color, oracle_text=rule.oracle,
+            )
+        elif rule.kind in (CardType.INSTANT, CardType.SORCERY):
+            programs = tuple(_program(mode.program) for mode in rule.modes) if rule.modes else (_program(rule.program),)
+            effects = tuple(effect for effect, _ in programs)
+            card = _spell(
+                rule.name, rule.mana, rule.kind, effects,
+                slots=tuple(slot for _, slots in programs for slot in slots),
+                keywords=rule.keywords, color=rule.color, oracle_text=rule.oracle,
+            )
+        else:
+            raise ValueError(f"unsupported card type {rule.kind!r}")
+
+        cast = next(ability for ability in card.abilities if ability.is_spell)
+        abilities = card.abilities - {cast}
+        cast = replace(cast, allowed_zones=frozenset(rule.cast_zones))
+        composite = rule.choice is not None or any(mode.condition for mode in rule.modes)
+        casts = [cast]
+        if rule.modes and composite:
+            action, = cast.action_subdefs
+            leave_stack, = action.effects - set(effects)
+            params = {field.name: getattr(cast, field.name) for field in fields(cast) if field.init}
+            casts = []
+            for index, selected in enumerate(rule.mode_combinations(), 1):
+                bindings = {effects[i].key: frozenset(slot.key for slot in programs[i][1]) for i in selected}
+                bindings[leave_stack.key] = frozenset()
+                conditions = tuple(rule.modes[i].condition for i in selected if rule.modes[i].condition)
+                part = replace(action, action_node=EffectActionNode(ImmutableEffectToSlotMap(bindings)))
+                params.update(key=f"{cast.key}:choice:{index}", action_subdefs=(part,))
+                casts.append(_ConditionalCast(**params, conditions=conditions))
+        elif rule.modes:
+            action, = cast.action_subdefs
+            leave_stack, = action.effects - set(effects)
+            choices = tuple(EffectActionNode(ImmutableEffectToSlotMap({
+                effect.key: frozenset(slot.key for slot in slots), leave_stack.key: frozenset(),
+            })) for effect, slots in programs)
+            casts = [replace(cast, action_subdefs=(replace(action, action_node=OrActionNode(choices)),))]
+        if rule.kicker:
+            base, = rule.program.commands
+            boosted = replace(rule.program, key=f"{rule.program.key}_kicked",
+                              commands=(replace(base, amount=base.amount + rule.kicker.amount_bonus),))
+            effect, slots = _program(boosted)
+            kicked = _spell(rule.name, rule.mana, rule.kind, (effect,), slots=slots, color=rule.color)
+            kicked_cast, = kicked.abilities
+            base_cost, = kicked_cast.cost_subdefs
+            abilities |= {replace(kicked_cast, key=f"{cast.key}:kicked", allowed_zones=cast.allowed_zones,
+                                  cost_subdefs=(replace(base_cost, mana_cost=ImmutableManaValue(rule.kicker.mana)),))}
+        colors = frozenset(rule.printed_colors)
+        types = card.types | {CardType.ARTIFACT} if rule.artifact else card.types
+        return replace(card, abilities=abilities | set(casts), colors=colors, color_identity=colors, types=types)
+    except ValueError as error:
+        raise ValueError(f"{rule.name}: {error}") from error
 
 
 @lru_cache(maxsize=1)
 def _static_control_catalog():
-    """!
-    @brief Return fully implemented control definitions, without placeholders.
-    """
-    counterspell = _spell(
-        "Counterspell", "{U}{U}", CardType.INSTANT,
-        (CounterSpellEffect("counterspell"),),
-        slots=(_slot(spec=SpellTargetSpec()),), color=ManaType.BLUE,
-        oracle_text="Counter target spell.",
-    )
-    opt = _spell(
-        "Opt", "{U}", CardType.INSTANT,
-        (RuleEffect("opt", opt_operations, info="Scry 1, then draw a card."),),
-        color=ManaType.BLUE, oracle_text="Scry 1.\nDraw a card.",
-    )
-    verdict = _spell(
-        "Supreme Verdict", "{1}{W}{W}{U}", CardType.SORCERY,
-        (DestroyAllCreaturesEffect("supreme_verdict"),),
-        keywords={"can't be countered"},
-        oracle_text="This spell can't be countered.\nDestroy all creatures.",
-    )
-    verdict = replace(verdict, colors=frozenset({ManaType.WHITE, ManaType.BLUE}),
-                      color_identity=frozenset({ManaType.WHITE, ManaType.BLUE}))
-    return immutabledict({card.name: card for card in (counterspell, opt, verdict)})
+    return immutabledict((rule.name, _build_card(rule)) for rule in RULE_CARDS)
 
 
 def control_catalog() -> dict:
-    """Return a fresh lookup table referencing published control definitions."""
+    """Return a fresh lookup table referencing published card definitions."""
     return dict(_static_control_catalog())

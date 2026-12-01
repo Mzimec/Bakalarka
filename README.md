@@ -1,5 +1,26 @@
 # Bakalářka
 
+## Spuštění nativního enginu
+
+Větev `main` používá C++ pro pravidla, simulaci i rozhodování agentů. Ke
+sestavení a hraní je potřeba CMake 3.20+ a kompilátor s podporou C++20.
+
+Z kořene repozitáře ve Windows:
+
+```powershell
+cmake -S . -B Cards/artifacts/cpp-priority-build -G "Visual Studio 17 2022" -A x64
+cmake --build Cards/artifacts/cpp-priority-build --config Release
+Cards/artifacts/cpp-priority-build/Release/cards_native.exe --auto --search modular
+```
+
+[Hra proti IS-MCTS a nativní turnaje](Cards/docs/RUN_CONTROLS.md) ·
+[Struktura C++ enginu](Cards/native/README.md) ·
+[Rozsah portu a ověření proti Pythonu](Cards/docs/MCTS_CPP_PORT.md)
+
+Samostatná Python verze a její historické benchmarky jsou na větvi `python`.
+Tato větev repozitáře obsahuje referenční Python engine, generátory katalogů,
+export modelů a nástroje pro porovnání s C++.
+
 ## Téma
 
 Optimalizace distribuce cen karet v balíku pro zjednodušený model karetní hry Magic: the Gathering. A analýza užitečnosti karet v daném stavu hry.

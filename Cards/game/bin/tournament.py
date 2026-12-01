@@ -5,12 +5,14 @@ from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 
-from game.cards.decks import ARENA_STARTERS, load_arena_starter
+from game.cards.decks import ARENA_STARTERS, DeckList, load_arena_starter
 from game.simulation.match_runner import TournamentPlayer, run_tournament
+from game.simulation.native_match import NATIVE_CONTROLLERS, NATIVE_SEARCH_CONTROLLERS
 
 
 OLLAMA_SETTINGS = Path(__file__).resolve().parents[2] / "configs" / "ollama_play.json"
 MCTS_SETTINGS = Path(__file__).resolve().parents[2] / "configs" / "mcts_play_128_native.json"
+NATIVE_LIBRARY = Path(__file__).resolve().parents[2] / "artifacts" / "cpp-priority-build" / "Release" / "cards_priority.dll"
 AGENT_CONFIGS = {
     "trivial": {"type": "trivial"},
     "simple": {
@@ -30,12 +32,19 @@ AGENT_CONFIGS = {
 }
 
 
+def _deck(value):
+    if value in ARENA_STARTERS:
+        return load_arena_starter(value)
+    path = Path(value)
+    return DeckList.from_arena(path.read_text(encoding="utf-8-sig"), path.stem)
+
+
 def main(argv=None) -> int:
     """!
     @brief Run this command-line entry point.
     """
     parser = argparse.ArgumentParser()
-    agent_choices = (*AGENT_CONFIGS, "ollama", "mcts")
+    agent_choices = (*AGENT_CONFIGS, "ollama", "mcts", *NATIVE_CONTROLLERS)
 
     parser.add_argument(
         "--agent1",
@@ -45,8 +54,9 @@ def main(argv=None) -> int:
 
     parser.add_argument(
         "--deck1",
-        choices=tuple(ARENA_STARTERS),
-        default="white"
+        default="white",
+        metavar="COLOR_OR_FILE",
+        help="A starter color or an Arena-format deck list.",
     )
 
     parser.add_argument(
@@ -57,8 +67,9 @@ def main(argv=None) -> int:
 
     parser.add_argument(
         "--deck2",
-        choices=tuple(ARENA_STARTERS),
-        default="white"
+        default="white",
+        metavar="COLOR_OR_FILE",
+        help="A starter color or an Arena-format deck list.",
     )
 
     parser.add_argument("--rounds", type=int, default=10)
@@ -68,6 +79,8 @@ def main(argv=None) -> int:
                         help="MCTS settings JSON. Defaults to configs/mcts_play_128_native.json.")
     parser.add_argument("--mcts-known-decks", action="store_true",
                         help="Let MCTS know both starting deck lists. Hands and deck order stay hidden.")
+    parser.add_argument("--native-library", type=Path, help="Compiled Cards library for two native agents.")
+    parser.add_argument("--native-settings", type=Path, help="JSON search limits and selection for native agents.")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--max-turns", type=int, default=100)
     parser.add_argument("--max-decisions", type=int, default=10000)
@@ -91,18 +104,41 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if (args.profile_functions or args.log_matches) and args.output is None:
         parser.error('--profile-functions/--log-matches require an explicit --output directory')
+    try:
+        first_deck, second_deck = _deck(args.deck1), _deck(args.deck2)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
     selected_agents = (args.agent1, args.agent2)
+    native_count = sum(agent in NATIVE_CONTROLLERS for agent in selected_agents)
+    if native_count == 1:
+        parser.error("A native tournament needs two native participants")
+    if not native_count and (args.native_library is not None or args.native_settings is not None):
+        parser.error("--native-library/--native-settings require native participants")
     uses_ollama = "ollama" in selected_agents
     if args.llm_settings is not None and not uses_ollama:
         parser.error("--llm-settings requires an Ollama participant")
     uses_mcts = "mcts" in selected_agents
-    if uses_mcts and not args.mcts_known_decks:
+    uses_native_search = any(agent in NATIVE_SEARCH_CONTROLLERS for agent in selected_agents)
+    if args.native_settings is not None and not uses_native_search:
+        parser.error("--native-settings require a native search participant")
+    if (uses_mcts or uses_native_search) and not args.mcts_known_decks:
         parser.error("MCTS requires --mcts-known-decks")
-    if not uses_mcts and (args.mcts_settings is not None or args.mcts_known_decks):
+    if ((not uses_mcts and args.mcts_settings is not None)
+            or (not (uses_mcts or uses_native_search) and args.mcts_known_decks)):
         parser.error("MCTS flags require an MCTS participant")
 
     agent_configs = AGENT_CONFIGS.copy()
+    if native_count:
+        try:
+            native_settings = (json.loads(args.native_settings.read_text(encoding="utf-8-sig"))
+                               if args.native_settings else {})
+            if not isinstance(native_settings, dict) or "type" in native_settings:
+                raise ValueError("Native settings must be a JSON object without a controller type")
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        for agent in selected_agents:
+            agent_configs[agent] = {"type": agent, **(native_settings if agent in NATIVE_SEARCH_CONTROLLERS else {})}
     if uses_mcts:
         from game.simulation.search_config import SearchAgentConfig
 
@@ -130,12 +166,12 @@ def main(argv=None) -> int:
     players = (
         TournamentPlayer(
             name=args.agent1,
-            deck=load_arena_starter(args.deck1),
+            deck=first_deck,
             controller=agent_configs[args.agent1],
         ),
         TournamentPlayer(
             name=args.agent2,
-            deck=load_arena_starter(args.deck2),
+            deck=second_deck,
             controller=agent_configs[args.agent2],
         ),
     )
@@ -150,18 +186,24 @@ def main(argv=None) -> int:
         environment = collect_environment(root)
         environment["instrumentation"]["component_profiler_enabled"] = False
         environment["instrumentation"]["function_profiler_enabled"] = True
-    with profiler if profiler is not None else nullcontext():
-        results = run_tournament(
-            output,
-            players,
-            games=args.rounds,
-            seed=args.seed,
-            max_turns=args.max_turns,
-            max_decisions=args.max_decisions,
-            log_matches=args.log_matches,
-            log_batch=output is not None,
-            collect_decision_stats=not args.no_decision_stats,
-        )
+    try:
+        with profiler if profiler is not None else nullcontext():
+            results = run_tournament(
+                output,
+                players,
+                games=args.rounds,
+                seed=args.seed,
+                max_turns=args.max_turns,
+                max_decisions=args.max_decisions,
+                log_matches=args.log_matches,
+                log_batch=output is not None,
+                collect_decision_stats=not args.no_decision_stats,
+                native_library=(args.native_library or NATIVE_LIBRARY) if native_count else None,
+            )
+    except (OSError, ValueError) as exc:
+        if not native_count:
+            raise
+        parser.error(str(exc))
     if profiler is not None:
         profiler.write(output / "function-profile", dict(environment=environment,
                        arguments={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}))

@@ -125,6 +125,8 @@ class SearchAgentBuilder:
             return None
         from game.ai.training.training_model import PolicyValueModel
         model = PolicyValueModel.load(self.settings.model_checkpoint)
+        if self.settings.model_native_library is not None:
+            model.use_native_inference(self.settings.model_native_library)
         model.configure_cache(self.settings.neural_cache_size, self.settings.neural_cache_bytes)
         if model.feature_version >= 3:
             model.bind_decks(self.origin.decks, self.origin.catalog_factory())

@@ -70,6 +70,7 @@ class SearchAgentConfig:
     parallel_workers: int = 1
     parallel_backend: str = 'process'
     model_checkpoint: str | None = None
+    model_native_library: str | None = None
     value_model: str = 'heuristic'
     neural_cache_size: int = 256
     neural_cache_bytes: int = 32*1024*1024
@@ -212,6 +213,9 @@ class SearchAgentConfig:
             raise ValueError('Neural prior/value requires model_checkpoint')
         if self.model_checkpoint is not None and self.prior != 'neural' and self.value_model != 'neural':
             raise ValueError('model_checkpoint requires neural prior or value_model')
+        if self.model_native_library is not None and (type(self.model_native_library) is not str
+                or not self.model_native_library.strip() or self.model_checkpoint is None):
+            raise ValueError('model_native_library requires a library path and a neural checkpoint')
         if self.selection == "uct" and self.prior != "uniform":
             raise ValueError("heuristic prior requires puct selection")
         for name in ("exploration", "prior_temperature", "prior_uniform_mix"):

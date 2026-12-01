@@ -1,11 +1,12 @@
 # Project layout
 
-Run commands and tests from `Cards/`. Public entry points remain unchanged:
-`python -m game.bin.play`, `python -m game.bin.match`,
-`python -m game.bin.tournament`, and `python -m game.bin.self_play`.
+The main branch builds and runs the native C++ engine from the repository root.
+See [build and play commands](RUN_CONTROLS.md). Python remains available for
+reference play, catalog generation, training, model export and tournament orchestration.
 
 ```text
 Cards/
+  native/            C++ rules, simulator, agents, CLI and CMake checks
   game/
     bin/             Command-line entry points
     cards/           Deck loading, card catalogs and descriptive rules text
@@ -36,6 +37,7 @@ Cards/
     decks/arena_anb/  The five counted decklists
     *.json           Offline card characteristics and rules text
   docs/              Current guides and specifications
+  report/            Measurements, development reports and inventories
     experiments/mcts/ Dated measurements and development reports
     generated/       Large generated diagnostic tables
   benchmarks/        Maintained profiling and regression tools
@@ -80,7 +82,7 @@ use the new module paths listed below; old flat module paths were removed.
 
 The AI source layout was organized on 2026-11-10. For every module's owner,
 classes and importing callers, see the [AI map](../game/ai/README.md) and
-[static inventory](generated/AI_MODULES_20261110.md). Python imports now use
+[static inventory](../report/generated/AI_MODULES_20261110.md). Python imports now use
 the owner package, for example `game.ai.information.runtime_digest`.
 Search JSON settings and the `game.bin` entry points remain unchanged.
 

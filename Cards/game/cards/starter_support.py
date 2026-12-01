@@ -312,6 +312,8 @@ class FightOperation(Operation):
         """!
         @brief Apply this executable object to the supplied game state.
         """
+        if self.first is self.context.source and not self.context.matches_source_incarnation():
+            return []
         if any(
             card.get_zone() != ZoneType.BATTLEFIELD or not card.is_type(state, CardType.CREATURE)
             for card in (self.first, self.second)
@@ -325,7 +327,14 @@ class FightOperation(Operation):
             pairs.append((self.second, self.first))
         operations = [
             DamageCreatureOperation(
-                replace(self.context, source=source, controller=source.get_controller(state)),
+                replace(
+                    self.context,
+                    source=source,
+                    controller=source.get_controller(state),
+                    # The creature deals the damage from its current incarnation.
+                    source_revision=None,
+                    source_last_known=None,
+                ),
                 target,
                 max(0, source.get_power(state)),
             )

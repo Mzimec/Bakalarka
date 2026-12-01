@@ -1,0 +1,69 @@
+cmake_minimum_required(VERSION 3.20)
+project(CardsNative LANGUAGES CXX)
+
+add_library(cards_priority SHARED
+    api/native_match.cpp
+    api/priority.hpp
+    api/policy_value.hpp
+    engine/position.cpp
+    engine/priority.cpp
+    engine/priority_state.hpp
+    engine/setup.cpp
+    engine/turn.cpp
+    rules/card_rules.hpp
+    rules/combat.cpp
+    rules/effects.cpp
+    rules/mana.cpp
+    rules/replacement.cpp
+    ai/information_search.cpp
+    ai/modular_policy.cpp
+    ai/search_belief.cpp
+    ai/search_policy.cpp
+    model/encoder.cpp
+    model/encoder.hpp
+    model/entity_encoder.cpp
+    model/entity_encoder.hpp
+    model/policy_value.cpp
+)
+target_include_directories(cards_priority PUBLIC api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(cards_priority PUBLIC cxx_std_20)
+target_compile_definitions(cards_priority PRIVATE CARDS_BUILD_DLL)
+if(MSVC)
+    target_compile_options(cards_priority PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(cards_priority PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+add_executable(cards_native cli/main.cpp cli/deck_list.cpp cli/deck_list.hpp)
+target_include_directories(cards_native PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(cards_native PRIVATE cards_priority)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(cards_priority_test checks/priority_test.cpp)
+    target_link_libraries(cards_priority_test PRIVATE cards_priority)
+    add_test(NAME cards_priority_test COMMAND cards_priority_test)
+    add_test(NAME cards_native_demo COMMAND cards_native --auto)
+
+    set(CARDS_PYTHON_EXECUTABLE "" CACHE FILEPATH "Python executable for the optional rules differential test")
+    if(CARDS_PYTHON_EXECUTABLE)
+        function(cards_add_python_check name script)
+            add_test(NAME "${name}"
+                COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/.."
+                    "${CARDS_PYTHON_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/${script}" ${ARGN})
+        endfunction()
+
+        cards_add_python_check(cards_shared_rule_catalog tools/catalog/generate_rule_catalog.py --check)
+        cards_add_python_check(cards_python_differential checks/differential.py
+            "$<TARGET_FILE:cards_priority>" --repeat 1)
+        cards_add_python_check(cards_python_setup_differential checks/setup_differential.py
+            "$<TARGET_FILE:cards_priority>" --duels)
+        cards_add_python_check(cards_native_tournament checks/tournament_test.py
+            "$<TARGET_FILE:cards_priority>" "${CMAKE_CURRENT_BINARY_DIR}" "$<TARGET_FILE:cards_native>")
+        cards_add_python_check(cards_native_policy_value checks/policy_value_test.py "$<TARGET_FILE:cards_priority>")
+        cards_add_python_check(cards_native_encoder checks/encoder_test.py "$<TARGET_FILE:cards_priority>")
+        cards_add_python_check(cards_native_entity_encoder checks/entity_encoder_test.py "$<TARGET_FILE:cards_priority>")
+        set_tests_properties(cards_native_policy_value cards_native_encoder cards_native_entity_encoder
+            PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+endif()

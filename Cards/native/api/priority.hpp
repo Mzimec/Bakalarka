@@ -1,0 +1,633 @@
+/*!
+ * @file priority.hpp
+ * @brief Stable native interface for the rules engine, search and match runner.
+ * Exported layouts are mirrored by foreign callers. Mutable simulation storage
+ * is private to PriorityPosition.
+ */
+#pragma once
+
+#include <compare>
+#include <cstddef>
+#include <cstdint>
+
+#if defined(_WIN32) && defined(CARDS_BUILD_DLL)
+#define CARDS_API __declspec(dllexport)
+#elif defined(_WIN32)
+#define CARDS_API __declspec(dllimport)
+#else
+#define CARDS_API
+#endif
+
+// Flat binary interface. The wire image is separate from the compact runtime.
+constexpr std::int32_t cards_capacity = 256;
+constexpr std::int32_t first_player_target = cards_capacity;
+constexpr std::int32_t no_target = -1;
+enum class Color : std::int32_t { white, blue, black, red, green, count };
+constexpr auto color_count = static_cast<std::int32_t>(Color::count);
+/*!
+ * @brief Definition IDs shared by the rules catalog, deck loader and model encoders.
+ * Zero is reserved for an empty card slot.
+ */
+enum class CardKind : std::int32_t {
+    mountain = 1, island, shock, counterspell, plains, swamp, forest, serra_angel, pacifism, sworn_guardian,
+    nest_robber, sentinel_spider, fencing_ace, typhoid_rats, spiritual_guardian,
+    hallowed_priest, impassioned_orator, angel_of_vitality, jungle_delver, molten_ravager, opt,
+    wildwood_patrol, volcanic_dragon, gigantosaurus, rumbling_baloth,
+    unsummon, murder, cruel_cut, stony_strength, inescapable_blaze, cloudkin_seer, vampire_opportunist,
+    goblin_gang_leader, goblin_gathering, tin_street_cadet, confront_the_assault, goblin_token, spirit_token,
+    leonin_warleader, cat_token, burn_bright, winged_words, overflowing_insight, sanitarium_skeleton,
+    siege_dragon, wall_of_runes, raid_bombardment, ogre_battledriver, moorland_inquisitor,
+    goblin_tunneler, frilled_sea_serpent, tactical_advantage, glint, unlikely_aid, compound_fracture,
+    storm_strike, angelic_reward, epic_proportions, waterknot,
+    charmed_stray, baloth_packhunter, goring_ceratops, bond_of_discipline, supreme_verdict,
+    woodland_mystic, ilysian_caryatid, nightmare, windstorm_drake, warden_of_evos_isle,
+    waterkin_shaman, rampaging_brontodon, sleep, prized_unicorn,
+    immortal_phoenix, malakir_cullblade, colossal_majesty, inspiring_commander,
+    soulblade_djinn, savage_gorger, angelic_guardian, octoprophet, rabid_bite, mardu_outrider,
+    windreader_sphinx, world_shaper, skeleton_archer, soulhunter_rakshasa, riddlemaster_sphinx, affectionate_indrik,
+    bad_deal, demon_of_loathing, goblin_trashmaster, eternal_thirst, sengir_vampire,
+#define CARDS_SHARED_CARD(id) id,
+#include "../generated/rule_card_order.inc"
+#undef CARDS_SHARED_CARD
+    count
+};
+enum class Zone : std::int32_t { absent, library, hand, battlefield, stack, graveyard, exile };
+enum class ActionKind : std::int32_t {
+    pass, cast, play_land, skip_combat_card, attack, block, assign_damage, discard,
+    choose_starter, keep, mulligan, put_on_bottom, tap_mana, concede, activate, order_trigger, scry_keep, scry_bottom,
+    scry_order, accept_effect, decline_effect, target_trigger, sacrifice, choose_replacement, order_zone_move,
+    accept_replacement, decline_replacement, order_player_damage, order_damage_packet, bind_spell_target, choose_entry_copy, choose_entry_attachment
+};
+enum class Phase : std::int32_t {
+    isolated = 0, upkeep = 2, draw = 3, precombat_main = 4, begin_combat = 5, declare_attackers = 6,
+    declare_blockers = 8, first_combat_damage = 10, combat_damage = 11, end_combat = 12,
+    postcombat_main = 13, end_step = 14, cleanup = 15, pregame = 16
+};
+enum class Stop : std::int32_t { running, window_closed, loss };
+enum class StackKind : std::int32_t { spell, triggered, activated };
+/*!
+ * @brief Kinds of decision the engine can suspend on.
+ * A decision can represent one step of a larger declaration or choice.
+ */
+enum class Decision : std::int32_t {
+    priority, attackers, blockers, combat_damage, discard, starter, mulligan, bottom, trigger_order, scry, optional_effect,
+    trigger_target, choose_move, replacement, replacement_order, replacement_acceptance, damage_order, spell_target, entry_copy, entry_attachment
+};
+enum CombatFlag : std::int32_t { attacking = 1, blocked = 2, declared_attacker = 4 };
+enum MenuFlag : std::int32_t { offer_mana = 1, offer_concede = 2 };
+
+/*!
+ * @brief Snapshot of one physical card or reusable token slot.
+ * The revision distinguishes different zone incarnations of the same slot.
+ */
+struct CardRow {
+    // A vacated token slot below card_count has only its revision set.
+    std::int32_t kind, owner, zone, tapped, revision, damage, attached_to;
+    std::int32_t next_in_library;
+    std::int32_t controlled_since, combat_flags, blocking_card, assigned_damage;
+    std::int32_t discard_selected;
+    std::int32_t plus_counters, temporary_power, temporary_keywords, early_damage, temporary_toughness, skip_untap;
+    std::int32_t control_changed; // With two players, one bit switches control to the non-owner.
+    std::int32_t copied_kind; // Zero uses the physical card's definition.
+};
+
+// Definition ID plus the evaluated and incarnation-local characteristics of the old source.
+struct TriggerFacts {
+    std::int32_t kind = 0, power = 0, toughness = 0, keywords = 0, counters = 0, damage = 0, tapped = 0, types = 0;
+    auto operator<=>(const TriggerFacts&) const = default;
+};
+
+inline constexpr std::int32_t spell_binding_capacity = cards_capacity + 2;
+
+/*!
+ * @brief Snapshot of one spell or ability waiting on the stack.
+ * Target and source revisions allow later resolution to identify stale references.
+ */
+struct StackRow {
+    std::int32_t card, target, target_revision, kind;
+    std::int32_t ability, event_subject, event_revision; // Spell uses a mode/payment key. Activation uses an ability/payment key.
+    std::int32_t source_revision;
+    std::int32_t second_target, second_revision;
+    std::int32_t controller_override; // Zero uses the source's owner, otherwise player ID plus one.
+    TriggerFacts source_facts{};
+};
+
+/*!
+ * @brief Captured trigger awaiting admission to the stack.
+ * The event binding and source facts survive the original event.
+ */
+struct TriggerRow {
+    std::int32_t card, ability, event_subject, source_revision, event_revision;
+    std::int32_t controller_override;
+    TriggerFacts source_facts{};
+    auto operator<=>(const TriggerRow&) const = default;
+};
+
+constexpr std::int32_t zone_replacement_capacity = 8;
+constexpr std::int32_t replacement_provider_controller = -2;
+
+struct ReplacementSource {
+    // Zero means global. Set bit Zone in active_zones for a bound provider.
+    std::int32_t slot = 0, revision = 0;
+    std::uint32_t active_zones = 0;
+    bool operator==(const ReplacementSource&) const = default;
+};
+
+enum class ZoneMoveTransform : std::int32_t { redirect, tap_on_entry, add_entry_counters, change_entry_controller, copy_entry };
+
+enum class EventField : std::int32_t {
+    amount, actor, source_zone, destination, entry_types, entry_counters, entry_tapped,
+    damage_origin, damage_controller, actor_life, opposing_life, turn, phase, target_is_player,
+    source_is_token, source_definition, target_damage, target_counters, target_power, target_toughness,
+    entry_has_attachment, actor_hand_size
+};
+
+enum class EventOp : std::int32_t {
+    end, equal, at_least, at_most, includes, logical_not, logical_and, logical_or,
+    redirect, tap_entry, add_counters, set_controller, prevent, multiply, skip_draw, draw_to,
+    set_amount, add_amount, set_entry_counters, untap_entry, cancel_move, copy_into, attach_entry,
+    begin_effects, when, emit_draw, emit_life_change
+};
+
+struct EventInstruction {
+    EventOp op{};
+    std::int32_t input = 0, value = 0;
+    bool operator==(const EventInstruction&) const = default;
+};
+
+inline constexpr std::int32_t event_code_capacity = 512;
+
+// Rules reference instructions owned by the position. An empty range uses the built-in transform.
+struct EventProgram {
+    std::int32_t offset = 0, size = 0;
+    bool operator==(const EventProgram&) const = default;
+};
+
+enum class EntryTap : std::int32_t { any, untapped, tapped };
+
+struct EntryCondition {
+    // An empty condition accepts every entry. Bounds read the pending entry counters.
+    std::int32_t required_types = 0, excluded_types = 0;
+    std::int32_t minimum_counters = 0;
+    std::int32_t maximum_counters_plus_one = 0; // Zero is unbounded, one permits only zero counters.
+    EntryTap tap{};
+    std::int32_t self_only = 0;
+    bool operator==(const EntryCondition&) const = default;
+};
+
+// A replacement for a zone change. Source zone 0 defaults to battlefield, -1 includes new tokens.
+// Controller -1 matches either player. -2 follows the provider's controller.
+struct ZoneReplacement {
+    Zone requested{}, destination{};
+    std::int32_t controller = 0, uses = 0, priority = 0, optional = 0;
+    ReplacementSource provider{};
+    std::int32_t source_zone = 0;
+    ZoneMoveTransform transform{};
+    // For copy_entry, zero asks the affected player and a positive value names slot + 1.
+    std::int32_t amount = 0;
+    EntryCondition entry_condition{};
+    EventProgram program{};
+    bool operator==(const ZoneReplacement&) const = default;
+};
+
+enum class PlayerEvent : std::int32_t { none, damage, draw };
+enum class PlayerEventTransform : std::int32_t { prevent_damage = 1, multiply_damage, exile_draw, skip_draw };
+enum class DamageOrigin : std::int32_t { any, combat, noncombat };
+enum class DamageController : std::int32_t { any, affected, opposing };
+enum class DamageTargets : std::int32_t { bound, creatures, players_and_creatures };
+
+struct DamageCondition {
+    // Bounds apply to the current amount after earlier replacements. Zero means unbounded.
+    std::int32_t minimum = 0, maximum = 0;
+    DamageOrigin origin{};
+    DamageController controller{};
+    bool operator==(const DamageCondition&) const = default;
+};
+
+constexpr std::int32_t player_replacement_capacity = 8;
+
+// All slots contain plain values so the undo log can restore each change.
+// Player -1 matches either player. -2 follows the provider's controller.
+// Uses and budget -1 are unlimited.
+// expires_turn 0 gives an indefinite rule. Other values name its cleanup.
+struct PlayerEventReplacement {
+    PlayerEventTransform transform{};
+    std::int32_t player = 0, amount = 0, uses = 0, budget = 0, priority = 0, optional = 0, expires_turn = 0;
+    // Zero selects player events. Otherwise damage is bound to a creature slot + 1
+    // and its zone revision. 'player' can further constrain the affected controller.
+    std::int32_t creature = 0, creature_revision = 0;
+    ReplacementSource provider{};
+    DamageCondition condition{};
+    DamageTargets damage_targets{};
+    EventProgram program{};
+    bool operator==(const PlayerEventReplacement&) const = default;
+};
+
+constexpr std::int32_t replacement_choice_capacity = 4096;
+
+// The board remains at the start of the interrupted operation. Choices are
+// replayed in order; each packed byte is a rule index, card slot or acceptance.
+/*!
+ * @brief Resume data for an event interrupted by a player choice.
+ * The copyable frame holds the original action and the selected prefix, so
+ * the runtime can roll back and replay the pending operation.
+ */
+struct ReplacementFrame {
+    std::int32_t decision, actor, card, requested_zone, origin, choice_count, selected_rule;
+    PlayerEvent player_event;
+    std::int32_t event_amount;
+    std::int32_t damage_target; // Slot or player target + 1. Zero for other events.
+    std::int32_t other_damage_source; // Second fighter's slot + 1 for its batch.
+    std::int32_t action[6], entry[5];
+    std::uint32_t options[cards_capacity / 32];
+    std::uint32_t choices[replacement_choice_capacity / 4];
+};
+
+enum class CharacteristicLayer : std::int32_t { keyword, set_pt, add_pt, multiply_pt, switch_pt, control, suppress_abilities, type };
+enum PermanentType : std::int32_t { creature_type = 1, land_type = 2, artifact_type = 4, enchantment_type = 8 };
+inline constexpr std::int32_t permanent_type_mask = creature_type | land_type | artifact_type | enchantment_type;
+
+struct LayerChange {
+    CharacteristicLayer layer{};
+    std::int32_t power = 0, toughness = 0, grant = 0, remove = 0;
+    std::uint32_t tag = 0, dependencies = 0;
+    auto operator<=>(const LayerChange&) const = default;
+};
+/*!
+ * @brief Continuous change bound to an incarnation or a dynamic selector.
+ * The dependency group scopes ordering relationships to one application.
+ */
+struct BoundLayerChange {
+    std::int32_t target = 0; // Battlefield incarnation, ID plus one.
+    std::int32_t revision = 0, until_cleanup = 0;
+    LayerChange change{};
+    // Base controller + 1 for control changes. Zero for other layers.
+    std::int32_t base_controller = 0;
+    std::int32_t dependency_group = 0;
+    // A zero target denotes all battlefield permanents selected by these type flags.
+    std::int32_t required_types = 0, excluded_types = 0, selector_controller = 0;
+    auto operator<=>(const BoundLayerChange&) const = default;
+};
+inline constexpr std::int32_t layer_change_capacity = 16;
+
+/*!
+ * @brief Portable snapshot of a game and any pending decision.
+ * This is a fixed-width ABI record for import and export. The live simulator
+ * packs only the storage needed by its deck and active features.
+ */
+struct PositionImage {
+    std::int32_t life[2], mana[color_count][2];
+    std::int32_t active, priority, passes, closed, card_count, stack_size; // card_count includes vacated token slots.
+    std::int32_t main_phase, lands_played[2];
+    std::int32_t phase, turn, skip_first_draw, lost_players;
+    // Card ID at top, or -1. Isolated windows leave library order unspecified.
+    std::int32_t library_top[2];
+    // During a compound decision, decision_card and damage_source are IDs plus one.
+    std::int32_t decision, decision_card, damage_source, decision_remaining, had_attackers;
+    std::int32_t opening_hand_size, setup_actor, setup_pending, setup_redraw, mulligans[2];
+    std::int32_t random_seed, random_cursor;
+    std::int32_t menu_flags;
+    std::int32_t trigger_player;
+    // Resolving source ID plus one. A zero program counter means an ability ends after the choice.
+    std::int32_t resolving_card, program_counter, resolving_target;
+    std::int32_t pending_size;
+    std::int32_t cast_resume_player, life_lost_this_turn;
+    std::int32_t resolving_source_revision, resolving_target_revision;
+    std::int32_t failed_draw_players;
+    std::int32_t resolving_controller_override;
+    std::int32_t zone_replacement_count;
+    ZoneReplacement zone_replacements[zone_replacement_capacity];
+    std::int32_t player_replacement_count;
+    PlayerEventReplacement player_replacements[player_replacement_capacity];
+    ReplacementFrame replacement;
+    TriggerFacts resolving_facts;
+    std::int32_t layer_change_count, type_layer_count, dynamic_type_count;
+    BoundLayerChange layer_changes[layer_change_capacity];
+    std::int32_t copy_entries; // Reserve storage for optional definition overrides.
+    std::int32_t draft_spell, draft_mode, draft_count;
+    std::int32_t event_programs, event_code_count;
+    CardRow cards[cards_capacity];
+    StackRow stack[cards_capacity];
+    TriggerRow pending[cards_capacity];
+    // Packed target and revision. Additional bindings are concatenated in stack order.
+    std::int32_t extra_bindings[cards_capacity];
+    // Two opening_hand_size segments, with zero for an empty slot and ID + 1 otherwise.
+    std::int32_t bottom_draft[cards_capacity];
+    // For each damage-observing source, a bitset of damaged battlefield incarnations.
+    std::uint32_t damage_history[cards_capacity][cards_capacity / 32];
+    EventInstruction event_code[event_code_capacity];
+    std::int32_t draft_bindings[spell_binding_capacity];
+};
+
+/*!
+ * @brief Initial deck definitions, rules options and deterministic setup inputs.
+ */
+struct GameConfig {
+    std::uint32_t seed;
+    // Set to -1 to draw a chooser who decides who starts.
+    std::int32_t starting_player;
+    std::int32_t starting_life, opening_hand_size, minimum_deck_size, maximum_copies;
+    // Consecutive definition IDs for player 0 then player 1. A copy limit of 0 is unlimited.
+    std::int32_t deck_size[2], definitions[cards_capacity];
+    std::int32_t menu_flags;
+    std::int32_t copy_entries = 0;
+    std::int32_t event_programs = 0;
+};
+
+/*!
+ * @brief Proposed characteristics and attachment for an incoming permanent.
+ * Entry replacements may modify these instructions before the move commits.
+ */
+struct BattlefieldEntry {
+    std::int32_t controller = no_target; // The default controller is the owner.
+    std::int32_t tapped = 0;
+    std::int32_t plus_counters = 0;
+    std::int32_t copied_kind = 0;
+    std::int32_t attached_to = no_target;
+};
+
+/*!
+ * @brief Compact action descriptor interpreted according to its kind.
+ * Card slots and player targets share one ID space. Spell-target and cost
+ * bindings have separate fields where a decision needs both.
+ */
+struct PriorityAction {
+    std::int32_t kind, card, target, ability = 0; // Cast uses a mode/payment key. Activation uses an ability/payment key.
+    std::int32_t second_target = no_target, cost_card = no_target;
+    bool operator==(const PriorityAction&) const = default;
+};
+
+/*!
+ * @brief Selected action and counters for one native search invocation.
+ */
+struct PrioritySearchResult {
+    PriorityAction choice;
+    std::int32_t trajectories, nodes, advances, max_undo;
+};
+
+/*!
+ * @brief Constraints established by the actual game for later hidden-world sampling.
+ * Public hand membership survives until a card leaves the hand. Library
+ * prefix and suffix lengths belong to the corresponding player.
+ */
+struct SearchKnowledge {
+    // Only a library's owner may use their own private observations.
+    std::int32_t library_top[2], library_bottom[2];
+    // Cards visibly moved to a hand and still there, indexed by physical slot.
+    std::uint32_t public_hand[cards_capacity / 32];
+};
+
+struct PooledModel;
+struct SearchHistory;
+enum class SearchSelection : std::int32_t { uct, uniform_puct, heuristic_puct, neural_puct };
+enum SearchHistoryOption : std::uint32_t { use_partial_history = 1, condition_history_draws = 2 };
+constexpr std::uint32_t default_history_options = use_partial_history | condition_history_draws;
+
+/*!
+ * @brief Budget and evidence supplied for one sampled search.
+ * @var iterations Total trajectory budget across all sampled worlds.
+ * @var depth Nominal horizon in search decisions.
+ * @var settlement_steps Extra allowance to finish contested rule sequences.
+ * @var history Optional borrowed replay history for this search.
+ */
+struct SampledSearchConfig {
+    std::uint32_t seed;
+    std::int32_t worlds, iterations, depth;
+    SearchKnowledge knowledge;
+    SearchSelection selection = SearchSelection::uct;
+    std::int32_t settlement_steps = 8;
+    const PooledModel* model = nullptr;
+    const SearchHistory* history = nullptr;
+    std::uint32_t history_options = default_history_options;
+};
+
+struct SampledSearchResult {
+    PrioritySearchResult search;
+    std::int32_t worlds, root_actions, covered_actions;
+    double mean_value;
+    std::int32_t neural_priors, heuristic_priors, neural_values, heuristic_values;
+    std::int32_t history_attempts, history_advances, history_worlds;
+    std::int32_t history_candidates, history_draws;
+};
+
+/*!
+ * @brief Sampled result with statistics for nodes shared across worlds.
+ */
+struct InformationSearchResult {
+    SampledSearchResult summary;
+    std::int32_t shared_nodes, shared_non_root_nodes, opponent_nodes;
+};
+
+struct ActionPrior {
+    PriorityAction action;
+    double probability;
+};
+
+struct RootActionStatistics {
+    PriorityAction action;
+    std::int32_t visits;
+    double mean_value; // Meaningful when visits > 0.
+};
+
+enum class SearchBackend : std::int32_t { ismcts, pimc, perfect_information, modular };
+enum class MatchStatus : std::int32_t { win, draw, turn_limit, decision_limit, aborted, unsupported, error };
+
+struct MatchAgent {
+    SearchBackend backend;
+    SearchSelection selection;
+    std::int32_t worlds, iterations, depth, settlement_steps;
+    const PooledModel* model = nullptr;
+};
+
+struct NativeMatchReport {
+    MatchStatus status;
+    std::int32_t turn, lost_players, decisions[2];
+    std::int32_t searches[2];
+    std::int64_t trajectories[2], advances[2];
+};
+
+/*!
+ * @brief One completed decision reported by the match runner.
+ * The event and root-statistics buffer are valid only during the callback.
+ */
+struct NativeDecisionEvent {
+    std::int32_t turn, phase, decision, actor, options;
+    PriorityAction action;
+    std::int64_t elapsed_ns;
+    std::int32_t trajectories, advances, nodes, covered_actions, root_actions;
+    const RootActionStatistics* root_statistics; // Borrowed until the observer returns.
+    std::size_t root_statistics_count;
+    std::int32_t neural_priors, heuristic_priors, neural_values, heuristic_values;
+    std::int32_t history_attempts, history_advances, history_worlds;
+    std::int32_t history_candidates, history_draws;
+};
+
+using NativeDecisionObserver = int (*)(void*, const NativeDecisionEvent*);
+
+struct PriorityPosition;
+struct ModularPolicy;
+
+extern "C" {
+/*!
+ * @brief Return the version of the binary layouts and entry points.
+ */
+CARDS_API int cards_priority_abi_version() noexcept;
+/*!
+ * @brief Validate and import a snapshot into an independent simulator.
+ * @param image Read-only input snapshot.
+ * @return Owned handle on success or null if import fails.
+ */
+CARDS_API PriorityPosition* cards_priority_create(const PositionImage* image) noexcept;
+/*!
+ * @brief Create a new game from deck definition IDs and setup settings.
+ * @return Owned handle on success or null if the configuration is unsupported.
+ */
+CARDS_API PriorityPosition* cards_start_game(const GameConfig* config) noexcept;
+/*!
+ * @brief Release a position created by import or game setup.
+ */
+CARDS_API void cards_priority_destroy(PriorityPosition* position) noexcept;
+/*!
+ * @brief Export the current position into a caller-owned snapshot.
+ */
+CARDS_API void cards_priority_image(const PriorityPosition* position, PositionImage* output) noexcept;
+CARDS_API std::int32_t cards_priority_permanent_types(const PriorityPosition* position, std::int32_t card) noexcept;
+/*!
+ * @brief Return the player making the current decision, or no_target on a closed or null position.
+ */
+CARDS_API std::int32_t cards_priority_actor(const PriorityPosition* position) noexcept;
+/*!
+ * @brief Read the incrementally maintained key of the full simulation state.
+ */
+CARDS_API std::uint64_t cards_priority_hash(const PriorityPosition* position) noexcept;
+/*!
+ * @brief Rebuild the full-state key from its fields for verification.
+ */
+CARDS_API std::uint64_t cards_priority_recompute_hash(const PriorityPosition* position) noexcept;
+/*!
+ * @brief Return an undo-log offset for the current position.
+ */
+CARDS_API std::size_t cards_priority_mark(const PriorityPosition* position) noexcept;
+/*!
+ * @brief Restore a mark from this position's current undo log.
+ * @return One on success, zero for an invalid position or mark.
+ */
+CARDS_API int cards_priority_undo(PriorityPosition* position, std::size_t mark) noexcept;
+// Commit the current position. Marks obtained earlier must no longer be used.
+/*!
+ * @brief Discard undo entries after a committed action and keep the current state.
+ */
+CARDS_API void cards_priority_clear_undo(PriorityPosition* position) noexcept;
+// Returns the required capacity. Writes results only if the buffer fits.
+/*!
+ * @brief Enumerate legal actions at the current decision.
+ * @param position Native state to inspect.
+ * @param output Optional caller-owned buffer.
+ * @param capacity Number of elements available in output.
+ * @return Required element count. A short buffer receives no partial menu.
+ */
+CARDS_API std::size_t cards_priority_actions(const PriorityPosition* position, PriorityAction* output,
+                                           std::size_t capacity) noexcept;
+// Return the sampled-search menu and its actor-visible heuristic probabilities.
+CARDS_API std::size_t cards_priority_action_priors(const PriorityPosition* position, ActionPrior* output,
+                                                  std::size_t capacity) noexcept;
+/*!
+ * @brief Validate and apply one action at the current decision boundary.
+ * @return One for an accepted action, including a suspended continuation, or zero on rejection.
+ */
+CARDS_API int cards_priority_apply(PriorityPosition* position, PriorityAction action) noexcept;
+// Own one policy per player in a single match. Choosing advances its per-window memory.
+CARDS_API ModularPolicy* cards_modular_create() noexcept;
+CARDS_API void cards_modular_destroy(ModularPolicy* policy) noexcept;
+/*!
+ * @brief Select a legal action with one player's stateful heuristic policy.
+ * The chooser updates its own memory for this match.
+ */
+CARDS_API int cards_modular_choose(ModularPolicy* policy, const PriorityPosition* position, PriorityAction* output) noexcept;
+CARDS_API SearchHistory* cards_priority_history_create() noexcept;
+CARDS_API void cards_priority_history_destroy(SearchHistory* history) noexcept;
+// Use consecutive real actions on one position. 'before' must hold its current image.
+// On success, updates knowledge and writes the new image to the separate 'after' buffer.
+/*!
+ * @brief Commit a live action and record evidence for later sampled searches.
+ * Pass consecutive before and after snapshots for the same position.
+ * The before buffer is read-only and the after buffer receives the result.
+ */
+CARDS_API int cards_priority_apply_with_history(PriorityPosition* position, PriorityAction action,
+    SearchHistory* history, SearchKnowledge* knowledge, const PositionImage* before, PositionImage* after) noexcept;
+// Apply a rule-driven move at an active player's open priority boundary.
+// Stack changes are handled by resolving and countering the appropriate stack entry.
+CARDS_API int cards_priority_move_card(PriorityPosition* position, std::int32_t card, Zone destination) noexcept;
+/*!
+ * @brief Apply a zone move with explicit entry instructions at an open rule boundary.
+ */
+CARDS_API int cards_priority_enter_battlefield(PriorityPosition* position, std::int32_t card,
+                                               const BattlefieldEntry* entry) noexcept;
+/*!
+ * @brief Apply a rule-driven control change at an open rule boundary.
+ */
+CARDS_API int cards_priority_change_control(PriorityPosition* position, std::int32_t card, std::int32_t controller) noexcept;
+CARDS_API int cards_priority_install_zone_replacement(PriorityPosition* position, const ZoneReplacement* rule) noexcept;
+/*!
+ * @brief Copy a validated zone-replacement program into position-owned storage.
+ */
+CARDS_API int cards_priority_install_zone_program(PriorityPosition* position, const ZoneReplacement* rule,
+                                                 const EventInstruction* instructions, std::size_t count) noexcept;
+/*!
+ * @brief Copy a validated damage or draw program into position-owned storage.
+ */
+CARDS_API int cards_priority_install_player_program(PriorityPosition* position, const PlayerEventReplacement* rule,
+                                                   const EventInstruction* instructions, std::size_t count) noexcept;
+CARDS_API int cards_priority_install_player_replacement(PriorityPosition* position,
+                                                       const PlayerEventReplacement* rule) noexcept;
+/*!
+ * @brief Search the supplied full state and restore its input position after the search.
+ */
+CARDS_API int cards_priority_search(PriorityPosition* position, int iterations, int depth,
+                                  PrioritySearchResult* output) noexcept;
+// A prior conditioned on both deck lists, public hand cards, and the actor's library knowledge.
+/*!
+ * @brief Search each sampled world separately and aggregate root estimates.
+ */
+CARDS_API int cards_priority_sampled_search(const PriorityPosition* position, const SampledSearchConfig* config,
+                                            SampledSearchResult* output) noexcept;
+// Shared actor-information statistics across sampled worlds during one search.
+/*!
+ * @brief Share actor-information nodes across sampled worlds within one decision.
+ */
+CARDS_API int cards_priority_information_search(const PriorityPosition* position, const SampledSearchConfig* config,
+                                                InformationSearchResult* output) noexcept;
+/*!
+ * @brief Dispatch to an enabled search backend and return its recommendation.
+ */
+CARDS_API int cards_priority_choose_search(PriorityPosition* position, const SampledSearchConfig* config,
+                                           SearchBackend backend, SampledSearchResult* output) noexcept;
+// One search with detached root statistics. A short buffer receives no partial rows.
+/*!
+ * @brief Run one sampled search and return detached root statistics.
+ * @param rows Optional caller-owned output buffer.
+ * @param capacity Number of root rows that fit in the buffer.
+ * @param count Number of rows needed. Short buffers receive no partial rows.
+ */
+CARDS_API int cards_priority_search_report(const PriorityPosition* position, const SampledSearchConfig* config,
+                                           SearchBackend backend, SampledSearchResult* output,
+                                           RootActionStatistics* rows, std::size_t capacity, std::size_t* count) noexcept;
+/*!
+ * @brief Look up a definition ID by exact name, returning zero if it is absent.
+ */
+CARDS_API int cards_definition_id(const char* name, std::size_t size) noexcept;
+/*!
+ * @brief Run one whole native match with a controller for each seat.
+ * @param agents Two controller configurations in seat order.
+ * @param observer Optional callback which may abort the match.
+ * @param context Opaque caller pointer passed through to the observer.
+ * @param report_roots Whether to retain root statistics for observed search decisions.
+ * @return One when the report is populated, including game limits or errors.
+ */
+CARDS_API int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+                               NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+                               std::int32_t report_roots) noexcept;
+// Advance search knowledge after applying one real action. Before/after must be consecutive game images.
+CARDS_API void cards_priority_update_knowledge(SearchKnowledge* knowledge, const PositionImage* before,
+                                              PriorityAction action, const PositionImage* after) noexcept;
+}

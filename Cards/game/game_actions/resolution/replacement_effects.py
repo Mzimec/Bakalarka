@@ -492,7 +492,12 @@ class ReplacementResolver:
                         previews[id(effect)] = tuple(preview)
 
             if not candidates:
-                result.append(operation)
+                if isinstance(operation, MoveCardOperation) and not operation.prepare_entry_attachment(state):
+                    if operation.card.get_zone() == ZoneType.STACK:
+                        failed = MoveCardOperation(operation.context, operation.card, ZoneType.GRAVEYARD)
+                        queue.appendleft((failed, applied))
+                else:
+                    result.append(operation)
                 continue
 
             def priority(effect: object) -> int:
