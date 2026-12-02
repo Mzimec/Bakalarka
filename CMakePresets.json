@@ -1,0 +1,34 @@
+{
+    "version": 2,
+    "configurePresets": [
+        {
+            "name": "msvc-x64",
+            "displayName": "Visual Studio 2022 x64",
+            "generator": "Visual Studio 17 2022",
+            "architecture": "x64",
+            "binaryDir": "${sourceDir}/Cards/artifacts/cpp-priority-build"
+        },
+        {
+            "name": "msvc-intellisense",
+            "displayName": "MSVC IntelliSense (Ninja)",
+            "generator": "Ninja",
+            "architecture": {
+                "value": "x64",
+                "strategy": "external"
+            },
+            "binaryDir": "${sourceDir}/Cards/artifacts/intellisense-build",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "msvc-release",
+            "displayName": "Visual Studio 2022 x64 Release",
+            "configurePreset": "msvc-x64",
+            "configuration": "Release"
+        }
+    ]
+}

@@ -1,9 +1,12 @@
 /*!
  * @file native_match.cpp
  * @brief Dispatch native agents and drive matches to a game or budget limit.
+ *
+ * Creates a game, dispatches each pending decision to the agent for that seat and records
+ * moves into the search history. The caller supplies match limits and can observe decisions as they occur.
  */
-#include "engine/priority_state.hpp"
-#include "model/encoder.hpp"
+#include "../engine/priority_state.hpp"
+#include "../model/encoder.hpp"
 
 #include <chrono>
 #include <memory>
@@ -36,7 +39,8 @@ bool supported_agent(const MatchAgent& agent) noexcept {
         return !agent.model && agent.selection == SearchSelection::uct && agent.iterations >= 1 && agent.iterations <= 1000000
             && agent.depth >= 1 && agent.depth <= search_depth_limit;
     }
-    return (agent.backend == SearchBackend::ismcts || (agent.backend == SearchBackend::pimc && !agent.model))
+    return ((information_backend(agent.backend) && (!agent.model || information_model_backend(agent.backend)))
+            || (agent.backend == SearchBackend::pimc && !agent.model))
         && valid_sampled_search_config(search_config(agent));
 }
 }
@@ -49,10 +53,13 @@ int cards_definition_id(const char* name, std::size_t size) noexcept {
 
 /*!
  * @brief Dispatch the chosen search backend, using sampled search during pregame.
+ *
+ * Dispatches to the requested search backend and reports the result at the live root.
  */
 int cards_priority_choose_search(PriorityPosition* position, const SampledSearchConfig* config,
                                 SearchBackend backend, SampledSearchResult* output) noexcept {
-    if (!position || !config || !output || (config->model && backend != SearchBackend::ismcts)) return 0;
+    if (!position || !config || !output
+            || (config->model && !information_model_backend(backend))) return 0;
     if (backend == SearchBackend::perfect_information) {
         if (config->selection != SearchSelection::uct) return 0;
         SampledSearchResult result{};
@@ -61,35 +68,66 @@ int cards_priority_choose_search(PriorityPosition* position, const SampledSearch
         return 1;
     }
     if (backend == SearchBackend::pimc
-            || (backend == SearchBackend::ismcts && position->fields[phase] == code(Phase::pregame))) {
+            || (information_backend(backend) && position->fields[phase] == code(Phase::pregame))) {
         if (!valid_sampled_search_config(*config)) return 0;
         const auto sampled = pregame_config(*config);
         return cards_priority_sampled_search(position, &sampled, output);
     }
-    if (backend != SearchBackend::ismcts) return 0;
-    InformationSearchResult result{};
-    if (!cards_priority_information_search(position, config, &result)) return 0;
-    *output = result.summary;
-    return 1;
+    if (!information_backend(backend) || !valid_sampled_search_config(*config)) return 0;
+    try {
+        InformationSearchResult result{};
+        if (!information_search(*position, *config, result, nullptr, backend)) return 0;
+        *output = result.summary;
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int cards_priority_choose_plan(PriorityPosition* position, const SampledSearchConfig* config,
+        SearchBackend backend, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
+        std::size_t* count) noexcept {
+    if (!position || !config || !output || !plan || !count || !capacity) return 0;
+    if (!flat_backend(backend) || position->fields[phase] == code(Phase::pregame)) {
+        if (!cards_priority_choose_search(position, config, backend, output)) return 0;
+        plan[0] = output->search.choice;
+        *count = 1;
+        return 1;
+    }
+    if (config->model || !valid_sampled_search_config(*config)) return 0;
+    try {
+        InformationSearchResult result{};
+        std::vector<PriorityAction> sequence;
+        if (!information_search(*position, *config, result, nullptr, backend, &sequence)) return 0;
+        *count = sequence.size();
+        if (sequence.size() > capacity) return 0;
+        std::copy(sequence.begin(), sequence.end(), plan);
+        *output = result.summary;
+        return 1;
+    } catch (...) {
+        return 0;
+    }
 }
 
 /*!
  * @brief Run a search and return the root statistics supported by the selected backend.
+ *
+ * Collects the search result and, when supported, the statistics for root actions.
  */
 int cards_priority_search_report(const PriorityPosition* position, const SampledSearchConfig* config,
                                  SearchBackend backend, SampledSearchResult* output,
                                  RootActionStatistics* rows, std::size_t capacity, std::size_t* count) noexcept {
     if (!position || !config || !output || !count || !valid_sampled_search_config(*config)
-            || (config->model && backend != SearchBackend::ismcts)) return 0;
+            || (config->model && !information_model_backend(backend))) return 0;
     try {
         std::vector<RootActionStatistics> results;
         if (backend == SearchBackend::pimc
-                || (backend == SearchBackend::ismcts && position->fields[phase] == code(Phase::pregame))) {
+                || (information_backend(backend) && position->fields[phase] == code(Phase::pregame))) {
             const auto sampled = pregame_config(*config);
             if (!sampled_search(*position, sampled, *output, &results)) return 0;
-        } else if (backend == SearchBackend::ismcts) {
+        } else if (information_backend(backend)) {
             InformationSearchResult search{};
-            if (!information_search(*position, *config, search, &results)) return 0;
+            if (!information_search(*position, *config, search, &results, backend)) return 0;
             *output = search.summary;
         } else {
             return 0;
@@ -105,6 +143,9 @@ int cards_priority_search_report(const PriorityPosition* position, const Sampled
 /*!
  * @brief Run a native match with configurable agents, recording timings and committing real moves.
  * When supplied, the callback receives each committed move.
+ *
+ * Each seat can use a different backend. IS-MCTS seats share the same record
+ * of committed moves as evidence for sampling.
  */
 int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
                      NativeMatchReport* output, NativeDecisionObserver observer, void* context, Word report_roots) noexcept {
@@ -138,7 +179,7 @@ int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_t
             policies[i].reset(cards_modular_create());
             if (!policies[i]) throw std::bad_alloc{};
         }
-        const bool track_history = agents[0].backend == SearchBackend::ismcts || agents[1].backend == SearchBackend::ismcts;
+        const bool track_history = information_backend(agents[0].backend) || information_backend(agents[1].backend);
         std::unique_ptr<SearchHistory, decltype(&cards_priority_history_destroy)> history(
             track_history ? cards_priority_history_create() : nullptr, &cards_priority_history_destroy);
         if (track_history && !history) throw std::bad_alloc{};
@@ -147,6 +188,8 @@ int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_t
         configs[1].seed = game->seed ^ 0x85a308d3U;
         std::array<PositionImage, 2> frames{};
         std::vector<RootActionStatistics> root_rows;
+        std::vector<PriorityAction> plan;
+        std::size_t next_action = 0;
         auto* image = &frames[0];
         auto* next = &frames[1];
         position->export_image(*image);
@@ -172,13 +215,24 @@ int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_t
             if (!count) break;
             SampledSearchResult search{};
             std::size_t root_count = 0;
-            if (count > 1 && policies[actor]) {
+            // A singleton legal menu already gives the move. Ask an agent only when there is a choice.
+            if (next_action < plan.size()) {
+                action = plan[next_action++];
+            } else if (count > 1 && policies[actor]) {
                 if (!cards_modular_choose(policies[actor].get(), position.get(), &action)) break;
             } else if (count > 1) {
                 auto& config = configs[actor];
                 config.knowledge = knowledge;
                 const auto backend = agents[actor].backend;
-                if (report_roots && backend != SearchBackend::perfect_information) {
+                if (flat_backend(backend) && image->phase != code(Phase::pregame)) {
+                    InformationSearchResult result{};
+                    root_rows.clear();
+                    if (!information_search(*position, config, result, report_roots ? &root_rows : nullptr,
+                                            backend, &plan)) break;
+                    search = result.summary;
+                    root_count = root_rows.size();
+                    next_action = 1;
+                } else if (report_roots && backend != SearchBackend::perfect_information) {
                     root_rows.resize(count);
                     if (!cards_priority_search_report(position.get(), &config, backend, &search,
                                                       root_rows.data(), root_rows.size(), &root_count)

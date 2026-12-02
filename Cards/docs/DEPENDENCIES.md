@@ -1,6 +1,21 @@
 # Dependencies
 
-## Python Standard Library
+## Native engine on `main`
+
+The Visual Studio 2022 build uses CMake 3.21+, a C++20 compiler and a Windows SDK.
+The supplied `msvc-x64` preset selects Visual Studio 2022. The console
+executable uses the native library produced by the same build. The rule
+and encoder tables are checked into `Cards/native/generated`.
+[Build and run commands](RUN_CONTROLS.md)
+
+## Optional Python reference
+
+The following Python dependencies apply to the `python` branch, its
+development workflows and the optional reference checks. Its requirement
+files define the dependencies for the engine, development and training.
+[Reference checkout and test configuration](PROJECT_STRUCTURE.md#python-reference)
+
+### Python Standard Library
 
 ```text
 collections
@@ -16,20 +31,21 @@ traceback
 typing
 ```
 
-## Third-Party Python Packages
+### Third-Party Python Packages
 
 ```text
 immutabledict
+cloudpickle
 pytest
+numpy
 ```
 
-## External / Optional
+### External / Optional
 
 ```text
 Ollama
 ```
 
-`pytest` is primarily a development/testing dependency.
-
-The exact installed package versions should remain defined in the project's
-`requirements.txt` or `pyproject.toml`.
+`pytest` supports Python development and testing. NumPy is used for
+training and reference inference. Ollama applies to the Python LLM
+agent workflow.

@@ -1,14 +1,20 @@
 /*!
  * @file turn.cpp
  * @brief Advance phases and resolve end-of-turn cleanup.
+ *
+ * Advances the active turn through priority windows, combat and cleanup. Rules that
+ * require player input expose a pending decision before turn progression continues.
  */
-#include "engine/priority_state.hpp"
+#include "../engine/priority_state.hpp"
 
 using namespace cards::detail;
 
 /*!
  * @brief Empty mana pools and advance to the next phase or turn-based action.
  * Open a priority window only after the new phase's automatic work and required choices.
+ *
+ * Runs rules at the boundary between priority windows, including combat and turn-based actions.
+ * Progress pauses when those rules open another decision.
  */
 void PriorityPosition::advance_window() {
     const Word actor = fields[active];
@@ -43,7 +49,7 @@ void PriorityPosition::advance_window() {
         next = Phase::postcombat_main;
         break;
     case Phase::postcombat_main: next = Phase::end_step; break;
-    case Phase::end_step: begin_cleanup(); return;
+    case Phase::end_step: case Phase::cleanup: begin_cleanup(); return;
     default: assert(false); break;
     }
 
@@ -70,35 +76,27 @@ void PriorityPosition::advance_window() {
 }
 
 /*!
- * @brief Expire temporary effects and open any required discard choice.
+ * @brief Collect the required discard while temporary effects and damage still apply.
  */
 void PriorityPosition::begin_cleanup() {
-    expire_player_replacements();
-    if (fields[layer_change_count]) retire_layer_changes(no_target, true);
+    write(phase, code(Phase::cleanup));
     Word hand = 0;
     for (int b = 0; b < layout.blocks; ++b) {
         hand += std::popcount(mask(layout.zone(Zone::hand) + b) & owners[fields[active]][b]);
-        // End-of-turn modifiers expire at the cleanup timestamp. Marked
-        // damage is still visible during the discard and is removed afterwards.
-        for (Mask creatures = mask(layout.zone(Zone::battlefield) + b);
-             creatures; creatures &= creatures - 1) {
-            const Word card = b * block_bits + std::countr_zero(creatures);
-            write(layout.temporary + card, 0);
-            if (layout.modifier_storage) write(layout.temporary_keywords + card, 0);
-            if (layout.toughness_storage) write(layout.temporary_toughness + card, 0);
-        }
     }
     if (hand <= 7) {
         finish_cleanup();
         return;
     }
-    write(phase, code(Phase::cleanup));
     write(decision, code(Decision::discard));
     write(decision_remaining, hand - 7);
 }
 
 /*!
  * @brief Apply the current discard decision and continue the waiting rules operation.
+ *
+ * Accumulates the selected cards before moving them. The final choice resumes
+ * either cleanup or the suspended spell or ability.
  */
 void PriorityPosition::apply_discard(Word card) {
     set_bit(layout.discarded, card);
@@ -111,7 +109,7 @@ void PriorityPosition::apply_discard(Word card) {
     const bool in_effect = fields[decision] == code(Decision::choose_move);
     const Word next = fields[program_counter];
     const bool sacrifice = in_effect && !next;
-    const bool batch_discard = in_effect && !sacrifice && fields[zone_replacement_count];
+    const bool batch_discard = !sacrifice && fields[zone_replacement_count];
     Masks chosen{};
     for (Word selected = next_in_mask(layout.discarded, no_target);
          selected != no_target; selected = next_in_mask(layout.discarded, selected)) {
@@ -147,17 +145,38 @@ PriorityPosition::Mask PriorityPosition::move_choices(Word who, bool sacrifice, 
 }
 
 /*!
- * @brief Complete cleanup and initialize the next turn.
+ * @brief Remove damage and end temporary effects together after discard.
+ * State-based actions or waiting triggers may open an exceptional cleanup priority window.
  */
 void PriorityPosition::finish_cleanup() {
-    const Word actor = 1 - fields[active];
+    Masks permanents{};
     for (auto field = layout.damage_history; field < layout.stack_facts; ++field) write(field, 0);
     for (int b = 0; b < layout.blocks; ++b) {
-        for (Mask creatures = mask(layout.zone(Zone::battlefield) + b);
+        permanents[b] = mask(layout.zone(Zone::battlefield) + b);
+        for (Mask creatures = permanents[b];
              creatures; creatures &= creatures - 1) {
             const Word card = b * block_bits + std::countr_zero(creatures);
             write(layout.damage + card, 0);
+            write(layout.temporary + card, 0);
+            if (layout.modifier_storage) write(layout.temporary_keywords + card, 0);
+            if (layout.toughness_storage) write(layout.temporary_toughness + card, 0);
         }
+    }
+    expire_player_replacements();
+    if (fields[layer_change_count]) retire_layer_changes(no_target, true);
+    const auto mark = changes.size();
+    settle_continuous(true);
+    bool moved = false;
+    for (int b = 0; b < layout.blocks; ++b) {
+        moved |= permanents[b] != mask(layout.zone(Zone::battlefield) + b);
+    }
+    if (moved || changes.size() != mark || fields[pending_size]) {
+        finish_resolution();
+        return;
+    }
+
+    const Word actor = 1 - fields[active];
+    for (int b = 0; b < layout.blocks; ++b) {
         const auto slot = layout.tapped + b;
         Mask untap = mask(slot) & controller_mask(actor, b);
         if (layout.untap_storage) {

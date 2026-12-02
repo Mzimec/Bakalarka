@@ -1,10 +1,13 @@
 /*!
  * @file deck_list.cpp
  * @brief Resolve text deck entries to native catalogue IDs.
+ *
+ * Resolves card names against the native catalog and expands counts into the card IDs
+ * expected by game setup. Input errors identify the source line so deck lists can be corrected.
  */
 #include "deck_list.hpp"
 
-#include "rules/card_rules.hpp"
+#include "../rules/card_rules.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -16,11 +19,15 @@
 /*!
  * @brief Parse and validate the deck before writing its catalogue IDs into the game config.
  * Invalid entries report the source path and line.
+ *
+ * Parses repeat counts and optional print identifiers, resolves catalog names and
+ * writes the expanded roster after validating the deck.
  */
 void cards::load_deck(const std::filesystem::path& path, GameConfig& game, int player) {
     std::ifstream input(path);
     if (!input) throw std::runtime_error("Cannot open deck " + path.string());
 
+    // Read the card name separately from an optional set code and collector number.
     static const std::regex row(R"(^([1-9][0-9]*)\s+(.+?)(?:\s+\([A-Za-z0-9]+\)\s+[A-Za-z0-9]+)?$)");
     std::array<int, catalog.size()> counts{};
     std::array<int, catalog.size()> order{};

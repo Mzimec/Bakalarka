@@ -1,8 +1,11 @@
 /*!
  * @file setup.cpp
  * @brief Start games and run shuffles, mulligans and library choices.
+ *
+ * Initializes both seats from deck IDs and an explicit random seed. Opening draws,
+ * mulligan rounds and cards put on the bottom use the same position as later turns.
  */
-#include "engine/priority_state.hpp"
+#include "../engine/priority_state.hpp"
 
 #include <memory>
 
@@ -10,6 +13,8 @@ using namespace cards::detail;
 
 /*!
  * @brief Draw a bounded random value using the supplied seed and cursor.
+ *
+ * Advances an explicit seed cursor, allowing the same sequence to be reproduced.
  */
 Word cards::detail::bounded_random(std::uint32_t seed, std::uint32_t& cursor, Word bound) noexcept {
     const auto range = static_cast<std::uint32_t>(bound);
@@ -54,6 +59,9 @@ bool valid_config(const GameConfig& config) {
 
 /*!
  * @brief Create a native position from a deck recipe and prepare the initial decisions.
+ *
+ * Allocates storage from both deck lists and starts opening-hand decisions.
+ * The returned position is released through the native API.
  */
 PriorityPosition* PriorityPosition::start_game(const GameConfig& config) {
     if (!valid_config(config)) return nullptr;
@@ -95,6 +103,9 @@ Word PriorityPosition::first_in_turn_order(Word players) const noexcept {
 
 /*!
  * @brief Advance the position's random cursor through the undo journal.
+ *
+ * Stores the updated random cursor in the position so undo can reproduce
+ * subsequent random choices.
  */
 Word PriorityPosition::next_random(Word bound) {
     auto cursor = mask(random_cursor);
@@ -158,6 +169,8 @@ void PriorityPosition::move_top_to_bottom(Word actor) {
 
 /*!
  * @brief Reorder the selected prefix during a scry choice.
+ *
+ * Applies a choice to a bounded segment of the library while retaining the other cards.
  */
 void PriorityPosition::reorder_library_prefix(Word actor, Word count, Word choice) {
     std::array<Word, max_scry_cards> viewed{}, order{};
@@ -206,6 +219,8 @@ void PriorityPosition::start_opening_hands() {
 
 /*!
  * @brief Open mulligan choices for the players still deciding.
+ *
+ * Sets up choices for the players still taking mulligans in the current round.
  */
 void PriorityPosition::start_mulligan_round(Word players) {
     for (Word actor = 0; actor < 2; ++actor) {
@@ -271,6 +286,9 @@ bool PriorityPosition::drafted_bottom(Word actor, Word card) const noexcept {
 
 /*!
  * @brief Apply the collected London mulligan bottom choices and start regular play.
+ *
+ * Appends each player's selections to their library, preserving the chosen
+ * order, then advances the mulligan procedure.
  */
 void PriorityPosition::commit_bottom_choices() {
     const Word players = fields[setup_redraw];

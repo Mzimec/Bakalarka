@@ -1,8 +1,12 @@
 /*!
  * @file priority.cpp
  * @brief Run native priority search and expose the position through the C ABI.
+ *
+ * Dispatches encoded actions and exposes the position lifecycle through the native API.
+ * The full-information search traverses a reversible position. Sampled search also
+ * supports evaluating independent trees across sampled worlds.
  */
-#include "engine/priority_state.hpp"
+#include "../engine/priority_state.hpp"
 
 #include <cmath>
 #include <memory>
@@ -75,6 +79,9 @@ static_assert(decode(encode(many_targets)) == many_targets);
 
 /*!
  * @brief Keep the compact action and search statistics for one outgoing tree edge.
+ *
+ * Stores the packed action and its accumulated search statistics. The child index
+ * is assigned when search first expands the resulting position.
  */
 struct Edge {
     explicit Edge(ActionId action) : action(action) {}
@@ -88,6 +95,8 @@ static_assert(sizeof(Edge) <= 24);
 
 /*!
  * @brief Refer to a contiguous slice of outgoing edges in the shared edge vector.
+ *
+ * The live position belongs to the traversal and is restored separately.
  */
 struct Node {
     Index first_edge;
@@ -97,6 +106,8 @@ struct Node {
 
 /*!
  * @brief Carry the root statistics used to combine results across sampled worlds.
+ *
+ * Combines estimates for the same root action across independently searched worlds.
  */
 struct RootEstimate {
     ActionId action;
@@ -115,6 +126,9 @@ const auto frequent_exploration = [] {
 
 /*!
  * @brief Append the current legal actions and any heuristic priors for a tree node.
+ *
+ * Enumerates the current legal menu into the edge array and associates priors
+ * when the selected search policy needs them.
  */
 Node expand(const PriorityPosition& position, std::vector<Edge>& edges, bool sampled, std::vector<float>* priors) {
     const auto first = static_cast<Index>(edges.size());
@@ -130,6 +144,9 @@ Node expand(const PriorityPosition& position, std::vector<Edge>& edges, bool sam
 
 /*!
  * @brief Select the edge with the best UCT or PUCT score from the acting side's perspective.
+ *
+ * Scores the currently expanded edges. The actor determines how the search
+ * interprets values accumulated from the root player's perspective.
  */
 Index select(const Node& node, const std::vector<Edge>& edges, bool own_turn, SearchSelection selection,
              const std::vector<float>& priors) {
@@ -178,6 +195,9 @@ double evaluate(const PriorityPosition& position, Word root_player) {
 /*!
  * @brief Run a full-information tree on one mutable position.
  * Replay each selected path through real rules and restore the position to the root between iterations.
+ *
+ * Applies actions on the same position throughout a trajectory, backs up the
+ * leaf value into the visited edges and restores the root before the next iteration.
  */
 bool search(PriorityPosition& position, int iterations, int depth, PrioritySearchResult& output,
             const SampledSearchConfig* config = nullptr, std::vector<RootEstimate>* estimates = nullptr) {
@@ -260,6 +280,9 @@ bool search(PriorityPosition& position, int iterations, int depth, PrioritySearc
 
 /*!
  * @brief Search each sampled world independently and combine the root action estimates.
+ *
+ * Evaluates separate full-information searches from sampled positions, then
+ * combines their estimates for actions in the original root menu.
  */
 bool cards::detail::sampled_search(const PriorityPosition& position, const SampledSearchConfig& config,
                                   SampledSearchResult& output, std::vector<RootActionStatistics>* rows) {
@@ -306,6 +329,9 @@ bool cards::detail::sampled_search(const PriorityPosition& position, const Sampl
 
 /*!
  * @brief Check whether the position is at a quiet boundary for leaf evaluation.
+ *
+ * Requires priority with an empty stack and lets combat proceed to damage
+ * if attackers are already committed.
  */
 bool PriorityPosition::settled_for_search() const noexcept {
     if (current_decision() != Decision::priority || fields[stack_size]) return false;
@@ -315,6 +341,9 @@ bool PriorityPosition::settled_for_search() const noexcept {
 
 /*!
  * @brief Evaluate the position from one player's perspective using terminal status and material.
+ *
+ * In a nonterminal position, combines life, mana and weighted card material
+ * into a bounded score for the supplied seat.
  */
 double PriorityPosition::material_value(Word perspective) const noexcept {
     const Word lost = fields[lost_players];
@@ -359,6 +388,10 @@ void cards_priority_destroy(PriorityPosition* position) noexcept { delete positi
 
 std::int32_t cards_priority_permanent_types(const PriorityPosition* position, std::int32_t card) noexcept {
     return position ? position->battlefield_types(card) : 0;
+}
+
+bool cards_priority_permanent_facts(const PriorityPosition* position, std::int32_t card, TriggerFacts* output) noexcept {
+    return position && output && position->battlefield_facts(card, *output);
 }
 
 void cards_priority_image(const PriorityPosition* position, PositionImage* output) noexcept {

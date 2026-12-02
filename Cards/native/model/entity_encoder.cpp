@@ -1,9 +1,12 @@
 /*!
  * @file entity_encoder.cpp
  * @brief Encode visible cards, relationships and action arguments for the entity models.
+ *
+ * Combines generated card and action templates with live entities, tactical links
+ * and action arguments. The resulting row groups carry ownership information for pooling.
  */
 #include "entity_encoder.hpp"
-#include "engine/priority_state.hpp"
+#include "../engine/priority_state.hpp"
 
 #include <cmath>
 #include <unordered_map>
@@ -18,6 +21,8 @@ struct SparseFeature { int index; double value; };
 struct EntityWidths { std::size_t globals, entity, relation, argument; };
 /*!
  * @brief Collect static semantic features and ability references for a card definition.
+ *
+ * Binds generated feature and ability ranges to a definition used by a visible entity.
  */
 struct CardEntityTemplate {
     std::uint64_t subtypes;
@@ -28,6 +33,8 @@ struct CardEntityTemplate {
 };
 /*!
  * @brief Describe the semantic group and arguments needed to encode an action.
+ *
+ * Describes static action features and the recipes used to construct arguments and tactical effects.
  */
 struct EntityActionTemplate {
     bool supported;
@@ -57,6 +64,8 @@ struct LiveAbility {
 };
 /*!
  * @brief Hold the effective ability features used to build the current tactical view.
+ *
+ * Groups the active mechanical signals and their related ability data for a visible card.
  */
 struct LiveProfile {
     Range abilities;
@@ -64,6 +73,9 @@ struct LiveProfile {
     int unknowns;
     unsigned types;
 };
+/*!
+ * @brief Describes a generated tactical prerequisite and the ranges used by its children.
+ */
 struct RequirementTemplate {
     int kind, phase, subject, semantics;
     Range features, children;
@@ -75,6 +87,9 @@ struct RequirementTemplate {
 struct EventGuard { int event, requirement; };
 enum TacticalEffectKind { unknown_effect, move_effect, tap_effect, sacrifice_effect, damage_effect,
                           destroy_effect, counter_effect, modify_effect, spell_event };
+/*!
+ * @brief Describes a generated effect recipe before an action binds its operands.
+ */
 struct TacticalEffect {
     int kind, role, recipient, destination, requirement;
     Range signals;
@@ -98,6 +113,9 @@ bool compatible(const MechanicSignal& signal, const MechanicSignal& required, bo
         || (required.subject != another_subject && required.subject != another_controlled_subject);
 }
 
+/*!
+ * @brief Connects a visible card slot to its current zone and the tactical data derived for it.
+ */
 struct LiveCard {
     int slot, entity, controller, zone;
     const LiveProfile* profile;
@@ -106,6 +124,9 @@ struct LiveCard {
     int missing = 0;
 };
 
+/*!
+ * @brief Associates a live ability with a mechanic and the checks that can enable it.
+ */
 struct LiveLink {
     int source, target, source_ability, target_ability, event, status, requirements;
     int check = -1;
@@ -115,6 +136,10 @@ struct LiveLink {
 enum Assessment { satisfied, unsatisfied, unknown };
 constexpr int requirement_source = 0, requirement_controller = 1, requirement_target = 2;
 constexpr int phase_cost = 0, phase_effect = 1;
+/*!
+ * @brief Records whether one tactical requirement holds on the visible board, including
+ * the results of any nested checks.
+ */
 struct Check {
     int recipe;
     Assessment status = unknown;
@@ -125,6 +150,9 @@ struct Check {
     int amount = -1;
 };
 
+/*!
+ * @brief Carries a tactical effect with operands resolved for a particular action.
+ */
 struct BoundEffect {
     const TacticalEffect* recipe;
     int source;
@@ -133,6 +161,9 @@ struct BoundEffect {
 
 /*!
  * @brief Own contiguous feature rows and their reference columns until inference or export.
+ *
+ * Owns feature values and parallel reference columns. A batch view borrows
+ * their current storage until the rows change.
  */
 struct Rows {
     std::size_t width;
@@ -197,6 +228,9 @@ void prepare_entity_model(PooledModel& model) {
 
 /*!
  * @brief Build features for one viewer, reusing the encoded board across menu entries.
+ *
+ * Builds one visible board for a viewer. The same entity indexes are reused
+ * for relations and action arguments throughout the decision.
  */
 struct EntityEncoder {
     const PooledModel& model;
@@ -239,6 +273,8 @@ struct EntityEncoder {
 
     /*!
      * @brief Encode the visible board and its relationships for this decision.
+     *
+     * Build state features and index visible entities before adding any action rows.
      */
     bool board() {
         if (!view.supported) return false;
@@ -642,6 +678,8 @@ struct EntityEncoder {
 
     /*!
      * @brief Emit relations for the tactical opportunities found on the current board.
+     *
+     * Encode tactical links and their requirement results as relations between visible entities.
      */
     void add_opportunities() {
         std::unordered_map<std::uint64_t, int> assessments;
@@ -852,6 +890,8 @@ struct EntityEncoder {
 
     /*!
      * @brief Append one supported action and its argument rows.
+     *
+     * Append the action and its argument rows with references to the shared board.
      */
     bool action(PriorityAction move) {
         const int owner = static_cast<int>(actions.owner.size());
@@ -935,6 +975,9 @@ struct EntityEncoder {
 /*!
  * @brief Run inference in action chunks to bound temporary argument rows.
  * Reuse the encoded board and its tactical assessments for every chunk.
+ *
+ * Reuses the board for every chunk of the menu. Chunking bounds argument storage
+ * while output offsets preserve the original order of the logits.
  */
 bool predict_entities(const PooledModel& model, const PriorityPosition& position, int viewer,
                       const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,

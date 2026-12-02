@@ -1,16 +1,132 @@
 /*!
  * @file search_policy.cpp
  * @brief Score native actions and provide the heuristics used by search.
+ *
+ * Supplies action scores used to order candidates and construct heuristic search priors.
+ * The scoring consumes the current decision and the legal action supplied by the rules.
  */
-#include "engine/priority_state.hpp"
+#include "../engine/priority_state.hpp"
 
 #include <cmath>
 
 using namespace cards;
 using namespace cards::detail;
 
+bool PriorityPosition::mana_source_threatened(Word card) const noexcept {
+    if (!fields[stack_size] || !in_zone(card, Zone::battlefield)) return false;
+    const Word index = fields[stack_size] - 1;
+    const Word item = fields[layout.stack + index];
+    if (unpack_target(item) == card
+            || (layout.stores_second_targets() && event_subject(fields[layout.stack_second + index]) == card)) return true;
+
+    // Group effects and type/ability changes can disable a source without naming it.
+    const auto threatens_group = [](const Command& command) {
+        switch (command.op) {
+        case Op::destroy_group: case Op::damage_group: case Op::tap_group:
+        case Op::modify_group: case Op::force_sacrifice: case Op::return_lands:
+        case Op::apply_layers: return true;
+        default: return false;
+        }
+    };
+    const Word source = stack_card(index);
+    if (is_spell(index)) {
+        const auto& def = definition(source);
+        const Word choice = layout.stores_sources() ? fields[layout.stack_sources + index] : 0;
+        if (def.uses_target_draft(choice) && layout.extra_bindings) {
+            const auto first = layout.bindings(index);
+            for (int i = 0; i < def.spell_binding_count(choice) - 2; ++i) {
+                if (event_subject(fields[first + i]) == card) return true;
+            }
+        }
+        if (threatens_group(def.immediate) || std::ranges::any_of(def.spell_commands, threatens_group)) return true;
+        bool modal_threat = false;
+        if (!def.modes.empty()) {
+            def.for_each_selected_mode(choice, [&](const SpellMode& mode, int) {
+                modal_threat |= std::ranges::any_of(mode.commands, threatens_group);
+            });
+        }
+        return modal_threat;
+    }
+    if (stack_kind(item) == StackKind::activated) {
+        const Word saved = stack_source_kind(index);
+        return threatens_group(cards::definition(saved ? saved : physical_definition_id(source))
+            .activations[stack_ability(item)].command);
+    }
+    const auto& trigger = trigger_rule(source, stack_ability(item), stack_source_kind(index));
+    const Word subject = event_subject(fields[layout.stack_events + index]);
+    return threatens_group(trigger.command) || std::ranges::any_of(trigger.continuation, threatens_group)
+        || (subject == card && trigger.binding == EventBinding::creature);
+}
+
+bool PriorityPosition::can_merge_spell_targets(PriorityAction action, bool paired) const noexcept {
+    if (action.kind != code(ActionKind::cast) || !valid_card(action.target)) return false;
+    const auto& def = definition(action.card);
+    if (def.effect != Effect::command || !def.modes.empty() || def.has_target_range() || def.discard_cost) return false;
+    if (paired) {
+        return def.immediate.op == Op::creature_deals_damage
+            && def.target.relation == Relation::own && def.second_target.relation == Relation::opposing;
+    }
+    return def.immediate.op == Op::damage && def.second_target.type == Target::none
+        && def.target.zone == Zone::battlefield;
+}
+
+bool PriorityPosition::equivalent_target_groups(std::array<Word, cards_capacity>& groups) const noexcept {
+    // Restrict merging to windows without references from stack frames, attachments,
+    // combat, or effects whose inputs can bind to a live incarnation.
+    const auto step = fields[phase];
+    if ((step != code(Phase::precombat_main) && step != code(Phase::postcombat_main))
+            || current_decision() != Decision::priority || fields[stack_size] || fields[pending_size]
+            || fields[resolving_card] || fields[cast_resume_player] || fields[zone_replacement_count]
+            || fields[player_replacement_count] || fields[layer_change_count] || fields[type_layer_count]
+            || fields[dynamic_type_count]) return false;
+
+    groups.fill(no_target);
+    std::array<Word, catalog.size()> head{};
+    std::array<Word, cards_capacity> next;
+    bool duplicate = false;
+    const auto same_state = [&](Word a, Word b) {
+        if (owner_of(a) != owner_of(b)) return false;
+        for (const auto field : {layout.tapped, layout.controlled_by_other}) {
+            if (has_bit(field, a) != has_bit(field, b)) return false;
+        }
+        for (const auto field : {layout.revisions, layout.controlled, layout.damage, layout.counters, layout.temporary}) {
+            if (fields[field + a] != fields[field + b]) return false;
+        }
+        return temporary_keywords(a) == temporary_keywords(b) && temporary_toughness(a) == temporary_toughness(b)
+            && (!layout.untap_storage || has_bit(layout.skip_untap, a) == has_bit(layout.skip_untap, b));
+    };
+    for (int b = 0; b < layout.blocks; ++b) {
+        if (mask(layout.attackers + b) || mask(layout.blockers + b)
+                || (layout.attack_group_storage && mask(layout.declared_attackers + b))) return false;
+        for (Mask board = mask(layout.zone(Zone::battlefield) + b); board; board &= board - 1) {
+            const Word card = b * block_bits + std::countr_zero(board);
+            if (fields[layout.attached + card]) return false;
+            const auto& def = definition(card);
+            if (def.effect != Effect::creature || copied_kind(card) || !def.activations.empty() || !def.triggers.empty()
+                    || !def.continuous.empty() || def.gain_replacement_bonus) continue;
+            auto& first = head[definition_id(card) - 1];
+            Word representative = first - 1;
+            for (; representative != no_target; representative = next[representative] - 1) {
+                if (same_state(card, representative)) break;
+            }
+            if (representative == no_target) {
+                next[card] = first;
+                first = card + 1;
+                representative = card;
+            } else {
+                duplicate = true;
+            }
+            groups[card] = representative;
+        }
+    }
+    return duplicate && std::none_of(fields.begin() + layout.damage_history, fields.begin() + layout.stack_facts,
+                                    [](Word entry) { return entry != 0; });
+}
+
 /*!
  * @brief Normalize heuristic scores into priors with a uniform contribution.
+ *
+ * Converts heuristic scores for one legal menu into priors consumed by PUCT.
  */
 void cards::detail::normalize_priors(std::span<float> scores) noexcept {
     if (scores.empty()) return;
@@ -44,6 +160,8 @@ double PriorityPosition::permanent_value(Word card, bool on_board) const noexcep
 
 /*!
  * @brief Assign a heuristic score to one legal action from the actor's perspective.
+ *
+ * Uses the decision type and action operands to estimate the local attractiveness of the move.
  */
 double PriorityPosition::prior_score(PriorityAction action) const noexcept {
     const Word who = actor();

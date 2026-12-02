@@ -1,6 +1,9 @@
 /*!
  * @file effects.cpp
  * @brief Resolve commands and maintain continuous effects, zone moves and pending triggers.
+ *
+ * Evaluates continuous characteristics, changes zones and interprets commands on the stack.
+ * It captures trigger facts around rules events and exposes intervening choices through the position.
  */
 #include "engine/priority_state.hpp"
 
@@ -11,6 +14,9 @@ using namespace cards::detail;
 
 /*!
  * @brief Store a spell or ability with its source incarnation and captured facts.
+ *
+ * Writes the source, binding and incarnation into the stack row so resolution can
+ * identify the originally chosen objects after intervening priority actions.
  */
 void PriorityPosition::push_stack(Word card, Word target, StackKind kind, Word source_revision,
                                   Word ability, Word subject, Word subject_revision, Word second_target, Word controller,
@@ -68,6 +74,9 @@ Word PriorityPosition::land_count(Word actor, Color color) const noexcept {
 /*!
  * @brief Collect continuous stat changes that apply to this card.
  * @param include_cda Include characteristic-defining contributions when requested.
+ *
+ * Combines applicable attachment and static contributions. The caller can exclude
+ * characteristic-defining abilities when evaluating a later layer.
  */
 PriorityPosition::AuraStats PriorityPosition::continuous_stats(Word card, bool include_cda) const noexcept {
     AuraStats total;
@@ -113,6 +122,7 @@ Word earliest_layer(const LayerGraph& edges, Mask pending) noexcept {
         const auto i = std::countr_zero(rest);
         reachable[i] = (edges[i] & pending) | bit(i);
     }
+    // Compute which pending instructions can reach each other to detect dependency cycles.
     for (Mask pivots = pending; pivots; pivots &= pivots - 1) {
         const auto pivot = std::countr_zero(pivots);
         for (Mask rest = pending; rest; rest &= rest - 1) {
@@ -147,6 +157,9 @@ Word changed_types(Word current, const BoundLayerChange& rule) noexcept {
 
 /*!
  * @brief Order layer instructions by their explicit dependencies and timestamps.
+ *
+ * Moves dependency providers ahead of rules that read them. Input order breaks
+ * ties or determines the order within a dependency cycle.
  */
 void cards::detail::order_layer_changes(std::span<BoundLayerChange> rules) noexcept {
     if (rules.size() < 2 || std::none_of(rules.begin(), rules.end(), [](const BoundLayerChange& rule) {
@@ -187,6 +200,9 @@ Word cards::detail::apply_type_changes(Word printed, std::span<BoundLayerChange>
 /*!
  * @brief Apply the type layer to a board projection.
  * Evaluate selectors against the type information produced by earlier instructions.
+ *
+ * Applies type changes to the complete working board. A dynamic selector reads the
+ * types produced by preceding changes in the layer.
  */
 void cards::detail::resolve_type_changes(std::span<Word> types, std::span<const Word> controllers,
                                        std::span<const BoundLayerChange> rules) noexcept {
@@ -262,6 +278,8 @@ Word PriorityPosition::projected_entry_types(Word card, Word controller, Word pr
 
 /*!
  * @brief Rebuild the cached type projection when relevant runtime fields change.
+ *
+ * Rebuilds the derived type data from current battlefield rows and active type layers.
  */
 void PriorityPosition::refresh_dynamic_types() const noexcept {
     if (dynamic_type_cached) return;
@@ -350,6 +368,9 @@ Word PriorityPosition::layered_controller(Word card, Word base) const noexcept {
 
 /*!
  * @brief Bind command layer instructions to a permanent or a selector and apply their current consequences.
+ *
+ * Turns a static layer program into runtime rows bound to the relevant recipient or controller.
+ * The rows retain the information needed to expire them at the proper boundary.
  */
 void PriorityPosition::apply_layers(Word target, const Command& command, Word who) {
     const auto* selector = command.layers->selector;
@@ -634,6 +655,9 @@ void PriorityPosition::move_batch(const Masks& selected, Zone source, Zone desti
 /*!
  * @brief Prepare replacements, capture relevant deaths, then commit a simultaneous group of moves.
  * Emit move notifications after all moves in the group have been committed.
+ *
+ * Collects ordering choices for competing replacements and rewrites the moves.
+ * Then captures deaths, commits each move and sends notifications in separate passes.
  */
 void PriorityPosition::apply_zone_batch(std::span<ZoneMove> moves) {
     if (moves.empty()) return;
@@ -692,6 +716,7 @@ void PriorityPosition::apply_zone_batch(std::span<ZoneMove> moves) {
         }
         capture_deaths(deaths);
     }
+    // Commit the entire batch before notifying arrivals, so their triggers can see the new board.
     for (std::size_t i = 0; i < size; ++i) commit_zone_move(moves[order[i]]);
     for (std::size_t i = 0; i < size; ++i) notify_zone_move(moves[order[i]]);
 }
@@ -723,6 +748,9 @@ void PriorityPosition::return_lands(Word who) {
 
 /*!
  * @brief Queue eligible dies triggers while departing objects still have their battlefield characteristics.
+ *
+ * Uses the pre-move battlefield to identify observers, including creatures dying in
+ * the same batch and abilities granted by attachments.
  */
 void PriorityPosition::capture_deaths(const Masks& deaths) {
     std::array<Masks, granted_triggers.size()> granted_hosts{};
@@ -840,6 +868,9 @@ void PriorityPosition::apply_zone_operation(ZoneMove operation, bool replace) {
 
 /*!
  * @brief Update the runtime zone, library links and battlefield entry fields for a prepared move.
+ *
+ * Updates membership and zone-specific state, including revision and entry characteristics.
+ * Notifications are handled by the caller so simultaneous moves can finish together.
  */
 void PriorityPosition::commit_zone_move(const ZoneMove& operation) {
     const auto card = operation.card;
@@ -1094,10 +1125,12 @@ void PriorityPosition::forget_damage(Word card) {
 
 /*!
  * @brief Repeat state-based checks for illegal attachments and lethal creatures until the board stabilizes.
+ *
+ * Rechecks battlefield characteristics and state-based results until dependent changes settle.
  */
-void PriorityPosition::settle_continuous() {
+void PriorityPosition::settle_continuous(bool force) {
     const bool check_auras = layout.stores_copies() && has_auras;
-    if (!has_continuous && !fields[layer_change_count] && !check_auras) return;
+    if (!force && !has_continuous && !fields[layer_change_count] && !check_auras) return;
     for (int attempt = 0; attempt < 128; ++attempt) {
         if (fields[dynamic_type_count]) settle_type_membership();
         Masks victims{};
@@ -1189,6 +1222,9 @@ void PriorityPosition::queue_trigger(TriggerRow trigger) {
 
 /*!
  * @brief Match a source's trigger definitions to the event and capture the data needed for resolution.
+ *
+ * Takes facts about the source while the event is visible to the ability and queues
+ * matching triggers. Source revision distinguishes a returned card from its previous incarnation.
  */
 void PriorityPosition::capture_triggers(Word source, Event event, Word subject, Word subject_revision,
                                         Word event_power, Word event_keywords) {
@@ -1405,6 +1441,9 @@ void PriorityPosition::modify_creature(Word card, const Command& command, Word m
 
 /*!
  * @brief Dispatch a trigger command with the captured source and subject incarnations.
+ *
+ * Dispatches the instruction's operation with its source and target bindings.
+ * When an amount depends on the source, resolution can consult captured facts.
  */
 void PriorityPosition::resolve_command(Word source, Word revision, Command command, Word subject, Word subject_revision, Word who) {
     if (command.condition && !predicate(command.condition, who, subject)) return;
@@ -1631,6 +1670,9 @@ PriorityPosition::Word PriorityPosition::free_spell_binding_slots() const noexce
 
 /*!
  * @brief Check that enough legal targets and stack binding slots exist for the selected modes.
+ *
+ * Checks the extra binding capacity and whether the selected modes have legal
+ * targets. For a variable target count, counts eligible distinct slots.
  */
 bool PriorityPosition::available_spell_bindings(const Definition& def, Word choice, Word who, Word source) const noexcept {
     const auto required = std::max(0, def.spell_binding_count(choice) - 2);
@@ -1666,6 +1708,9 @@ bool PriorityPosition::legal_spell_binding(Word card, Word target) const noexcep
 
 /*!
  * @brief Extend the target draft and complete the cast when all required bindings are present.
+ *
+ * Records the chosen target and its revision. Either opens the next binding decision
+ * or hands a complete set of targets to casting.
  */
 void PriorityPosition::bind_spell_target(Word target) {
     const auto card = fields[draft_spell] - 1;
@@ -1928,6 +1973,9 @@ void PriorityPosition::finish_resolution(bool opens_on_loss) {
 
 /*!
  * @brief Remove the top stack row and resolve it using captured source facts and current target legality.
+ *
+ * Revalidates spell or ability targets after the priority window, then executes the
+ * applicable program. A program that needs a player choice can suspend resolution.
  */
 void PriorityPosition::resolve_top() {
     const Word index = fields[stack_size] - 1;
@@ -2055,6 +2103,9 @@ void PriorityPosition::draw_cards(Word who, Word count) {
 
 /*!
  * @brief Continue the spell program at the given instruction, suspending if a native choice is needed.
+ *
+ * Runs commands starting at the supplied index. A choice can save a continuation
+ * index so later commands execute when that choice has been resolved.
  */
 void PriorityPosition::run_spell_program(Word card, Word next, Word target) {
     const auto& commands = definition(card).spell_commands;

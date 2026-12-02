@@ -2,9 +2,12 @@
  * @file information_search.cpp
  * @brief Run information-set search across reversible sampled positions.
  * Search keys use the acting player's observable facts and recall.
+ *
+ * Runs information-set search across sampled positions. Its tree distinguishes
+ * what the acting player can observe and remember from the hidden data used to run the rules.
  */
-#include "engine/priority_state.hpp"
-#include "model/encoder.hpp"
+#include "../engine/priority_state.hpp"
+#include "../model/encoder.hpp"
 
 #include <cmath>
 #include <memory>
@@ -23,6 +26,8 @@ constexpr Word player_address = viewed_top - 2;
 
 /*!
  * @brief Combine ordered facts into a compact search key.
+ *
+ * Combines visible facts and canonical references into keys used by search tables.
  */
 struct Digest {
     std::uint64_t first = 14695981039346656037ULL;
@@ -50,6 +55,8 @@ struct DigestHash {
 
 /*!
  * @brief Accumulate changes to one stream of visible observations.
+ *
+ * Accumulates observations and announcements into a rolling recall value for one seat.
  */
 struct History {
     Digest previous, recall;
@@ -65,6 +72,8 @@ struct History {
 
 /*!
  * @brief Carry public and per-player private recall into a trajectory.
+ *
+ * Carries the accumulated recall at a boundary where a live or sampled view can resume.
  */
 struct RecallPrefix {
     Digest public_recall;
@@ -76,6 +85,9 @@ struct RecallPrefix {
 // Scratch state for one trajectory. Reads the live flat state without exporting it.
 /*!
  * @brief Read observable facts directly from the live position and maintain recall for the trajectory.
+ *
+ * Assigns references according to what each seat can see. These references let
+ * equivalent observations and actions compare across different physical slot assignments.
  */
 struct InformationView {
     explicit InformationView(SearchKnowledge knowledge, Word observer) : known(knowledge) {
@@ -108,6 +120,8 @@ struct InformationView {
 
     /*!
      * @brief Read the current public state and each side's own visible facts into recall.
+     *
+     * Refresh both seats' visible facts and references from the current rules state.
      */
     void observe(const PriorityPosition& position) {
         const auto& f = position.fields;
@@ -391,6 +405,9 @@ struct InformationView {
         }
     }
 
+    /*!
+     * @brief Express a legal move in information-view references so it can share statistics across worlds.
+     */
     ActionKey action(const PriorityPosition& position, PriorityAction move) const noexcept {
         const auto kind = static_cast<ActionKind>(move.kind);
         if (kind == ActionKind::order_damage_packet) {
@@ -442,6 +459,9 @@ struct InformationView {
 
     /*!
      * @brief Append an action to the actor's private recall and record its public announcement when present.
+     *
+     * Record the action announcement using the original position, before the move changes
+     * visibility or replaces any bound incarnation.
      */
     void record(const PriorityPosition& position, PriorityAction move, const ActionKey& key) noexcept {
         const Word actor = position.actor();
@@ -466,6 +486,8 @@ struct InformationView {
     /*!
      * @brief Combine public recall with the current actor and that actor's private recall.
      * The result identifies the decision's information set across compatible sampled worlds.
+     *
+     * `observe` has already folded the latest changed observation into those histories.
      */
     Digest identity(Word actor) const noexcept {
         Digest key = public_history.recall;
@@ -475,6 +497,7 @@ struct InformationView {
     }
 
     const SearchKnowledge& encoder_knowledge() const noexcept { return known; }
+    Word public_target(Word slot) const noexcept { return public_ref(slot); }
 
 private:
     bool known_hand(Word slot) const noexcept {
@@ -625,6 +648,9 @@ struct RecordedMove {
 
 /*!
  * @brief Track a replay anchor and a bounded action sequence for the current real game.
+ *
+ * Matches the live position and its key before continuing the record. The anchor
+ * and bounded move list let the sampler check a proposed history against the current root.
  */
 struct SearchHistory {
     const PriorityPosition* position = nullptr;
@@ -682,12 +708,29 @@ DrawStep draw_step(const PositionImage& before, PriorityAction action, const Pos
     }
 }
 
+/*!
+ * @brief Pairs an executable action in one world with the canonical key and search score used in the tree.
+ */
 struct Candidate {
     ActionKey key;
     PriorityAction move;
     Index edge = 0;
     float prior = 0;
+    std::vector<PriorityAction> continuation;
+    double compound_score = 0;
 };
+
+struct PlanHash {
+    std::size_t operator()(const std::vector<ActionKey>& plan) const noexcept {
+        Digest digest;
+        for (const auto& action : plan) {
+            for (const auto word : action) digest.add(word);
+        }
+        return DigestHash{}(digest);
+    }
+};
+
+using PlanDirectory = std::unordered_map<std::vector<ActionKey>, Word, PlanHash>;
 
 /*!
  * @brief Collect the concrete legal actions for the current sampled position.
@@ -701,6 +744,8 @@ void collect_menu(std::vector<Candidate>& menu, const PriorityPosition& position
 
 /*!
  * @brief Map concrete actions to keys suitable for sharing statistics across worlds.
+ *
+ * Derives canonical keys and folds equivalent actions so they share a single menu entry.
  */
 void identify_menu(std::vector<Candidate>& menu, const PriorityPosition& position, const InformationView& view) {
     for (auto& candidate : menu) candidate.key = view.action(position, candidate.move);
@@ -715,16 +760,322 @@ void identify_menu(std::vector<Candidate>& menu, const PriorityPosition& positio
 }
 
 /*!
+ * @brief Replace small compound decisions with complete plans from the actor's current state.
+ * The last action can resolve rules or open a decision for a different player. Enumerating
+ * the plan stops before applying it. If the full menu is too large, keep the staged path.
+ */
+void flatten_menu(std::vector<Candidate>& menu, PriorityPosition& world, const InformationView& view,
+                  PlanDirectory& plans, bool score_options) {
+    constexpr std::size_t maximum_plans = 256;
+    if (menu.size() > maximum_plans || !world.declaration_fits(maximum_plans)) return;
+    if (std::ranges::none_of(menu, [&](const Candidate& candidate) {
+        return world.composition_after(candidate.move) != Decision::priority;
+    })) return;
+
+    struct Complete {
+        Candidate candidate;
+        std::vector<ActionKey> sequence;
+    };
+    std::vector<Complete> complete;
+    std::vector<PriorityAction> moves;
+    std::vector<ActionKey> keys;
+    const auto enumerate = [&](auto&& recurse, PriorityAction move, double score) -> bool {
+        moves.push_back(move);
+        keys.push_back(view.action(world, move));
+        if (score_options) score += world.prior_score(move);
+        const auto next = world.composition_after(move);
+        bool within_limit = true;
+        if (next == Decision::priority) {
+            within_limit = complete.size() < maximum_plans;
+            if (within_limit) {
+                Candidate candidate{keys.front(), moves.front()};
+                if (moves.size() > 1) {
+                    candidate.continuation.assign(moves.begin() + 1, moves.end());
+                    candidate.compound_score = score;
+                }
+                complete.push_back({std::move(candidate), moves.size() > 1 ? keys : std::vector<ActionKey>{}});
+            }
+        } else {
+            const auto mark = world.changes.size();
+            const auto key = world.key;
+            world.apply_legal(move);
+            assert(world.current_decision() == next);
+            world.enumerate_sampled_search([&](PriorityAction action) {
+                if (within_limit) within_limit = recurse(recurse, action, score);
+            });
+            world.restore(mark, key);
+        }
+        keys.pop_back();
+        moves.pop_back();
+        return within_limit;
+    };
+    for (const auto& candidate : menu) {
+        if (!enumerate(enumerate, candidate.move, 0.0)) return;
+    }
+    menu.clear();
+    for (auto& entry : complete) {
+        if (!entry.sequence.empty()) {
+            // The first six words retain the atomic action. Intern the whole sequence by
+            // equality so distinct target bindings share a statistic only when identical.
+            const auto id = static_cast<Word>(plans.size() + 1);
+            entry.candidate.key[6] = plans.try_emplace(std::move(entry.sequence), id).first->second;
+        }
+        menu.push_back(std::move(entry.candidate));
+    }
+    std::ranges::sort(menu, {}, &Candidate::key);
+    menu.erase(std::unique(menu.begin(), menu.end(), [](const Candidate& a, const Candidate& b) {
+        return a.key == b.key;
+    }), menu.end());
+}
+
+/*!
  * @brief Score and normalize the current menu with the rules-based policy.
  */
 void prepare_priors(std::vector<Candidate>& menu, const PriorityPosition& position, std::vector<float>& scores) {
     if (menu.size() <= 1) return;
     scores.clear();
-    for (const auto& row : menu) scores.push_back(static_cast<float>(position.prior_score(row.move)));
+    for (const auto& row : menu) {
+        scores.push_back(static_cast<float>(row.continuation.empty() ? position.prior_score(row.move) : row.compound_score));
+    }
     normalize_priors(scores);
     for (std::size_t i = 0; i < menu.size(); ++i) menu[i].prior = scores[i];
 }
 
+std::size_t widening_width(int visits) {
+    return static_cast<std::size_t>(std::ceil(4.0 * std::sqrt(visits + 1.0)));
+}
+
+bool widening_before(const Candidate& a, const Candidate& b) {
+    if ((a.move == pass_action) != (b.move == pass_action)) return a.move == pass_action;
+    if (a.prior != b.prior) return a.prior > b.prior;
+    return a.key < b.key;
+}
+
+/*!
+ * @brief Keep independent target pairs in rows until search asks for executable actions.
+ *
+ * A row fixes the spell and first target. Its second targets share the score and
+ * differ only in the second-target field of the canonical key. Counts and
+ * prior normalization cover the entire search menu, including the unseen tail.
+ */
+class WideningMenu {
+    struct TargetOption {
+        Word slot;
+        Word key;
+    };
+    struct Row {
+        Candidate head;
+        std::size_t group = 0;
+    };
+
+public:
+    void collect(const PriorityPosition& position) {
+        rows.clear();
+        targets.clear();
+        ranking.clear();
+        exposed.clear();
+        next_row = next_column = 0;
+        position.enumerate_sampled_search([&](PriorityAction action) { rows.push_back({{{}, action}}); },
+            [&](PriorityAction base, std::span<const Word> first, std::span<const Word> second) {
+                auto& options = targets.emplace_back();
+                options.reserve(second.size());
+                for (const Word target : second) options.push_back({target, 0});
+                for (const Word target : first) {
+                    base.target = target;
+                    rows.push_back({{{}, base}, targets.size()});
+                }
+            });
+    }
+
+    bool forced_pass() const {
+        return rows.size() == 1 && rows.front().head.move == pass_action;
+    }
+
+    bool composes(const PriorityPosition& position) const {
+        return std::ranges::any_of(rows, [&](const Row& row) {
+            return position.composition_after(row.head.move) != Decision::priority;
+        });
+    }
+
+    // Compound declarations still use the existing bounded flat generator.
+    void assign_flat(std::vector<Candidate>& candidates) {
+        rows.clear();
+        targets.clear();
+        for (auto& candidate : candidates) rows.push_back({std::move(candidate)});
+        candidates.clear();
+        count = rows.size();
+    }
+
+    void fold_symmetric_targets(const PriorityPosition& position, const InformationView& view) {
+        const auto eligible = [&](const Row& row) {
+            return position.can_merge_spell_targets(row.head.move, row.group != 0);
+        };
+        if (std::ranges::none_of(rows, eligible)) return;
+        std::array<Word, cards_capacity> groups;
+        if (!position.equivalent_target_groups(groups)) return;
+
+        std::array<Word, cards_capacity> representatives;
+        representatives.fill(no_target);
+        const Word slots = position.fields[card_count];
+        for (Word slot = 0; slot < slots; ++slot) {
+            if (groups[slot] == no_target) continue;
+            auto& representative = representatives[groups[slot]];
+            if (representative == no_target || view.public_target(slot) < view.public_target(representative)) {
+                representative = slot;
+            }
+        }
+        const auto redundant = [&](Word target) {
+            return target >= 0 && target < slots && groups[target] != no_target
+                && target != representatives[groups[target]];
+        };
+        // Rows for the same spell and mode share one list of second targets.
+        // Filter each list once, before the eventual product is expanded.
+        std::size_t last_group = 0;
+        for (const auto& row : rows) {
+            if (!row.group || row.group == last_group || !eligible(row)) continue;
+            last_group = row.group;
+            std::erase_if(targets[last_group - 1], [&](const TargetOption& option) { return redundant(option.slot); });
+            assert(!targets[last_group - 1].empty());
+        }
+        std::erase_if(rows, [&](const Row& row) { return redundant(row.head.move.target) && eligible(row); });
+    }
+
+    void identify(const PriorityPosition& position, const InformationView& view) {
+        for (auto& options : targets) {
+            PriorityAction move{};
+            move.kind = code(ActionKind::cast);
+            for (auto& option : options) {
+                move.second_target = option.slot;
+                option.key = view.action(position, move)[4];
+            }
+            std::ranges::sort(options, [](const TargetOption& a, const TargetOption& b) {
+                return std::tie(a.key, a.slot) < std::tie(b.key, b.slot);
+            });
+            options.erase(std::ranges::unique(options, {}, &TargetOption::key).begin(), options.end());
+        }
+        for (auto& row : rows) {
+            if (row.group) row.head.move.second_target = targets[row.group - 1].front().slot;
+            row.head.key = view.action(position, row.head.move);
+        }
+        std::ranges::sort(rows, [](const Row& a, const Row& b) {
+            return std::tie(a.head.key, a.head.move.card, a.head.move.target, a.head.move.second_target, a.head.move.cost_card)
+                 < std::tie(b.head.key, b.head.move.card, b.head.move.target, b.head.move.second_target, b.head.move.cost_card);
+        });
+        rows.erase(std::ranges::unique(rows, {}, [](const Row& row) { return row.head.key; }).begin(), rows.end());
+        count = 0;
+        for (const auto& row : rows) count += size(row);
+    }
+
+    void score(const PriorityPosition& position) {
+        if (count < 2) return;
+        float max_score = -std::numeric_limits<float>::infinity();
+        for (auto& row : rows) {
+            auto& candidate = row.head;
+            candidate.prior = static_cast<float>(candidate.continuation.empty()
+                ? position.prior_score(candidate.move) : candidate.compound_score);
+            max_score = std::max(max_score, candidate.prior);
+        }
+        double total = 0;
+        for (auto& row : rows) {
+            row.head.prior = std::exp(row.head.prior - max_score);
+            total += row.head.prior * static_cast<double>(size(row));
+        }
+        for (auto& row : rows) {
+            row.head.prior = static_cast<float>(0.95 * row.head.prior / total + 0.05 / count);
+        }
+    }
+
+    std::size_t size() const { return count; }
+
+    bool matches(const WideningMenu& other) const {
+        if (count != other.count || rows.size() != other.rows.size()) return false;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const auto& a = rows[i];
+            const auto& b = other.rows[i];
+            if (a.head.key != b.head.key || size(a) != other.size(b) || bool(a.group) != bool(b.group)) return false;
+            if (a.group && !std::ranges::equal(targets[a.group - 1], other.targets[b.group - 1],
+                    std::equal_to<>{}, &TargetOption::key, &TargetOption::key)) return false;
+        }
+        return true;
+    }
+
+    void expand(std::vector<Candidate>& menu) const {
+        menu.clear();
+        for (const auto& row : rows) append(menu, row, 0, size(row));
+    }
+
+    std::span<Candidate> prefix(std::size_t width) {
+        if (width >= count) {
+            if (exposed.size() != count) expand(exposed);
+            return exposed;
+        }
+        if (ranking.empty()) {
+            ranking.resize(rows.size());
+            for (std::size_t i = 0; i < ranking.size(); ++i) ranking[i] = i;
+            std::ranges::sort(ranking, [&](std::size_t a, std::size_t b) {
+                return widening_before(rows[a].head, rows[b].head);
+            });
+        }
+        // Visits only grow for a stored root. A rebuilt descendant starts at row zero.
+        assert(exposed.size() < count);
+        while (exposed.size() < width) {
+            const auto& row = rows[ranking[next_row]];
+            const auto length = std::min(width - exposed.size(), size(row) - next_column);
+            append(exposed, row, next_column, length);
+            next_column += length;
+            if (next_column == size(row)) {
+                ++next_row;
+                next_column = 0;
+            }
+        }
+        return std::span{exposed}.first(width);
+    }
+
+    void selected(std::vector<Candidate>& menu, std::vector<ActionKey>& keys) const {
+        std::ranges::sort(keys);
+        keys.erase(std::ranges::unique(keys).begin(), keys.end());
+        for (const auto& key : keys) {
+            const auto upper = std::ranges::upper_bound(rows, key, {}, [](const Row& row) { return row.head.key; });
+            assert(upper != rows.begin());
+            const auto& row = *std::prev(upper);
+            auto& candidate = menu.emplace_back(row.head);
+            if (!row.group) continue;
+            const auto& options = targets[row.group - 1];
+            const auto option = std::ranges::lower_bound(options, key[4], {}, &TargetOption::key);
+            assert(option != options.end() && option->key == key[4]);
+            candidate.move.second_target = option->slot;
+            candidate.key[4] = option->key;
+        }
+    }
+
+private:
+    std::size_t size(const Row& row) const { return row.group ? targets[row.group - 1].size() : 1; }
+
+    void append(std::vector<Candidate>& menu, const Row& row, std::size_t offset, std::size_t length) const {
+        if (!row.group) {
+            menu.push_back(row.head);
+            return;
+        }
+        const auto& options = targets[row.group - 1];
+        for (const auto& option : std::span{options}.subspan(offset, length)) {
+            auto& candidate = menu.emplace_back(row.head);
+            candidate.move.second_target = option.slot;
+            candidate.key[4] = option.key;
+        }
+    }
+
+    std::vector<Row> rows;
+    std::vector<std::vector<TargetOption>> targets;
+    std::vector<std::size_t> ranking;
+    std::vector<Candidate> exposed;
+    std::size_t next_row = 0, next_column = 0;
+    std::size_t count = 0;
+};
+
+/*!
+ * @brief Samples an earlier position and replays the recorded moves to verify that the sampled
+ * hidden assignments can produce the observations needed at the current decision.
+ */
 std::unique_ptr<PriorityPosition> replay_history(const SearchHistory& history, Word observer,
         const SampledSearchConfig& config, std::uint32_t& cursor, InformationView& view,
         std::vector<Candidate>& menu, std::vector<float>& scores, SampledSearchResult& summary,
@@ -787,6 +1138,8 @@ std::unique_ptr<PriorityPosition> replay_history(const SearchHistory& history, W
 
 /*!
  * @brief Check the writes since a mark for the fast path between priority decisions.
+ *
+ * Recognizes journal entries that permit deferring the next view refresh across forced passes.
  */
 bool only_priority_changed(const PriorityPosition& position, std::size_t mark) noexcept {
     return std::all_of(position.changes.begin() + mark, position.changes.end(), [](const Change& change) {
@@ -803,6 +1156,8 @@ struct Edge {
 
 /*!
  * @brief Identify shared action statistics by parent node and canonical action.
+ *
+ * The pair separates identical action keys used at different decision nodes.
  */
 struct EdgeKey {
     Index parent;
@@ -821,6 +1176,10 @@ struct EdgeKeyHash {
 
 using EdgeDirectory = std::unordered_map<EdgeKey, Index, EdgeKeyHash>;
 
+/*!
+ * @brief Keeps the acting seat, visits and a mask of contributing samples. Edges live in a
+ * separate array because a menu can differ between sampled positions.
+ */
 struct Node {
     Word actor;
     int visits = 0;
@@ -829,9 +1188,20 @@ struct Node {
 
 /*!
  * @brief Select an edge among the actions available in the current sampled world.
+ *
+ * Updates action availability for the current menu and selects an edge using
+ * the configured exploration rule.
  */
 Candidate pick(Index parent, const Node& node, std::vector<Edge>& edges, EdgeDirectory& edge_directory,
-               std::vector<Candidate>& menu, SearchSelection selection, Word observer) {
+               std::span<Candidate> menu, SearchSelection selection, Word observer, bool widening) {
+    if (widening) {
+        // Same visit-to-width schedule as the Python preset. Keep pass in its initial prefix.
+        const auto width = widening_width(node.visits);
+        if (width < menu.size()) {
+            std::partial_sort(menu.begin(), menu.begin() + width, menu.end(), widening_before);
+            menu = menu.first(width);
+        }
+    }
     for (auto& candidate : menu) {
         const auto [entry, inserted] = edge_directory.try_emplace(
             EdgeKey{parent, candidate.key}, static_cast<Index>(edges.size()));
@@ -870,9 +1240,13 @@ Candidate pick(Index parent, const Node& node, std::vector<Edge>& edges, EdgeDir
 /*!
  * @brief Reuse sampled runtime positions to search a shared information-set tree.
  * Try to condition sampled worlds on recorded evidence and restore each world with its undo journal after use.
+ *
+ * Admits sampled roots that agree with the live actor's information and canonical menu.
+ * Each trajectory advances one concrete world while contributing to the shared tree.
  */
 bool information_search(const PriorityPosition& position, const SampledSearchConfig& config,
-                        InformationSearchResult& output, std::vector<RootActionStatistics>* rows) {
+                        InformationSearchResult& output, std::vector<RootActionStatistics>* rows,
+                        SearchBackend backend, std::vector<PriorityAction>* plan) {
     if (position.fields[closed] || position.fields[phase] == code(Phase::isolated)
             || position.fields[phase] == code(Phase::pregame)) return false;
     PositionImage original;
@@ -884,25 +1258,60 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     root_view.inherit(prefix, observer);
     root_view.observe(position);
     const auto root_key = root_view.identity(observer);
-    std::vector<Candidate> root_menu;
-    collect_menu(root_menu, position);
-    identify_menu(root_menu, position, root_view);
+    const bool flat = flat_backend(backend);
+    const bool symmetry = symmetric_target_backend(backend);
+    const bool widening = backend == SearchBackend::ismcts_widening || backend == SearchBackend::ismcts_flat_widening
+        || backend == SearchBackend::ismcts_widening_target_symmetry;
+    const bool ranked_menu = (widening && !config.model) || symmetry;
+    const bool weighted = config.selection == SearchSelection::heuristic_puct || config.model;
+    PlanDirectory plans;
+    std::vector<Candidate> menu, root_menu;
+    WideningMenu root_widening, widening_menu;
+    const auto prepare_ranked_menu = [&](WideningMenu& choices, const PriorityPosition& state,
+                                         const InformationView& view, PriorityPosition* writable) {
+        if (symmetry) choices.fold_symmetric_targets(state, view);
+        choices.identify(state, view);
+        if (flat && choices.composes(state)) {
+            choices.expand(menu);
+            if (writable) {
+                flatten_menu(menu, *writable, view, plans, true);
+            } else {
+                auto scratch = state;
+                flatten_menu(menu, scratch, view, plans, true);
+            }
+            choices.assign_flat(menu);
+        }
+        if (widening || weighted) choices.score(state);
+    };
+    if (ranked_menu) {
+        root_widening.collect(position);
+        prepare_ranked_menu(root_widening, position, root_view, nullptr);
+    } else {
+        collect_menu(root_menu, position);
+        identify_menu(root_menu, position, root_view);
+        if (flat && std::ranges::any_of(root_menu, [&](const Candidate& candidate) {
+            return position.composition_after(candidate.move) != Decision::priority;
+        })) {
+            auto scratch = position;
+            flatten_menu(root_menu, scratch, root_view, plans, weighted || widening);
+        }
+    }
 
     std::vector<std::unique_ptr<PriorityPosition>> worlds;
     std::vector<InformationView> initial_views;
     std::vector<std::vector<Candidate>> initial_menus;
+    std::vector<WideningMenu> initial_widening;
     worlds.reserve(config.worlds);
     initial_views.reserve(config.worlds);
-    initial_menus.reserve(config.worlds);
-    std::vector<Candidate> menu;
+    if (ranked_menu) initial_widening.reserve(config.worlds);
+    else initial_menus.reserve(config.worlds);
     std::vector<float> scores;
     std::vector<PriorityAction> inference_menu;
     const auto inference = config.model ? std::make_unique<PooledInference>() : nullptr;
     InformationSearchResult result{};
     auto& summary = result.summary;
-    const bool weighted = config.selection == SearchSelection::heuristic_puct || config.model;
     const auto priors = [&](std::vector<Candidate>& candidates, const PriorityPosition& world, const InformationView& view) {
-        if (!weighted || candidates.size() <= 1) return;
+        if ((!weighted && !widening) || candidates.size() <= 1) return;
         if (config.model) {
             inference_menu.clear();
             for (const auto& row : candidates) inference_menu.push_back(row.move);
@@ -937,6 +1346,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         }
         return world.material_value(observer);
     };
+    // Use the root identity and canonical menu as separate checks on sample admission.
     const auto admit_world = [&](std::unique_ptr<PriorityPosition> world, const InformationView* replayed) {
         InformationView view(config.knowledge, observer);
         if (replayed) {
@@ -947,14 +1357,22 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         }
         view.inherit(prefix, observer);
         view.observe(*world);
-        collect_menu(menu, *world);
-        identify_menu(menu, *world, view);
-        if (view.identity(observer) != root_key || menu.size() != root_menu.size()
-                || !std::equal(menu.begin(), menu.end(), root_menu.begin(),
-                               [](const Candidate& a, const Candidate& b) { return a.key == b.key; })) return false;
+        if (view.identity(observer) != root_key) return false;
+        if (ranked_menu) {
+            widening_menu.collect(*world);
+            prepare_ranked_menu(widening_menu, *world, view, world.get());
+            if (!widening_menu.matches(root_widening)) return false;
+            initial_widening.push_back(std::move(widening_menu));
+        } else {
+            collect_menu(menu, *world);
+            identify_menu(menu, *world, view);
+            if (flat) flatten_menu(menu, *world, view, plans, weighted || widening);
+            if (menu.size() != root_menu.size() || !std::ranges::equal(menu, root_menu,
+                    std::equal_to<>{}, &Candidate::key, &Candidate::key)) return false;
+            initial_menus.push_back(menu);
+        }
         if (replayed) view.inherit_sampled_opponent(*replayed, 1 - observer);
         initial_views.push_back(view);
-        initial_menus.push_back(menu);
         worlds.push_back(std::move(world));
         return true;
     };
@@ -984,6 +1402,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             worlds.clear();
             initial_views.clear();
             initial_menus.clear();
+            initial_widening.clear();
         }
     }
     if (worlds.empty()) {
@@ -996,7 +1415,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     }
     const auto world_count = static_cast<Word>(worlds.size());
     if (config.model) priors(root_menu, position, root_view);
-    for (int index = 0; index < world_count; ++index) {
+    for (int index = 0; !ranked_menu && index < world_count; ++index) {
         auto& candidates = initial_menus[index];
         if (config.model) {
             for (std::size_t i = 0; i < candidates.size(); ++i) candidates[i].prior = root_menu[i].prior;
@@ -1005,12 +1424,13 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         }
     }
     summary.worlds = world_count;
-    summary.root_actions = static_cast<Word>(root_menu.size());
+    summary.root_actions = static_cast<Word>(ranked_menu ? root_widening.size() : root_menu.size());
     std::unordered_map<Digest, Index, DigestHash> lookup;
     lookup.emplace(root_key, 0);
     std::vector<Node> nodes{{observer}};
     std::vector<Edge> edges;
     EdgeDirectory edge_directory;
+    std::vector<ActionKey> selected_root_keys;
     nodes.reserve(config.iterations + 1);
     edges.reserve(2 * config.iterations);
     std::array<std::pair<Index, Index>, search_depth_limit + search_settlement_limit> path;
@@ -1024,32 +1444,55 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         bool frontier = false, evaluated_early = false, current_view = true;
         double early = 0;
         for (int step = 0; step < limit && !world.fields[closed]; ++step) {
-            if (step == 0) {
+            WideningMenu* choices = nullptr;
+            if (ranked_menu) {
+                choices = step == 0 ? &initial_widening[sample] : &widening_menu;
+                if (step != 0) {
+                    choices->collect(world);
+                    if (!current_view && !choices->forced_pass()) view.observe(world);
+                    prepare_ranked_menu(*choices, world, view, &world);
+                }
+            } else if (step == 0) {
                 menu = initial_menus[sample];
             } else {
                 collect_menu(menu, world);
                 const bool forced_pass = menu.size() == 1 && menu.front().move == pass_action;
                 if (!current_view && !forced_pass) view.observe(world);
                 identify_menu(menu, world, view);
+                if (flat) flatten_menu(menu, world, view, plans, weighted || widening);
                 priors(menu, world, view);
             }
-            if (menu.empty()) return false;
-            auto move = menu.front();
+            const auto count = choices ? choices->size() : menu.size();
+            if (!count) return false;
+            Candidate move;
             const Word actor = world.actor();
-            if (step == 0 || menu.size() > 1) {
+            // Keep forced continuations in the simulation. Only decisions with alternatives
+            // and the initial decision participate in tree selection.
+            if (step == 0 || count > 1) {
                 const auto key = view.identity(actor);
                 const auto [entry, inserted] = lookup.try_emplace(key, static_cast<Index>(nodes.size()));
                 if (inserted) nodes.push_back({actor});
                 auto& node = nodes[entry->second];
                 node.worlds |= std::uint64_t{1} << sample;
-                move = pick(entry->second, node, edges, edge_directory, menu, config.selection, observer);
+                auto visible = choices ? choices->prefix(widening ? widening_width(node.visits) : count) : std::span{menu};
+                move = pick(entry->second, node, edges, edge_directory, visible, config.selection, observer,
+                            widening && !choices);
+                if (choices && entry->second == 0 && !edges[move.edge].visits) selected_root_keys.push_back(move.key);
                 frontier |= !edges[move.edge].visits;
                 path[path_size++] = {entry->second, move.edge};
+            } else {
+                move = choices ? choices->prefix(1).front() : menu.front();
             }
-            view.record(world, move.move, move.key);
+            view.record(world, move.move, move.continuation.empty() ? move.key : view.action(world, move.move));
             const auto mark = world.changes.size();
             world.apply_legal(move.move);
             ++summary.search.advances;
+            for (const auto action : move.continuation) {
+                view.observe(world);
+                view.record(world, action, view.action(world, action));
+                world.apply_legal(action);
+                ++summary.search.advances;
+            }
             const bool settled = world.settled_for_search();
             const bool stop = world.fields[closed] || (settled && (frontier || step + 1 >= config.depth));
             // Pass was already recorded. Only defer the next projection while every
@@ -1074,9 +1517,14 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             edges[chosen].total += score;
         }
         summary.search.max_undo = std::max(summary.search.max_undo, static_cast<Word>(world.changes.size()));
+        // Reuse this world at its sampled root for its next trajectory.
         world.restore(0, saved_key);
     }
 
+    if (ranked_menu) {
+        if (rows) root_widening.expand(root_menu);
+        else root_widening.selected(root_menu, selected_root_keys);
+    }
     const Edge* best = nullptr;
     if (rows) rows->reserve(root_menu.size());
     for (const auto& move : root_menu) {
@@ -1089,6 +1537,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         if (!best || visits > best->visits || (visits == best->visits && edge->total > best->total)) {
             best = edge;
             summary.search.choice = move.move;
+            if (plan) {
+                plan->assign(1, move.move);
+                plan->insert(plan->end(), move.continuation.begin(), move.continuation.end());
+            }
         }
     }
     if (!best) return false;

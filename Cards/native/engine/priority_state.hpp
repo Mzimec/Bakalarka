@@ -3,15 +3,21 @@
  * @brief Compact, reversible runtime shared by the native rules and search.
  * Defines field offsets, a full-state Zobrist key, action generation and
  * the helpers used by each rule implementation file.
+ *
+ * A layout assigns offsets into a flat word buffer for the selected game features.
+ * Slots and revisions identify cards and their incarnations. Journaled writes update
+ * the position key so a search can revisit the same root after exploring a branch.
  */
 #pragma once
 
-#include "rules/card_rules.hpp"
+#include "../rules/card_rules.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cassert>
+#include <climits>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <span>
@@ -22,7 +28,7 @@ namespace cards::detail {
 using Word = std::int32_t;
 using Mask = std::uint32_t;
 
-constexpr int block_bits = std::numeric_limits<Mask>::digits;
+constexpr int block_bits = sizeof(Mask) * CHAR_BIT;
 constexpr int block_count = cards_capacity / block_bits;
 constexpr int slot_bits = 8;
 constexpr Word slot_mask = (1 << slot_bits) - 1;
@@ -241,6 +247,9 @@ inline bool valid_player_replacement(const PlayerEventReplacement& rule) {
 constexpr bool matches_damage_amount(const DamageCondition& condition, Word amount) noexcept {
     return amount >= condition.minimum && (!condition.maximum || amount <= condition.maximum);
 }
+/*!
+ * @brief Describes the origin and controller of a damage event for replacement conditions.
+ */
 struct DamageContext {
     DamageOrigin origin{};
     Word controller = no_target;
@@ -261,8 +270,23 @@ bool sample_hidden_cards(PositionImage& image, Word observer, const SampledSearc
 void normalize_priors(std::span<float> scores) noexcept;
 bool sampled_search(const PriorityPosition& position, const SampledSearchConfig& config, SampledSearchResult& output,
                     std::vector<RootActionStatistics>* rows);
+constexpr bool symmetric_target_backend(SearchBackend backend) noexcept {
+    return backend == SearchBackend::ismcts_target_symmetry || backend == SearchBackend::ismcts_widening_target_symmetry;
+}
+constexpr bool information_backend(SearchBackend backend) noexcept {
+    return backend == SearchBackend::ismcts || backend == SearchBackend::ismcts_flat
+        || backend == SearchBackend::ismcts_widening || backend == SearchBackend::ismcts_flat_widening
+        || symmetric_target_backend(backend);
+}
+constexpr bool flat_backend(SearchBackend backend) noexcept {
+    return backend == SearchBackend::ismcts_flat || backend == SearchBackend::ismcts_flat_widening;
+}
+constexpr bool information_model_backend(SearchBackend backend) noexcept {
+    return information_backend(backend) && !flat_backend(backend) && !symmetric_target_backend(backend);
+}
 bool information_search(const PriorityPosition& position, const SampledSearchConfig& config, InformationSearchResult& output,
-                        std::vector<RootActionStatistics>* rows);
+                        std::vector<RootActionStatistics>* rows, SearchBackend backend = SearchBackend::ismcts,
+                        std::vector<PriorityAction>* plan = nullptr);
 struct InformationView;
 struct PooledEncoder;
 struct EntityEncoder;
@@ -324,6 +348,8 @@ constexpr bool supported_phase(Phase step) {
 
 /*!
  * @brief Storage requirements derived from card definitions and position options.
+ *
+ * Select optional storage from the position's roster and imported rule records.
  */
 struct LayoutFeatures {
     bool tokens = false, triggers = false, keywords = false, toughness = false;
@@ -340,6 +366,9 @@ struct LayoutFeatures {
  * @brief Offsets of live fields and optional slabs in the position's flat buffer.
  * Offsets remain fixed for the lifetime of a position, so undo records can
  * refer to words by index across all simulated actions.
+ *
+ * Translates slot and bitset indexes into word offsets. Disabled feature ranges
+ * consume no space in the position buffer.
  */
 struct Layout {
     explicit constexpr Layout(Word cards, Word opening_hand = 0, LayoutFeatures features = {})
@@ -401,7 +430,7 @@ struct Layout {
     constexpr auto bindings(Word index) const noexcept { return stack_bindings + index * extra_bindings; }
 };
 static_assert(Layout(cards_capacity, cards_capacity / 2, {true, true, true, true, true, true, true, true, true, cards_capacity}).words
-              <= std::numeric_limits<std::uint16_t>::max());
+              <= UINT16_MAX);
 
 constexpr std::uint64_t random_word(std::size_t field, Word content) noexcept {
     auto bits = (static_cast<std::uint64_t>(field) << 32) | static_cast<std::uint32_t>(content);
@@ -433,6 +462,8 @@ bool valid(const PositionImage& image);
 
 /*!
  * @brief Undo record for one changed word in the live position.
+ *
+ * The old value is sufficient because undo walks entries in reverse write order.
  */
 struct Change {
     Word old_value;
@@ -445,6 +476,9 @@ static_assert(sizeof(Change) == 8);
  * @brief Mutable rules state for one concrete world.
  * The simulator owns the flat storage and undo journal. Card definitions
  * are shared catalog data and different positions own independent mutable fields.
+ *
+ * Public methods operate at decision boundaries. The rule helpers share one
+ * journal so a failed action can reverse changes made across several modules.
  */
 struct PriorityPosition {
     friend struct ModularPolicy;
@@ -458,11 +492,22 @@ struct PriorityPosition {
     explicit PriorityPosition(const PositionImage& image);
     void export_image(PositionImage& output) const noexcept;
     static PriorityPosition* start_game(const GameConfig& config);
+    /*!
+     * @brief Check loaded board relationships against the current rules and derived indexes.
+     */
     bool valid_board_snapshot() const noexcept;
+    /*!
+     * @brief Request a zone move using the given entry options, including any required replacement choices.
+     */
     bool apply_zone_move(Word card, Zone destination, BattlefieldEntry entry = {});
     bool apply_control_change(Word card, Word controller);
     Word battlefield_types(Word card) const noexcept {
         return valid_card(card) && in_zone(card, Zone::battlefield) ? permanent_types(card) : 0;
+    }
+    bool battlefield_facts(Word card, TriggerFacts& result) const noexcept {
+        if (!valid_card(card) || !in_zone(card, Zone::battlefield)) return false;
+        result = source_facts(card);
+        return true;
     }
     bool install_zone_replacement(ZoneReplacement rule, std::span<const EventInstruction> code = {});
     bool install_player_replacement(PlayerEventReplacement rule, std::span<const EventInstruction> code = {});
@@ -478,24 +523,54 @@ struct PriorityPosition {
     }
 
     /*!
-     * @brief Stream the AI menu with automatic mana and duplicate land plays folded.
-     * The live menu can still expose manual mana and concession.
+     * @brief Stream the AI menu, preserving mana responses from threatened sources.
+     * Ordinary mana payment remains implicit and duplicate land plays share an entry.
      */
-    template<class Consumer>
-    void enumerate_sampled_search(Consumer consume) const {
+    template<class Consumer, class Bindings = std::nullptr_t>
+    void enumerate_sampled_search(Consumer consume, Bindings bindings = nullptr) const {
         using namespace cards::detail;
         std::array<bool, cards::catalog.size()> offered_lands{};
         enumerate([&](PriorityAction action) {
             const auto type = static_cast<ActionKind>(action.kind);
-            if (type == ActionKind::tap_mana || type == ActionKind::concede) return;
-            if (type == ActionKind::activate && definition(action.card).activations[cards::activation_index(action.ability)].mana) return;
+            if (type == ActionKind::concede) return;
+            if ((type == ActionKind::tap_mana
+                    || (type == ActionKind::activate
+                        && definition(action.card).activations[cards::activation_index(action.ability)].mana))
+                    && !mana_source_threatened(action.card)) return;
             if (type == ActionKind::play_land) {
                 auto& seen = offered_lands[definition_id(action.card) - 1];
                 if (seen) return;
                 seen = true;
             }
             consume(action);
-        });
+        }, bindings);
+    }
+
+    /*! @brief Test whether the next stack item can make a mana source unavailable. */
+    bool mana_source_threatened(Word card) const noexcept;
+
+    /*! @brief Identify the damage spells that can use interchangeable target choices. */
+    bool can_merge_spell_targets(PriorityAction action, bool paired) const noexcept;
+    /*! @brief Collect interchangeable battlefield slots in a settled priority window. */
+    bool equivalent_target_groups(std::array<Word, cards_capacity>& groups) const noexcept;
+
+    /*! @brief Check the size of the remaining combat declaration before building its combinations. */
+    bool declaration_fits(std::size_t maximum) const noexcept;
+
+    /*! @brief Report the next construction decision when one player's action still needs input. */
+    Decision composition_after(PriorityAction action) const noexcept {
+        using namespace cards::detail;
+        const auto choice = current_decision();
+        if (choice == Decision::attackers || choice == Decision::blockers) {
+            return next_declaration_card(choice, action.card) == no_target ? Decision::priority : choice;
+        }
+        if (choice == Decision::spell_target) {
+            return fields[draft_count] + 1 < definition(action.card).spell_binding_count(fields[draft_mode])
+                ? choice : Decision::priority;
+        }
+        if (choice == Decision::priority && action.kind == code(ActionKind::cast)
+                && definition(action.card).uses_target_draft(action.ability)) return Decision::spell_target;
+        return Decision::priority;
     }
 
     /*!
@@ -539,6 +614,10 @@ struct PriorityPosition {
      * Copy-dependent masks are restored when definition overrides can change.
      */
     template<bool HashChanges, bool TrackCopies>
+    /*!
+     * @brief The template controls whether to reverse the hash contributions per write and
+     * whether to rebuild classification after restoring a copied definition.
+     */
     void rollback(std::size_t mark) noexcept {
         dynamic_type_cached = false;
         for (auto index = changes.size(); index > mark; --index) {
@@ -558,8 +637,8 @@ struct PriorityPosition {
      * @brief Stream legal actions for the current native decision.
      * Replacement, setup and compound decisions dispatch before ordinary priority.
      */
-    template<class Consumer>
-    void enumerate(Consumer consume) const {
+    template<class Consumer, class Bindings = std::nullptr_t>
+    void enumerate(Consumer consume, Bindings bindings = nullptr) const {
         using namespace cards::detail;
         if (fields[closed]) return;
         if (fields[replacement_decision]) {
@@ -687,12 +766,12 @@ struct PriorityPosition {
             if (!def.payments.empty()) {
                 for_each_payment(actor, def.payments, no_target,
                     [&](Word payment) { return spell_cost(actor, def, payment); },
-                    [&](Word key) { enumerate_spell_modes(card, actor, def, key, consume); });
+                    [&](Word key) { enumerate_spell_modes(card, actor, def, key, consume, bindings); });
                 return;
             }
             auto& cost = costs[definitions[card] - 1];
             if (!cost) cost = mana_available(actor, spell_cost(actor, def)) ? 1 : -1;
-            if (cost > 0) enumerate_spell_modes(card, actor, def, 0, consume);
+            if (cost > 0) enumerate_spell_modes(card, actor, def, 0, consume, bindings);
         };
         for (int b = 0; b < layout.blocks; ++b) {
             for (Mask hand = mask(layout.zone(Zone::hand) + b) & owners[actor][b]; hand; hand &= hand - 1) {
@@ -711,6 +790,8 @@ struct PriorityPosition {
     /*!
      * @brief Validate a caller-supplied descriptor against the current decision.
      * An action legal at an earlier snapshot must be checked again after a move.
+     *
+     * Checks the action against the active decision, including applicable targets and costs.
      */
     bool legal(PriorityAction action) const noexcept {
         using namespace cards::detail;
@@ -822,6 +903,10 @@ struct PriorityPosition {
         }
     }
 
+    /*!
+     * @brief Return the player responsible for the current decision. A replacement, trigger
+     * or combat choice can belong to a player other than the one with priority.
+     */
     Word actor() const noexcept {
         using namespace cards::detail;
         if (fields[replacement_decision]) return fields[replacement_actor];
@@ -934,6 +1019,9 @@ private:
 
     /*!
      * @brief Local replay state for one attempt at a potentially interruptible action.
+     *
+     * Keeps the ordered answers for the current attempt and a cursor for consumption.
+     * The persisted position carries the data needed to rebuild it on a later call.
      */
     struct ReplacementReplay {
         std::array<std::uint8_t, replacement_choice_capacity> choices;
@@ -956,17 +1044,26 @@ private:
     bool can_bind_provider(const ReplacementSource& source) const noexcept;
     bool matches_controller(Word selector, const ReplacementSource& provider, Word who) const noexcept;
     bool matches_recipient(const PlayerEventReplacement& rule, Word who, Word creature) const noexcept;
+    /*!
+     * @brief Carries a proposed zone transition and entry details before commit.
+     */
     struct ZoneMove {
         Word card;
         Zone source, destination;
         BattlefieldEntry entry{};
         Word attached_to = no_target;
     };
+    /*!
+     * @brief Carries draw follow-up instructions and the mask of rules already considered.
+     */
     struct DrawReplacement {
         std::vector<EventInstruction> operations;
         Mask considered = 0;
     };
 
+    /*!
+     * @brief Represents the proposed damage, draw or zone event while providers can still rewrite it.
+     */
     struct ReplacementEvent {
         PlayerEvent type;
         Word actor, subject;
@@ -997,11 +1094,17 @@ private:
     ReplacementEvent rewrite_event(ReplacementEvent event);
     bool competing_damage(Word target) const noexcept;
     bool has_shared_damage(cards::detail::DamageContext damage) const noexcept;
+    /*!
+     * @brief Identifies one source's damage to one target with its current amount.
+     */
     struct DamagePacket {
         Word source, target, amount;
     };
     /*!
      * @brief Packets waiting for shared replacements and simultaneous damage application.
+     *
+     * Per-player masks identify occupied packet rows. Amounts can be updated while
+     * applying a shared replacement before the damage is committed.
      */
     struct DamageBatch {
         explicit DamageBatch(Word source = no_target, Word other_source = no_target) noexcept
@@ -1071,7 +1174,7 @@ private:
     void capture_creature_entered(Word source);
     void gain_life(Word who, Word amount);
     void change_life(Word who, Word amount);
-    void settle_continuous();
+    void settle_continuous(bool force = false);
     void finish_resolution(bool opens_on_loss = true);
     void place_trigger(Word card);
     bool open_trigger_target(Word who);
@@ -1218,6 +1321,10 @@ private:
         write(field, std::bit_cast<Word>(mask(field) | bit(card)));
     }
 
+    /*!
+     * @brief Record the previous word and replace its contribution to the incremental key.
+     * Equal values leave both the journal and the key untouched.
+     */
     void write(std::size_t field, Word next) {
         if (fields[field] == next) return;
         changes.push_back({fields[field], static_cast<std::uint16_t>(field)});
@@ -1227,12 +1334,18 @@ private:
 
     Mask mask(std::size_t field) const noexcept { return std::bit_cast<Mask>(fields[field]); }
     bool valid_card(Word card) const noexcept { return card >= 0 && card < fields[cards::detail::card_count]; }
+    /*!
+     * @brief Look up the original catalog entry, using roster metadata for cards or slot metadata for tokens.
+     */
     Word physical_definition_id(Word card) const noexcept {
         return card < layout.roster ? definitions[card] : fields[layout.token_meta + card - layout.roster] >> 1;
     }
     Word copied_kind(Word card) const noexcept {
         return layout.stores_copies() ? fields[layout.copies + card] : 0;
     }
+    /*!
+     * @brief Look up the effective catalog entry, honoring an active copy override.
+     */
     Word definition_id(Word card) const noexcept {
         const auto copied = copied_kind(card);
         return copied ? copied : physical_definition_id(card);
@@ -1247,6 +1360,9 @@ private:
     Word temporary_toughness(Word card) const noexcept {
         return layout.toughness_storage ? fields[layout.temporary_toughness + card] : 0;
     }
+    /*!
+     * @brief Carry evaluated power, toughness and keyword contributions between layer helpers.
+     */
     struct AuraStats { Word power = 0, toughness = 0, keywords = 0; };
     AuraStats aura_stats(Word card) const noexcept;
     AuraStats continuous_stats(Word card, bool include_cda = true) const noexcept;
@@ -1376,6 +1492,9 @@ private:
             && in_zone(cost, Zone::battlefield) && controller_of(cost) == actor && definition(cost).has_subtype(ability.sacrifice_subtype);
     }
 
+    /*!
+     * @brief Carries a proposed set of mana activations and the pool left after the cost.
+     */
     struct ManaPayment {
         std::array<Word, color_count> pool{};
         std::array<Word, cards_capacity> sources{};
@@ -1670,8 +1789,9 @@ private:
     /*!
      * @brief Build available mode or target-count choices for one legal mana payment.
      */
-    template<class Consumer>
-    void enumerate_spell_modes(Word card, Word actor, const cards::Definition& def, Word payment, Consumer consume) const {
+    template<class Consumer, class Bindings>
+    void enumerate_spell_modes(Word card, Word actor, const cards::Definition& def, Word payment,
+                               Consumer consume, Bindings bindings) const {
         if (def.has_target_range()) {
             Word count = 0;
             for_each_target(def.target, actor, [&](Word target) { count += target != card; });
@@ -1683,26 +1803,48 @@ private:
             return;
         }
         if (def.modes.empty()) {
-            enumerate_spell_bindings(card, actor, def, payment, consume);
+            enumerate_spell_bindings(card, actor, def, payment, consume, bindings);
             return;
         }
         for (Word mode = 1; mode <= def.mode_count(); ++mode) {
             const auto choice = cards::cast_key(mode, payment);
-            if (mode_conditions(def, choice, actor)) enumerate_spell_bindings(card, actor, def, choice, consume);
+            if (mode_conditions(def, choice, actor)) enumerate_spell_bindings(card, actor, def, choice, consume, bindings);
         }
     }
 
     /*!
      * @brief Emit concrete small bindings or the opening action of a staged cast.
      */
-    template<class Consumer>
-    void enumerate_spell_bindings(Word card, Word actor, const cards::Definition& def, Word choice, Consumer consume) const {
+    template<class Consumer, class Bindings>
+    void enumerate_spell_bindings(Word card, Word actor, const cards::Definition& def, Word choice,
+                                  Consumer consume, Bindings bindings) const {
         using namespace cards::detail;
         if (layout.extra_bindings && def.spell_binding_count(choice) > 2) {
             if (available_spell_bindings(def, choice, actor, card)) consume(PriorityAction{code(ActionKind::cast), card, no_target, choice});
             return;
         }
         const auto targets = def.spell_targets(choice);
+        if constexpr (!std::is_same_v<Bindings, std::nullptr_t>) {
+            // These slots are independent, publicly addressable, and have one
+            // heuristic score per first target under the non-modal scoring rules.
+            const auto groupable = [](cards::TargetSpec spec) {
+                return spec.type != cards::Target::none && spec.type != cards::Target::spell
+                    && spec.zone == Zone::battlefield;
+            };
+            if (def.modes.empty() && def.effect != cards::Effect::modal && !def.discard_cost
+                    && !targets.distinct && groupable(targets.first) && groupable(targets.second)) {
+                std::array<Word, cards_capacity + 2> first, second;
+                std::size_t first_count = 0, second_count = 0;
+                for_each_target(targets.first, actor, [&](Word target) { first[first_count++] = target; });
+                if (!first_count) return;
+                for_each_target(targets.second, actor, [&](Word target) { second[second_count++] = target; });
+                if (second_count) {
+                    bindings(PriorityAction{code(ActionKind::cast), card, no_target, choice},
+                             std::span{first}.first(first_count), std::span{second}.first(second_count));
+                }
+                return;
+            }
+        }
         for_each_target(targets.first, actor, [&](Word target) {
             for_each_target(targets.second, actor, [&](Word second) {
                 if (targets.distinct && (def.has_target_range() ? target >= second : target == second)) return;

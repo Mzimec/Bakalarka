@@ -1,14 +1,19 @@
 /*!
  * @file search_belief.cpp
  * @brief Maintain known card locations and sample hidden slots for search.
+ *
+ * Builds candidate library and hand assignments from the search knowledge and root position.
+ * Each sample gives the simulator a concrete hidden state while preserving known information.
  */
-#include "engine/priority_state.hpp"
+#include "../engine/priority_state.hpp"
 
 using namespace cards::detail;
 
 namespace {
 /*!
  * @brief Hold the sampled card order used to rebuild a library.
+ *
+ * Tracks the sequence of slot IDs currently in one seat's library.
  */
 struct LibraryOrder {
     std::array<Word, cards_capacity> slots;
@@ -33,6 +38,8 @@ bool still_in_library(const PositionImage& image, Word slot) noexcept {
 
 /*!
  * @brief Resample one player's unknown hand and library slots subject to the observer's knowledge.
+ *
+ * Assigns candidate hidden cards to one seat while respecting the known hand and library portions.
  */
 bool sample_player(PositionImage& image, Word owner, Word observer,
                    const SampledSearchConfig& config, std::uint32_t& cursor,
@@ -135,6 +142,8 @@ bool sample_player(PositionImage& image, Word owner, Word observer,
 
 /*!
  * @brief Write a determinization into a detached position image.
+ *
+ * Samples both seats from a seed cursor supplied by the caller so repeated attempts use distinct draws.
  */
 bool cards::detail::sample_hidden_cards(PositionImage& image, Word observer, const SampledSearchConfig& config,
                                        std::uint32_t& cursor, std::span<const Word> observed_draws) noexcept {
@@ -147,6 +156,9 @@ bool cards::detail::sample_hidden_cards(PositionImage& image, Word observer, con
 
 /*!
  * @brief Update tracked known locations after a real action using the before and after images.
+ *
+ * Retains publicly revealed cards in hand and updates the known ends of each
+ * player's library as cards move.
  */
 void cards_priority_update_knowledge(SearchKnowledge* knowledge, const PositionImage* before,
                                      PriorityAction action, const PositionImage* after) noexcept {

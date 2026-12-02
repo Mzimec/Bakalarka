@@ -1,8 +1,11 @@
 /*!
  * @file modular_policy.cpp
  * @brief Implement the native modular agent's decision heuristics.
+ *
+ * Combines situation-specific heuristics for casting, combat and other native decisions.
+ * Scores are expressed from the deciding player's perspective and compared over the current menu.
  */
-#include "engine/priority_state.hpp"
+#include "../engine/priority_state.hpp"
 
 using namespace cards;
 using namespace cards::detail;
@@ -41,6 +44,8 @@ int cmc(const Definition& def) noexcept {
 
 /*!
  * @brief Keep decision-local planning and attempted-action history for one agent.
+ *
+ * Uses the live decision to choose which family of heuristics ranks the legal menu.
  */
 struct ModularPolicy {
     using Word = cards::detail::Word;
@@ -262,6 +267,8 @@ struct ModularPolicy {
 
     /*!
      * @brief Choose a legal action for the current prompt and update policy memory.
+     *
+     * Ranks the current legal choices and returns the selected native action.
      */
     bool choose(const PriorityPosition& p, PriorityAction& output) {
         const auto who = p.actor();
@@ -340,6 +347,9 @@ ModularPolicy* cards_modular_create() noexcept {
 
 void cards_modular_destroy(ModularPolicy* policy) noexcept { delete policy; }
 
+/*!
+ * @brief Chooses an action for the current position through the opaque policy handle.
+ */
 int cards_modular_choose(ModularPolicy* policy, const PriorityPosition* position, PriorityAction* output) noexcept {
     if (!policy || !position || !output || position->fields[closed]) return 0;
     try {

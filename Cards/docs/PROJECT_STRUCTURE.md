@@ -5,6 +5,7 @@ a interaktivní hra běží v `cards_native`. CMake se spouští z kořene.
 
 ```text
 CMakeLists.txt
+CMakePresets.json    Windows presety pro nativní build a IntelliSense
 Cards/
   native/
     api/             Rozhraní knihovny a řízení zápasů
@@ -12,9 +13,9 @@ Cards/
     rules/           Katalog karet, schopnosti, boj a efekty
     ai/              IS-MCTS, PIMC a heuristický agent
     model/           Nativní encodery a inference
-    cli/             Hra a načítání balíčků
+    cli/             Hra, builder příkazů, autopass, zobrazení a načítání balíčků
     generated/       Verzované katalogy používané při kompilaci
-    checks/          Nativní C++ testy
+    checks/          Nativní C++ testy pravidel, search a konzole
   data/              Balíčky a data karet
   docs/              Návody a technická dokumentace
   report/            Měření a vývojové záznamy
@@ -38,15 +39,17 @@ git worktree add --detach ../Bakalarka-python python
 $cardsReference = (Resolve-Path ../Bakalarka-python/Cards).Path
 ```
 
-Závislosti Pythonu se instalují podle `requirements.txt` a pro testy
-encoderů podle `requirements-training.txt` z referenčního adresáře
-`Cards`. Následující příkazy z kořene `main` zapnou volitelné kontroly
-s interpretem z připraveného prostředí.
+V aktivním Python prostředí nainstaluj závislosti z referenčního
+adresáře `Cards`. Soubor `requirements-training.txt` zahrnuje také
+základní závislosti a přidává NumPy pro testy encoderů a inference.
+Následující příkazy z kořene `main` zapnou volitelné kontroly s tímto
+interpretem.
 
 ```powershell
+python -m pip install -r "$cardsReference/requirements-training.txt"
 $cardsPython = (Get-Command python).Source
-cmake -S . -B Cards/artifacts/cpp-priority-build "-DCARDS_PYTHON_EXECUTABLE=$cardsPython" "-DCARDS_PYTHON_REFERENCE_DIR=$cardsReference"
-cmake --build Cards/artifacts/cpp-priority-build --config Release
+cmake --preset msvc-x64 "-DCARDS_PYTHON_EXECUTABLE=$cardsPython" "-DCARDS_PYTHON_REFERENCE_DIR=$cardsReference"
+cmake --build --preset msvc-release
 ctest --test-dir Cards/artifacts/cpp-priority-build -C Release --output-on-failure
 ```
 

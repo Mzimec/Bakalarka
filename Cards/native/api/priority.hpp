@@ -3,6 +3,9 @@
  * @brief Stable native interface for the rules engine, search and match runner.
  * Exported layouts are mirrored by foreign callers. Mutable simulation storage
  * is private to PriorityPosition.
+ *
+ * The same records describe live decisions, portable position images and the inputs to search.
+ * External callers can use opaque handles while the engine owns its internal storage and undo journal.
  */
 #pragma once
 
@@ -79,6 +82,9 @@ enum MenuFlag : std::int32_t { offer_mana = 1, offer_concede = 2 };
 /*!
  * @brief Snapshot of one physical card or reusable token slot.
  * The revision distinguishes different zone incarnations of the same slot.
+ *
+ * Stores mutable values for a card slot in a position image. Catalog and copy IDs
+ * describe its characteristics, while the revision distinguishes incarnations.
  */
 struct CardRow {
     // A vacated token slot below card_count has only its revision set.
@@ -92,6 +98,9 @@ struct CardRow {
 };
 
 // Definition ID plus the evaluated and incarnation-local characteristics of the old source.
+/*!
+ * @brief Preserves source characteristics for use when the corresponding trigger resolves.
+ */
 struct TriggerFacts {
     std::int32_t kind = 0, power = 0, toughness = 0, keywords = 0, counters = 0, damage = 0, tapped = 0, types = 0;
     auto operator<=>(const TriggerFacts&) const = default;
@@ -126,6 +135,9 @@ struct TriggerRow {
 constexpr std::int32_t zone_replacement_capacity = 8;
 constexpr std::int32_t replacement_provider_controller = -2;
 
+/*!
+ * @brief Binds a rule to the incarnation and zones where its provider remains active.
+ */
 struct ReplacementSource {
     // Zero means global. Set bit Zone in active_zones for a bound provider.
     std::int32_t slot = 0, revision = 0;
@@ -158,6 +170,9 @@ struct EventInstruction {
 inline constexpr std::int32_t event_code_capacity = 512;
 
 // Rules reference instructions owned by the position. An empty range uses the built-in transform.
+/*!
+ * @brief References slices of replacement bytecode in the position's instruction table.
+ */
 struct EventProgram {
     std::int32_t offset = 0, size = 0;
     bool operator==(const EventProgram&) const = default;
@@ -165,6 +180,9 @@ struct EventProgram {
 
 enum class EntryTap : std::int32_t { any, untapped, tapped };
 
+/*!
+ * @brief Tests proposed battlefield characteristics before an entry replacement is applied.
+ */
 struct EntryCondition {
     // An empty condition accepts every entry. Bounds read the pending entry counters.
     std::int32_t required_types = 0, excluded_types = 0;
@@ -231,6 +249,8 @@ constexpr std::int32_t replacement_choice_capacity = 4096;
  * @brief Resume data for an event interrupted by a player choice.
  * The copyable frame holds the original action and the selected prefix, so
  * the runtime can roll back and replay the pending operation.
+ *
+ * Stores the pending question and answers needed to resume a suspended action by replay.
  */
 struct ReplacementFrame {
     std::int32_t decision, actor, card, requested_zone, origin, choice_count, selected_rule;
@@ -247,6 +267,9 @@ enum class CharacteristicLayer : std::int32_t { keyword, set_pt, add_pt, multipl
 enum PermanentType : std::int32_t { creature_type = 1, land_type = 2, artifact_type = 4, enchantment_type = 8 };
 inline constexpr std::int32_t permanent_type_mask = creature_type | land_type | artifact_type | enchantment_type;
 
+/*!
+ * @brief Encodes one change to an evaluated characteristic, with tags for explicit ordering dependencies.
+ */
 struct LayerChange {
     CharacteristicLayer layer{};
     std::int32_t power = 0, toughness = 0, grant = 0, remove = 0;
@@ -256,6 +279,8 @@ struct LayerChange {
 /*!
  * @brief Continuous change bound to an incarnation or a dynamic selector.
  * The dependency group scopes ordering relationships to one application.
+ *
+ * Connects one layer instruction to its runtime target or selector and lifetime.
  */
 struct BoundLayerChange {
     std::int32_t target = 0; // Battlefield incarnation, ID plus one.
@@ -274,6 +299,9 @@ inline constexpr std::int32_t layer_change_capacity = 16;
  * @brief Portable snapshot of a game and any pending decision.
  * This is a fixed-width ABI record for import and export. The live simulator
  * packs only the storage needed by its deck and active features.
+ *
+ * Carries rules state at a decision boundary for import and export. The engine converts
+ * these public records to its own flat layout when loading the image.
  */
 struct PositionImage {
     std::int32_t life[2], mana[color_count][2];
@@ -321,6 +349,8 @@ struct PositionImage {
 
 /*!
  * @brief Initial deck definitions, rules options and deterministic setup inputs.
+ *
+ * Supplies the card definition IDs, opening-game settings and seed for a new position.
  */
 struct GameConfig {
     std::uint32_t seed;
@@ -350,6 +380,8 @@ struct BattlefieldEntry {
  * @brief Compact action descriptor interpreted according to its kind.
  * Card slots and player targets share one ID space. Spell-target and cost
  * bindings have separate fields where a decision needs both.
+ *
+ * Interprets the same compact operand fields according to the action kind and current decision.
  */
 struct PriorityAction {
     std::int32_t kind, card, target, ability = 0; // Cast uses a mode/payment key. Activation uses an ability/payment key.
@@ -369,6 +401,8 @@ struct PrioritySearchResult {
  * @brief Constraints established by the actual game for later hidden-world sampling.
  * Public hand membership survives until a card leaves the hand. Library
  * prefix and suffix lengths belong to the corresponding player.
+ *
+ * The sampler and model encoders interpret this evidence for their current viewer.
  */
 struct SearchKnowledge {
     // Only a library's owner may use their own private observations.
@@ -389,6 +423,9 @@ constexpr std::uint32_t default_history_options = use_partial_history | conditio
  * @var depth Nominal horizon in search decisions.
  * @var settlement_steps Extra allowance to finish contested rule sequences.
  * @var history Optional borrowed replay history for this search.
+ *
+ * Controls the number of sampled positions, the search budget and selection policy.
+ * An optional live history can be used to check sampled worlds against prior observations.
  */
 struct SampledSearchConfig {
     std::uint32_t seed;
@@ -418,20 +455,32 @@ struct InformationSearchResult {
     std::int32_t shared_nodes, shared_non_root_nodes, opponent_nodes;
 };
 
+/*!
+ * @brief Pairs an action with its prior at the current decision.
+ */
 struct ActionPrior {
     PriorityAction action;
     double probability;
 };
 
+/*!
+ * @brief Reports visits and the estimated value of one action at the search root.
+ */
 struct RootActionStatistics {
     PriorityAction action;
     std::int32_t visits;
     double mean_value; // Meaningful when visits > 0.
 };
 
-enum class SearchBackend : std::int32_t { ismcts, pimc, perfect_information, modular };
+enum class SearchBackend : std::int32_t {
+    ismcts, pimc, perfect_information, modular, ismcts_flat, ismcts_widening, ismcts_flat_widening,
+    ismcts_target_symmetry, ismcts_widening_target_symmetry
+};
 enum class MatchStatus : std::int32_t { win, draw, turn_limit, decision_limit, aborted, unsupported, error };
 
+/*!
+ * @brief Selects a backend and supplies the budget and model for one seat.
+ */
 struct MatchAgent {
     SearchBackend backend;
     SearchSelection selection;
@@ -439,6 +488,9 @@ struct MatchAgent {
     const PooledModel* model = nullptr;
 };
 
+/*!
+ * @brief Summarizes termination and the work performed by each seat.
+ */
 struct NativeMatchReport {
     MatchStatus status;
     std::int32_t turn, lost_players, decisions[2];
@@ -449,6 +501,8 @@ struct NativeMatchReport {
 /*!
  * @brief One completed decision reported by the match runner.
  * The event and root-statistics buffer are valid only during the callback.
+ *
+ * Carries data for one decision to the observer, with optional root search statistics.
  */
 struct NativeDecisionEvent {
     std::int32_t turn, phase, decision, actor, options;
@@ -492,6 +546,8 @@ CARDS_API void cards_priority_destroy(PriorityPosition* position) noexcept;
  */
 CARDS_API void cards_priority_image(const PriorityPosition* position, PositionImage* output) noexcept;
 CARDS_API std::int32_t cards_priority_permanent_types(const PriorityPosition* position, std::int32_t card) noexcept;
+/*! @brief Read evaluated characteristics of a battlefield permanent for presentation. */
+CARDS_API bool cards_priority_permanent_facts(const PriorityPosition* position, std::int32_t card, TriggerFacts* output) noexcept;
 /*!
  * @brief Return the player making the current decision, or no_target on a closed or null position.
  */
@@ -602,6 +658,13 @@ CARDS_API int cards_priority_information_search(const PriorityPosition* position
  */
 CARDS_API int cards_priority_choose_search(PriorityPosition* position, const SampledSearchConfig* config,
                                            SearchBackend backend, SampledSearchResult* output) noexcept;
+/*!
+ * @brief Return a search recommendation and its complete sequence of native actions.
+ * The caller supplies space for up to spell_binding_capacity + 1 actions.
+ */
+CARDS_API int cards_priority_choose_plan(PriorityPosition* position, const SampledSearchConfig* config,
+    SearchBackend backend, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
+    std::size_t* count) noexcept;
 // One search with detached root statistics. A short buffer receives no partial rows.
 /*!
  * @brief Run one sampled search and return detached root statistics.

@@ -3,6 +3,9 @@
  * @brief Immutable native instructions and definitions for the supported card catalog.
  * Rule records describe requirements, targets and operations. PriorityPosition
  * supplies each action's runtime bindings and executes those instructions.
+ *
+ * Describes the static catalog and the operands used by rule interpreters. Definitions
+ * refer to targets, conditions, effects and payments through compact records and ranges.
  */
 #pragma once
 
@@ -14,6 +17,9 @@
 
 namespace cards {
 
+// Card IDs are bounded by the public enum, independently of the generated rules.
+constexpr bool valid_definition(int id) { return id > 0 && id < static_cast<int>(CardKind::count); }
+
 enum class Effect : std::uint8_t { none, command, counter, creature, aura, program, permanent, modal };
 enum class Target : std::uint8_t { none, player, player_or_creature, spell, creature, artifact, enchantment, card };
 enum class Relation : std::uint8_t { any, own, opposing };
@@ -24,6 +30,9 @@ inline constexpr std::array permission_zones{Zone::hand, Zone::graveyard, Zone::
 /*!
  * @brief Definition-level match for one legal target.
  * Expresses the object type, zone and relationship to the actor.
+ *
+ * Encodes the required target kind, location and restrictions. The rules evaluate
+ * these criteria against a candidate slot during target selection or revalidation.
  */
 struct TargetSpec {
     constexpr TargetSpec(Target type = Target::none, Relation relation = Relation::any,
@@ -61,6 +70,9 @@ enum class Op : std::uint8_t {
 
 constexpr bool reads_library(Op op) { return op == Op::draw || op == Op::scry || op == Op::mill; }
 
+/*!
+ * @brief Describes which characteristics a creature must satisfy for a group effect.
+ */
 struct CreatureFilter {
     Subtype subtype = Subtype::none;
     std::uint16_t excluded_keywords = 0;
@@ -69,6 +81,8 @@ struct CreatureFilter {
 /*!
  * @brief Select recipients for an untargeted group effect.
  * A bound player can constrain the group without targeting its members.
+ *
+ * Specifies whose creatures an instruction visits and how it filters the group.
  */
 struct CreatureGroup {
     PlayerSelector player = PlayerSelector::opponent;
@@ -90,6 +104,9 @@ enum class Comparison : std::uint8_t { equal, at_least, at_most };
 
 /*!
  * @brief Definition-time boolean expression evaluated on the live rules state.
+ *
+ * Leaves compare a live value with a constant. Composite nodes combine child
+ * predicates to express conditions for commands and selectable modes.
  */
 struct RulePredicate {
     PredicateOp op = PredicateOp::compare;
@@ -99,6 +116,9 @@ struct RulePredicate {
     std::span<const RulePredicate> children{};
 };
 
+/*!
+ * @brief Filters the current recipient by evaluated types and its relation to the controller.
+ */
 struct TypeSelector {
     std::int32_t required, excluded;
     Relation controller = Relation::any;
@@ -106,6 +126,9 @@ struct TypeSelector {
 
 /*!
  * @brief Ordered continuous changes and their optional dynamic recipient filter.
+ *
+ * Shares a static sequence across cards. Applying it installs runtime rows that
+ * carry the bound recipient and duration required by layer evaluation.
  */
 struct LayerProgram {
     std::span<const LayerChange> changes;
@@ -116,6 +139,9 @@ struct LayerProgram {
 /*!
  * @brief One immutable rules instruction with its parameters and recipients.
  * Stable references point to static predicates and layer programs.
+ *
+ * The operation chooses how to interpret the operands. A command may bind a group,
+ * a selected target or a characteristic of the source as its amount.
  */
 struct Command {
     Op op = Op::none;
@@ -147,6 +173,9 @@ struct AuraRule {
 
 /*!
  * @brief Event subscription, source conditions and executable trigger instructions.
+ *
+ * Describes which event activates the ability and what it binds from the event.
+ * A queued trigger carries runtime facts separately from this shared definition.
  */
 struct Trigger {
     Event event;
@@ -173,7 +202,6 @@ inline constexpr std::array granted_triggers{
     Trigger{Event::opposing_creature_dies, {Op::plus_counter, 1}},
 };
 inline constexpr int first_granted_ability = 8;
-static_assert(granted_triggers.size() + 1 == static_cast<int>(GrantedTrigger::count));
 
 constexpr const Trigger* granted_ability(int index) noexcept {
     const int offset = index - first_granted_ability;
@@ -200,6 +228,9 @@ struct ManaCost {
 // Compiled alternatives contain the complete mana price for each form.
 /*!
  * @brief One supported alternative payment, including its life and X components.
+ *
+ * Captures a selectable cost variant and its contribution to the effect amount.
+ * The selected form is encoded with the action so resolution can recover it.
  */
 struct PaymentForm {
     ManaCost mana;
@@ -260,6 +291,9 @@ struct SpellTargets {
 
 /*!
  * @brief Selectable spell mode with static conditions and its effect program.
+ *
+ * Groups a mode's effect instructions with the target requirements and condition
+ * that must hold when the mode is selected.
  */
 struct SpellMode {
     std::string_view name;
@@ -268,6 +302,10 @@ struct SpellMode {
     const RulePredicate* condition = nullptr;
 };
 
+/*!
+ * @brief Describes a mana ability's output, including an alternate amount when its
+ * power threshold is met.
+ */
 struct ManaProduction {
     Color color = Color::count;
     std::uint8_t amount = 1;
@@ -278,6 +316,9 @@ struct ManaProduction {
 
 /*!
  * @brief Definition of an activated ability, including timing and payment data.
+ *
+ * Combines the ability's zone, target, costs and resolution operands. Mana-producing
+ * activations also expose their output to the automatic payment planner.
  */
 struct Activation {
     ManaCost cost{Color::white};
@@ -309,6 +350,9 @@ struct StaticRule {
 /*!
  * @brief Shared immutable metadata and executable instructions for one card kind.
  * Runtime cards identify a definition by ID and store their own mutable fields.
+ *
+ * Maps a catalog ID to the card's printed characteristics and shared rule programs.
+ * A position can refer to an alternate definition for a copied permanent.
  */
 struct Definition {
     Color color;
@@ -641,6 +685,13 @@ inline constexpr Command bond_of_discipline_commands[]{
 };
 inline constexpr Command bad_deal_commands[]{{Op::draw, 2}, {Op::force_discard, 2}, {Op::both_lose_life, 2}};
 
+constexpr std::int32_t printed_permanent_types(const Definition& def) noexcept {
+    return (def.effect == Effect::creature ? creature_type : 0) | (def.land() ? land_type : 0)
+        | (def.artifact ? artifact_type : 0) | (def.enchantment() ? enchantment_type : 0);
+}
+
+constexpr const Definition& definition(int id);
+
 #include "generated/rule_definitions.inc"
 
 inline constexpr std::array<Definition, static_cast<int>(CardKind::count) - 1> catalog{{
@@ -816,66 +867,7 @@ inline constexpr std::array<Definition, static_cast<int>(CardKind::count) - 1> c
 #undef CARDS_SHARED_CARD
 }};
 
-constexpr bool valid_payment_forms(std::span<const PaymentForm> forms, Command command, bool add_x) {
-    if (forms.size() > payment_form_limit) return false;
-    for (const auto& form : forms) {
-        if (form.mana.generic + payment_x_limit * form.generic_per_x > 65535) return false;
-        const int amount = command.amount + form.effect_bonus;
-        if (amount < -32768 || amount + (add_x ? payment_x_limit : 0) > 32767) return false;
-    }
-    return true;
-}
-
-static_assert([] {
-    for (const auto& card : catalog) {
-        constexpr auto castable = hand_zone | zone_bit(Zone::graveyard) | zone_bit(Zone::exile);
-        if (!card.cast_zones || (card.cast_zones & ~castable) || (card.land() && card.cast_zones != hand_zone)) return false;
-        if (card.payments.size() > payment_form_limit || card.mode_count() > mode_choice_limit
-                || (card.effect == Effect::modal) == card.modes.empty()) return false;
-        if (card.has_target_range() && (card.target.type != Target::creature || !card.modes.empty()
-                || card.second_target.type != Target::none || card.discard_cost
-                || card.minimum_targets > card.maximum_targets || card.maximum_targets > spell_binding_capacity
-                || card.effect != Effect::command || card.immediate.op != Op::modify_target)) return false;
-        if (card.discard_cost && card.mode_count() > 31) return false;
-        for (const auto members : card.mode_combinations) {
-            if (members.empty()) return false;
-            int bindings = 0, previous = -1;
-            for (const auto i : members) {
-                if (i >= card.modes.size() || i <= previous) return false;
-                previous = i;
-                if (card.modes[i].targets.second.type != Target::none) return false;
-                bindings += card.modes[i].targets.first.type != Target::none;
-            }
-            if (bindings > spell_binding_capacity || (bindings > 2 && card.discard_cost)) return false;
-        }
-        for (const auto& mode : card.modes) {
-            if (mode.commands.empty()) return false;
-            for (const auto& command : mode.commands) {
-                if (command.op == Op::scry || command.op == Op::force_discard || command.op == Op::force_sacrifice) return false;
-                if (command.use_second_target && mode.targets.second.type == Target::none) return false;
-            }
-        }
-        if (card.effect == Effect::program && (card.spell_commands.empty() || !card.payments.empty())) return false;
-        if (!valid_payment_forms(card.payments, card.immediate, card.add_x_to_immediate)) return false;
-        for (const auto& ability : card.activations) {
-            if (!ability.zones || (ability.zones & ~(battlefield_zone | castable))
-                    || ((ability.tap || ability.mana || ability.sacrifice_subtype != Subtype::none)
-                        && ability.zones != battlefield_zone)
-                    || (ability.mana && !ability.payments.empty())
-                    || !valid_payment_forms(ability.payments, ability.command, ability.add_x_to_command)) return false;
-        }
-        if (card.triggers.size() > first_granted_ability || card.activations.size() > 32) return false;
-    }
-    return true;
-}());
-
-constexpr std::int32_t printed_permanent_types(const Definition& def) noexcept {
-    return (def.effect == Effect::creature ? creature_type : 0) | (def.land() ? land_type : 0)
-        | (def.artifact ? artifact_type : 0) | (def.enchantment() ? enchantment_type : 0);
-}
-
 constexpr const Definition& definition(int id) { return catalog[id - 1]; }
-constexpr bool valid_definition(int id) { return id > 0 && id < static_cast<int>(CardKind::count); }
 constexpr bool observes_damage(const Definition& card) {
     for (const auto& trigger : card.triggers) if (trigger.event == Event::damaged_creature_dies) return true;
     return false;

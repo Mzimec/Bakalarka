@@ -2,7 +2,9 @@
 
 ## Nativní C++
 
-- [Sestavení a hra](RUN_CONTROLS.md)
+- [Sestavení a testy ve Windows](RUN_CONTROLS.md#sestavení-a-testy-ve-windows)
+- [Hra proti IS-MCTS](RUN_CONTROLS.md#hra-proti-is-mcts)
+- [Builder, autopass a příkazy konzole](RUN_CONTROLS.md#příkazy-v-konzoli)
 - [Mapa zdrojů](../native/README.md)
 - [Port a rozsah parity](MCTS_CPP_PORT.md)
 
@@ -11,7 +13,6 @@
 - [Struktura projektu](PROJECT_STRUCTURE.md): složky, veřejné příkazy a vlastnictví modulů.
 - [Architektura enginu](ARCHITECTURE.md): stav, generování, resolution a pravidlové subsystémy.
 - [Pravidla enginu](ENGINE_RULES.md): podporovaná pravidla a jejich kontrakty.
-- [Spouštění a ovládání](RUN_CONTROLS.md): příkazy a interaktivní hra.
 - [Agenti](AGENTS.md): controllery, heuristiky, LLM a sdílené solvery.
 - [Plán projektu](PROJECT_ROADMAP.md), [závislosti](DEPENDENCIES.md) a [AI credits](AI_CREDITS.md).
 

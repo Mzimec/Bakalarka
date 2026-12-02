@@ -1,9 +1,12 @@
 /*!
  * @file encoder.cpp
  * @brief Encode pooled state and action features and load native policy-value models.
+ *
+ * Builds actor-relative state, board and action features from catalog templates and live rules data.
+ * It prepares feature batches and maps model output back to the supplied legal actions.
  */
 #include "encoder.hpp"
-#include "engine/priority_state.hpp"
+#include "../engine/priority_state.hpp"
 #include "entity_encoder.hpp"
 
 #include <cmath>
@@ -38,6 +41,8 @@ enum ActionField {
 
 /*!
  * @brief Describe reusable card features associated with a definition.
+ *
+ * Maps a catalog definition to generated static features used by the pooled encoder.
  */
 struct CardTemplate {
     std::array<std::int8_t, card_width> fields;
@@ -46,6 +51,9 @@ struct CardTemplate {
 };
 /*!
  * @brief Describe the static feature recipe for a supported action.
+ *
+ * Holds the static features for an action recipe. The encoder adds the operands
+ * and current payment context from the live action.
  */
 struct ActionTemplate {
     bool supported;
@@ -80,6 +88,8 @@ void edge(double* relation, const PooledEncoder::Node& from, const PooledEncoder
 
 /*!
  * @brief Collect visible card features and optionally pool them into the schema-1 state row.
+ *
+ * Reads position facts relative to the viewer and prepares rows used by action encoding.
  */
 PooledEncoder::PooledEncoder(const PriorityPosition& p, int actor, const SearchKnowledge& knowledge,
                              int known_locations, bool pool)
@@ -219,6 +229,8 @@ const PooledEncoder::Node& PooledEncoder::node(int reference) const noexcept {
 
 /*!
  * @brief Encode the mana payment and its source features for an action.
+ *
+ * Produces features from the payment plan, including mana source slots when requested.
  */
 bool PooledEncoder::payment(PriorityAction action, double* row, double* sources, int* source_indices) const {
     const auto& p = position;
@@ -289,6 +301,8 @@ bool PooledEncoder::payment(PriorityAction action, double* row, double* sources,
 
 /*!
  * @brief Fill the pooled action row with semantics, arguments and payment features.
+ *
+ * Combines the shared template, source and target context, and payment into one action row.
  */
 bool PooledEncoder::encode_action(PriorityAction action, std::span<double, pooled_action_width> output) const {
     if (viewer != position.actor()) return false;
@@ -341,6 +355,9 @@ bool PooledEncoder::encode_action(PriorityAction action, std::span<double, poole
 
 /*!
  * @brief Select the encoder for the loaded model and evaluate the position and action menu.
+ *
+ * Selects the encoder for the model schema. The pooled path computes the state
+ * embedding once and uses it to score every supplied action.
  */
 bool PooledInference::predict(const PooledModel& model, const PriorityPosition& position, int viewer,
                               const SearchKnowledge& knowledge, std::span<const PriorityAction> menu) {
@@ -378,6 +395,8 @@ int cards_encode_pooled_v1(const PriorityPosition* position, const SearchKnowled
 
 /*!
  * @brief Validate the model file and bind inference views to the loaded storage.
+ *
+ * Reads the model file, validates the schema and constructs layer views into owned weight storage.
  */
 PooledModel* cards_pooled_model_load(const char* path) noexcept {
     if (!path) return nullptr;

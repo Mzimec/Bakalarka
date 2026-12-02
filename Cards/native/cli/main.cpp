@@ -1,10 +1,14 @@
 /*!
  * @file main.cpp
  * @brief Run the native executable in automatic or interactive mode.
+ *
+ * Parses decks, seats and search options, then drives either an automated match or
+ * an interactive decision loop. Console rendering and parsing stay at this boundary.
  */
-#include "rules/card_rules.hpp"
+#include "../rules/card_rules.hpp"
+#include "console.hpp"
 #include "deck_list.hpp"
-#include "model/encoder.hpp"
+#include "../model/encoder.hpp"
 
 #include <algorithm>
 #include <array>
@@ -34,231 +38,16 @@ GameConfig demo_game() {
     return config;
 }
 
-int visible_kind(const CardRow& row) noexcept { return row.copied_kind ? row.copied_kind : row.kind; }
-
-/*!
- * @brief Render a legal action for the terminal menu.
- */
-void write_action(const PositionImage& image, PriorityAction action) {
-    const auto kind = static_cast<ActionKind>(action.kind);
-    switch (kind) {
-    case ActionKind::pass: std::cout << "Pass"; return;
-    case ActionKind::play_land: std::cout << "Play "; break;
-    case ActionKind::cast: std::cout << "Cast "; break;
-    case ActionKind::skip_combat_card: std::cout << "Skip "; break;
-    case ActionKind::attack: std::cout << "Attack with "; break;
-    case ActionKind::block: std::cout << "Block with "; break;
-    case ActionKind::assign_damage: std::cout << "Assign " << action.target << " damage to "; break;
-    case ActionKind::discard: std::cout << "Discard "; break;
-    case ActionKind::sacrifice: std::cout << "Sacrifice "; break;
-    case ActionKind::choose_starter:
-        std::cout << "Player " << action.target - first_player_target + 1 << " plays first";
-        return;
-    case ActionKind::keep: std::cout << "Keep hand"; return;
-    case ActionKind::mulligan: std::cout << "Take a mulligan"; return;
-    case ActionKind::put_on_bottom: std::cout << "Put on bottom "; break;
-    case ActionKind::tap_mana: std::cout << "Tap for mana "; break;
-    case ActionKind::concede: std::cout << "Concede"; return;
-    case ActionKind::activate: std::cout << "Activate "; break;
-    case ActionKind::order_trigger: std::cout << "Put trigger on stack for "; break;
-    case ActionKind::scry_keep: std::cout << "Keep on top "; break;
-    case ActionKind::scry_bottom: std::cout << "Put on bottom "; break;
-    case ActionKind::accept_effect: std::cout << "Use optional effect of "; break;
-    case ActionKind::decline_effect: std::cout << "Decline optional effect of "; break;
-    case ActionKind::target_trigger: case ActionKind::bind_spell_target: std::cout << "Choose target for "; break;
-    case ActionKind::choose_entry_attachment: std::cout << "Choose a permanent to enchant with "; break;
-    case ActionKind::choose_entry_copy: std::cout << "Choose a permanent to copy for "; break;
-    case ActionKind::choose_replacement:
-        std::cout << "Apply replacement " << action.target + 1 << " to "; break;
-    case ActionKind::order_zone_move: std::cout << "Process the zone change of "; break;
-    case ActionKind::order_damage_packet: {
-        const auto describe = [&](int target) {
-            if (target >= first_player_target) std::cout << "player " << target - first_player_target + 1;
-            else {
-                const auto card = visible_kind(image.cards[target]);
-                std::cout << (card ? cards::names[card - 1] : "departed card") << " #" << target;
-            }
-        };
-        std::cout << "Order damage from ";
-        describe(action.second_target);
-        std::cout << " to ";
-        describe(action.target);
-        return;
-    }
-    case ActionKind::order_player_damage: std::cout << "Process player damage from "; break;
-    case ActionKind::accept_replacement:
-    case ActionKind::decline_replacement:
-        std::cout << (kind == ActionKind::accept_replacement ? "Accept" : "Decline")
-                  << " replacement " << action.target + 1 << " for ";
-        break;
-    case ActionKind::scry_order: {
-        std::array<int, cards_capacity> viewed{};
-        std::array<int, cards_capacity> permutation{};
-        const int count = image.decision_remaining;
-        int card = action.card;
-        for (int i = 0; i < count; ++i) {
-            viewed[i] = card;
-            permutation[i] = i;
-            card = image.cards[card].next_in_library;
-        }
-        for (int rank = action.target / (count + 1); rank > 0; --rank) {
-            std::next_permutation(permutation.begin(), permutation.begin() + count);
-        }
-        const auto print_names = [&](int first, int last) {
-            for (int i = first; i < last; ++i) {
-                const int slot = viewed[permutation[i]];
-                std::cout << ' ' << cards::names[visible_kind(image.cards[slot]) - 1] << " #" << slot;
-            }
-        };
-        const int top = action.target % (count + 1);
-        std::cout << "Scry top:";
-        print_names(0, top);
-        std::cout << " | bottom:";
-        print_names(top, count);
-        return;
-    }
-    }
-    if (action.card == no_target && image.replacement.player_event == PlayerEvent::draw) {
-        std::cout << "draw by player " << image.replacement.actor + 1;
-        return;
-    }
-    const int source_kind = visible_kind(image.cards[action.card]);
-    std::cout << (source_kind ? cards::names[source_kind - 1] : "departed card") << " #" << action.card;
-    const auto describe_payment = [](const cards::PaymentForm& form, int x) {
-        const auto generic = form.mana.generic + form.generic_per_x * x;
-        std::cout << " [";
-        if (generic) std::cout << '{' << generic << '}';
-        constexpr char colors[]{"WUBRG"};
-        for (int c = 0; c < color_count; ++c) {
-            for (int n = 0; n < form.mana.required(c); ++n) std::cout << '{' << colors[c] << '}';
-        }
-        if (form.life) std::cout << static_cast<int>(form.life) << " life";
-        if (form.generic_per_x) std::cout << ", X=" << x;
-        std::cout << ']';
-    };
-    if (kind == ActionKind::activate) {
-        const auto& activation = cards::definition(source_kind).activations[cards::activation_index(action.ability)];
-        const auto payment = cards::activation_payment(action.ability);
-        if (!activation.payments.empty()) describe_payment(activation.payments[cards::payment_form(payment)], cards::payment_x(payment));
-        if (activation.mana) {
-            constexpr const char* colors[]{"white", "blue", "black", "red", "green"};
-            std::cout << " for " << colors[static_cast<int>(activation.mana.color)] << " mana";
-        }
-    }
-    if (kind == ActionKind::cast) {
-        const auto& def = cards::definition(source_kind);
-        if (def.has_target_range()) std::cout << " [" << def.selected_target_count(action.ability) << " targets]";
-        if (!def.modes.empty()) {
-            def.for_each_selected_mode(action.ability, [](const cards::SpellMode& mode, int) {
-                std::cout << " [" << mode.name << ']';
-            });
-        }
-        if (!def.payments.empty()) {
-            const auto& form = def.payments[cards::payment_form(action.ability)];
-            describe_payment(form, cards::payment_x(action.ability));
-        }
-    }
-    if (kind == ActionKind::assign_damage || kind == ActionKind::choose_replacement
-            || kind == ActionKind::accept_replacement || kind == ActionKind::decline_replacement) {
-        if (image.replacement.player_event == PlayerEvent::damage) {
-            const auto target = image.replacement.damage_target - 1;
-            std::cout << " (" << image.replacement.event_amount << " damage to ";
-            if (target >= first_player_target) std::cout << "player " << image.replacement.actor + 1;
-            else std::cout << cards::names[visible_kind(image.cards[target]) - 1] << " #" << target;
-            std::cout << ')';
-        }
-        return;
-    }
-    if (kind == ActionKind::order_trigger) {
-        std::cout << " (ability " << image.pending[action.target].ability + 1 << ")";
-        return;
-    }
-    if (action.target >= first_player_target) {
-        std::cout << " on player " << action.target - first_player_target + 1;
-    } else if (action.target != no_target) {
-        std::cout << " on " << cards::names[visible_kind(image.cards[action.target]) - 1] << " #" << action.target;
-    }
-    if (action.second_target != no_target) {
-        std::cout << ", then " << cards::names[visible_kind(image.cards[action.second_target]) - 1] << " #" << action.second_target;
-    }
-    if (action.cost_card != no_target) {
-        std::cout << " (discard " << cards::names[image.cards[action.cost_card].kind - 1] << " #" << action.cost_card << ')';
-    }
-}
-
-/*!
- * @brief Render the position using the active viewer's hand and public board information.
- */
-void write_human_view(const PositionImage& image) {
-    const auto show_zone = [&](const char* label, Zone zone, int owner = no_target) {
-        std::cout << label << ':';
-        for (int i = 0; i < image.card_count; ++i) {
-            const auto& row = image.cards[i];
-            if (row.kind && row.zone == static_cast<int>(zone)
-                    && (owner == no_target || (zone == Zone::battlefield ? row.owner ^ row.control_changed : row.owner) == owner)) {
-                std::cout << " " << cards::names[visible_kind(row) - 1] << " #" << i;
-                if (zone == Zone::battlefield && row.tapped) std::cout << " (tapped)";
-            }
-        }
-        std::cout << '\n';
-    };
-    show_zone("Your hand", Zone::hand, 0);
-    if (image.phase == static_cast<int>(Phase::pregame)) return;
-    show_zone("Your battlefield", Zone::battlefield, 0);
-    show_zone("Opponent battlefield", Zone::battlefield, 1);
-    if (image.stack_size) {
-        std::cout << "Stack, top first:";
-        for (int i = image.stack_size - 1; i >= 0; --i) {
-            const auto& item = image.stack[i];
-            const auto& source = image.cards[item.card];
-            std::cout << ' ' << (source.kind ? cards::names[source.kind - 1] : "departed card");
-            if (item.kind != static_cast<int>(StackKind::spell)) std::cout << " (ability)";
-        }
-        std::cout << '\n';
-    }
-}
-
-/*!
- * @brief Prompt for a menu entry and return the chosen native action.
- */
-bool choose_human(const PositionImage& image, const std::vector<PriorityAction>& actions, PriorityAction& choice) {
-    write_human_view(image);
-    for (std::size_t i = 0; i < actions.size(); ++i) {
-        std::cout << i + 1 << ". ";
-        write_action(image, actions[i]);
-        std::cout << '\n';
-    }
-    for (std::string line; std::cout << "> " && std::getline(std::cin, line);) {
-        std::size_t used = 0;
-        try {
-            const auto index = std::stoul(line, &used);
-            if (used == line.size() && index > 0 && index <= actions.size()) {
-                choice = actions[index - 1];
-                return true;
-            }
-        } catch (const std::logic_error&) {
-            // An invalid number asks for another choice.
-        }
-        std::cout << "Enter an action number.\n";
-    }
-    return false;
-}
-
-/*!
- * @brief Identify choices whose details should be withheld from public output.
- */
-bool private_choice(PriorityAction choice) noexcept {
-    const auto kind = static_cast<ActionKind>(choice.kind);
-    return kind == ActionKind::scry_keep || kind == ActionKind::scry_bottom || kind == ActionKind::scry_order
-        || kind == ActionKind::discard || kind == ActionKind::put_on_bottom;
-}
 }
 
 /*!
  * @brief Parse game and agent settings and dispatch the native match or interactive session.
+ *
+ * Builds the game and seat configuration from the arguments. Interactive play
+ * exports a view at each decision and applies the chosen native action.
  */
 int main(int argc, char** argv) {
-    bool automatic = false;
+    bool automatic = false, autopass = true;
     auto search_backend = SearchBackend::ismcts;
     auto config = demo_game();
     SampledSearchConfig search_config{0, 4, 128, 8, {}};
@@ -279,6 +68,8 @@ int main(int argc, char** argv) {
             const std::string_view arg(argv[i]);
             if (arg == "--auto") {
                 automatic = true;
+            } else if (arg == "--no-autopass") {
+                autopass = false;
             } else if (arg == "--decks" && argc - i > 2) {
                 cards::load_deck(argv[++i], config, 0);
                 cards::load_deck(argv[++i], config, 1);
@@ -316,7 +107,12 @@ int main(int argc, char** argv) {
                 if (backend == "ismcts") search_backend = SearchBackend::ismcts;
                 else if (backend == "pimc") search_backend = SearchBackend::pimc;
                 else if (backend == "modular") search_backend = SearchBackend::modular;
-                else throw std::runtime_error("Search must be ismcts, pimc, or modular.");
+                else if (backend == "ismcts-flat") search_backend = SearchBackend::ismcts_flat;
+                else if (backend == "ismcts-widening") search_backend = SearchBackend::ismcts_widening;
+                else if (backend == "ismcts-flat-widening") search_backend = SearchBackend::ismcts_flat_widening;
+                else if (backend == "ismcts-target-symmetry") search_backend = SearchBackend::ismcts_target_symmetry;
+                else if (backend == "ismcts-widening-target-symmetry") search_backend = SearchBackend::ismcts_widening_target_symmetry;
+                else throw std::runtime_error("Unknown search backend.");
             } else {
                 throw std::runtime_error("Unknown or incomplete option: " + std::string(arg));
             }
@@ -338,12 +134,16 @@ int main(int argc, char** argv) {
         if (!search_config.worlds && search_config.selection != SearchSelection::uct) {
             throw std::runtime_error("PUCT requires at least one sampled world.");
         }
+        if (!search_config.worlds && search_backend >= SearchBackend::ismcts_flat) {
+            throw std::runtime_error("Flat actions and widening require sampled IS-MCTS.");
+        }
     } catch (const std::runtime_error& error) {
         std::cerr << error.what() << '\n'
-            << "Usage: cards_native [--auto] [--seed N] [--starting-player 1|2] [--max-turns N] [--max-decisions N]"
+            << "Usage: cards_native [--auto] [--no-autopass] [--seed N] [--starting-player 1|2] [--max-turns N] [--max-decisions N]"
                " [--worlds N] [--iterations N] [--depth N] [--settlement-steps N]"
                " [--selection uct|puct|heuristic_puct|neural_puct] [--model FILE]"
-               " [--search ismcts|pimc|modular] [--decks FIRST SECOND]\n";
+               " [--search ismcts|pimc|modular|ismcts-flat|ismcts-widening|ismcts-flat-widening"
+               "|ismcts-target-symmetry|ismcts-widening-target-symmetry] [--decks FIRST SECOND]\n";
         return 2;
     }
     const auto position = std::unique_ptr<PriorityPosition, decltype(&cards_priority_destroy)>(
@@ -354,7 +154,9 @@ int main(int argc, char** argv) {
     }
     PositionImage image{};
     cards_priority_image(position.get(), &image);
-    const bool track_history = search_backend == SearchBackend::ismcts && search_config.worlds != 0;
+    const bool track_history = search_config.worlds
+        && (search_backend == SearchBackend::ismcts || search_backend >= SearchBackend::ismcts_flat);
+    const bool flat = search_backend == SearchBackend::ismcts_flat || search_backend == SearchBackend::ismcts_flat_widening;
     using ModularHandle = std::unique_ptr<ModularPolicy, decltype(&cards_modular_destroy)>;
     std::array policies{ModularHandle(nullptr, cards_modular_destroy), ModularHandle(nullptr, cards_modular_destroy)};
     if (search_backend == SearchBackend::modular) {
@@ -367,7 +169,14 @@ int main(int argc, char** argv) {
     if (track_history && !history) return 1;
     search_config.history = history.get();
 
+    cards::cli::Console console(std::cin, std::cout, autopass);
+    if (!automatic) std::cout << "Human seat: Player 1. Type help at any prompt. Autopass "
+                              << (autopass ? "on" : "off") << ".\n";
     std::vector<PriorityAction> actions;
+    std::vector<PriorityAction> human_plan;
+    std::size_t next_human_choice = 0;
+    std::array<PriorityAction, spell_binding_capacity + 1> ai_plan;
+    std::size_t next_ai_choice = 0, ai_plan_size = 0;
     std::array<int, 2> decisions{};
     while (!image.closed) {
         if (image.turn > max_turns) {
@@ -385,33 +194,58 @@ int main(int argc, char** argv) {
             return 1;
         }
         PriorityAction choice = actions.front();
-        if (actions.size() > 1) {
-            const bool setup = image.phase == static_cast<int>(Phase::pregame);
-            if (setup) std::cout << "Setup";
-            else std::cout << "Turn " << image.turn << ", step " << image.phase;
-            std::cout << ", player " << actor + 1 << ", life " << image.life[0] << "-" << image.life[1] << '\n';
-            if (automatic || actor == 1) {
-                if (policies[actor]) {
-                    if (!cards_modular_choose(policies[actor].get(), position.get(), &choice)) {
-                        std::cerr << "Native modular policy found no legal action.\n";
-                        return 1;
-                    }
-                } else {
-                    const auto backend = search_config.worlds == 0 ? SearchBackend::perfect_information : search_backend;
-                    SampledSearchResult result{};
-                    if (!cards_priority_choose_search(position.get(), &search_config, backend, &result)) {
-                        std::cerr << "Native search rejected the current position.\n";
-                        return 1;
-                    }
-                    ++search_config.seed;
-                    choice = result.search.choice;
+        if (!automatic && actor == 0) {
+            if (next_human_choice < human_plan.size()) {
+                choice = human_plan[next_human_choice++];
+                if (std::ranges::find(actions, choice) == actions.end()) {
+                    std::cerr << "The confirmed action no longer matches the engine's legal choices.\n";
+                    return 1;
                 }
-                if (automatic || !private_choice(choice)) write_action(image, choice);
-                else std::cout << "Player " << actor + 1 << " made a private choice.";
-                std::cout << '\n';
-            } else if (!choose_human(image, actions, choice)) {
-                return 0;
+            } else if (const auto automatic_action = console.automatic_choice(image, actions)) {
+                choice = *automatic_action;
+            } else {
+                if (!console.choose(position.get(), image, actor, actions, human_plan)) return 0;
+                choice = human_plan.front();
+                next_human_choice = 1;
             }
+        } else if (next_ai_choice < ai_plan_size) {
+            choice = ai_plan[next_ai_choice++];
+        } else if (actions.size() > 1) {
+            if (automatic) {
+                if (image.phase == static_cast<int>(Phase::pregame)) std::cout << "Setup";
+                else std::cout << "Turn " << image.turn << ", step " << image.phase;
+                std::cout << ", player " << actor + 1 << ", life " << image.life[0] << "-" << image.life[1] << '\n';
+            }
+            if (policies[actor]) {
+                if (!cards_modular_choose(policies[actor].get(), position.get(), &choice)) {
+                    std::cerr << "Native modular policy found no legal action.\n";
+                    return 1;
+                }
+            } else {
+                const auto backend = search_config.worlds == 0 ? SearchBackend::perfect_information : search_backend;
+                SampledSearchResult result{};
+                const bool found = flat
+                    ? cards_priority_choose_plan(position.get(), &search_config, backend, &result,
+                                                 ai_plan.data(), ai_plan.size(), &ai_plan_size)
+                    : cards_priority_choose_search(position.get(), &search_config, backend, &result);
+                if (!found) {
+                    std::cerr << "Native search rejected the current position.\n";
+                    return 1;
+                }
+                ++search_config.seed;
+                if (flat) next_ai_choice = 1;
+                choice = result.search.choice;
+            }
+        }
+        const auto kind = static_cast<ActionKind>(choice.kind);
+        if (automatic && actions.size() > 1) {
+            cards::cli::write_action(std::cout, image, choice);
+            std::cout << '\n';
+        } else if (!automatic && actor == 1 && kind != ActionKind::pass && kind != ActionKind::skip_combat_card) {
+            std::cout << "Opponent: ";
+            if (cards::cli::private_choice(choice)) std::cout << "made a private choice";
+            else cards::cli::write_action(std::cout, image, choice);
+            std::cout << '\n';
         }
         PositionImage next;
         if (!cards_priority_apply_with_history(position.get(), choice, history.get(), &search_config.knowledge,

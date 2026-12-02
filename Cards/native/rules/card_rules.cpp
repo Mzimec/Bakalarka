@@ -1,0 +1,76 @@
+/*!
+ * @file card_rules.cpp
+ * @brief Validate the compiled card catalog once when building the engine.
+ *
+ * Assembles the generated rule fragments into the native catalog. Compile-time checks
+ * validate table sizes and cross-references before other modules use the catalog.
+ */
+#include "card_rules.hpp"
+
+namespace {
+using namespace cards;
+
+static_assert(granted_triggers.size() + 1 == static_cast<int>(GrantedTrigger::count));
+
+/*!
+ * @brief Verifies that each form can be encoded and its command amount fits the supported range.
+ */
+constexpr bool valid_payment_forms(std::span<const PaymentForm> forms, Command command, bool add_x) {
+    if (forms.size() > payment_form_limit) return false;
+    for (const auto& form : forms) {
+        if (form.mana.generic + payment_x_limit * form.generic_per_x > 65535) return false;
+        const int amount = command.amount + form.effect_bonus;
+        if (amount < -32768 || amount + (add_x ? payment_x_limit : 0) > 32767) return false;
+    }
+    return true;
+}
+
+/*!
+ * @brief Check that catalog definitions fit the supported rule encodings.
+ * Validates casting, target and mode combinations, activation data and table references.
+ */
+constexpr bool valid_catalog() {
+    for (const auto& card : catalog) {
+        constexpr auto castable = hand_zone | zone_bit(Zone::graveyard) | zone_bit(Zone::exile);
+        if (!card.cast_zones || (card.cast_zones & ~castable) || (card.land() && card.cast_zones != hand_zone)) return false;
+        if (card.payments.size() > payment_form_limit || card.mode_count() > mode_choice_limit
+                || (card.effect == Effect::modal) == card.modes.empty()) return false;
+        if (card.has_target_range() && (card.target.type != Target::creature || !card.modes.empty()
+                || card.second_target.type != Target::none || card.discard_cost
+                || card.minimum_targets > card.maximum_targets || card.maximum_targets > spell_binding_capacity
+                || card.effect != Effect::command || card.immediate.op != Op::modify_target)) return false;
+        if (card.discard_cost && card.mode_count() > 31) return false;
+        for (const auto members : card.mode_combinations) {
+            if (members.empty()) return false;
+            int bindings = 0, previous = -1;
+            for (const auto i : members) {
+                if (i >= card.modes.size() || i <= previous) return false;
+                previous = i;
+                if (card.modes[i].targets.second.type != Target::none) return false;
+                bindings += card.modes[i].targets.first.type != Target::none;
+            }
+            if (bindings > spell_binding_capacity || (bindings > 2 && card.discard_cost)) return false;
+        }
+        for (const auto& mode : card.modes) {
+            if (mode.commands.empty()) return false;
+            for (const auto& command : mode.commands) {
+                if (command.op == Op::scry || command.op == Op::force_discard || command.op == Op::force_sacrifice) return false;
+                if (command.use_second_target && mode.targets.second.type == Target::none) return false;
+            }
+        }
+        if (card.effect == Effect::program && (card.spell_commands.empty() || !card.payments.empty())) return false;
+        if (!valid_payment_forms(card.payments, card.immediate, card.add_x_to_immediate)) return false;
+        for (const auto& ability : card.activations) {
+            if (!ability.zones || (ability.zones & ~(battlefield_zone | castable))
+                    || ((ability.tap || ability.mana || ability.sacrifice_subtype != Subtype::none)
+                        && ability.zones != battlefield_zone)
+                    || (ability.mana && !ability.payments.empty())
+                    || !valid_payment_forms(ability.payments, ability.command, ability.add_x_to_command)) return false;
+        }
+        if (card.triggers.size() > first_granted_ability || card.activations.size() > 32) return false;
+    }
+    return true;
+}
+
+static_assert(valid_catalog(), "Invalid native card catalog.");
+}

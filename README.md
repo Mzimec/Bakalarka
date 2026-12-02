@@ -2,18 +2,22 @@
 
 ## Spuštění nativního enginu
 
-Větev `main` používá C++ pro pravidla, simulaci i rozhodování agentů. Ke
-sestavení a hraní je potřeba CMake 3.20+ a kompilátor s podporou C++20.
+Větev `main` používá C++ pro pravidla, simulaci i rozhodování agentů.
+Pro sestavení ve Windows potřebuješ CMake 3.21+ a Visual Studio 2022
+s nástroji pro vývoj v C++ a Windows SDK.
 
 Z kořene repozitáře ve Windows:
 
 ```powershell
-cmake -S . -B Cards/artifacts/cpp-priority-build -G "Visual Studio 17 2022" -A x64
-cmake --build Cards/artifacts/cpp-priority-build --config Release
-Cards/artifacts/cpp-priority-build/Release/cards_native.exe --auto --search modular
+cmake --preset msvc-x64
+cmake --build --preset msvc-release
+.\Cards\artifacts\cpp-priority-build\Release\cards_native.exe --search ismcts
 ```
 
-[Hra proti IS-MCTS a nativní turnaje](Cards/docs/RUN_CONTROLS.md) ·
+V konzoli napiš `help`. Příkazy `play` a `activate` skládají akci po krocích.
+Volbu odešleš příkazem `confirm`. Autopass je při startu zapnutý.
+
+[Build bez presetů, testy, ovládání a turnaje](Cards/docs/RUN_CONTROLS.md) ·
 [Struktura C++ enginu](Cards/native/README.md) ·
 [Rozsah portu a ověření proti Pythonu](Cards/docs/MCTS_CPP_PORT.md)
 

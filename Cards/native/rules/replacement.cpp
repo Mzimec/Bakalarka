@@ -2,6 +2,9 @@
  * @file replacement.cpp
  * @brief Interpret replacement effects before committing game events.
  * Choices can suspend an action and cause deterministic replay from an undo mark.
+ *
+ * Selects applicable providers for damage, draws and zone moves. An event can be
+ * rewritten several times before the rules commit it, with player choices handled through replay.
  */
 #include "engine/priority_state.hpp"
 
@@ -12,6 +15,9 @@ using namespace cards::detail;
 namespace {
 /*!
  * @brief Signal that event rewriting requires another player decision.
+ *
+ * Carries the options and affected player back to the transaction boundary.
+ * The action that raised it is replayed after the player selects an option.
  */
 struct ReplacementChoice {
     Decision decision;
@@ -42,6 +48,9 @@ bool mutation_instruction(EventOp op) noexcept {
 
 /*!
  * @brief Validate the predicate stack and transformation instructions for the event type.
+ *
+ * Checks that a program reads and writes fields available for this event kind.
+ * Validates operand stack usage before the interpreter executes the program.
  */
 bool cards::detail::valid_event_program(std::span<const EventInstruction> program, PlayerEvent type, bool entry) noexcept {
     if (program.size() > event_code_capacity) return false;
@@ -148,6 +157,9 @@ void PriorityPosition::write_event_instruction(Word index, EventInstruction inst
 
 /*!
  * @brief Reclaim code for inactive programs and journal the affected offsets.
+ *
+ * Reclaims instruction slots held by inactive rules and adjusts the ranges of surviving rules.
+ * Use journaled writes so compaction can be undone along with the action that triggered it.
  */
 void PriorityPosition::compact_event_programs() {
     std::array<EventInstruction, event_code_capacity> compact;
@@ -195,6 +207,8 @@ PriorityPosition::Word PriorityPosition::event_entry_types(const ReplacementEven
 
 /*!
  * @brief Evaluate the predicate instructions against a prospective event.
+ *
+ * Reads replacement event fields without consuming the provider's uses or prevention budget.
  */
 bool PriorityPosition::event_predicate(const EventProgram& program, const ReplacementEvent& event,
                                        Word& projected_types) const noexcept {
@@ -261,6 +275,9 @@ bool PriorityPosition::event_predicate(const EventProgram& program, const Replac
 
 /*!
  * @brief Apply the guarded transformation to the pending event and record any follow-up operations.
+ *
+ * Evaluates conditions and rewrites the pending event. Some draw programs schedule
+ * follow-up operations for the draw handler to execute.
  */
 bool PriorityPosition::run_event_program(const EventProgram& program, ReplacementEvent& event, Word rule_index) {
     if (!program.size) return false;
@@ -377,12 +394,16 @@ Word PriorityPosition::replacement_selection(PriorityAction action) const noexce
 /*!
  * @brief Run an action with its recorded replacement choices from a reversible mark.
  * On suspension, undo the partial action and keep the information needed to replay it.
+ *
+ * Saves the starting position, applies the action and collects choices in order.
+ * A suspended action exposes a decision only after its partial writes have been reversed.
  */
 bool PriorityPosition::apply_with_replacements(ReplacementOrigin origin, PriorityAction action, BattlefieldEntry entry) {
     const auto mark = changes.size();
     const auto saved_key = key;
     const bool pending = fields[replacement_decision] != 0;
     ReplacementReplay replay;
+    // Recover the original action and append the new answer to its replay choices.
     if (pending) {
         replay.pending_kind = static_cast<Decision>(fields[replacement_decision]);
         replay.count = fields[replacement_count];
@@ -424,6 +445,7 @@ bool PriorityPosition::apply_with_replacements(ReplacementOrigin origin, Priorit
         }
         replacement_replay = nullptr;
         return applied;
+    // Publish the new decision over the restored position, discarding partial rule effects.
     } catch (const ReplacementChoice& choice) {
         replacement_replay = nullptr;
         restore(mark, saved_key);
@@ -499,6 +521,8 @@ PlayerEventReplacement PriorityPosition::player_replacement(Word id) const noexc
 
 /*!
  * @brief Check whether the referenced replacement provider is still in the required incarnation.
+ *
+ * Checks the provider's slot, incarnation and zone against the current position.
  */
 bool PriorityPosition::can_bind_provider(const ReplacementSource& source) const noexcept {
     if (!source.slot) return true;
@@ -620,6 +644,9 @@ PriorityPosition::DamagePacket PriorityPosition::decode_damage_packet(
 
 /*!
  * @brief Resolve replacements for simultaneous damage packets before applying the resulting damage.
+ *
+ * Processes packets that may compete for a shared replacement resource.
+ * Collects ordering choices before applying rewrites that can consume that resource.
  */
 void PriorityPosition::rewrite_damage_batch(DamageBatch& batch, DamageContext damage) {
     const auto source_context = [&](const DamagePacket& packet) {
@@ -674,6 +701,9 @@ void PriorityPosition::rewrite_damage_batch(DamageBatch& batch, DamageContext da
 
 /*!
  * @brief Count eligible copy sources and optionally collect them as masks.
+ *
+ * Builds the eligible source mask for an as-enters copy choice.
+ * The entering card has no battlefield incarnation yet.
  */
 PriorityPosition::Word PriorityPosition::entry_copy_options(Word entering_card, Masks* output) const noexcept {
     Word total = 0;
@@ -691,6 +721,9 @@ PriorityPosition::Word PriorityPosition::entry_copy_options(Word entering_card, 
 
 /*!
  * @brief Set the prospective entrant's copy definition from the selected source.
+ *
+ * Stores the chosen definition on the entry event. The zone-move commit applies
+ * that override, leaving the underlying card identity available for later zone changes.
  */
 void PriorityPosition::apply_copy_entry(ReplacementEvent& event, Word source_code) {
     Word source = source_code - 1;
@@ -749,6 +782,9 @@ bool PriorityPosition::matches_zone_move(const ReplacementEvent& event, const Zo
 
 /*!
  * @brief Select the next applicable replacement using event priority and the affected player's choice.
+ *
+ * Finds usable providers for the event as currently rewritten. When an affected player
+ * must choose, the replay mechanism supplies the answer or suspends the action.
  */
 PriorityPosition::Word PriorityPosition::choose_replacement(const ReplacementEvent& event, Mask& considered) {
     const bool zone_move = event.type == PlayerEvent::none;
@@ -842,6 +878,9 @@ void PriorityPosition::prepare_aura_entry(ReplacementEvent& event) {
 
 /*!
  * @brief Repeatedly rewrite the event while tracking replacements already considered.
+ *
+ * Filters providers again after each transformation because the new event fields may
+ * change which rules apply. The considered mask travels with a continued draw.
  */
 PriorityPosition::ReplacementEvent PriorityPosition::rewrite_event(ReplacementEvent event) {
     Mask considered = event.draw_replacement ? event.draw_replacement->considered : 0;

@@ -1,6 +1,9 @@
 /*!
  * @file encoder.hpp
  * @brief Expose the native search encoder and model inference interfaces.
+ *
+ * Declares the pooled feature schema, encoder and inference workspace. It also exposes
+ * model and deck-profile records used by the search policy.
  */
 #pragma once
 
@@ -15,6 +18,9 @@ inline constexpr std::size_t pooled_state_width = 587, pooled_action_width = 327
 
 /*!
  * @brief Store deck-conditioned card roles and links loaded with a model.
+ *
+ * Card entries describe roles in this deck. Links associate two definition IDs
+ * with the mechanic and requirements that connect them.
  */
 struct DeckModelProfile {
     struct Card {
@@ -32,6 +38,9 @@ struct DeckModelProfile {
 /*!
  * @brief Own model weights, cached semantic embeddings and deck profiles.
  * The weights view points into storage owned by this model.
+ *
+ * The schema selects the feature layout and inference path. Entity schemas can reuse
+ * semantic embeddings prepared when the weights are loaded.
  */
 struct PooledModel {
     std::vector<double> storage;
@@ -83,6 +92,9 @@ namespace cards::detail {
 
 /*!
  * @brief Read an actor's visible position and encode state and action features.
+ *
+ * Keeps per-entity features for a single decision so multiple legal actions
+ * can reuse them when encoding their own source and target context.
  */
 struct PooledEncoder {
     using Node = std::array<int, 68>;
@@ -104,6 +116,8 @@ private:
 
 /*!
  * @brief Reuse inference scratch buffers and dispatch to the model's feature schema.
+ *
+ * The output is one value for the viewer and logits in the order of the supplied menu.
  */
 struct PooledInference {
     bool predict(const PooledModel& model, const PriorityPosition& position, int viewer,

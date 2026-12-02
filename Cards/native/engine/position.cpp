@@ -2,14 +2,20 @@
  * @file position.cpp
  * @brief Import, validate and export the native position image.
  * The live position stores mutable game data in flat slabs and refers to immutable rule definitions by ID.
+ *
+ * Validates and converts the public position image to the engine's compact field layout.
+ * It also rebuilds derived card membership indexes and exports snapshots for consumers outside the engine.
  */
-#include "engine/priority_state.hpp"
+#include "../engine/priority_state.hpp"
 
 namespace {
 using namespace cards::detail;
 
 /*!
  * @brief Choose slab sizes for the features present in the image and its card definitions.
+ *
+ * Inspects the roster and imported records to size the required field ranges.
+ * The constructor and validator use the same layout calculation.
  */
 Layout layout_for(const PositionImage& image) {
     Word roster = image.card_count;
@@ -142,6 +148,9 @@ bool valid_setup_fields(const PositionImage& image, bool pregame) {
 
 /*!
  * @brief Validate bounds and references before reading a position image into the engine.
+ *
+ * Checks ranges, references and structural consistency at the import boundary
+ * before any record is packed into runtime storage.
  */
 bool cards::detail::valid(const PositionImage& image) {
     if (!player(image.active) || !player(image.priority) || image.passes < 0 || image.passes > 3
@@ -203,9 +212,8 @@ bool cards::detail::valid(const PositionImage& image) {
         if (i < image.player_replacement_count) {
             if (!valid_player_replacement(rule) || !valid_provider(rule.provider, rule.uses && rule.budget)
                     || !valid_program_ref(rule.program, player_event(rule.transform), false)
-                    || rule.creature > image.card_count || (rule.uses && rule.expires_turn
-                    && (rule.expires_turn < image.turn || (rule.expires_turn == image.turn
-                        && current_phase == Phase::cleanup)))) return false;
+                    || rule.creature > image.card_count
+                    || (rule.uses && rule.expires_turn && rule.expires_turn < image.turn)) return false;
             if (rule.creature && rule.uses && rule.budget) {
                 const auto& target = image.cards[rule.creature - 1];
                 if (target.revision != rule.creature_revision || target.zone != code(Zone::battlefield)
@@ -396,7 +404,6 @@ bool cards::detail::valid(const PositionImage& image) {
                     || image.decision_remaining < 1 || image.decision_remaining > 2 * stat_limit + 16) return false;
         } else if (choice != Decision::discard && (image.damage_source || image.decision_remaining)) return false;
     }
-    if ((current_phase == Phase::cleanup) != (choice == Decision::discard)) return false;
     if (image.had_attackers < 0 || image.had_attackers > 1) return false;
     const bool combat = current_phase == Phase::declare_attackers || current_phase == Phase::declare_blockers
         || current_phase == Phase::first_combat_damage || current_phase == Phase::combat_damage
@@ -885,6 +892,9 @@ bool cards::detail::valid(const PositionImage& image) {
 
 /*!
  * @brief Index a card by the rule features in its effective definition.
+ *
+ * Adds a slot to definition-dependent indexes used for targeted scans, such as
+ * looking up mana sources, granted abilities and trigger observers.
  */
 void PriorityPosition::classify_card(Word card, const cards::Definition& def) noexcept {
     using namespace cards::detail;
@@ -975,6 +985,8 @@ void PriorityPosition::classify_card(Word card, const cards::Definition& def) no
 
 /*!
  * @brief Refresh derived indexes after the effective definition changes or is restored.
+ *
+ * Refreshes the slot's indexes when its effective definition changes or is restored.
  */
 void PriorityPosition::rebuild_copy_classification(Word card) noexcept {
     using namespace cards::detail;
@@ -1007,6 +1019,9 @@ void PriorityPosition::set_copied_kind(Word card, Word kind) {
 
 /*!
  * @brief Build the packed runtime position from a validated image.
+ *
+ * Builds the compact storage from the validated image, initializes derived indexes
+ * and establishes the starting key before normal journaled writes begin.
  */
 PriorityPosition::PriorityPosition(const PositionImage& image)
     : layout(layout_for(image)), fields(layout.words) {
@@ -1018,8 +1033,6 @@ PriorityPosition::PriorityPosition(const PositionImage& image)
     if (layout.stores_event_programs()) {
         std::memcpy(fields.data() + layout.event_code, image.event_code, image.event_code_count * sizeof(EventInstruction));
     }
-    // Older cleanup images can still carry bonuses that have now expired.
-    const bool cleanup_discard = image.decision == code(Decision::discard);
     std::uint16_t damage_row = 0;
     if (layout.stores_copies()) {
         tracks_life_loss = true;
@@ -1062,11 +1075,9 @@ PriorityPosition::PriorityPosition(const PositionImage& image)
         fields[layout.blocking + card] = row.blocking_card;
         fields[layout.assignment + card] = row.assigned_damage;
         fields[layout.counters + card] = row.plus_counters;
-        if (!cleanup_discard) {
-            fields[layout.temporary + card] = row.temporary_power;
-            if (layout.modifier_storage) fields[layout.temporary_keywords + card] = row.temporary_keywords;
-            if (layout.toughness_storage) fields[layout.temporary_toughness + card] = row.temporary_toughness;
-        }
+        fields[layout.temporary + card] = row.temporary_power;
+        if (layout.modifier_storage) fields[layout.temporary_keywords + card] = row.temporary_keywords;
+        if (layout.toughness_storage) fields[layout.temporary_toughness + card] = row.temporary_toughness;
         init_bit(layout.attackers, card, row.combat_flags & CombatFlag::attacking);
         init_bit(layout.blocked, card, row.combat_flags & CombatFlag::blocked);
         if (layout.attack_group_storage) init_bit(layout.declared_attackers, card, row.combat_flags & CombatFlag::declared_attacker);
@@ -1128,8 +1139,7 @@ PriorityPosition::PriorityPosition(const PositionImage& image)
  */
 bool PriorityPosition::valid_board_snapshot() const noexcept {
     using namespace cards::detail;
-    // Cleanup has expired end-of-turn modifiers by the discard request.
-    // State-based actions run after cleanup removes the marked damage.
+    // Older imported discard snapshots may have expired modifiers early.
     const bool cleanup_discard = fields[decision] == code(Decision::discard);
     for (int b = 0; b < layout.blocks; ++b) {
         for (Mask creatures = creatures_in_block(b) & mask(layout.zone(Zone::battlefield) + b);
@@ -1178,6 +1188,9 @@ bool PriorityPosition::valid_board_snapshot() const noexcept {
 
 /*!
  * @brief Write a detached snapshot in the interchange layout.
+ *
+ * Expands packed fields back to caller-facing records for snapshots and consumers
+ * that do not use the internal word layout.
  */
 void PriorityPosition::export_image(PositionImage& output) const noexcept {
     using namespace cards::detail;

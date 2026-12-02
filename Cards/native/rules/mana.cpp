@@ -1,6 +1,9 @@
 /*!
  * @file mana.cpp
  * @brief Plan payment using the existing mana pool and eligible mana abilities.
+ *
+ * Plans a payment against the available pool and legal mana-producing permanents.
+ * A payment plan can be tested for legality before the caller applies its resource changes.
  */
 #include "engine/priority_state.hpp"
 
@@ -12,6 +15,9 @@ using Pool = std::array<Word, color_count>;
 
 /*!
  * @brief Represent the available color choices and yield of one source.
+ *
+ * Holds the output alternatives for a single permanent. The signature groups
+ * sources that offer the same mana choices to the payment planner.
  */
 struct Source {
     Word card;
@@ -100,6 +106,7 @@ bool PriorityPosition::plan_mana(Word actor, ManaCost cost, Word reserved, ManaP
         if (a.maximum != b.maximum) return a.maximum > b.maximum;
         return a.card < b.card;
     });
+    // Precompute optimistic bounds for the unused sources to prune impossible branches.
     std::array<Pool, cards_capacity + 1> upper{};
     std::array<Word, cards_capacity + 1> total{}, largest{};
     for (Word i = count; i-- > 0;) {
@@ -128,6 +135,7 @@ bool PriorityPosition::plan_mana(Word actor, ManaCost cost, Word reserved, ManaP
         const auto lower = std::max(cost_size - existing, colored_deficit);
         if (std::min(total[first], budget * largest[first]) < lower) return false;
 
+        // Explore one representative of each equivalent output at this search depth.
         std::array<std::uint64_t, cards_capacity> equivalent;
         Word distinct = 0;
         for (Word i = first; i < count; ++i) {

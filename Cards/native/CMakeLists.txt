@@ -10,6 +10,7 @@ add_library(cards_priority SHARED
     engine/priority_state.hpp
     engine/setup.cpp
     engine/turn.cpp
+    rules/card_rules.cpp
     rules/card_rules.hpp
     rules/combat.cpp
     rules/effects.cpp
@@ -34,9 +35,13 @@ else()
     target_compile_options(cards_priority PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+add_library(cards_console STATIC cli/console.cpp cli/console_view.cpp cli/console.hpp)
+target_include_directories(cards_console PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(cards_console PUBLIC cards_priority)
+
 add_executable(cards_native cli/main.cpp cli/deck_list.cpp cli/deck_list.hpp)
 target_include_directories(cards_native PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(cards_native PRIVATE cards_priority)
+target_link_libraries(cards_native PRIVATE cards_console)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -44,6 +49,9 @@ if(BUILD_TESTING)
     target_link_libraries(cards_priority_test PRIVATE cards_priority)
     add_test(NAME cards_priority_test COMMAND cards_priority_test)
     add_test(NAME cards_native_demo COMMAND cards_native --auto)
+    add_executable(cards_console_test checks/console_test.cpp)
+    target_link_libraries(cards_console_test PRIVATE cards_console)
+    add_test(NAME cards_console_test COMMAND cards_console_test)
 
     set(CARDS_PYTHON_EXECUTABLE "" CACHE FILEPATH "Python executable for optional reference checks")
     set(CARDS_PYTHON_REFERENCE_DIR "" CACHE PATH "Cards directory in a separate Python reference checkout")

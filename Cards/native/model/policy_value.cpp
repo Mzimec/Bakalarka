@@ -1,6 +1,9 @@
 /*!
  * @file policy_value.cpp
  * @brief Run the native pooled and entity policy-value forward passes.
+ *
+ * Applies neural layers and aggregates feature rows by batch or action owner. The
+ * pooled representations feed a state-value head and a policy head for legal actions.
  */
 #include "policy_value.hpp"
 
@@ -19,6 +22,8 @@ using Layer = PolicyValueLayer;
 
 /*!
  * @brief Own a contiguous scratch matrix and expose its rows to the inference routines.
+ *
+ * Owns a contiguous row-major buffer and exposes spans for individual rows.
  */
 struct Matrix {
     std::size_t width;
@@ -98,6 +103,9 @@ double dot(ReadRow left, ReadRow right) {
 
 /*!
  * @brief Aggregate entity, relation and argument embeddings into state and action rows.
+ *
+ * Pools embedded entities by state group and relations by state. It then encodes
+ * each action using its argument pool and the shared entity embeddings.
  */
 void encode_entities(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix& states, Matrix& actions,
                      std::span<const double> embedded = {}) {
@@ -164,6 +172,7 @@ void encode_entities(const PolicyValueWeights& w, const PolicyValueBatch& b, Mat
             if (depths[i] == levels.size()) levels.emplace_back();
             levels[depths[i]].push_back(i);
         }
+        // Visit children before their parent so the parent combines completed child embeddings.
         for (auto level = levels.rbegin(); level != levels.rend(); ++level) {
             for (const auto i : *level) {
                 encode_argument(i, scratch, false);
@@ -200,6 +209,8 @@ void cards::detail::semantic_embedding(const PolicyValueWeights& weights, std::s
 
 /*!
  * @brief Evaluate an entity batch using precomputed semantic embeddings.
+ *
+ * Runs inference with optional precomputed semantic embeddings for the entity schema.
  */
 bool cards::detail::predict_embedded(const PolicyValueWeights& w, const PolicyValueBatch& b,
                                      std::span<const double> semantics, double* logits, double* values) {

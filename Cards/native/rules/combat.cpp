@@ -1,6 +1,9 @@
 /*!
  * @file combat.cpp
  * @brief Run combat declarations, damage assignment and simultaneous damage.
+ *
+ * Builds legal declarations and damage assignments in stages. The position records
+ * decisions between stages so search can explore them and undo each alternative.
  */
 #include "engine/priority_state.hpp"
 
@@ -30,6 +33,9 @@ PriorityPosition::Word PriorityPosition::next_in_mask(std::size_t slab, Word aft
 
 /*!
  * @brief Test a prospective block against the current evasion and blocking restrictions.
+ *
+ * Checks the individual pairing. Declaration constraints such as required blocks are
+ * handled by the rules that build and finish the full block declaration.
  */
 bool PriorityPosition::can_block(Word blocker, Word attacker) const noexcept {
     if (!valid_card(attacker) || !has_bit(layout.attackers, attacker)) return false;
@@ -80,6 +86,26 @@ PriorityPosition::Word PriorityPosition::next_declaration_card(Decision type, Wo
     return no_target;
 }
 
+bool PriorityPosition::declaration_fits(std::size_t maximum) const noexcept {
+    const auto type = current_decision();
+    if (type != Decision::attackers && type != Decision::blockers) return true;
+    for (Word card = fields[decision_card] - 1; card != no_target; card = next_declaration_card(type, card)) {
+        std::size_t choices = 2;
+        if (type == Decision::blockers) {
+            const bool required = must_block(card);
+            choices = !required;
+            for (Word attacker = next_in_mask(layout.attackers, no_target); attacker != no_target;
+                 attacker = next_in_mask(layout.attackers, attacker)) {
+                choices += can_block(card, attacker) && (!required || (keywords(attacker) & cards::forced_block));
+            }
+        }
+        if (!choices || choices > maximum) return false;
+        // Each creature makes its declaration independently under the supported combat rules.
+        maximum /= choices;
+    }
+    return true;
+}
+
 /*!
  * @brief Open a native decision for declaring attackers or blockers.
  */
@@ -95,6 +121,9 @@ void PriorityPosition::begin_declaration(Decision type) {
 
 /*!
  * @brief Commit the declarations and open the next trigger or priority boundary.
+ *
+ * Taps attackers without vigilance and captures attack triggers. For blockers,
+ * it captures each attacker's first change to blocked.
  */
 void PriorityPosition::finish_declaration(Decision type) {
     write(decision, code(Decision::priority));
@@ -139,6 +168,10 @@ bool PriorityPosition::needs_first_damage() const noexcept {
     return false;
 }
 
+/*!
+ * @brief Uses recorded first-step participation and current keywords to determine which
+ * creatures can assign damage in this step.
+ */
 bool PriorityPosition::deals_in_current_step(Word creature) const noexcept {
     const bool first = fields[phase] == code(Phase::first_combat_damage);
     const bool dealt_early = has_bit(layout.early_damage, creature);
@@ -187,6 +220,9 @@ void PriorityPosition::begin_damage(Word previous) {
 
 /*!
  * @brief Compute the lethal assignment needed before advancing past the current blocker.
+ *
+ * Computes the lethal assignment for the current blocker, accounting for marked
+ * damage and the attacker's deathtouch when applicable.
  */
 Word PriorityPosition::minimum_damage_to_current_blocker() const noexcept {
     const Word attacker = fields[damage_source] - 1;
@@ -261,6 +297,9 @@ void PriorityPosition::apply_combat(PriorityAction action) {
 
 /*!
  * @brief Collect damage packets, apply replacements, then process damage and its consequences.
+ *
+ * Collects attacker and blocker packets, applies replacements, then commits
+ * damage and lifelink. Creature deaths are handled after packets have been processed.
  */
 void PriorityPosition::deal_combat_damage() {
     std::array<Word, cards_capacity> damage{};
@@ -407,6 +446,7 @@ void PriorityPosition::deal_combat_damage() {
         }
         write(layout.assignment + blocker, 0);
     }
+    // Resolve shared replacement budgets over the full batch before distributing damage.
     if (shared) {
         rewrite_damage_batch(batch, combat);
         visit_damage_batch(batch, [&](const DamagePacket& packet) {

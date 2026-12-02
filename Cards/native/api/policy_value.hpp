@@ -1,6 +1,9 @@
 /*!
  * @file policy_value.hpp
  * @brief Define the borrowed buffers used by native policy-value inference.
+ *
+ * Callers supply the model weights, feature rows and result buffers. The kernel reads those
+ * buffers for the duration of a call and batches state values and scores for legal actions.
  */
 #pragma once
 
@@ -9,6 +12,9 @@
 
 /*!
  * @brief Describe a row-major feature matrix and its reference columns.
+ *
+ * The optional columns identify the row's owner, related entities, semantic bundle
+ * or parent argument as required by the schema.
  */
 struct PolicyValueRows {
     std::size_t count;
@@ -31,6 +37,8 @@ struct PolicyValueLayer {
 
 /*!
  * @brief Group the layer views and output heads for one model.
+ *
+ * The schema determines which layer pointers and optional argument-tree weights are used.
  */
 struct PolicyValueWeights {
     std::size_t hidden;
@@ -43,6 +51,9 @@ struct PolicyValueWeights {
 
 /*!
  * @brief Group the state, action and optional entity rows for one batch.
+ *
+ * Entity models associate rows with a state group or action. The pooled schema
+ * uses the state and action matrices directly.
  */
 struct PolicyValueBatch {
     PolicyValueRows states, actions, semantics, entities, relations, arguments;
@@ -54,6 +65,8 @@ struct PolicyValueBatch {
 // groups==0 selects the pooled model. References use -1 for an absent entity or parent.
 /*!
  * @brief Evaluate the batch and write policy logits and state values into caller-owned buffers.
+ *
+ * Writes one value per state row and one logit per action row.
  */
 extern "C" CARDS_API bool cards_policy_value_predict(const PolicyValueWeights* weights,
     const PolicyValueBatch* batch, double* logits, double* values);

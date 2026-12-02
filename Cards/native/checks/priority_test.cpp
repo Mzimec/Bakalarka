@@ -1,15 +1,21 @@
 /*!
  * @file priority_test.cpp
  * @brief Exercise native game snapshots, undo, search and interactions between rules.
+ *
+ * Exercises packed actions, imported and native game positions, rule resolution and the native search APIs.
+ * Small constructed positions isolate rule interactions and make the expected result reproducible.
  */
 #include "priority.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <span>
 #include <utility>
+#include <vector>
 
 namespace {
 constexpr PriorityAction pass{0, -1, -1};
@@ -64,10 +70,7 @@ void test_cleanup_import() {
     image.life[0] = image.life[1] = 20;
     image.library_top[0] = image.library_top[1] = no_target;
     image.turn = 2;
-    image.phase = static_cast<int>(Phase::cleanup);
-    image.passes = 3;
-    image.decision = static_cast<int>(Decision::discard);
-    image.decision_remaining = 1;
+    image.phase = static_cast<int>(Phase::end_step);
     image.card_count = 9;
     image.cards[0] = {static_cast<int>(CardKind::serra_angel), 0, static_cast<int>(Zone::battlefield),
                       0, 1, 4, no_target, no_target};
@@ -79,17 +82,213 @@ void test_cleanup_import() {
     }
     image.cards[1].kind = static_cast<int>(CardKind::tactical_advantage);
     Position position(cards_priority_create(&image), &cards_priority_destroy);
-    require(static_cast<bool>(position), "legacy cleanup position rejected");
+    require(static_cast<bool>(position), "end step position rejected");
+    apply(position.get(), pass);
+    apply(position.get(), pass);
     const auto before = view(position.get());
-    require(before.cards[0].temporary_power == 0 && before.cards[0].temporary_toughness == 0
-            && before.cards[0].damage == 4,
-            "cleanup must expire the bonus before removing damage");
+    require(before.decision == static_cast<int>(Decision::discard)
+            && before.cards[0].temporary_power == 2 && before.cards[0].temporary_toughness == 2
+            && before.cards[0].damage == 4, "cleanup must keep the bonus and damage through discard");
     const auto hash = cards_priority_hash(position.get());
+    Position imported(cards_priority_create(&before), &cards_priority_destroy);
+    require(imported && cards_priority_hash(imported.get()) == hash, "discard snapshot changed the active effects");
+    const auto mark = cards_priority_mark(position.get());
     apply(position.get(), {static_cast<int>(ActionKind::discard), 1, no_target});
     const auto after = view(position.get());
-    require(after.turn == 3 && after.cards[0].zone == static_cast<int>(Zone::battlefield) && after.cards[0].damage == 0,
-            "cleanup removed a creature instead of its marked damage");
-    check_undo(position.get(), 0, before, hash);
+    require(after.turn == 3 && after.cards[0].zone == static_cast<int>(Zone::battlefield) && after.cards[0].damage == 0
+            && after.cards[0].temporary_toughness == 0, "cleanup failed to remove damage and the temporary bonus together");
+    check_undo(position.get(), mark, before, hash);
+}
+
+void test_tactical_mana_in_search() {
+    PositionImage image{};
+    image.life[0] = image.life[1] = 20;
+    image.library_top[0] = image.library_top[1] = no_target;
+    image.turn = 5;
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.main_phase = 1;
+    image.menu_flags = MenuFlag::offer_mana;
+    image.card_count = 6;
+    image.cards[0] = {static_cast<int>(CardKind::woodland_mystic), 0, 3, 0, 1, 0, no_target, no_target};
+    image.cards[1] = {static_cast<int>(CardKind::forest), 0, 3, 0, 1, 0, no_target, no_target};
+    image.cards[2] = {static_cast<int>(CardKind::baloth_packhunter), 0, 3, 0, 1, 0, no_target, no_target};
+    image.cards[3] = {static_cast<int>(CardKind::sengir_vampire), 1, 3, 0, 1, 0, no_target, no_target};
+    image.cards[4] = {static_cast<int>(CardKind::rabid_bite), 0, 2, 0, 1, 0, no_target, no_target};
+    image.cards[5] = {static_cast<int>(CardKind::shock), 1, 4, 0, 1, 0, no_target, no_target};
+    image.stack_size = 1;
+    image.stack[0] = {5, 0, 1, static_cast<int>(StackKind::spell)};
+
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "mana response fixture rejected");
+    const SampledSearchConfig config{31, 4, 128, 8, {}};
+    SampledSearchResult result{};
+    std::array<RootActionStatistics, 2> rows{};
+    std::size_t count = 0;
+    require(cards_priority_search_report(position.get(), &config, SearchBackend::ismcts,
+                                        &result, rows.data(), rows.size(), &count) && count == 2,
+            "IS-MCTS lost the threatened source or admitted the unthreatened forest");
+    const PriorityAction float_mana{static_cast<int>(ActionKind::activate), 0, no_target};
+    require(rows[0].action == float_mana || rows[1].action == float_mana, "mana response missing from root");
+    check_undo(position.get(), 0, image, cards_priority_hash(position.get()));
+    apply(position.get(), float_mana);
+    apply(position.get(), pass);
+    apply(position.get(), pass);
+    const auto after = view(position.get());
+    require(after.mana[static_cast<int>(Color::green)][0] == 1
+            && after.cards[0].zone == static_cast<int>(Zone::graveyard), "mana was lost when Shock resolved");
+    const auto size = cards_priority_actions(position.get(), nullptr, 0);
+    std::vector<PriorityAction> legal(size);
+    cards_priority_actions(position.get(), legal.data(), legal.size());
+    const PriorityAction bite{static_cast<int>(ActionKind::cast), 4, 2, 0, 3};
+    require(std::ranges::find(legal, bite) != legal.end(), "floating mana did not enable Rabid Bite");
+}
+
+void test_flat_and_widening_search() {
+    PositionImage image{};
+    image.life[0] = image.life[1] = 20;
+    image.library_top[0] = image.library_top[1] = no_target;
+    image.turn = 3;
+    image.phase = static_cast<int>(Phase::declare_attackers);
+    image.passes = 3;
+    image.decision = static_cast<int>(Decision::attackers);
+    image.decision_card = 1;
+    image.card_count = 3;
+    for (auto& row : std::span(image.cards).first(3)) {
+        row = {static_cast<int>(CardKind::nest_robber), 0, 3, 0, 1, 0, no_target, no_target};
+    }
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "flat combat fixture rejected");
+    const auto hash = cards_priority_hash(position.get());
+    const SampledSearchConfig config{31, 4, 8, 8, {}};
+    SampledSearchResult result{};
+    std::array<PriorityAction, spell_binding_capacity + 1> plan{};
+    std::size_t count = 0;
+    require(cards_priority_choose_plan(position.get(), &config, SearchBackend::ismcts_flat,
+        &result, plan.data(), plan.size(), &count) && count == 3 && result.root_actions == 8,
+        "three attackers must present eight full declarations");
+    check_undo(position.get(), 0, image, hash);
+    for (const auto action : std::span(plan).first(count)) apply(position.get(), action);
+    require(view(position.get()).decision == static_cast<int>(Decision::priority), "flat plan did not finish declaration");
+    check_undo(position.get(), 0, image, hash);
+    require(cards_priority_choose_plan(position.get(), &config, SearchBackend::ismcts_flat_widening,
+        &result, plan.data(), plan.size(), &count) && count == 3 && result.covered_actions <= 8,
+        "widened search must return a complete legal declaration");
+    check_undo(position.get(), 0, image, hash);
+}
+
+void test_widening_target_prefix() {
+    PositionImage image{};
+    image.life[0] = image.life[1] = 20;
+    image.library_top[0] = image.library_top[1] = no_target;
+    image.turn = 13;
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.main_phase = 1;
+    image.mana[static_cast<int>(Color::green)][0] = 2;
+    image.card_count = 25;
+    image.cards[0] = {static_cast<int>(CardKind::rabid_bite), 0, 2, 0, 1, 0, no_target, no_target};
+    for (int i = 1; i <= 12; ++i) {
+        image.cards[i] = {static_cast<int>(CardKind::baloth_packhunter), 0, 3, 0, 1, 0, no_target, no_target};
+        image.cards[i + 12] = {static_cast<int>(CardKind::sengir_vampire), 1, 3, 0, 1, 0, no_target, no_target};
+    }
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "target prefix fixture rejected");
+    const auto hash = cards_priority_hash(position.get());
+    SampledSearchConfig settings{31, 4, 128, 8, {}};
+    std::array<RootActionStatistics, 145> full{}, prefix{};
+    SampledSearchResult result{};
+    std::size_t count = 0;
+    require(cards_priority_search_report(position.get(), &settings, SearchBackend::ismcts,
+        &result, full.data(), full.size(), &count) && count == full.size(), "wrong exhaustive target menu");
+    for (const auto backend : {SearchBackend::ismcts_widening, SearchBackend::ismcts_flat_widening}) {
+        require(cards_priority_search_report(position.get(), &settings, backend,
+            &result, prefix.data(), prefix.size(), &count) && count == full.size()
+            && result.root_actions == 145 && result.covered_actions == 46, "wrong target prefix or legal count");
+        int visits = 0;
+        for (std::size_t i = 0; i < full.size(); ++i) {
+            require(full[i].action == prefix[i].action, "a root report lost or reordered a legal target pair");
+            visits += prefix[i].visits;
+        }
+        require(visits == settings.iterations, "wrong number of root visits");
+        const auto expected = result.search.choice;
+        std::array<PriorityAction, spell_binding_capacity + 1> plan{};
+        require(cards_priority_choose_plan(position.get(), &settings, backend, &result, plan.data(),
+            plan.size(), &count) && count == 1 && plan[0] == expected, "search without a report changed the choice");
+        apply(position.get(), plan[0]);
+        check_undo(position.get(), 0, image, hash);
+    }
+}
+
+void test_target_symmetry() {
+    PositionImage image{};
+    image.life[0] = image.life[1] = 20;
+    image.library_top[0] = image.library_top[1] = no_target;
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.main_phase = 1;
+    image.turn = 13;
+    image.mana[static_cast<int>(Color::red)][0] = 2;
+    image.card_count = 3;
+    image.cards[0] = {static_cast<int>(CardKind::shock), 0, 2, 0, 1, 0, no_target, no_target};
+    image.cards[1] = image.cards[2] = {static_cast<int>(CardKind::fencing_ace), 1, 3, 0, 1, 0, no_target, no_target};
+    const SampledSearchConfig settings{31, 4, 16, 8, {}};
+    const auto report_size = [&](PriorityPosition* position, SearchBackend backend) {
+        SampledSearchResult result{};
+        std::size_t count = 0;
+        require(cards_priority_search_report(position, &settings, backend, &result, nullptr, 0, &count)
+                && result.root_actions == static_cast<int>(count) && result.worlds == 4,
+                "target symmetry failed to return a search report");
+        return count;
+    };
+    const auto cast_at = [](int target) {
+        return PriorityAction{static_cast<int>(ActionKind::cast), 0, target};
+    };
+    Position a(cards_priority_create(&image), &cards_priority_destroy);
+    Position b(cards_priority_create(&image), &cards_priority_destroy);
+    require(a && b, "target symmetry fixture rejected");
+    const auto hash = cards_priority_hash(a.get());
+    require(report_size(a.get(), SearchBackend::ismcts) == 5
+            && report_size(a.get(), SearchBackend::ismcts_target_symmetry) == 4
+            && report_size(a.get(), SearchBackend::ismcts_widening_target_symmetry) == 4,
+            "identical creatures must share a Shock branch while both players remain targetable");
+    check_undo(a.get(), 0, image, hash);
+    apply(a.get(), cast_at(1));
+    apply(b.get(), cast_at(2));
+    for (auto* position : {a.get(), b.get()}) {
+        apply(position, pass);
+        apply(position, pass);
+    }
+    const auto actual = view(a.get());
+    auto other = view(b.get());
+    std::swap(other.cards[1], other.cards[2]);
+    require(std::memcmp(&actual, &other, sizeof(actual)) == 0,
+            "different members of the same target class must give permuted successors");
+
+    image.cards[2].plus_counters = 1;
+    a.reset(cards_priority_create(&image));
+    require(a && report_size(a.get(), SearchBackend::ismcts_target_symmetry) == 5,
+            "a counter must distinguish otherwise identical targets");
+    image.cards[2].plus_counters = 0;
+    image.card_count = 4;
+    image.cards[3] = {static_cast<int>(CardKind::pacifism), 0, 3, 0, 1, 0, 2, no_target};
+    a.reset(cards_priority_create(&image));
+    require(a && report_size(a.get(), SearchBackend::ismcts_target_symmetry) == 5,
+            "a linked aura must preserve concrete targets");
+
+    image.cards[3] = image.cards[0];
+    a.reset(cards_priority_create(&image));
+    require(static_cast<bool>(a), "Shock response fixture rejected");
+    apply(a.get(), cast_at(1));
+    require(report_size(a.get(), SearchBackend::ismcts_target_symmetry) == 5,
+            "a spell already on the stack must preserve concrete targets");
+
+    image.card_count = 5;
+    image.cards[0].kind = static_cast<int>(CardKind::rabid_bite);
+    image.mana[static_cast<int>(Color::green)][0] = 2;
+    image.cards[3] = image.cards[4] = image.cards[1];
+    image.cards[3].owner = image.cards[4].owner = 0;
+    a.reset(cards_priority_create(&image));
+    require(a && report_size(a.get(), SearchBackend::ismcts_widening) == 5
+            && report_size(a.get(), SearchBackend::ismcts_widening_target_symmetry) == 2,
+            "independent target classes must reduce both dimensions of Rabid Bite");
 }
 
 void test_token_slots() {
@@ -474,6 +673,10 @@ void test_sampled_scry() {
             && config.knowledge.library_bottom[0] == 1, "scry knowledge after immediate draw");
 }
 
+/*!
+ * @brief Test fixture for applying real moves and examining sampled replay.
+ * Keeps the live position, its exported image, knowledge and history in sync.
+ */
 struct RecordedGame {
     Position position;
     PositionImage image;
@@ -995,10 +1198,16 @@ void test_bound_provider_in_information_search() {
 
 /*!
  * @brief Run the native assertions registered with CTest.
+ *
+ * Run the native checks and report the first failed invariant to the test runner.
  */
 int main() {
     test_priority();
     test_cleanup_import();
+    test_tactical_mana_in_search();
+    test_flat_and_widening_search();
+    test_widening_target_prefix();
+    test_target_symmetry();
     test_library();
     test_removed_trigger_source();
     test_token_slots();

@@ -384,32 +384,23 @@ stavu. Rozpočet a akční nabídky se liší od produkčního IS-MCTS.
 
 ## Sestavení ve Windows
 
-Příkazy se spouštějí z kořene pracovní kopie větve `main`. Pro
-diferenciální test musí `python` používat prostředí se závislostmi Cards.
+Příkazy se spouštějí z kořene pracovní kopie větve `main`. Preset používá
+Visual Studio 2022 x64 a ukládá build do `Cards/artifacts/cpp-priority-build`.
+[Požadavky, ruční konfigurace a příkazy hry](RUN_CONTROLS.md)
 
 ```powershell
-$cardsPython = (Get-Command python).Source
-cmake -S . -B Cards/artifacts/cpp-priority-build -G "Visual Studio 17 2022" -A x64 "-DCARDS_PYTHON_EXECUTABLE=$cardsPython" "-DCARDS_PYTHON_REFERENCE_DIR=$cardsReference"
-cmake --build Cards/artifacts/cpp-priority-build --config Release
+cmake --preset msvc-x64
+cmake --build --preset msvc-release
 ctest --test-dir Cards/artifacts/cpp-priority-build -C Release --output-on-failure
-Cards/artifacts/cpp-priority-build/Release/cards_native.exe --auto
+& .\Cards\artifacts\cpp-priority-build\Release\cards_native.exe --auto
 ```
 
-Spuštění bez `--auto` umožní zvolit akce prvního hráče. Ke hraní dema
-stačí exe a nativní knihovna ve stejném adresáři. Vlastní balíčky používají
-řádky jako `4 Shock` a volitelnou hlavičku `Deck`.
+Pro diferenciální testy zapni CMake volby pro referenční pracovní kopii.
+Následující příklady používají cestu `$cardsReference` k adresáři `Cards`
+a interpreter se závislostmi projektu. [Nastavení Python reference](PROJECT_STRUCTURE.md#python-reference)
 
-```powershell
-Cards/artifacts/cpp-priority-build/Release/cards_native.exe --auto --decks first.txt second.txt --seed 2026
-```
-
-Volby pro search lze uvést přímo při spuštění.
-
-```powershell
-Cards/artifacts/cpp-priority-build/Release/cards_native.exe --search ismcts --worlds 4 --iterations 128 --depth 8 --selection puct
-```
-
-`--search pimc` vybírá nativní režim s oddělenými stromy. `--worlds 0`
+`--search pimc` vybírá nativní režim s oddělenými stromy. Při MCTS
+`--worlds 0`
 vybírá původní UCT s plnými informacemi. Výchozí IS-MCTS používá UCT.
 Testy ověřují sdílení i pod kořenem a shodnou volbu i čítače po změně
 skutečného pořadí skrytých karet, obsahu nepozorované soupeřovy ruky
@@ -763,19 +754,23 @@ se sdíleným štítem. Druhá varianta zahrnuje další rozhodnutí a replay.
 
 ## Hra člověka proti nativnímu vyhledávání
 
-Z adresáře `Cards` v pracovní kopii `cpp-mcts`:
+Z kořene `main` spusť sestavený program přímo.
 
 ```powershell
-python -m game.bin.play --native-executable artifacts/cpp-priority-build/Release/cards_native.exe --ai-agent native-ismcts --mcts-known-decks --human-deck green --ai-deck black
+& .\Cards\artifacts\cpp-priority-build\Release\cards_native.exe --search ismcts --decks Cards/data/decks/arena_anb/large-and-in-charge.txt Cards/data/decks/arena_anb/cold-blooded-killers.txt
 ```
 
-Příkaz spustí sestavený program `cards_native`. `native-pimc` přepne
-vyhledávání na PIMC. Volby `--seed`, `--starting-player`, `--max-turns`
-a `--max-decisions` se předávají nativní hře. `--native-settings` načte
-stejné JSON nastavení jako nativní turnaje. Jiný build lze vybrat pomocí
-`--native-executable`. Konzole ukazuje vlastní ruku, obě bojiště a
-zásobník. Soukromé volby soupeře, například pořadí scry, zůstávají
-skryté. JSONL záznam interaktivního nativního běhu ještě chybí.
+Člověk ovládá prvního hráče příkazy konzole. Builder vybírá z legálních
+akcí enginu a složené deklarace i vícekroková kouzla předem ověří
+na pracovní kopii pozice. Potvrzené akce procházejí herní smyčkou se
+stejným záznamem historie jako ostatní kroky partie.
+
+Autopass se uplatní v tichých oknech priority. Povinné kroky s jediným
+výsledkem pokračují i při vypnutém autopassu. Konzole ukazuje vlastní ruku,
+obě bojiště, boj a zásobník. Pořadí soupeřova scry zůstává skryté.
+Interaktivní hra vypisuje průběh do konzole. Strukturované JSONL výstupy
+poskytuje turnajový obal.
+[Příkazy, pomocné pohledy a nastavení autopassu](RUN_CONTROLS.md#příkazy-v-konzoli)
 
 ## Dopředný průchod učených modelů
 
@@ -815,14 +810,16 @@ Nativní turnajový JSONL při volbě `neural_puct` uvádí
 `neural_priors`, `heuristic_priors`, `neural_values` a `heuristic_values`
 pro jednotlivá rozhodnutí.
 
-Z adresáře `Cards` po sestavení ABI 26 lze vyzkoušet uložený checkpoint:
+Z adresáře `Cards` na `main` lze vyzkoušet uložený checkpoint. Export
+používá moduly referenčního checkoutu.
 
 ```powershell
+$env:PYTHONPATH = $cardsReference
 python -B -m game.ai.training.export_native_checkpoint runs/self-play-20261025/verified/training/checkpoint-0002.npz artifacts/policy-v1.pv
-./artifacts/cpp-priority-build/Release/cards_native.exe --auto --search ismcts --selection neural_puct --pooled-model artifacts/policy-v1.pv
+./artifacts/cpp-priority-build/Release/cards_native.exe --auto --search ismcts --selection neural_puct --model artifacts/policy-v1.pv
 ```
 
-Pro `game.bin.play` lze volby předat přes `--native-settings` s obsahem
+V referenčním Python launcheru `game.bin.play` lze volby předat přes `--native-settings` s obsahem
 `{"selection":"neural_puct","pooled_model":"artifacts/policy-v1.pv"}`.
 Odvozenou tabulku ověřuje test CTest `cards_native_encoder`. Ručně
 lze z adresáře `Cards` nastavit `$env:PYTHONPATH = $cardsReference` a spustit
@@ -868,9 +865,10 @@ python -B -m game.ai.training.export_native_checkpoint checkpoint.npz artifacts/
 ./artifacts/cpp-priority-build/Release/cards_native.exe --auto --decks data/decks/arena_anb/keep-the-peace.txt data/decks/arena_anb/goblins-everywhere.txt --selection neural_puct --model artifacts/policy.pv
 ```
 
-Příkazy jsou pro adresář `Cards`. `checkpoint.npz` je cesta k uloženému
-modelu schématu 3 nebo 4. Pro schémata 1 a 2 se při exportu `--decks`
-vynechá. Interaktivní hra a turnaj používají v nastavení
+Příkazy jsou pro adresář `Cards` s nastaveným `PYTHONPATH` na Python
+referenci. `checkpoint.npz` je cesta k uloženému modelu schématu 3
+nebo 4. Pro schémata 1 a 2 se při exportu `--decks` vynechá.
+Pythonové obaly pro interaktivní hru a turnaj používají v nastavení
 `{"selection":"neural_puct","pooled_model":"artifacts/policy.pv"}`.
 
 `cards_native_entity_encoder` porovnává vektory, vazby, hierarchii
@@ -1391,12 +1389,14 @@ používá nativní generátor akcí. Integrační test porovnává konkrétní
 volby na 11 pozicích a ověřuje celý turnaj proti stejnému agentovi i
 proti nativnímu IS-MCTS a PIMC.
 
-Z adresáře `Cards` na větvi `main`:
+Z kořene `main` lze hrát proti modulárnímu agentovi přímo.
 
 ```powershell
-python -B -m game.bin.play --native-executable artifacts/cpp-priority-build/Release/cards_native.exe --ai-agent native-modular --human-deck green --ai-deck white
-python -B -m game.bin.tournament --native-library artifacts/cpp-priority-build/Release/cards_priority.dll --agent1 native-modular --deck1 white --agent2 native-ismcts --deck2 blue --mcts-known-decks --rounds 3 --seed 13
+& .\Cards\artifacts\cpp-priority-build\Release\cards_native.exe --search modular --decks Cards/data/decks/arena_anb/large-and-in-charge.txt Cards/data/decks/arena_anb/keep-the-peace.txt
 ```
+
+Turnaj modulárního agenta proti IS-MCTS spouští Pythonový obal referenční
+větve nad nativní knihovnou. [Příkaz turnaje](RUN_CONTROLS.md#turnaj-nativních-agentů)
 
 ## Rozsah shody s Pythonem
 
