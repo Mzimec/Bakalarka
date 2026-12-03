@@ -75,7 +75,7 @@ void write_action(std::ostream& out, const PositionImage& image, PriorityAction 
         const auto print_names = [&](int first, int last) {
             for (int i = first; i < last; ++i) {
                 const int slot = viewed[permutation[i]];
-                out << ' ' << cards::names[visible_kind(image.cards[slot]) - 1] << " #" << slot;
+                out << ' ' << card_name(image, slot) << " #" << slot;
             }
         };
         const int top = action.target % (count + 1);

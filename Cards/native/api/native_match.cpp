@@ -6,6 +6,7 @@
  * moves into the search history. The caller supplies match limits and can observe decisions as they occur.
  */
 #include "../engine/priority_state.hpp"
+#include "../ai/cast_scheduler.hpp"
 #include "../model/encoder.hpp"
 
 #include <chrono>
@@ -147,16 +148,19 @@ int cards_priority_search_report(const PriorityPosition* position, const Sampled
  * Each seat can use a different backend. IS-MCTS seats share the same record
  * of committed moves as evidence for sampling.
  */
-int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
-                     NativeMatchReport* output, NativeDecisionObserver observer, void* context, Word report_roots) noexcept {
+static int play_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+                      NativeMatchReport* output, NativeDecisionObserver observer, NativeTrainingObserver training,
+                      void* context, Word report_roots, int external_seat = no_target,
+                      NativeExternalChooser chooser = nullptr) noexcept {
     if (!game || !agents || !output || max_turns < 1 || max_decisions < 1
-            || (report_roots != 0 && (report_roots != 1 || !observer))
-            || !supported_agent(agents[0]) || !supported_agent(agents[1])) return 0;
+            || (report_roots != 0 && (report_roots != 1 || !(observer || training)))
+            || (external_seat != 0 && !supported_agent(agents[0]))
+            || (external_seat != 1 && !supported_agent(agents[1]))) return 0;
 
     NativeMatchReport report{};
     report.status = MatchStatus::unsupported;
     for (int i = 0; i < 2; ++i) {
-        if (agents[i].model && !cards_native_model_matches_game(agents[i].model, game)) {
+        if (i != external_seat && agents[i].model && !cards_native_model_matches_game(agents[i].model, game)) {
             *output = report;
             return 1;
         }
@@ -175,11 +179,12 @@ int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_t
         using ModularHandle = std::unique_ptr<ModularPolicy, decltype(&cards_modular_destroy)>;
         std::array policies{ModularHandle(nullptr, cards_modular_destroy), ModularHandle(nullptr, cards_modular_destroy)};
         for (int i = 0; i < 2; ++i) {
-            if (agents[i].backend != SearchBackend::modular) continue;
+            if (i == external_seat || agents[i].backend != SearchBackend::modular) continue;
             policies[i].reset(cards_modular_create());
             if (!policies[i]) throw std::bad_alloc{};
         }
-        const bool track_history = information_backend(agents[0].backend) || information_backend(agents[1].backend);
+        const bool track_history = (external_seat != 0 && information_backend(agents[0].backend))
+            || (external_seat != 1 && information_backend(agents[1].backend));
         std::unique_ptr<SearchHistory, decltype(&cards_priority_history_destroy)> history(
             track_history ? cards_priority_history_create() : nullptr, &cards_priority_history_destroy);
         if (track_history && !history) throw std::bad_alloc{};
@@ -189,6 +194,8 @@ int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_t
         std::array<PositionImage, 2> frames{};
         std::vector<RootActionStatistics> root_rows;
         std::vector<PriorityAction> plan;
+        std::vector<PriorityAction> external_menu;
+        std::array<CastScheduler, 2> schedulers;
         std::size_t next_action = 0;
         auto* image = &frames[0];
         auto* next = &frames[1];
@@ -208,9 +215,11 @@ int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_t
             const auto started = observer ? Clock::now() : Clock::time_point{};
             int count = 0;
             PriorityAction action{};
+            external_menu.clear();
             position->enumerate([&](PriorityAction candidate) {
                 if (!count) action = candidate;
                 ++count;
+                if (actor == external_seat) external_menu.push_back(candidate);
             });
             if (!count) break;
             SampledSearchResult search{};
@@ -218,6 +227,18 @@ int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_t
             // A singleton legal menu already gives the move. Ask an agent only when there is a choice.
             if (next_action < plan.size()) {
                 action = plan[next_action++];
+            } else if (actor == external_seat) {
+                if (count > 1) {
+                    const int index = chooser(context, position.get(), image, &knowledge, actor,
+                                              external_menu.data(), external_menu.size());
+                    if (index < 0 || index >= count) {
+                        report.status = MatchStatus::aborted;
+                        break;
+                    }
+                    action = external_menu[index];
+                }
+            } else if (const auto scheduled = schedulers[actor].reuse(*image, [&](auto emit) { position->enumerate(emit); })) {
+                action = *scheduled;
             } else if (count > 1 && policies[actor]) {
                 if (!cards_modular_choose(policies[actor].get(), position.get(), &action)) break;
             } else if (count > 1) {
@@ -242,23 +263,37 @@ int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_t
                 }
                 ++config.seed;
                 action = search.search.choice;
+                if (backend == SearchBackend::ismcts_scheduled) {
+                    action = schedulers[actor].schedule(position.get(), *image, knowledge, action);
+                }
                 ++report.searches[actor];
                 report.advances[actor] += search.search.advances;
                 report.trajectories[actor] += search.search.trajectories;
             }
             const auto elapsed = observer
                 ? std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count() : 0;
-            if (!cards_priority_apply_with_history(position.get(), action, history.get(), &knowledge, image, next)) break;
-            cards_priority_clear_undo(position.get());
-            ++report.decisions[actor];
-            if (observer) {
-                const NativeDecisionEvent event{image->turn, image->phase, decision_kind, actor, count, action, elapsed,
+            const auto event = [&] {
+                return NativeDecisionEvent{image->turn, image->phase, decision_kind, actor, count, action, elapsed,
                     search.search.trajectories, search.search.advances, search.search.nodes,
                     search.covered_actions, search.root_actions, root_count ? root_rows.data() : nullptr, root_count,
                     search.neural_priors, search.heuristic_priors, search.neural_values, search.heuristic_values,
                     search.history_attempts, search.history_advances, search.history_worlds,
                     search.history_candidates, search.history_draws};
-                if (!observer(context, &event)) {
+            };
+            if (training && root_count > 1 && image->phase != code(Phase::pregame)) {
+                const auto before_move = event();
+                if (!training(context, position.get(), &knowledge, &before_move)) {
+                    report.status = MatchStatus::aborted;
+                    break;
+                }
+            }
+            if (!cards_priority_apply_with_history(position.get(), action, history.get(), &knowledge, image, next)) break;
+            for (auto& scheduler : schedulers) scheduler.observe(action, *image, *next);
+            cards_priority_clear_undo(position.get());
+            ++report.decisions[actor];
+            if (observer) {
+                const auto committed = event();
+                if (!observer(context, &committed)) {
                     report.status = MatchStatus::aborted;
                     break;
                 }
@@ -277,4 +312,21 @@ int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_t
         *output = report;
         return 1;
     }
+}
+
+int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+        NativeMatchReport* output, NativeDecisionObserver observer, void* context, Word report_roots) noexcept {
+    return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, report_roots);
+}
+
+int cards_play_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+        NativeMatchReport* output, NativeTrainingObserver observer, void* context) noexcept {
+    return observer && play_match(game, agents, max_turns, max_decisions, output, nullptr, observer, context, 1);
+}
+
+int cards_play_external_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+        NativeMatchReport* output, int external_seat, NativeExternalChooser chooser, void* context) noexcept {
+    if (!chooser || (external_seat != 0 && external_seat != 1)) return 0;
+    return play_match(game, agents, max_turns, max_decisions, output, nullptr, nullptr, context, 0,
+                      external_seat, chooser);
 }

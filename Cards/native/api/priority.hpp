@@ -364,6 +364,17 @@ struct GameConfig {
     std::int32_t event_programs = 0;
 };
 
+/*! @brief Card fields supported by the external duel snapshot adapter. */
+struct ProjectedDuelCard {
+    std::int32_t definition, owner, zone, tapped, summoning_sick, attacking;
+};
+
+/*! @brief A projection at the start of a priority or declaration decision. */
+struct ProjectedDuel {
+    std::int32_t life[2], mana[color_count][2], phase, turn, active, decision, lands_played;
+    std::uint32_t seed;
+};
+
 /*!
  * @brief Proposed characteristics and attachment for an incoming permanent.
  * Entry replacements may modify these instructions before the move commits.
@@ -474,7 +485,30 @@ struct RootActionStatistics {
 
 enum class SearchBackend : std::int32_t {
     ismcts, pimc, perfect_information, modular, ismcts_flat, ismcts_widening, ismcts_flat_widening,
-    ismcts_target_symmetry, ismcts_widening_target_symmetry
+    ismcts_target_symmetry, ismcts_widening_target_symmetry,
+    ismcts_delay_tiebreak, ismcts_delay_prior, ismcts_scheduled,
+    ismcts_current_belief, ismcts_oracle_hand, ismcts_shuffled_worlds, ismcts_root_value,
+    ismcts_neural_prior // Neural policy with the standard material evaluator.
+};
+
+/*! @brief Offline statistics over admitted worlds. Actual-hand comparisons never affect search. */
+struct BeliefDiagnostics {
+    std::int32_t distinct_hands, actual_hand_matches, tracked_card_worlds, actual_hand_has_tracked_card;
+    std::int32_t distinct_library_orders;
+};
+
+/*! @brief Offline evaluation of each of two forced root actions in the same worlds. */
+struct PairedRootArm {
+    std::int32_t visits, wins, losses, draws;
+    double value_sum;
+};
+struct PairedRootWorld {
+    std::int32_t opponent_has_tracked_card;
+    PairedRootArm arms[2];
+};
+struct PairedRootResult {
+    std::int32_t worlds;
+    PairedRootWorld samples[64];
 };
 enum class MatchStatus : std::int32_t { win, draw, turn_limit, decision_limit, aborted, unsupported, error };
 
@@ -520,6 +554,11 @@ using NativeDecisionObserver = int (*)(void*, const NativeDecisionEvent*);
 
 struct PriorityPosition;
 struct ModularPolicy;
+using NativeTrainingObserver = int (*)(void*, const PriorityPosition*, const SearchKnowledge*, const NativeDecisionEvent*);
+// Trusted in-process renderer. The callback sees the live position during one decision.
+// Return the zero-based menu index, or a negative number to abort the game.
+using NativeExternalChooser = int (*)(void*, const PriorityPosition*, const PositionImage*,
+    const SearchKnowledge*, std::int32_t actor, const PriorityAction*, std::size_t);
 
 extern "C" {
 /*!
@@ -532,6 +571,9 @@ CARDS_API int cards_priority_abi_version() noexcept;
  * @return Owned handle on success or null if import fails.
  */
 CARDS_API PriorityPosition* cards_priority_create(const PositionImage* image) noexcept;
+/*! @brief Import an external snapshot for supported decks without stack or pending effects. */
+CARDS_API PriorityPosition* cards_project_duel(const ProjectedDuel* duel,
+    const ProjectedDuelCard* cards, std::size_t count) noexcept;
 /*!
  * @brief Create a new game from deck definition IDs and setup settings.
  * @return Owned handle on success or null if the configuration is unsupported.
@@ -587,6 +629,9 @@ CARDS_API std::size_t cards_priority_actions(const PriorityPosition* position, P
 // Return the sampled-search menu and its actor-visible heuristic probabilities.
 CARDS_API std::size_t cards_priority_action_priors(const PriorityPosition* position, ActionPrior* output,
                                                   std::size_t capacity) noexcept;
+// Bounded combat probe for one legal cast selected in the actor's first main phase.
+CARDS_API bool cards_priority_can_defer_cast(const PriorityPosition* position, const SearchKnowledge* knowledge,
+                                             PriorityAction action) noexcept;
 /*!
  * @brief Validate and apply one action at the current decision boundary.
  * @return One for an accepted action, including a suspended continuation, or zero on rejection.
@@ -675,6 +720,12 @@ CARDS_API int cards_priority_choose_plan(PriorityPosition* position, const Sampl
 CARDS_API int cards_priority_search_report(const PriorityPosition* position, const SampledSearchConfig* config,
                                            SearchBackend backend, SampledSearchResult* output,
                                            RootActionStatistics* rows, std::size_t capacity, std::size_t* count) noexcept;
+/*! @brief Profile the admitted opponent hands and library orders at a live root. */
+CARDS_API int cards_priority_belief_report(const PriorityPosition* position, const SampledSearchConfig* config,
+    SearchBackend backend, std::int32_t tracked_definition, SampledSearchResult* output, BeliefDiagnostics* diagnostics) noexcept;
+/*! @brief Compare two legal, distinct root actions with a matched world for each pair of trajectories. */
+CARDS_API int cards_priority_compare_root_pair(const PriorityPosition* position, const SampledSearchConfig* config,
+    SearchBackend backend, const PriorityAction* actions, std::int32_t tracked_definition, PairedRootResult* output) noexcept;
 /*!
  * @brief Look up a definition ID by exact name, returning zero if it is absent.
  */
@@ -690,6 +741,15 @@ CARDS_API int cards_definition_id(const char* name, std::size_t size) noexcept;
 CARDS_API int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
                                NativeMatchReport* output, NativeDecisionObserver observer, void* context,
                                std::int32_t report_roots) noexcept;
+/*! @brief Lend the live root, actor knowledge and canonical action visits before committing a searched move. */
+CARDS_API int cards_play_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+    NativeMatchReport* output, NativeTrainingObserver observer, void* context) noexcept;
+/*! @brief Substitute a chooser for one seat while retaining native rules and search history. */
+CARDS_API int cards_play_external_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+    NativeMatchReport* output, std::int32_t external_seat, NativeExternalChooser chooser, void* context) noexcept;
+/*! @brief Choose a live-root move or a complete combat declaration in an imported duel. */
+CARDS_API int cards_choose_projected_duel(PriorityPosition* position, const MatchAgent* agent, std::uint32_t seed,
+    PriorityAction* plan, std::size_t capacity, std::size_t* count) noexcept;
 // Advance search knowledge after applying one real action. Before/after must be consecutive game images.
 CARDS_API void cards_priority_update_knowledge(SearchKnowledge* knowledge, const PositionImage* before,
                                               PriorityAction action, const PositionImage* after) noexcept;

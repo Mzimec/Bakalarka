@@ -12,6 +12,7 @@
 #include <cmath>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <optional>
 #include <tuple>
 #include <unordered_map>
@@ -759,6 +760,114 @@ void identify_menu(std::vector<Candidate>& menu, const PriorityPosition& positio
     }), menu.end());
 }
 
+// Probe ordinary casts and automatic resolution only. A draw, new life total,
+// or suspended decision can make the timing itself valuable.
+bool resolve_probe_cast(PriorityPosition& probe, PriorityAction move) {
+    if (!probe.legal(move)) return false;
+    const auto top_a = probe.fields[library_top], top_b = probe.fields[library_top + 1];
+    const auto life_a = probe.fields[life], life_b = probe.fields[life + 1];
+    probe.apply_legal(move);
+    for (int i = 0; probe.fields[stack_size] && i < 8; ++i) {
+        if (probe.current_decision() != Decision::priority || probe.fields[closed]) return false;
+        probe.apply_legal(pass_action);
+    }
+    return !probe.fields[stack_size] && !probe.fields[closed] && probe.current_decision() == Decision::priority
+        && probe.fields[library_top] == top_a && probe.fields[library_top + 1] == top_b
+        && probe.fields[life] == life_a && probe.fields[life + 1] == life_b;
+}
+
+bool same_combat_if_delayed(PriorityPosition& early, PriorityPosition& late, PriorityAction move,
+                            Word actor, int& remaining) {
+    std::vector<PriorityAction> early_menu, late_menu;
+    while (remaining > 0) {
+        --remaining;
+        const auto choice = early.current_decision();
+        if (early.fields[closed] || late.fields[closed] || early.fields[phase] != late.fields[phase]
+                || early.actor() != late.actor() || early.fields[stack_size] != late.fields[stack_size]
+                || choice != late.current_decision()) return false;
+        if (early.fields[phase] == code(Phase::postcombat_main)) {
+            return resolve_probe_cast(late, move) && early.fields == late.fields;
+        }
+        early_menu.clear();
+        late_menu.clear();
+        if (choice == Decision::priority) {
+            if (early.actor() == actor) {
+                early.enumerate_sampled_search([&](PriorityAction action) { early_menu.push_back(action); });
+                late.enumerate_sampled_search([&](PriorityAction action) { late_menu.push_back(action); });
+                // Waiting may preserve extra responses. Playing early must not
+                // create a response the delayed line would miss.
+                for (const auto action : early_menu) {
+                    if (std::ranges::find(late_menu, action) == late_menu.end()) return false;
+                }
+            }
+            early.apply_legal(pass_action);
+            late.apply_legal(pass_action);
+            continue;
+        }
+        if (choice != Decision::attackers && choice != Decision::blockers && choice != Decision::combat_damage) return false;
+        early.enumerate([&](PriorityAction action) { early_menu.push_back(action); });
+        late.enumerate([&](PriorityAction action) { late_menu.push_back(action); });
+        if (early_menu.empty() || early_menu != late_menu) return false;
+        const auto early_mark = early.changes.size(), late_mark = late.changes.size();
+        const auto early_key = early.key, late_key = late.key;
+        for (const auto action : early_menu) {
+            early.apply_legal(action);
+            late.apply_legal(action);
+            if (!same_combat_if_delayed(early, late, move, actor, remaining)) return false;
+            early.restore(early_mark, early_key);
+            late.restore(late_mark, late_key);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool delay_probe_window(const PriorityPosition& position, const PositionImage& image) {
+    return image.phase == code(Phase::precombat_main) && image.active == position.actor()
+        && !image.stack_size && !image.pending_size && image.decision == code(Decision::priority)
+        && !image.replacement.decision && !image.zone_replacement_count && !image.player_replacement_count;
+}
+
+void sanitize_delay_probe(PositionImage& image, const SearchKnowledge& knowledge) {
+    for (Word slot = 0; slot < image.card_count; ++slot) {
+        auto& row = image.cards[slot];
+        if (row.zone == code(Zone::library) || (row.zone == code(Zone::hand) && row.owner != image.active
+                && !(knowledge.public_hand[block(slot)] & bit(slot)))) row.kind = static_cast<Word>(CardKind::mountain);
+    }
+}
+
+bool delay_probe(const PositionImage& image, PriorityAction move) {
+    PriorityPosition early(image), late(image);
+    int remaining = 96;
+    return resolve_probe_cast(early, move) && same_combat_if_delayed(early, late, move, image.active, remaining);
+}
+
+/*!
+ * @brief Find casts that commute with bounded, public combat lines from the root.
+ *
+ * The probe plays passes at priority and enumerates small combat declarations.
+ * The normal search still considers reactions and can select any legal move.
+ */
+std::vector<bool> deferred_casts(const PriorityPosition& position, const PositionImage& original,
+                                 const SearchKnowledge& knowledge, const std::vector<Candidate>& menu) {
+    if (!delay_probe_window(position, original)) return {};
+    std::vector<bool> deferred(menu.size());
+    if (std::ranges::none_of(menu, [&](const Candidate& candidate) {
+        return position.can_probe_delayed_cast(candidate.move);
+    })) return deferred;
+
+    auto image = original;
+    sanitize_delay_probe(image, knowledge);
+    int probes = 0;
+    for (std::size_t i = 0; i < menu.size() && probes < 6; ++i) {
+        const auto move = menu[i].move;
+        if (!position.can_probe_delayed_cast(move)) continue;
+        ++probes;
+        deferred[i] = delay_probe(image, move);
+    }
+    return deferred;
+}
+
 /*!
  * @brief Replace small compound decisions with complete plans from the actor's current state.
  * The last action can resolve rules or open a decision for a different player. Enumerating
@@ -1235,6 +1344,40 @@ Candidate pick(Index parent, const Node& node, std::vector<Edge>& edges, EdgeDir
     return chosen;
 }
 
+/*! @brief Count hand multisets and library orders after rejection and fallback. */
+void describe_belief(const PositionImage& root, Word opponent, Word tracked,
+                     const std::vector<std::unique_ptr<PriorityPosition>>& worlds, BeliefDiagnostics& output) {
+    const auto hand = [opponent](const PositionImage& position) {
+        std::vector<Word> kinds;
+        for (Word slot = 0; slot < position.card_count; ++slot) {
+            const auto& card = position.cards[slot];
+            if (card.zone == code(Zone::hand) && card.owner == opponent) kinds.push_back(card.kind);
+        }
+        std::ranges::sort(kinds);
+        return kinds;
+    };
+    const auto actual_hand = hand(root);
+    BeliefDiagnostics result{};
+    result.actual_hand_has_tracked_card = std::ranges::binary_search(actual_hand, tracked);
+    std::vector<std::vector<Word>> hands, libraries;
+    PositionImage image;
+    for (const auto& world : worlds) {
+        world->export_image(image);
+        auto sampled_hand = hand(image);
+        result.actual_hand_matches += sampled_hand == actual_hand;
+        result.tracked_card_worlds += std::ranges::binary_search(sampled_hand, tracked);
+        if (std::ranges::find(hands, sampled_hand) == hands.end()) hands.push_back(std::move(sampled_hand));
+        std::vector<Word> library;
+        for (Word slot = image.library_top[opponent]; slot != no_target; slot = image.cards[slot].next_in_library) {
+            library.push_back(image.cards[slot].kind);
+        }
+        if (std::ranges::find(libraries, library) == libraries.end()) libraries.push_back(std::move(library));
+    }
+    result.distinct_hands = static_cast<Word>(hands.size());
+    result.distinct_library_orders = static_cast<Word>(libraries.size());
+    output = result;
+}
+
 } // namespace
 
 /*!
@@ -1246,7 +1389,8 @@ Candidate pick(Index parent, const Node& node, std::vector<Edge>& edges, EdgeDir
  */
 bool information_search(const PriorityPosition& position, const SampledSearchConfig& config,
                         InformationSearchResult& output, std::vector<RootActionStatistics>* rows,
-                        SearchBackend backend, std::vector<PriorityAction>* plan) {
+                        SearchBackend backend, std::vector<PriorityAction>* plan,
+                        BeliefDiagnostics* diagnostics, Word tracked_definition, PairedRootProbe* paired) {
     if (position.fields[closed] || position.fields[phase] == code(Phase::isolated)
             || position.fields[phase] == code(Phase::pregame)) return false;
     PositionImage original;
@@ -1296,6 +1440,19 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             flatten_menu(root_menu, scratch, root_view, plans, weighted || widening);
         }
     }
+    std::array<ActionKey, 2> paired_keys{};
+    if (paired) {
+        for (std::size_t arm = 0; arm < paired_keys.size(); ++arm) {
+            paired_keys[arm] = root_view.action(position, paired->actions[arm]);
+            if (std::ranges::find(root_menu, paired_keys[arm], &Candidate::key) == root_menu.end()) return false;
+        }
+        if (paired_keys[0] == paired_keys[1]) return false;
+    }
+    const bool use_delay_prior = backend == SearchBackend::ismcts_delay_prior
+        && config.selection == SearchSelection::heuristic_puct;
+    const auto deferred = (backend == SearchBackend::ismcts_delay_tiebreak || use_delay_prior)
+        ? deferred_casts(position, original, config.knowledge, root_menu) : std::vector<bool>{};
+    const bool delay_prior = use_delay_prior && std::ranges::any_of(deferred, std::identity{});
 
     std::vector<std::unique_ptr<PriorityPosition>> worlds;
     std::vector<InformationView> initial_views;
@@ -1334,8 +1491,9 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         if (config.model) ++summary.heuristic_priors;
         prepare_priors(candidates, world, scores);
     };
+    const bool neural_value = config.model && backend != SearchBackend::ismcts_neural_prior;
     const auto evaluate = [&](const PriorityPosition& world, const InformationView& view) {
-        if (config.model && !world.fields[lost_players]) {
+        if (neural_value && !world.fields[lost_players]) {
             if ((config.model->schema >= 2 || world.current_decision() == Decision::priority)
                     && inference->predict(*config.model, world, observer, view.encoder_knowledge(), {})
                     && std::isfinite(inference->value)) {
@@ -1376,7 +1534,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         worlds.push_back(std::move(world));
         return true;
     };
-    if (history && history->anchored && history->size) {
+    if (!current_belief_backend(backend) && history && history->anchored && history->size) {
         std::array<Word, history_length> draws{};
         if (config.history_options & condition_history_draws) {
             for (int i = 0; i < history->size; ++i) {
@@ -1407,13 +1565,38 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     }
     if (worlds.empty()) {
         std::uint32_t cursor = 0;
+        auto sampling = config;
+        if (backend == SearchBackend::ismcts_oracle_hand) {
+            // Freeze the opponent's current hand in the proposal only. The
+            // actor's view and recall still use the real public knowledge.
+            for (Word slot = 0; slot < original.card_count; ++slot) {
+                const auto& card = original.cards[slot];
+                if (card.owner != observer && card.zone == code(Zone::hand)) {
+                    sampling.knowledge.public_hand[block(slot)] |= bit(slot);
+                }
+            }
+        }
         for (int index = 0; index < config.worlds; ++index) {
             auto image = original;
-            if (!sample_hidden_cards(image, observer, config, cursor)
+            if (!sample_hidden_cards(image, observer, sampling, cursor)
                     || !admit_world(std::make_unique<PriorityPosition>(image), nullptr)) return false;
         }
     }
+    if (diagnostics) describe_belief(original, 1 - observer, tracked_definition, worlds, *diagnostics);
     const auto world_count = static_cast<Word>(worlds.size());
+    if (paired) {
+        paired->report.worlds = world_count;
+        if (tracked_definition) {
+            PositionImage image;
+            for (int sample = 0; sample < world_count; ++sample) {
+                worlds[sample]->export_image(image);
+                paired->report.samples[sample].opponent_has_tracked_card =
+                    std::ranges::any_of(std::span(image.cards).first(image.card_count), [&](const CardRow& card) {
+                        return card.owner != observer && card.zone == code(Zone::hand) && card.kind == tracked_definition;
+                    });
+            }
+        }
+    }
     if (config.model) priors(root_menu, position, root_view);
     for (int index = 0; !ranked_menu && index < world_count; ++index) {
         auto& candidates = initial_menus[index];
@@ -1421,6 +1604,15 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             for (std::size_t i = 0; i < candidates.size(); ++i) candidates[i].prior = root_menu[i].prior;
         } else {
             priors(candidates, *worlds[index], initial_views[index]);
+            if (delay_prior) {
+                constexpr float delay_factor = 0.5f;
+                double total = 0;
+                for (std::size_t i = 0; i < candidates.size(); ++i) {
+                    if (deferred[i]) candidates[i].prior *= delay_factor;
+                    total += candidates[i].prior;
+                }
+                for (auto& candidate : candidates) candidate.prior = static_cast<float>(candidate.prior / total);
+            }
         }
     }
     summary.worlds = world_count;
@@ -1435,8 +1627,24 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     edges.reserve(2 * config.iterations);
     std::array<std::pair<Index, Index>, search_depth_limit + search_settlement_limit> path;
     const int limit = config.depth + config.settlement_steps;
+    constexpr int world_mask_capacity = std::numeric_limits<std::uint64_t>::digits;
+    const bool shuffle_worlds = backend == SearchBackend::ismcts_shuffled_worlds && world_count > 1;
+    std::array<Word, world_mask_capacity> world_order;
+    std::uint32_t order_cursor = 0;
+    if (shuffle_worlds) std::iota(world_order.begin(), world_order.begin() + world_count, Word{0});
     for (int iteration = 0; iteration < config.iterations; ++iteration) {
-        const int sample = iteration % world_count;
+        const int ordinal = (paired ? iteration / 2 : iteration) % world_count;
+        // Both arms start from the same world and its restored chance cursor.
+        // Alternate which arm goes first between successive traversals of that world.
+        const int arm = paired ? (iteration % 2) ^ ((iteration / 2 / world_count + ordinal) % 2) : 0;
+        // Keep equal exposure within each complete round. A separate random
+        // stream leaves the admitted pool and in-game randomness unchanged.
+        if (shuffle_worlds && ordinal == 0) {
+            for (Word i = world_count - 1; i > 0; --i) {
+                std::swap(world_order[i], world_order[bounded_random(config.seed ^ 0x85e2a04bU, order_cursor, i + 1)]);
+            }
+        }
+        const int sample = shuffle_worlds ? world_order[ordinal] : ordinal;
         auto& world = *worlds[sample];
         const auto saved_key = world.key;
         auto view = initial_views[sample];
@@ -1475,6 +1683,11 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 auto& node = nodes[entry->second];
                 node.worlds |= std::uint64_t{1} << sample;
                 auto visible = choices ? choices->prefix(widening ? widening_width(node.visits) : count) : std::span{menu};
+                if (paired && step == 0) {
+                    const auto forced = std::ranges::find(visible, paired_keys[arm], &Candidate::key);
+                    if (forced == visible.end()) return false;
+                    visible = visible.subspan(forced - visible.begin(), 1);
+                }
                 move = pick(entry->second, node, edges, edge_directory, visible, config.selection, observer,
                             widening && !choices);
                 if (choices && entry->second == 0 && !edges[move.edge].visits) selected_root_keys.push_back(move.key);
@@ -1498,11 +1711,11 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             // Pass was already recorded. Only defer the next projection while every
             // intervening pass leaves card identities, public rules and private facts intact.
             current_view = move.move != pass_action || !only_priority_changed(world, mark);
-            if (current_view && ((!stop && step + 1 < limit) || (config.model && !world.fields[lost_players]))) {
+            if (current_view && ((!stop && step + 1 < limit) || (neural_value && !world.fields[lost_players]))) {
                 view.observe(world);
             }
             // If the neural evaluation would read the same final position twice, use it once.
-            if (settled && !evaluated_early && (!config.model || (!stop && step + 1 < limit))) {
+            if (settled && !evaluated_early && (!neural_value || (!stop && step + 1 < limit))) {
                 early = evaluate(world, view);
                 evaluated_early = true;
             }
@@ -1510,6 +1723,15 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         }
         double score = evaluate(world, view);
         if (evaluated_early && !world.fields[lost_players]) score = 0.75 * score + 0.25 * early;
+        if (paired) {
+            auto& row = paired->report.samples[sample].arms[arm];
+            const auto lost = world.fields[lost_players];
+            ++row.visits;
+            row.value_sum += score;
+            row.wins += lost == (1 << (1 - observer));
+            row.losses += lost == (1 << observer);
+            row.draws += lost == 3;
+        }
         for (int i = 0; i < path_size; ++i) {
             const auto [parent, chosen] = path[i];
             ++nodes[parent].visits;
@@ -1526,24 +1748,62 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         else root_widening.selected(root_menu, selected_root_keys);
     }
     const Edge* best = nullptr;
+    std::size_t best_index = 0;
+    const Edge* pass_edge = nullptr;
+    std::size_t pass_index = 0;
+    const int supported_visits = std::max(4, world_count);
+    double best_supported_mean = -std::numeric_limits<double>::infinity();
     if (rows) rows->reserve(root_menu.size());
-    for (const auto& move : root_menu) {
+    for (std::size_t i = 0; i < root_menu.size(); ++i) {
+        const auto& move = root_menu[i];
         const auto found = edge_directory.find({0, move.key});
         const Edge* edge = found == edge_directory.end() ? nullptr : &edges[found->second];
         const int visits = edge ? edge->visits : 0;
         if (rows) rows->push_back({move.move, visits, visits ? edge->total / visits : 0.0});
         if (!visits) continue;
         ++summary.covered_actions;
+        if (!deferred.empty() && visits >= supported_visits) {
+            best_supported_mean = std::max(best_supported_mean, edge->total / visits);
+            if (move.move == pass_action) {
+                pass_edge = edge;
+                pass_index = i;
+            }
+        }
         if (!best || visits > best->visits || (visits == best->visits && edge->total > best->total)) {
             best = edge;
-            summary.search.choice = move.move;
-            if (plan) {
-                plan->assign(1, move.move);
-                plan->insert(plan->end(), move.continuation.begin(), move.continuation.end());
-            }
+            best_index = i;
         }
     }
     if (!best) return false;
+    if (backend == SearchBackend::ismcts_root_value) {
+        // Keep the search and priors identical. Only reconsider the live
+        // choice, and only among actions with enough root visits.
+        const auto min_visits = std::max(8, (best->visits + 7) / 8);
+        for (std::size_t i = 0; i < root_menu.size(); ++i) {
+            const auto found = edge_directory.find({0, root_menu[i].key});
+            if (found == edge_directory.end()) continue;
+            const auto& edge = edges[found->second];
+            if (edge.visits < min_visits) continue;
+            const double value = edge.total / edge.visits;
+            const double best_value = best->total / best->visits;
+            if (value > best_value || (value == best_value && edge.visits > best->visits)) {
+                best = &edge;
+                best_index = i;
+            }
+        }
+    }
+    constexpr double delay_tolerance = 0.02;
+    if (backend == SearchBackend::ismcts_delay_tiebreak && pass_edge && deferred[best_index]
+            && best->visits >= supported_visits && pass_edge->total / pass_edge->visits >= best_supported_mean - delay_tolerance) {
+        best = pass_edge;
+        best_index = pass_index;
+    }
+    const auto& chosen = root_menu[best_index];
+    summary.search.choice = chosen.move;
+    if (plan) {
+        plan->assign(1, chosen.move);
+        plan->insert(plan->end(), chosen.continuation.begin(), chosen.continuation.end());
+    }
     summary.search.trajectories = config.iterations;
     summary.search.nodes = static_cast<Word>(nodes.size());
     summary.mean_value = best->total / best->visits;
@@ -1561,6 +1821,21 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
 
 SearchHistory* cards_priority_history_create() noexcept {
     return new (std::nothrow) SearchHistory;
+}
+
+bool cards_priority_can_defer_cast(const PriorityPosition* position, const SearchKnowledge* knowledge,
+                                  PriorityAction action) noexcept {
+    using namespace cards::detail;
+    if (!position || !knowledge || !position->legal(action) || !position->can_probe_delayed_cast(action)) return false;
+    try {
+        PositionImage image;
+        position->export_image(image);
+        if (!delay_probe_window(*position, image)) return false;
+        sanitize_delay_probe(image, *knowledge);
+        return delay_probe(image, action);
+    } catch (...) {
+        return false;
+    }
 }
 
 void cards_priority_history_destroy(SearchHistory* history) noexcept {
@@ -1637,6 +1912,45 @@ int cards_priority_information_search(const PriorityPosition* position, const Sa
     if (!position || !config || !output || !cards::detail::valid_sampled_search_config(*config)) return 0;
     try {
         return cards::detail::information_search(*position, *config, *output, nullptr);
+    } catch (...) {
+        return 0;
+    }
+}
+
+int cards_priority_belief_report(const PriorityPosition* position, const SampledSearchConfig* config,
+        SearchBackend backend, std::int32_t tracked_definition, SampledSearchResult* output, BeliefDiagnostics* diagnostics) noexcept {
+    using namespace cards::detail;
+    if (!position || !config || !output || !diagnostics || !valid_sampled_search_config(*config)
+            || (backend != SearchBackend::ismcts && backend != SearchBackend::ismcts_shuffled_worlds
+                && !current_belief_backend(backend))
+            || tracked_definition < 0 || tracked_definition >= static_cast<Word>(CardKind::count)) return 0;
+    try {
+        InformationSearchResult result{};
+        BeliefDiagnostics profile{};
+        if (!information_search(*position, *config, result, nullptr, backend, nullptr, &profile, tracked_definition)) return 0;
+        *output = result.summary;
+        *diagnostics = profile;
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int cards_priority_compare_root_pair(const PriorityPosition* position, const SampledSearchConfig* config,
+        SearchBackend backend, const PriorityAction* actions, std::int32_t tracked_definition, PairedRootResult* output) noexcept {
+    using namespace cards::detail;
+    if (!position || !config || !actions || !output || !valid_sampled_search_config(*config)
+            || config->model || (backend != SearchBackend::ismcts && !current_belief_backend(backend))
+            || config->iterations % 2 || config->iterations / 2 < config->worlds
+            || tracked_definition < 0 || tracked_definition >= static_cast<Word>(CardKind::count)
+            || !position->legal(actions[0]) || !position->legal(actions[1])) return 0;
+    try {
+        InformationSearchResult search{};
+        PairedRootResult result{};
+        PairedRootProbe probe{std::span<const PriorityAction, 2>(actions, 2), result};
+        if (!information_search(*position, *config, search, nullptr, backend, nullptr, nullptr, tracked_definition, &probe)) return 0;
+        *output = result;
+        return 1;
     } catch (...) {
         return 0;
     }

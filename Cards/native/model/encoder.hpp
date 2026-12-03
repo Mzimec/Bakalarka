@@ -86,6 +86,8 @@ using EntityFeatureVisitor = void (*)(void*, const PolicyValueBatch*, const doub
 CARDS_API int cards_visit_entity_features(const PooledModel* model, const PriorityPosition* position,
     const SearchKnowledge* knowledge, const PriorityAction* actions, std::size_t count,
     EntityFeatureVisitor visit, void* context) noexcept;
+/*! @brief Write the raw semantic rows of a generated bundle for training. Query count with a null buffer. */
+CARDS_API int cards_entity_semantic_bundle(std::size_t bundle, double* output, std::size_t rows, std::size_t* count) noexcept;
 }
 
 namespace cards::detail {

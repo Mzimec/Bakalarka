@@ -3,6 +3,7 @@ project(CardsNative LANGUAGES CXX)
 
 add_library(cards_priority SHARED
     api/native_match.cpp
+    api/projected_duel.cpp
     api/priority.hpp
     api/policy_value.hpp
     engine/position.cpp
@@ -17,6 +18,7 @@ add_library(cards_priority SHARED
     rules/mana.cpp
     rules/replacement.cpp
     ai/information_search.cpp
+    ai/cast_scheduler.hpp
     ai/modular_policy.cpp
     ai/search_belief.cpp
     ai/search_policy.cpp
@@ -39,7 +41,7 @@ add_library(cards_console STATIC cli/console.cpp cli/console_view.cpp cli/consol
 target_include_directories(cards_console PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(cards_console PUBLIC cards_priority)
 
-add_executable(cards_native cli/main.cpp cli/deck_list.cpp cli/deck_list.hpp)
+add_executable(cards_native cli/main.cpp cli/deck_list.cpp cli/deck_list.hpp cli/external_match.cpp)
 target_include_directories(cards_native PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(cards_native PRIVATE cards_console)
 
@@ -52,6 +54,10 @@ if(BUILD_TESTING)
     add_executable(cards_console_test checks/console_test.cpp)
     target_link_libraries(cards_console_test PRIVATE cards_console)
     add_test(NAME cards_console_test COMMAND cards_console_test)
+    add_executable(cards_tactical_benchmark checks/tactical_benchmark.cpp cli/deck_list.cpp)
+    target_include_directories(cards_tactical_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(cards_tactical_benchmark PRIVATE cards_priority)
+    add_test(NAME cards_tactical_fixtures COMMAND cards_tactical_benchmark --verify)
 
     set(CARDS_PYTHON_EXECUTABLE "" CACHE FILEPATH "Python executable for optional reference checks")
     set(CARDS_PYTHON_REFERENCE_DIR "" CACHE PATH "Cards directory in a separate Python reference checkout")

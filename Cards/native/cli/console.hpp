@@ -26,6 +26,9 @@ void write_mode(std::ostream& out, const PositionImage& image, PriorityAction ac
 void write_payment(std::ostream& out, const PositionImage& image, PriorityAction action);
 std::vector<int> scry_cards(const PositionImage& image, int viewer);
 
+/*! @brief Run a native match with visible decision requests and menu indices over standard I/O. */
+int external_match(GameConfig game, MatchAgent agent, int seat, int max_turns, int max_decisions);
+
 /*! @brief Render a position from one seat, with private scry cards sourced from its active prompt. */
 class ConsoleView {
 public:

@@ -1027,3 +1027,22 @@ int cards_visit_entity_features(const PooledModel* model, const PriorityPosition
         return 0;
     }
 }
+
+int cards_entity_semantic_bundle(std::size_t bundle, double* output, std::size_t rows, std::size_t* count) noexcept {
+    using namespace cards::detail;
+    if (!count || bundle >= std::size(semantic_bundles)) return 0;
+    const auto range = semantic_bundles[bundle];
+    *count = range.end - range.begin;
+    if (!output) return 1;
+    if (rows < *count) return 0;
+    for (int i = range.begin; i < range.end; ++i) {
+        auto* row = output + (i - range.begin) * entity_semantic_width;
+        std::fill_n(row, entity_semantic_width, 0.0);
+        const auto features = semantic_rows[semantic_members[i]];
+        for (int j = features.begin; j < features.end; ++j) {
+            const auto feature = semantic_entries[j];
+            row[feature.index] = feature.value;
+        }
+    }
+    return 1;
+}

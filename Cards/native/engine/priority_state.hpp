@@ -273,20 +273,36 @@ bool sampled_search(const PriorityPosition& position, const SampledSearchConfig&
 constexpr bool symmetric_target_backend(SearchBackend backend) noexcept {
     return backend == SearchBackend::ismcts_target_symmetry || backend == SearchBackend::ismcts_widening_target_symmetry;
 }
+constexpr bool delay_backend(SearchBackend backend) noexcept {
+    return backend == SearchBackend::ismcts_delay_tiebreak || backend == SearchBackend::ismcts_delay_prior;
+}
+constexpr bool current_belief_backend(SearchBackend backend) noexcept {
+    return backend == SearchBackend::ismcts_current_belief || backend == SearchBackend::ismcts_oracle_hand;
+}
 constexpr bool information_backend(SearchBackend backend) noexcept {
     return backend == SearchBackend::ismcts || backend == SearchBackend::ismcts_flat
         || backend == SearchBackend::ismcts_widening || backend == SearchBackend::ismcts_flat_widening
-        || symmetric_target_backend(backend);
+        || symmetric_target_backend(backend) || delay_backend(backend) || backend == SearchBackend::ismcts_scheduled
+        || current_belief_backend(backend) || backend == SearchBackend::ismcts_shuffled_worlds
+        || backend == SearchBackend::ismcts_root_value || backend == SearchBackend::ismcts_neural_prior;
 }
 constexpr bool flat_backend(SearchBackend backend) noexcept {
     return backend == SearchBackend::ismcts_flat || backend == SearchBackend::ismcts_flat_widening;
 }
 constexpr bool information_model_backend(SearchBackend backend) noexcept {
-    return information_backend(backend) && !flat_backend(backend) && !symmetric_target_backend(backend);
+    return information_backend(backend) && !flat_backend(backend) && !symmetric_target_backend(backend)
+        && !delay_backend(backend) && backend != SearchBackend::ismcts_scheduled
+        && !current_belief_backend(backend) && backend != SearchBackend::ismcts_shuffled_worlds
+        && backend != SearchBackend::ismcts_root_value;
 }
+struct PairedRootProbe {
+    std::span<const PriorityAction, 2> actions;
+    PairedRootResult& report;
+};
 bool information_search(const PriorityPosition& position, const SampledSearchConfig& config, InformationSearchResult& output,
                         std::vector<RootActionStatistics>* rows, SearchBackend backend = SearchBackend::ismcts,
-                        std::vector<PriorityAction>* plan = nullptr);
+                        std::vector<PriorityAction>* plan = nullptr, BeliefDiagnostics* diagnostics = nullptr,
+                        Word tracked_definition = 0, PairedRootProbe* paired = nullptr);
 struct InformationView;
 struct PooledEncoder;
 struct EntityEncoder;
@@ -514,6 +530,8 @@ struct PriorityPosition {
     double material_value(Word perspective) const noexcept;
     double prior_score(PriorityAction action) const noexcept;
     bool settled_for_search() const noexcept;
+    /*! @brief Check whether an ordinary permanent cast fits the combat timing probe. */
+    bool can_probe_delayed_cast(PriorityAction action) const noexcept;
     /*!
      * @brief Resolve the current decision, giving a suspended replacement choice precedence.
      */
@@ -1282,6 +1300,7 @@ private:
     void apply_combat(PriorityAction action);
     void begin_declaration(Decision type);
     void finish_declaration(Decision type);
+    friend PriorityPosition* ::cards_project_duel(const ProjectedDuel*, const ProjectedDuelCard*, std::size_t) noexcept;
     Word next_declaration_card(Decision type, Word after) const noexcept;
     bool attached_restricts(Word card, bool cards::AuraRule::*restriction) const noexcept;
     bool can_block(Word blocker, Word attacker) const noexcept;

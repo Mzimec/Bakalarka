@@ -9,6 +9,7 @@
 #include "console.hpp"
 #include "deck_list.hpp"
 #include "../model/encoder.hpp"
+#include "../ai/cast_scheduler.hpp"
 
 #include <algorithm>
 #include <array>
@@ -52,7 +53,7 @@ int main(int argc, char** argv) {
     auto config = demo_game();
     SampledSearchConfig search_config{0, 4, 128, 8, {}};
     std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> model(nullptr, cards_pooled_model_destroy);
-    int max_turns = 100, max_decisions = 10000;
+    int max_turns = 100, max_decisions = 10000, external_seat = no_target;
     const auto read_count = [](std::string_view value, std::string_view name, int minimum, int maximum) {
         int count = 0;
         const auto end = value.data() + value.size();
@@ -68,6 +69,8 @@ int main(int argc, char** argv) {
             const std::string_view arg(argv[i]);
             if (arg == "--auto") {
                 automatic = true;
+            } else if (arg == "--external-seat" && argc - i > 1) {
+                external_seat = read_count(argv[++i], "External seat", 1, 2) - 1;
             } else if (arg == "--no-autopass") {
                 autopass = false;
             } else if (arg == "--decks" && argc - i > 2) {
@@ -105,6 +108,7 @@ int main(int argc, char** argv) {
             } else if (arg == "--search" && argc - i > 1) {
                 const std::string_view backend(argv[++i]);
                 if (backend == "ismcts") search_backend = SearchBackend::ismcts;
+                else if (backend == "ismcts-neural-prior") search_backend = SearchBackend::ismcts_neural_prior;
                 else if (backend == "pimc") search_backend = SearchBackend::pimc;
                 else if (backend == "modular") search_backend = SearchBackend::modular;
                 else if (backend == "ismcts-flat") search_backend = SearchBackend::ismcts_flat;
@@ -112,13 +116,18 @@ int main(int argc, char** argv) {
                 else if (backend == "ismcts-flat-widening") search_backend = SearchBackend::ismcts_flat_widening;
                 else if (backend == "ismcts-target-symmetry") search_backend = SearchBackend::ismcts_target_symmetry;
                 else if (backend == "ismcts-widening-target-symmetry") search_backend = SearchBackend::ismcts_widening_target_symmetry;
+                else if (backend == "ismcts-delay-tiebreak") search_backend = SearchBackend::ismcts_delay_tiebreak;
+                else if (backend == "ismcts-delay-prior") search_backend = SearchBackend::ismcts_delay_prior;
+                else if (backend == "ismcts-scheduled") search_backend = SearchBackend::ismcts_scheduled;
                 else throw std::runtime_error("Unknown search backend.");
             } else {
                 throw std::runtime_error("Unknown or incomplete option: " + std::string(arg));
             }
         }
         if (static_cast<bool>(model) != (search_config.selection == SearchSelection::neural_puct)
-                || (model && (search_backend != SearchBackend::ismcts || !search_config.worlds))) {
+                || (model && ((search_backend != SearchBackend::ismcts && search_backend != SearchBackend::ismcts_neural_prior)
+                              || !search_config.worlds))
+                || (!model && search_backend == SearchBackend::ismcts_neural_prior)) {
             throw std::runtime_error("A policy/value model and neural_puct require sampled IS-MCTS.");
         }
         search_config.model = model.get();
@@ -139,12 +148,20 @@ int main(int argc, char** argv) {
         }
     } catch (const std::runtime_error& error) {
         std::cerr << error.what() << '\n'
-            << "Usage: cards_native [--auto] [--no-autopass] [--seed N] [--starting-player 1|2] [--max-turns N] [--max-decisions N]"
+            << "Usage: cards_native [--auto] [--external-seat 1|2] [--no-autopass] [--seed N] [--starting-player 1|2] [--max-turns N] [--max-decisions N]"
                " [--worlds N] [--iterations N] [--depth N] [--settlement-steps N]"
                " [--selection uct|puct|heuristic_puct|neural_puct] [--model FILE]"
-               " [--search ismcts|pimc|modular|ismcts-flat|ismcts-widening|ismcts-flat-widening"
-               "|ismcts-target-symmetry|ismcts-widening-target-symmetry] [--decks FIRST SECOND]\n";
+               " [--search ismcts|ismcts-neural-prior|pimc|modular|ismcts-flat|ismcts-widening|ismcts-flat-widening"
+               "|ismcts-target-symmetry|ismcts-widening-target-symmetry|ismcts-delay-tiebreak|ismcts-delay-prior|ismcts-scheduled]"
+               " [--decks FIRST SECOND]\n";
         return 2;
+    }
+    if (external_seat != no_target) {
+        const auto backend = search_config.worlds == 0 && search_backend != SearchBackend::modular
+            ? SearchBackend::perfect_information : search_backend;
+        const MatchAgent agent{backend, search_config.selection, search_config.worlds,
+            search_config.iterations, search_config.depth, search_config.settlement_steps, model.get()};
+        return cards::cli::external_match(config, agent, external_seat, max_turns, max_decisions);
     }
     const auto position = std::unique_ptr<PriorityPosition, decltype(&cards_priority_destroy)>(
         cards_start_game(&config), &cards_priority_destroy);
@@ -177,6 +194,7 @@ int main(int argc, char** argv) {
     std::size_t next_human_choice = 0;
     std::array<PriorityAction, spell_binding_capacity + 1> ai_plan;
     std::size_t next_ai_choice = 0, ai_plan_size = 0;
+    std::array<cards::detail::CastScheduler, 2> schedulers;
     std::array<int, 2> decisions{};
     while (!image.closed) {
         if (image.turn > max_turns) {
@@ -210,6 +228,10 @@ int main(int argc, char** argv) {
             }
         } else if (next_ai_choice < ai_plan_size) {
             choice = ai_plan[next_ai_choice++];
+        } else if (const auto scheduled = schedulers[actor].reuse(image, [&](auto emit) {
+            for (const auto action : actions) emit(action);
+        })) {
+            choice = *scheduled;
         } else if (actions.size() > 1) {
             if (automatic) {
                 if (image.phase == static_cast<int>(Phase::pregame)) std::cout << "Setup";
@@ -235,6 +257,9 @@ int main(int argc, char** argv) {
                 ++search_config.seed;
                 if (flat) next_ai_choice = 1;
                 choice = result.search.choice;
+                if (search_backend == SearchBackend::ismcts_scheduled) {
+                    choice = schedulers[actor].schedule(position.get(), image, search_config.knowledge, choice);
+                }
             }
         }
         const auto kind = static_cast<ActionKind>(choice.kind);
@@ -250,6 +275,7 @@ int main(int argc, char** argv) {
         PositionImage next;
         if (!cards_priority_apply_with_history(position.get(), choice, history.get(), &search_config.knowledge,
                                                &image, &next)) return 1;
+        for (auto& scheduler : schedulers) scheduler.observe(choice, image, next);
         ++decisions[actor];
         cards_priority_clear_undo(position.get());
         image = next;

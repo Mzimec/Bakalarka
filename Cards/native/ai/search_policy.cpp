@@ -12,6 +12,14 @@
 using namespace cards;
 using namespace cards::detail;
 
+bool PriorityPosition::can_probe_delayed_cast(PriorityAction action) const noexcept {
+    if (action.kind != code(ActionKind::cast) || action.target != no_target || action.second_target != no_target
+            || action.cost_card != no_target || action.ability != 0) return false;
+    const auto& def = definition(action.card);
+    return !def.instant && def.modes.empty() && def.payments.empty() && def.target.type == Target::none
+        && (def.effect == Effect::creature || def.effect == Effect::permanent);
+}
+
 bool PriorityPosition::mana_source_threatened(Word card) const noexcept {
     if (!fields[stack_size] || !in_zone(card, Zone::battlefield)) return false;
     const Word index = fields[stack_size] - 1;
