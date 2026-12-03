@@ -25,8 +25,10 @@ import magic.model.MagicPermanent;
 import magic.model.MagicPermanentState;
 import magic.model.MagicPlayer;
 import magic.model.MagicRandom;
+import magic.model.MagicSource;
 import magic.model.MagicType;
 import magic.model.event.MagicEvent;
+import magic.model.event.MagicSourceActivation;
 import magic.model.phase.MagicPhaseType;
 import magic.model.player.AiProfile;
 import magic.utility.MagicSystem;
@@ -62,11 +64,12 @@ public final class CardsDuel {
     }
 
     private static JSONObject visiblePermanent(MagicPermanent permanent) throws Exception {
-        if (permanent.isToken() || permanent.getDamage() != 0 || permanent.getOwner() != permanent.getController()) {
+        if (permanent.isToken() || permanent.getOwner() != permanent.getController()) {
             throw new IllegalStateException("Unsupported projected permanent: " + permanent.getName());
         }
         return new JSONObject().put("id", id(permanent)).put("name", permanent.getName())
-            .put("tapped", permanent.isTapped()).put("summoning_sick", permanent.hasState(MagicPermanentState.Summoned));
+            .put("tapped", permanent.isTapped()).put("summoning_sick", permanent.hasState(MagicPermanentState.Summoned))
+            .put("marked_damage", permanent.getDamage());
     }
 
     private static JSONObject player(MagicPlayer player, MagicPlayer active, boolean ours) throws Exception {
@@ -87,6 +90,10 @@ public final class CardsDuel {
     }
 
     private static JSONObject ask(MagicGame game, MagicPhaseType step, JSONArray choices) throws Exception {
+        return ask(game, step, choices, 0);
+    }
+
+    private static JSONObject ask(MagicGame game, MagicPhaseType step, JSONArray choices, int discards) throws Exception {
         String context = step == MagicPhaseType.FirstMain ? "PRECOMBAT_MAIN"
             : step == MagicPhaseType.SecondMain ? "POSTCOMBAT_MAIN" : step.name();
         MagicPlayer active = game.getTurnPlayer();
@@ -94,6 +101,9 @@ public final class CardsDuel {
             .put("context", "T" + game.getTurn() + " " + context + " (Magarena)")
             .put("land_drops_used", game.getLandsPlayed())
             .put("board", new JSONArray().put(player(game.getPlayer(0), active, true)).put(player(game.getPlayer(1), active, false)));
+        if (discards > 0) {
+            event.put("action_type", "GAME_TARGET").put("message", "discard").put("discard_count", discards);
+        }
         if (step == MagicPhaseType.DeclareAttackers) {
             event.put("combat_phase", "declare_attackers");
         } else if (step == MagicPhaseType.DeclareBlockers) {
@@ -113,7 +123,26 @@ public final class CardsDuel {
         return new JSONObject(reply);
     }
 
-    private static Object[] priority(MagicGame game, MagicEvent event, List<Object[]> options) throws Exception {
+    private static Object[] discard(MagicGame game, MagicEvent event, List<Object[]> options) throws Exception {
+        Map<String, MagicCard> hand = new HashMap<>();
+        JSONArray choices = new JSONArray();
+        for (MagicCard card : event.getPlayer().getHand()) {
+            hand.put(id(card), card);
+            choices.put(visibleCard(card));
+        }
+        int count = ((MagicCardChoiceResult) options.get(0)[0]).size();
+        JSONArray selected = ask(game, MagicPhaseType.Cleanup, choices, count).getJSONArray("discards");
+        if (selected.length() != count) throw new IllegalStateException("Wrong number of cleanup discards.");
+        MagicCardChoiceResult result = new MagicCardChoiceResult();
+        for (int i = 0; i < count; ++i) {
+            MagicCard card = hand.remove(selected.getString(i));
+            if (card == null) throw new IllegalStateException("Invalid cleanup discard.");
+            result.add(card);
+        }
+        return new Object[]{result};
+    }
+
+    private static Object[] priority(MagicGame game, MagicEvent event, List<Object[]> options, boolean legalMenu) throws Exception {
         Map<String, Object[]> byName = new HashMap<>();
         Map<String, Object[]> byId = new HashMap<>();
         Object[] pass = null;
@@ -128,6 +157,21 @@ public final class CardsDuel {
             } else {
                 throw new IllegalStateException("Unsupported priority action: " + choice);
             }
+        }
+        if (legalMenu) {
+            // Magarena's AI menu can prune legal land plays. Ask the rules
+            // for the human-legal spell and land choices at this boundary.
+            byId.clear();
+            byName.clear();
+            MagicPlayer player = event.getPlayer();
+            for (MagicSourceActivation<? extends MagicSource> activation : player.getSourceActivations()) {
+                if (!(activation.source instanceof MagicCard) || !activation.canPlay(game, player, false)) continue;
+                MagicCard card = (MagicCard) activation.source;
+                Object[] option = {new MagicPlayChoiceResult(activation)};
+                byId.put(id(card), option);
+                byName.putIfAbsent(card.getName(), option);
+            }
+            if (!byId.isEmpty()) pass = new Object[]{MagicPlayChoiceResult.PASS};
         }
         if (byName.isEmpty() && pass != null) return pass;
         if (!game.getStack().isEmpty() || !game.getPhase().getType().isMain() || pass == null) {
@@ -207,6 +251,7 @@ public final class CardsDuel {
         MagicSystem.initialize(new ProgressReporter());
         MagicAI.setMaxThreads(Integer.parseInt(args[6]));
         MagicAIImpl ai = MagicAIImpl.valueOf(args[2]);
+        boolean sharedMulligan = args.length > 7 && args[7].equals("1");
         int level = Integer.parseInt(args[3]);
         int seed = Integer.parseInt(args[4]);
         DuelConfig config = new DuelConfig();
@@ -221,14 +266,22 @@ public final class CardsDuel {
         MagicGame game = duel.nextGame();
         game.setArtificial(true);
         int opponentDecisions = 0;
+        long opponentChoiceNanos = 0;
         int decisions = 0;
         while (game.advanceToNextEventWithChoice()) {
             if (++decisions > 8000 || game.getTurn() > 200) throw new IllegalStateException("Magarena match limit reached.");
             MagicEvent event = game.getNextEvent();
             MagicChoice choice = event.getChoice();
             Object[] selected;
-            if (event.getPlayer().getIndex() == 1) {
+            if (sharedMulligan && choice instanceof MagicMulliganChoice) {
+                selected = event.getArtificialChoiceResults(game).get(0);
+            } else if (sharedMulligan && choice instanceof MagicScryChoice
+                    && event.getSource() == MagicSource.NONE) {
+                selected = new Object[]{MagicChoice.NO_CHOICE};
+            } else if (event.getPlayer().getIndex() == 1) {
+                long started = System.nanoTime();
                 selected = ai.getAI().findNextEventChoiceResults(game, event.getPlayer());
+                opponentChoiceNanos += System.nanoTime() - started;
                 ++opponentDecisions;
             } else if (choice instanceof MagicMulliganChoice) {
                 selected = new Object[]{MagicChoice.NO_CHOICE};
@@ -236,8 +289,16 @@ public final class CardsDuel {
                 selected = combat(game, event.getPlayer(), choice instanceof MagicDeclareAttackersChoice);
             } else {
                 List<Object[]> options = event.getArtificialChoiceResults(game);
-                if (options.size() == 1) selected = options.get(0);
-                else if (choice instanceof MagicPlayChoice) selected = priority(game, event, options);
+                boolean legalMenu = sharedMulligan && choice instanceof MagicPlayChoice
+                    && event.getPlayer() == game.getTurnPlayer() && game.getStack().isEmpty()
+                    && game.getPhase().getType().isMain();
+                if (legalMenu) selected = priority(game, event, options, true);
+                else if (options.size() == 1) selected = options.get(0);
+                else if (choice instanceof MagicPlayChoice) selected = priority(game, event, options, false);
+                else if (sharedMulligan && choice instanceof MagicCardChoice
+                        && game.getPhase().getType() == MagicPhaseType.Cleanup) {
+                    selected = discard(game, event, options);
+                }
                 else throw new IllegalStateException("Unsupported Cards decision in Magarena: " + choice.getClass().getName());
             }
             game.executeNextEvent(selected);
@@ -245,6 +306,7 @@ public final class CardsDuel {
         MagicPlayer winner = game.getWinner();
         wire.println(new JSONObject().put("type", "result").put("winner", winner == null ? JSONObject.NULL : winner.getIndex())
             .put("turn", game.getTurn()).put("opponent_decisions", opponentDecisions)
+            .put("opponent_choice_ns", opponentChoiceNanos)
             .put("life", new JSONArray().put(game.getPlayer(0).getLife()).put(game.getPlayer(1).getLife())));
         System.exit(0);
     }

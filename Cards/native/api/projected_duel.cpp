@@ -5,12 +5,18 @@
 #include "../engine/priority_state.hpp"
 
 #include <bit>
+#include <chrono>
 #include <memory>
 
 using namespace cards::detail;
 
 PriorityPosition* cards_project_duel(const ProjectedDuel* duel, const ProjectedDuelCard* rows,
                                      std::size_t count) noexcept {
+    return cards_project_duel_with_damage(duel, rows, count, nullptr);
+}
+
+PriorityPosition* cards_project_duel_with_damage(const ProjectedDuel* duel, const ProjectedDuelCard* rows,
+                                                std::size_t count, const std::int32_t* damage) noexcept {
     if (!duel || !rows || !count || count > cards_capacity || duel->turn <= 0
             || (duel->active != 0 && duel->active != 1)) return nullptr;
     const auto step = static_cast<Phase>(duel->phase);
@@ -46,6 +52,10 @@ PriorityPosition* cards_project_duel(const ProjectedDuel* duel, const ProjectedD
             auto& row = image->cards[slot];
             row = {input.definition, input.owner, input.zone, input.tapped, int(zone != Zone::library),
                    0, no_target, no_target};
+            if (damage) {
+                if (damage[slot] < 0 || (damage[slot] && zone != Zone::battlefield)) return nullptr;
+                row.damage = damage[slot];
+            }
             if (zone == Zone::library) {
                 row.next_in_library = image->library_top[input.owner];
                 image->library_top[input.owner] = slot;
@@ -86,11 +96,13 @@ PriorityPosition* cards_project_duel(const ProjectedDuel* duel, const ProjectedD
     }
 }
 
-int cards_choose_projected_duel(PriorityPosition* position, const MatchAgent* agent, std::uint32_t seed,
-        PriorityAction* plan, std::size_t capacity, std::size_t* count) noexcept {
+static int choose_projected_duel(PriorityPosition* position, const MatchAgent* agent, std::uint32_t seed,
+        PriorityAction* plan, std::size_t capacity, std::size_t* count, std::int64_t budget_ns,
+        ProjectedSearchWork* work) {
     if (!position || !agent || !plan || !capacity || !count) return 0;
     const auto initial = position->current_decision();
     const bool declaration = initial == Decision::attackers || initial == Decision::blockers;
+    const bool discard_batch = budget_ns && initial == Decision::discard && capacity > 1;
     if (!declaration && initial != Decision::priority && initial != Decision::discard) return 0;
     std::unique_ptr<ModularPolicy, decltype(&cards_modular_destroy)> modular(nullptr, cards_modular_destroy);
     if (agent->backend == SearchBackend::modular) {
@@ -99,22 +111,64 @@ int cards_choose_projected_duel(PriorityPosition* position, const MatchAgent* ag
     }
     SampledSearchConfig config{seed, agent->worlds, agent->iterations, agent->depth, {},
                                agent->selection, agent->settlement_steps, agent->model};
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::nanoseconds(budget_ns);
+    std::size_t remaining = 1;
+    if (budget_ns) {
+        if (!information_backend(agent->backend) || !valid_sampled_search_config(config)
+                || (agent->model && !information_model_backend(agent->backend))) return 0;
+        if (declaration) remaining = std::max<std::size_t>(1, position->remaining_declarations());
+        if (discard_batch) remaining = capacity;
+    }
     *count = 0;
     do {
         if (*count == capacity) return 0;
         auto& move = plan[*count];
         if (modular) {
             if (!cards_modular_choose(modular.get(), position, &move)) return 0;
+        } else if (budget_ns) {
+            const auto now = Clock::now();
+            // External combat is one choice. Share its remaining time across the declarations.
+            const auto slice = now + (deadline - now) / static_cast<std::int64_t>(remaining);
+            if (remaining > 1) --remaining;
+            InformationSearchResult result{};
+            if (!information_search(*position, config, result, nullptr, agent->backend, nullptr, nullptr, 0,
+                                    nullptr, nullptr, nullptr, &slice)) return 0;
+            move = result.summary.search.choice;
+            work->trajectories += result.summary.search.trajectories;
+            work->neural_priors += result.summary.neural_priors;
+            work->neural_values += result.summary.neural_values;
         } else {
             SampledSearchResult result{};
             if (!cards_priority_choose_search(position, &config, agent->backend, &result)) return 0;
             move = result.search.choice;
         }
         ++*count;
-        if (!declaration) return 1;
+        if (!declaration && (!discard_batch || *count == capacity)) return 1;
         if (!cards_priority_apply(position, move)) return 0;
         cards_priority_clear_undo(position);
         ++config.seed;
     } while (position->current_decision() == initial);
     return 1;
+}
+
+int cards_choose_projected_duel(PriorityPosition* position, const MatchAgent* agent, std::uint32_t seed,
+        PriorityAction* plan, std::size_t capacity, std::size_t* count) noexcept {
+    try {
+        return choose_projected_duel(position, agent, seed, plan, capacity, count, 0, nullptr);
+    } catch (...) {
+        return 0;
+    }
+}
+
+int cards_choose_projected_duel_timed(PriorityPosition* position, const MatchAgent* agent, std::uint32_t seed,
+        PriorityAction* plan, std::size_t capacity, std::size_t* count, std::int64_t budget_ns,
+        ProjectedSearchWork* work) noexcept {
+    if (!work || budget_ns <= 0 || budget_ns > 60'000'000'000LL) return 0;
+    *work = {};
+    try {
+        return choose_projected_duel(position, agent, seed, plan, capacity, count, budget_ns, work);
+    } catch (...) {
+        return 0;
+    }
 }

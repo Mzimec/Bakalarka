@@ -26,6 +26,11 @@ Generátory a testy parity jsou spolu s enginem na větvi `python`.
 
 ## Trénink jednoho Deep Sets v2 modelu
 
+[Audit uložených tréninkových dat](../benchmark_suite/training_data/README.md)
+popisuje složení příkladů a případy, které encoder při sběru odmítne.
+[Současný postup sběru a tréninku](../benchmark_suite/training_data/TRAINING_PIPELINE.md)
+obsahuje i příkazy pro porovnání modelů s veřejnou historií a bez ní.
+
 `Cards/tools/train_native.py` odehraje partie nativním IS-MCTS a uloží
 hráčsky viditelné entity a návštěvy kořenových akcí. Cílem policy je
 normalizované rozdělení návštěv. Cílem value je skutečný výsledek partie
@@ -64,6 +69,9 @@ výsledků.
 ```powershell
 & $python -B Cards/tools/evaluate_native_prior.py --model "$run/policy.pv" --output "$run/prior-evaluation" --pairs-per-matchup 50 --worlds 4 --iterations 128 --depth 16 --jobs 8
 ```
+
+Benchmarky hodnoty listu, včetně příkazů, rozpočtů a naměřených výsledků,
+jsou v [benchmarkové složce](../benchmark_suite/leaf_value/README.md).
 
 ## Párované partie proti externímu agentovi
 

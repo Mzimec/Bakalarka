@@ -246,7 +246,7 @@ struct EntityEncoder {
 
     EntityEncoder(const PooledModel& model, const PriorityPosition& position, int actor,
                   const SearchKnowledge& knowledge, const EntityWidths& widths)
-        : model(model), p(position), viewer(actor), view(position, actor, knowledge, -1, false),
+        : model(model), p(position), viewer(actor), view(position, actor, knowledge, -1, false, model.extended_entities),
           state(widths.globals), entities(widths.entity), relations(widths.relation),
           actions(action_width), arguments(widths.argument) {
         indices.fill(-1);
@@ -276,7 +276,7 @@ struct EntityEncoder {
      *
      * Build state features and index visible entities before adding any action rows.
      */
-    bool board() {
+    bool board(const PublicHistorySummary* history = nullptr) {
         if (!view.supported) return false;
         const auto boundary = p.current_decision();
         int request = -1;
@@ -285,12 +285,16 @@ struct EntityEncoder {
         case Decision::attackers: case Decision::blockers: request = 17; break; // CombatNextRequest
         case Decision::scry: request = 7; break;
         case Decision::optional_effect: request = 11; break;
+        case Decision::combat_damage: if (model.extended_entities) request = 12; break;
+        case Decision::trigger_order: if (model.extended_entities) request = 14; break;
+        case Decision::trigger_target: if (model.extended_entities) request = 16; break;
         case Decision::discard:
             if (p.fields[decision_remaining] != 1 || p.next_in_mask(p.layout.discarded, no_target) >= 0) return false;
             request = 6;
             break;
         default: return false;
         }
+        if (request < 0) return false;
         auto globals = state.append();
         std::copy_n(view.state.begin(), base_globals, globals.begin());
         globals[base_globals + request] = one;
@@ -316,8 +320,17 @@ struct EntityEncoder {
             row[entity_base_width - 6] = norm(f[p.layout.counters + slot]);
             if (model.schema >= 3) insert_live(slot, zone + code(Zone::hand), granted);
         }
-        fill_entity(first_player_target + viewer, 10, 0);
-        fill_entity(first_player_target + 1 - viewer, 11, 0);
+        for (int relative = 0; relative < 2; ++relative) {
+            const int seat = relative == 0 ? viewer : 1 - viewer;
+            fill_entity(first_player_target + seat, 10 + relative, 0);
+            // Card subtype columns are unused for player entities.
+            if (model.encode_history && history) {
+                static_assert(std::tuple_size_v<PooledEncoder::Node> + public_history_width <= entity_base_width);
+                auto row = std::span(entities.values).last(entities.width);
+                std::transform(std::begin(history->player[seat]), std::end(history->player[seat]),
+                               row.begin() + std::tuple_size_v<PooledEncoder::Node>, norm);
+            }
+        }
         for (int slot = 0; slot < f[card_count]; ++slot) {
             if (const int from = entity(slot); from >= 0) {
                 relation(0, from, entity(f[p.layout.attached + slot] - 1));
@@ -897,9 +910,30 @@ struct EntityEncoder {
         const int owner = static_cast<int>(actions.owner.size());
         const auto kind = static_cast<ActionKind>(move.kind);
         if (kind == ActionKind::attack || kind == ActionKind::block || kind == ActionKind::skip_combat_card) {
-            actions.append()[20] = one;  // CombatNextOption has no complete-action kind in schema 1.
+            actions.append(0, model.extended_entities ? entity(move.card) : -1)[20] = one;
             if (kind != ActionKind::skip_combat_card) argument(owner, 0, 2, 0, 0, entity(move.target));
             if (model.schema == 4) action_tactics(owner, move, nullptr);
+            return true;
+        }
+        if (model.extended_entities && kind == ActionKind::assign_damage) {
+            auto row = actions.append(0, entity(p.fields[damage_source] - 1));
+            row[10] = one;
+            row[32] = norm(move.target);
+            row[33] = norm(p.fields[decision_remaining]);
+            argument(owner, 0, 2, 0, 0, entity(move.card));
+            return true;
+        }
+        if (model.extended_entities && kind == ActionKind::order_trigger) {
+            const auto trigger = p.pending_trigger(move.target);
+            auto row = actions.append(0, entity(trigger.card));
+            row[11] = one;
+            row[32] = norm(trigger.ability + 1);
+            argument(owner, 0, 2, 0, 0, entity(trigger.event_subject));
+            return true;
+        }
+        if (model.extended_entities && kind == ActionKind::target_trigger) {
+            actions.append(0, entity(move.card))[12] = one;
+            argument(owner, 0, 2, 0, 0, entity(move.target));
             return true;
         }
         if (kind == ActionKind::accept_effect || kind == ActionKind::decline_effect) {
@@ -981,9 +1015,9 @@ struct EntityEncoder {
  */
 bool predict_entities(const PooledModel& model, const PriorityPosition& position, int viewer,
                       const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
-                      std::vector<double>& logits, double& value) {
+                      std::vector<double>& logits, double& value, const PublicHistorySummary* history) {
     EntityEncoder encoder(model, position, viewer, knowledge, entity_widths[model.schema - 1]);
-    if (!encoder.board()) return false;
+    if (!encoder.board(history)) return false;
     logits.resize(menu.size());
     if (menu.empty()) {
         return predict_embedded(model.weights, encoder.batch(), model.semantic_embeddings, nullptr, &value);
@@ -1011,12 +1045,18 @@ bool predict_entities(const PooledModel& model, const PriorityPosition& position
 int cards_visit_entity_features(const PooledModel* model, const PriorityPosition* position,
     const SearchKnowledge* knowledge, const PriorityAction* actions, std::size_t count,
     EntityFeatureVisitor visit, void* context) noexcept {
+    return cards_visit_entity_features_with_history(model, position, knowledge, nullptr, actions, count, visit, context);
+}
+
+int cards_visit_entity_features_with_history(const PooledModel* model, const PriorityPosition* position,
+    const SearchKnowledge* knowledge, const PublicHistorySummary* history, const PriorityAction* actions,
+    std::size_t count, EntityFeatureVisitor visit, void* context) noexcept {
     if (!model || model->schema < 2 || !position || (!actions && count) || !visit) return 0;
     try {
         using namespace cards::detail;
         EntityEncoder encoder(*model, *position, position->actor(), knowledge ? *knowledge : SearchKnowledge{},
                               entity_widths[model->schema - 1]);
-        if (!encoder.board()) return 0;
+        if (!encoder.board(history)) return 0;
         for (std::size_t i = 0; i < count; ++i) {
             if (!position->legal(actions[i]) || !encoder.action(actions[i])) return 0;
         }

@@ -86,6 +86,14 @@ PriorityPosition::Word PriorityPosition::next_declaration_card(Decision type, Wo
     return no_target;
 }
 
+std::size_t PriorityPosition::remaining_declarations() const noexcept {
+    const auto type = current_decision();
+    if (type != Decision::attackers && type != Decision::blockers) return 0;
+    std::size_t count = 0;
+    for (Word card = fields[decision_card] - 1; card != no_target; card = next_declaration_card(type, card)) ++count;
+    return count;
+}
+
 bool PriorityPosition::declaration_fits(std::size_t maximum) const noexcept {
     const auto type = current_decision();
     if (type != Decision::attackers && type != Decision::blockers) return true;

@@ -422,6 +422,11 @@ struct SearchKnowledge {
     std::uint32_t public_hand[cards_capacity / 32];
 };
 
+inline constexpr std::size_t public_history_width = 16;
+struct PublicHistorySummary {
+    std::int32_t player[2][public_history_width]{};
+};
+
 struct PooledModel;
 struct SearchHistory;
 enum class SearchSelection : std::int32_t { uct, uniform_puct, heuristic_puct, neural_puct };
@@ -483,12 +488,28 @@ struct RootActionStatistics {
     double mean_value; // Meaningful when visits > 0.
 };
 
+enum class GreedyTraceStage : std::int32_t { tree, early_start, leaf_start, playout_step, playout_end, backup };
+struct GreedyTraceEvent {
+    GreedyTraceStage stage;
+    std::int32_t trajectory, world, step;
+    PriorityAction action;
+    double value;
+};
+
 enum class SearchBackend : std::int32_t {
     ismcts, pimc, perfect_information, modular, ismcts_flat, ismcts_widening, ismcts_flat_widening,
     ismcts_target_symmetry, ismcts_widening_target_symmetry,
     ismcts_delay_tiebreak, ismcts_delay_prior, ismcts_scheduled,
     ismcts_current_belief, ismcts_oracle_hand, ismcts_shuffled_worlds, ismcts_root_value,
-    ismcts_neural_prior // Neural policy with the standard material evaluator.
+    ismcts_neural_prior, // Neural policy with the standard material evaluator.
+    ismcts_greedy_playout, ismcts_neural_playout,
+    ismcts_final_material, ismcts_final_greedy_8, ismcts_final_greedy_32,
+    ismcts_terminal_greedy, ismcts_terminal_softmax, ismcts_terminal_softmax_twice,
+    ismcts_final_softmax_8_twice, ismcts_final_softmax_32_twice, ismcts_terminal_uniform
+};
+
+struct RolloutStatistics {
+    std::int64_t runs, steps, terminal, capped, deck_outs;
 };
 
 /*! @brief Offline statistics over admitted worlds. Actual-hand comparisons never affect search. */
@@ -553,8 +574,13 @@ struct NativeDecisionEvent {
 using NativeDecisionObserver = int (*)(void*, const NativeDecisionEvent*);
 
 struct PriorityPosition;
+// Positions are borrowed for the callback and include the sampled world's private state.
+using GreedyTraceObserver = void (*)(void*, const PriorityPosition*, const GreedyTraceEvent*);
 struct ModularPolicy;
 using NativeTrainingObserver = int (*)(void*, const PriorityPosition*, const SearchKnowledge*, const NativeDecisionEvent*);
+enum TrainingContextFlag : std::uint32_t { training_opponent_turn = 1, training_stack = 2 };
+using NativeHistoryTrainingObserver = int (*)(void*, const PriorityPosition*, const SearchKnowledge*,
+    const NativeDecisionEvent*, const PublicHistorySummary*, std::uint32_t context_flags);
 // Trusted in-process renderer. The callback sees the live position during one decision.
 // Return the zero-based menu index, or a negative number to abort the game.
 using NativeExternalChooser = int (*)(void*, const PriorityPosition*, const PositionImage*,
@@ -574,6 +600,8 @@ CARDS_API PriorityPosition* cards_priority_create(const PositionImage* image) no
 /*! @brief Import an external snapshot for supported decks without stack or pending effects. */
 CARDS_API PriorityPosition* cards_project_duel(const ProjectedDuel* duel,
     const ProjectedDuelCard* cards, std::size_t count) noexcept;
+CARDS_API PriorityPosition* cards_project_duel_with_damage(const ProjectedDuel* duel,
+    const ProjectedDuelCard* cards, std::size_t count, const std::int32_t* damage) noexcept;
 /*!
  * @brief Create a new game from deck definition IDs and setup settings.
  * @return Owned handle on success or null if the configuration is unsupported.
@@ -646,6 +674,10 @@ CARDS_API void cards_modular_destroy(ModularPolicy* policy) noexcept;
  */
 CARDS_API int cards_modular_choose(ModularPolicy* policy, const PriorityPosition* position, PriorityAction* output) noexcept;
 CARDS_API SearchHistory* cards_priority_history_create() noexcept;
+// Enables model-facing public features on a fresh game history.
+CARDS_API void cards_priority_history_enable_features(SearchHistory* history) noexcept;
+CARDS_API const PublicHistorySummary* cards_priority_public_history(const SearchHistory* history,
+    const PriorityPosition* position) noexcept;
 CARDS_API void cards_priority_history_destroy(SearchHistory* history) noexcept;
 // Use consecutive real actions on one position. 'before' must hold its current image.
 // On success, updates knowledge and writes the new image to the separate 'after' buffer.
@@ -720,6 +752,15 @@ CARDS_API int cards_priority_choose_plan(PriorityPosition* position, const Sampl
 CARDS_API int cards_priority_search_report(const PriorityPosition* position, const SampledSearchConfig* config,
                                            SearchBackend backend, SampledSearchResult* output,
                                            RootActionStatistics* rows, std::size_t capacity, std::size_t* count) noexcept;
+/*! @brief Trace the regular greedy playout search for offline benchmark diagnostics. */
+CARDS_API int cards_priority_trace_greedy_playout(const PriorityPosition* position, const SampledSearchConfig* config,
+    GreedyTraceObserver observer, void* context, SampledSearchResult* output) noexcept;
+/*! @brief Report rollout work for a search using a final-leaf evaluator. */
+CARDS_API int cards_priority_rollout_report(const PriorityPosition* position, const SampledSearchConfig* config,
+    SearchBackend backend, SampledSearchResult* output, RolloutStatistics* work) noexcept;
+/*! @brief Profile repeated continuations from a single concrete position. */
+CARDS_API int cards_priority_rollout_kernel(const PriorityPosition* position, SearchBackend backend, std::uint32_t seed,
+    std::int32_t repeats, RolloutStatistics* work) noexcept;
 /*! @brief Profile the admitted opponent hands and library orders at a live root. */
 CARDS_API int cards_priority_belief_report(const PriorityPosition* position, const SampledSearchConfig* config,
     SearchBackend backend, std::int32_t tracked_definition, SampledSearchResult* output, BeliefDiagnostics* diagnostics) noexcept;
@@ -741,15 +782,27 @@ CARDS_API int cards_definition_id(const char* name, std::size_t size) noexcept;
 CARDS_API int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
                                NativeMatchReport* output, NativeDecisionObserver observer, void* context,
                                std::int32_t report_roots) noexcept;
+/*! @brief Match two final-leaf agents under the same cooperative decision deadline. */
+CARDS_API int cards_play_timed_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+    NativeMatchReport* output, NativeDecisionObserver observer, void* context, std::int64_t budget_ns) noexcept;
 /*! @brief Lend the live root, actor knowledge and canonical action visits before committing a searched move. */
 CARDS_API int cards_play_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, NativeTrainingObserver observer, void* context) noexcept;
+CARDS_API int cards_play_training_match_with_history(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context) noexcept;
 /*! @brief Substitute a chooser for one seat while retaining native rules and search history. */
 CARDS_API int cards_play_external_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, std::int32_t external_seat, NativeExternalChooser chooser, void* context) noexcept;
 /*! @brief Choose a live-root move or a complete combat declaration in an imported duel. */
 CARDS_API int cards_choose_projected_duel(PriorityPosition* position, const MatchAgent* agent, std::uint32_t seed,
     PriorityAction* plan, std::size_t capacity, std::size_t* count) noexcept;
+struct ProjectedSearchWork {
+    std::int64_t trajectories, neural_priors, neural_values;
+};
+/*! @brief Spend one cooperative time budget across an entire external choice. */
+CARDS_API int cards_choose_projected_duel_timed(PriorityPosition* position, const MatchAgent* agent, std::uint32_t seed,
+    PriorityAction* plan, std::size_t capacity, std::size_t* count, std::int64_t budget_ns,
+    ProjectedSearchWork* work) noexcept;
 // Advance search knowledge after applying one real action. Before/after must be consecutive game images.
 CARDS_API void cards_priority_update_knowledge(SearchKnowledge* knowledge, const PositionImage* before,
                                               PriorityAction action, const PositionImage* after) noexcept;

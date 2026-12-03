@@ -92,7 +92,7 @@ void edge(double* relation, const PooledEncoder::Node& from, const PooledEncoder
  * Reads position facts relative to the viewer and prepares rows used by action encoding.
  */
 PooledEncoder::PooledEncoder(const PriorityPosition& p, int actor, const SearchKnowledge& knowledge,
-                             int known_locations, bool pool)
+                             int known_locations, bool pool, bool allow_temporary)
     : position(p), viewer(actor) {
     const auto& f = p.fields;
     bool extended_stack = false;
@@ -170,8 +170,8 @@ PooledEncoder::PooledEncoder(const PriorityPosition& p, int actor, const SearchK
         state[6] += entry.replacements[zone_index];
         if (zone == Zone::battlefield) {
             // The flat state combines temporary stats and cannot recover effect-instance counts.
-            if (f[p.layout.temporary + card] || p.temporary_toughness(card) || p.temporary_keywords(card)
-                    || (p.layout.untap_storage && p.has_bit(p.layout.skip_untap, card))) {
+            if ((!allow_temporary && (f[p.layout.temporary + card] || p.temporary_toughness(card)
+                    || p.temporary_keywords(card))) || (p.layout.untap_storage && p.has_bit(p.layout.skip_untap, card))) {
                 supported = false;
                 return;
             }
@@ -360,8 +360,9 @@ bool PooledEncoder::encode_action(PriorityAction action, std::span<double, poole
  * embedding once and uses it to score every supplied action.
  */
 bool PooledInference::predict(const PooledModel& model, const PriorityPosition& position, int viewer,
-                              const SearchKnowledge& knowledge, std::span<const PriorityAction> menu) {
-    if (model.schema != 1) return predict_entities(model, position, viewer, knowledge, menu, logits, value);
+                              const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
+                              const PublicHistorySummary* history) {
+    if (model.schema != 1) return predict_entities(model, position, viewer, knowledge, menu, logits, value, history);
     const PooledEncoder encoder(position, viewer, knowledge);
     if (!encoder.supported) return false;
     const auto& weights = model.weights;
@@ -407,10 +408,17 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
         std::uint32_t hidden = 0;
         char magic[8]{};
         if (!file.read(magic, sizeof(magic)) || std::string_view(magic, 7) != "CARDPV0"
-                || magic[7] < '1' || magic[7] > '4'
+                || magic[7] < '1' || magic[7] > '5'
                 || !file.read(reinterpret_cast<char*>(&hidden), sizeof(hidden)) || !hidden || hidden > 1024) return nullptr;
         auto model = std::make_unique<PooledModel>();
         model->schema = magic[7] - '0';
+        if (model->schema == 5) {
+            std::uint32_t flags = 0;
+            if (!file.read(reinterpret_cast<char*>(&flags), sizeof(flags)) || flags > 1) return nullptr;
+            model->schema = 2;
+            model->extended_entities = true;
+            model->encode_history = flags != 0;
+        }
         const auto widths = cards::detail::model_layer_widths(model->schema, hidden);
         auto& data = model->storage;
         std::size_t count = 2 * hidden + 1;

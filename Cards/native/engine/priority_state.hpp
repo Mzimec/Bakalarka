@@ -16,6 +16,7 @@
 #include <array>
 #include <bit>
 #include <cassert>
+#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <cstring>
@@ -279,12 +280,20 @@ constexpr bool delay_backend(SearchBackend backend) noexcept {
 constexpr bool current_belief_backend(SearchBackend backend) noexcept {
     return backend == SearchBackend::ismcts_current_belief || backend == SearchBackend::ismcts_oracle_hand;
 }
+constexpr bool final_leaf_backend(SearchBackend backend) noexcept {
+    return backend >= SearchBackend::ismcts_final_material && backend <= SearchBackend::ismcts_terminal_uniform;
+}
+constexpr bool uniform_rollout_uct(SearchBackend backend, const SampledSearchConfig& config) noexcept {
+    return backend == SearchBackend::ismcts_terminal_uniform && config.selection == SearchSelection::uct && !config.model;
+}
 constexpr bool information_backend(SearchBackend backend) noexcept {
     return backend == SearchBackend::ismcts || backend == SearchBackend::ismcts_flat
         || backend == SearchBackend::ismcts_widening || backend == SearchBackend::ismcts_flat_widening
         || symmetric_target_backend(backend) || delay_backend(backend) || backend == SearchBackend::ismcts_scheduled
         || current_belief_backend(backend) || backend == SearchBackend::ismcts_shuffled_worlds
-        || backend == SearchBackend::ismcts_root_value || backend == SearchBackend::ismcts_neural_prior;
+        || backend == SearchBackend::ismcts_root_value || backend == SearchBackend::ismcts_neural_prior
+        || backend == SearchBackend::ismcts_greedy_playout || backend == SearchBackend::ismcts_neural_playout
+        || final_leaf_backend(backend);
 }
 constexpr bool flat_backend(SearchBackend backend) noexcept {
     return backend == SearchBackend::ismcts_flat || backend == SearchBackend::ismcts_flat_widening;
@@ -299,10 +308,13 @@ struct PairedRootProbe {
     std::span<const PriorityAction, 2> actions;
     PairedRootResult& report;
 };
+struct GreedyPlayoutTrace;
 bool information_search(const PriorityPosition& position, const SampledSearchConfig& config, InformationSearchResult& output,
                         std::vector<RootActionStatistics>* rows, SearchBackend backend = SearchBackend::ismcts,
                         std::vector<PriorityAction>* plan = nullptr, BeliefDiagnostics* diagnostics = nullptr,
-                        Word tracked_definition = 0, PairedRootProbe* paired = nullptr);
+                        Word tracked_definition = 0, PairedRootProbe* paired = nullptr, GreedyPlayoutTrace* trace = nullptr,
+                        RolloutStatistics* rollout_work = nullptr,
+                        const std::chrono::steady_clock::time_point* deadline = nullptr);
 struct InformationView;
 struct PooledEncoder;
 struct EntityEncoder;
@@ -574,6 +586,7 @@ struct PriorityPosition {
 
     /*! @brief Check the size of the remaining combat declaration before building its combinations. */
     bool declaration_fits(std::size_t maximum) const noexcept;
+    std::size_t remaining_declarations() const noexcept;
 
     /*! @brief Report the next construction decision when one player's action still needs input. */
     Decision composition_after(PriorityAction action) const noexcept {
@@ -1300,7 +1313,8 @@ private:
     void apply_combat(PriorityAction action);
     void begin_declaration(Decision type);
     void finish_declaration(Decision type);
-    friend PriorityPosition* ::cards_project_duel(const ProjectedDuel*, const ProjectedDuelCard*, std::size_t) noexcept;
+    friend PriorityPosition* ::cards_project_duel_with_damage(const ProjectedDuel*, const ProjectedDuelCard*,
+                                                            std::size_t, const std::int32_t*) noexcept;
     Word next_declaration_card(Decision type, Word after) const noexcept;
     bool attached_restricts(Word card, bool cards::AuraRule::*restriction) const noexcept;
     bool can_block(Word blocker, Word attacker) const noexcept;

@@ -184,6 +184,7 @@ int main(int argc, char** argv) {
     std::unique_ptr<SearchHistory, decltype(&cards_priority_history_destroy)> history(
         track_history ? cards_priority_history_create() : nullptr, &cards_priority_history_destroy);
     if (track_history && !history) return 1;
+    if (model && model->encode_history) cards_priority_history_enable_features(history.get());
     search_config.history = history.get();
 
     cards::cli::Console console(std::cin, std::cout, autopass);

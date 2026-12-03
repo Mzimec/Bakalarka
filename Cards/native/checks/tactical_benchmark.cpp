@@ -8,6 +8,8 @@
 #include "priority.hpp"
 #include "../ai/cast_scheduler.hpp"
 #include "../cli/deck_list.hpp"
+#include "../model/encoder.hpp"
+#include "../rules/card_rules.hpp"
 
 #include <algorithm>
 #include <array>
@@ -917,17 +919,101 @@ constexpr Mode modes[]{{"uct", SearchBackend::ismcts, SearchSelection::uct},
                        {"delay-prior", SearchBackend::ismcts_delay_prior, SearchSelection::heuristic_puct},
                        {"scheduler", SearchBackend::ismcts_scheduled, SearchSelection::heuristic_puct}};
 
+constexpr Mode rollout_modes[]{
+    {"final-material", SearchBackend::ismcts_final_material, SearchSelection::neural_puct},
+    {"greedy-8", SearchBackend::ismcts_final_greedy_8, SearchSelection::neural_puct},
+    {"greedy-32", SearchBackend::ismcts_final_greedy_32, SearchSelection::neural_puct},
+    {"terminal-greedy", SearchBackend::ismcts_terminal_greedy, SearchSelection::neural_puct},
+    {"terminal-softmax", SearchBackend::ismcts_terminal_softmax, SearchSelection::neural_puct},
+    {"terminal-softmax-2", SearchBackend::ismcts_terminal_softmax_twice, SearchSelection::neural_puct},
+    {"softmax-8-2", SearchBackend::ismcts_final_softmax_8_twice, SearchSelection::neural_puct},
+    {"softmax-32-2", SearchBackend::ismcts_final_softmax_32_twice, SearchSelection::neural_puct},
+};
+
+constexpr Mode uniform_rollout{"uct-uniform", SearchBackend::ismcts_terminal_uniform, SearchSelection::uct};
+
+void rollout_kernel_study(int repeats, bool uniform_only = false) {
+    constexpr std::array<std::array<const char*, 3>, 3> pairings{{
+        {"red/green", "goblins-everywhere.txt", "large-and-in-charge.txt"},
+        {"blue/white", "aerial-domination.txt", "keep-the-peace.txt"},
+        {"black/white", "cold-blooded-killers.txt", "keep-the-peace.txt"},
+    }};
+    const std::filesystem::path decks = "Cards/data/decks/arena_anb";
+    constexpr std::uint32_t seeds[]{7, 31, 101, 2026};
+    std::cout << "matchup,seed,mode,runs,steps,terminal,capped,deck_outs,ms\n" << std::setprecision(9);
+    for (const auto& [label, first, second] : pairings) {
+        GameConfig game{0, 0, 20, 7, 60, 4};
+        cards::load_deck(decks / first, game, 0);
+        cards::load_deck(decks / second, game, 1);
+        for (const auto seed : seeds) {
+            game.seed = seed;
+            const Position position(cards_start_game(&game), &cards_priority_destroy);
+            require(bool(position), "cannot build rollout kernel fixture");
+            const auto key = cards_priority_hash(position.get());
+            for (const auto& mode : {rollout_modes[3], rollout_modes[4], rollout_modes[5], uniform_rollout}) {
+                if (uniform_only && mode.backend != uniform_rollout.backend) continue;
+                if (!uniform_only && mode.backend == uniform_rollout.backend) continue;
+                RolloutStatistics work{};
+                const auto start = std::chrono::steady_clock::now();
+                const auto ok = cards_priority_rollout_kernel(position.get(), mode.backend, seed, repeats, &work);
+                const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+                const auto samples = mode.backend == SearchBackend::ismcts_terminal_softmax_twice ? 2 : 1;
+                require(ok && work.runs == samples * repeats && work.runs == work.terminal + work.capped
+                        && work.steps <= 1000 * work.runs && cards_priority_hash(position.get()) == key,
+                        "invalid rollout kernel result");
+                std::cout << label << ',' << seed << ',' << mode.name << ',' << work.runs << ',' << work.steps << ','
+                          << work.terminal << ',' << work.capped << ',' << work.deck_outs << ',' << elapsed.count() << '\n';
+            }
+        }
+    }
+}
+
+void rollout_length_study(const Suite& suite, const PooledModel* model, int iterations, int worlds, int depth) {
+    constexpr std::uint32_t seeds[]{7, 13, 31, 47, 101, 260, 1201, 2026};
+    std::cout << "checkpoint,seed,mode,iterations,depth,worlds,hit,advances,ms,runs,rollout_steps,terminal,capped,deck_outs\n"
+              << std::setprecision(9);
+    for (const auto& point : suite) {
+        const auto position = load(*point.image);
+        const auto key = cards_priority_hash(position.get());
+        const auto mark = cards_priority_mark(position.get());
+        for (std::size_t repeat = 0; repeat < std::size(seeds); ++repeat) {
+            const auto seed = seeds[repeat];
+            const SampledSearchConfig settings{seed, worlds, iterations, depth, point.knowledge,
+                                               SearchSelection::neural_puct, 8, model};
+            int admitted_worlds = 0;
+            for (std::size_t offset = 0; offset < std::size(rollout_modes); ++offset) {
+                const auto& mode = rollout_modes[(repeat + offset) % std::size(rollout_modes)];
+                SampledSearchResult result{};
+                RolloutStatistics work{};
+                const auto start = std::chrono::steady_clock::now();
+                const auto ok = cards_priority_rollout_report(position.get(), &settings, mode.backend, &result, &work);
+                const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+                if (!offset) admitted_worlds = result.worlds;
+                require(ok && result.worlds == admitted_worlds && result.search.trajectories == iterations
+                        && work.terminal + work.capped == work.runs && work.steps <= result.search.advances
+                        && cards_priority_hash(position.get()) == key && cards_priority_mark(position.get()) == mark,
+                        point.name);
+                std::cout << point.name << ',' << seed << ',' << mode.name << ',' << iterations << ',' << depth << ','
+                          << result.worlds << ',' << (result.search.choice == point.expected) << ','
+                          << result.search.advances << ',' << elapsed.count() << ',' << work.runs << ',' << work.steps
+                          << ',' << work.terminal << ',' << work.capped << ',' << work.deck_outs << '\n';
+            }
+        }
+    }
+}
+
 struct Trial {
     SampledSearchResult result{};
     std::vector<RootActionStatistics> rows;
     double milliseconds = 0;
 };
 
-Trial search(const Checkpoint& point, const Mode& mode, std::uint32_t seed, int iterations, int worlds, int depth) {
+Trial search(const Checkpoint& point, const Mode& mode, std::uint32_t seed, int iterations, int worlds, int depth,
+             const PooledModel* model = nullptr) {
     auto position = load(*point.image);
     const auto key = cards_priority_hash(position.get());
     const auto mark = cards_priority_mark(position.get());
-    const SampledSearchConfig settings{seed, worlds, iterations, depth, point.knowledge, mode.selection};
+    const SampledSearchConfig settings{seed, worlds, iterations, depth, point.knowledge, mode.selection, 8, model};
     Trial trial;
     trial.rows.resize(cards_priority_actions(position.get(), nullptr, 0));
     std::size_t count = 0;
@@ -942,6 +1028,95 @@ Trial search(const Checkpoint& point, const Mode& mode, std::uint32_t seed, int 
     return trial;
 }
 
+void t1_study(const Suite& suite, const PooledModel* model, int iterations, int worlds, int depth, int reference_budget) {
+    constexpr Mode t3{"greedy-32", SearchBackend::ismcts_final_greedy_32, SearchSelection::neural_puct};
+    constexpr Mode variants[]{uniform_rollout,
+        {"uct-softmax", SearchBackend::ismcts_terminal_softmax, SearchSelection::uct},
+        {"uct-greedy-32", SearchBackend::ismcts_final_greedy_32, SearchSelection::uct}, t3};
+    constexpr std::uint32_t seeds[]{7, 13, 31, 47, 101, 260, 1201, 2026};
+    constexpr int min_reference_visits = 16;
+    std::cout << "checkpoint,seed,mode,iterations,worlds,depth,hit,gold_hit,gold_reference_hit,regret,rank_correct,"
+                 "rank_pairs,advances,ms\n" << std::setprecision(9);
+    for (const auto& point : suite) {
+        for (std::size_t repeat = 0; repeat < std::size(seeds); ++repeat) {
+            const auto seed = seeds[repeat];
+            const auto gold = search(point, t3, seed, reference_budget, worlds, depth, model);
+            for (std::size_t offset = 0; offset < std::size(variants); ++offset) {
+                const auto& mode = variants[(repeat + offset) % std::size(variants)];
+                const auto trial = search(point, mode, seed, iterations, worlds, depth,
+                                          mode.selection == SearchSelection::neural_puct ? model : nullptr);
+                require(trial.result.worlds == gold.result.worlds && trial.rows.size() == gold.rows.size(), point.name);
+                if (mode.selection == SearchSelection::uct) require(!trial.result.neural_priors, "UCT used a neural prior");
+                std::vector<std::pair<double, double>> ranks;
+                double best = -std::numeric_limits<double>::infinity(), chosen{};
+                bool measured = false;
+                const auto move = trial.result.search.choice;
+                for (std::size_t i = 0; i < trial.rows.size(); ++i) {
+                    const auto& observed = trial.rows[i];
+                    const auto& reference = gold.rows[i];
+                    require(observed.action == reference.action, "gold and candidate root menus differ");
+                    if (reference.visits < min_reference_visits) continue;
+                    best = std::max(best, reference.mean_value);
+                    if (observed.action == move) {
+                        measured = true;
+                        chosen = reference.mean_value;
+                    }
+                    if (observed.visits) ranks.emplace_back(reference.mean_value, observed.mean_value);
+                }
+                double correct = 0;
+                std::size_t pairs = 0;
+                for (std::size_t i = 0; i < ranks.size(); ++i) {
+                    for (std::size_t j = 0; j < i; ++j) {
+                        const auto reference = ranks[i].first - ranks[j].first;
+                        if (std::abs(reference) <= 1e-9) continue;
+                        const auto observed = ranks[i].second - ranks[j].second;
+                        correct += std::abs(observed) <= 1e-9 ? 0.5 : (reference > 0) == (observed > 0);
+                        ++pairs;
+                    }
+                }
+                std::cout << point.name << ',' << seed << ',' << mode.name << ',' << iterations << ',' << trial.result.worlds
+                          << ',' << depth << ',' << (move == point.expected) << ',' << (move == gold.result.search.choice)
+                          << ',' << (gold.result.search.choice == point.expected) << ',';
+                if (measured) std::cout << best - chosen;
+                std::cout << ',' << correct << ',' << pairs << ',' << trial.result.search.advances << ',' << trial.milliseconds << '\n';
+            }
+        }
+    }
+}
+
+void leaf_value_study(const Suite& suite, const PooledModel* model, int iterations, int worlds, int depth,
+                      int reference_iterations) {
+    constexpr Mode variants[]{
+        {"material", SearchBackend::ismcts_neural_prior, SearchSelection::neural_puct},
+        {"neural", SearchBackend::ismcts, SearchSelection::neural_puct},
+        {"playout", SearchBackend::ismcts_greedy_playout, SearchSelection::neural_puct},
+        {"mixed", SearchBackend::ismcts_neural_playout, SearchSelection::neural_puct},
+    };
+    constexpr std::uint32_t seeds[]{7, 13, 31, 47, 101, 260, 1201, 2026};
+    std::cout << "checkpoint,seed,mode,iterations,depth,worlds,hit,reference_agreement,advances,ms,"
+                 "neural_priors,neural_values,value_fallbacks\n" << std::setprecision(9);
+    for (const auto& point : suite) {
+        for (std::size_t repeat = 0; repeat < std::size(seeds); ++repeat) {
+            const auto seed = seeds[repeat];
+            const auto reference = search(point, variants[0], seed, reference_iterations, worlds, depth, model);
+            const auto report = [&](std::string_view mode, int budget, const Trial& trial) {
+                const auto& result = trial.result;
+                require(result.worlds == reference.result.worlds, "leaf variants admitted different world counts");
+                std::cout << point.name << ',' << seed << ',' << mode << ',' << budget << ',' << depth << ','
+                          << result.worlds << ',' << (result.search.choice == point.expected) << ','
+                          << (result.search.choice == reference.result.search.choice) << ',' << result.search.advances
+                          << ',' << trial.milliseconds << ',' << result.neural_priors << ',' << result.neural_values
+                          << ',' << result.heuristic_values << '\n';
+            };
+            for (std::size_t offset = 0; offset < std::size(variants); ++offset) {
+                const auto& variant = variants[(repeat + offset) % std::size(variants)];
+                report(variant.name, iterations, search(point, variant, seed, iterations, worlds, depth, model));
+            }
+            report("reference", reference_iterations, reference);
+        }
+    }
+}
+
 bool same_root_statistics(const Trial& a, const Trial& b) {
     return std::ranges::equal(a.rows, b.rows, [](const RootActionStatistics& x, const RootActionStatistics& y) {
         return x.action == y.action && x.visits == y.visits && x.mean_value == y.mean_value;
@@ -952,6 +1127,55 @@ const Checkpoint& find_checkpoint(const Suite& suite, std::string_view name) {
     const auto point = std::ranges::find(suite, name, &Checkpoint::name);
     require(point != suite.end(), name);
     return *point;
+}
+
+std::string_view trace_card_name(const PositionImage& image, int slot) {
+    if (slot < 0 || slot >= image.card_count) return {};
+    const auto kind = image.cards[slot].kind;
+    return kind > 0 && static_cast<std::size_t>(kind) <= cards::names.size() ? cards::names[kind - 1]
+                                                                           : std::string_view{};
+}
+
+void trace_murder(const Suite& suite, const PooledModel* model, std::uint32_t seed, int iterations, int worlds, int depth) {
+    const auto& point = find_checkpoint(suite, "next-turn/keep-murder-open-for-haste");
+    constexpr Mode material{"material", SearchBackend::ismcts_neural_prior, SearchSelection::neural_puct};
+    constexpr Mode playout{"playout", SearchBackend::ismcts_greedy_playout, SearchSelection::neural_puct};
+    const auto baseline = search(point, material, seed, iterations, worlds, depth, model);
+    const auto untraced = search(point, playout, seed, iterations, worlds, depth, model);
+    auto position = load(*point.image);
+    const auto key = cards_priority_hash(position.get());
+    const auto mark = cards_priority_mark(position.get());
+    const SampledSearchConfig settings{seed, worlds, iterations, depth, point.knowledge, playout.selection, 8, model};
+    auto buffer = std::make_unique<PositionImage>();
+    std::cout << "trajectory,world,stage,step,turn,phase,decision,actor,life0,life1,stack,lost,action,card,target,value\n"
+              << std::setprecision(9);
+    const auto visit = [](void* context, const PriorityPosition* state, const GreedyTraceEvent* event) {
+        auto& image = *static_cast<PositionImage*>(context);
+        cards_priority_image(state, &image);
+        constexpr std::string_view stages[]{"tree", "early_start", "leaf_start", "playout_step", "playout_end", "backup"};
+        std::cout << event->trajectory << ',' << event->world << ',' << stages[code(event->stage)] << ','
+                  << event->step << ',' << image.turn << ',' << image.phase << ',' << image.decision << ','
+                  << cards_priority_actor(state) << ',' << image.life[0] << ',' << image.life[1] << ','
+                  << image.stack_size << ',' << image.lost_players << ',' << event->action.kind << ','
+                  << std::quoted(trace_card_name(image, event->action.card)) << ','
+                  << std::quoted(trace_card_name(image, event->action.target)) << ',' << event->value << '\n';
+    };
+    SampledSearchResult traced{};
+    require(cards_priority_trace_greedy_playout(position.get(), &settings, visit, buffer.get(), &traced),
+            "greedy playout trace failed");
+    const auto& direct = untraced.result;
+    require(traced.search.choice == direct.search.choice && traced.search.advances == direct.search.advances
+            && traced.search.trajectories == direct.search.trajectories && traced.mean_value == direct.mean_value
+            && cards_priority_hash(position.get()) == key && cards_priority_mark(position.get()) == mark,
+            "the trace altered the search result or the live root");
+    for (const auto& trial : {&baseline, &untraced}) {
+        std::cerr << (trial == &baseline ? "material" : "playout") << '\n';
+        for (const auto& row : trial->rows) {
+            std::cerr << (row.action == trial->result.search.choice ? "* " : "  ")
+                      << (row.action == pass ? "pass" : trace_card_name(*point.image, row.action.card))
+                      << " visits=" << row.visits << " mean=" << row.mean_value << '\n';
+        }
+    }
 }
 
 void belief_benchmark(const Suite& suite, bool print_results) {
@@ -1679,7 +1903,16 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         const auto mode = argc > 1 ? std::string_view(argv[1]) : "";
+        if (mode == "--rollout-kernel" || mode == "--t1-kernel") {
+            require(argc == 2 || argc == 3, "--rollout-kernel | --t1-kernel [REPEATS]");
+            rollout_kernel_study(argc == 3 ? read_count(argv[2], 1, 100000) : 40, mode == "--t1-kernel");
+            return 0;
+        }
         const bool compare_root_value = mode == "--root-value-study";
+        const bool compare_leaf_value = mode == "--leaf-value-study";
+        const bool murder_trace = mode == "--murder-trace";
+        const bool compare_rollouts = mode == "--rollout-study";
+        const bool compare_t1 = mode == "--t1-study";
         if (mode == "--head-to-head" || mode == "--oracle" || mode == "--oracle-vs-history"
                 || mode == "--shuffle-worlds" || mode == "--larger-pool" || mode == "--root-value-matches") {
             require(argc == 2 || (argc == 4 && std::string_view(argv[2]) == "--seeds"),
@@ -1704,12 +1937,15 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         bool summary = false;
-        int iterations = 128, worlds = 4, depth = 8;
+        const bool model_study = compare_leaf_value || murder_trace || compare_rollouts || compare_t1;
+        int iterations = 128, worlds = 4, depth = model_study ? 16 : 8, reference_iterations = 12800, trace_seed = 7;
+        if (model_study) require(argc >= 3, "the leaf benchmark requires a model path");
         if (!verify && !belief && !compare_glint) {
             constexpr auto usage = "usage: cards_tactical_benchmark [--verify | --belief | --paired-glint | --matches | "
                                    "[--head-to-head | --oracle | --oracle-vs-history | --shuffle-worlds | --larger-pool | --root-value-matches] [--seeds N] | "
-                                   "[--summary | --root-value-study] [--iterations N] [--worlds N] [--depth N]]";
-            for (int i = compare_root_value ? 2 : 1; i < argc; ++i) {
+                                   "[--summary | --root-value-study | --leaf-value-study MODEL | --murder-trace MODEL | --rollout-study MODEL | --t1-study MODEL] "
+                                   "[--iterations N] [--worlds N] [--depth N] [--reference-iterations N] [--seed N]]";
+            for (int i = model_study ? 3 : compare_root_value ? 2 : 1; i < argc; ++i) {
                 const std::string_view option(argv[i]);
                 if (option == "--summary") {
                     summary = true;
@@ -1719,6 +1955,9 @@ int main(int argc, char* argv[]) {
                 if (option == "--iterations") iterations = read_count(argv[++i], 1, 1000000);
                 else if (option == "--worlds") worlds = read_count(argv[++i], 1, 64);
                 else if (option == "--depth") depth = read_count(argv[++i], 1, 128);
+                else if (option == "--reference-iterations" && (compare_leaf_value || compare_t1)) {
+                    reference_iterations = read_count(argv[++i], 1, 1000000);
+                } else if (option == "--seed" && murder_trace) trace_seed = read_count(argv[++i], 1, 1000000000);
                 else throw std::runtime_error(usage);
             }
             require(iterations >= worlds, "iterations must cover the number of worlds");
@@ -1747,6 +1986,23 @@ int main(int argc, char* argv[]) {
         scry_to_find_lethal(suite);
         pay_mana_to_play_around_shock(suite);
         verify_hidden_pair(suite);
+        if (model_study) {
+            const std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> model(
+                cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);
+            require(model && cards_native_model_schema(model.get()) == 2, "expected a schema-2 native model");
+            if (murder_trace) {
+                trace_murder(suite, model.get(), trace_seed, iterations, worlds, depth);
+            } else if (compare_rollouts) {
+                rollout_length_study(suite, model.get(), iterations, worlds, depth);
+            } else if (compare_t1) {
+                require(reference_iterations >= iterations, "the reference must cover the measured budget");
+                t1_study(suite, model.get(), iterations, worlds, depth, reference_iterations);
+            } else {
+                require(reference_iterations >= iterations, "the reference must cover the measured budget");
+                leaf_value_study(suite, model.get(), iterations, worlds, depth, reference_iterations);
+            }
+            return 0;
+        }
         if (verify || compare_root_value) root_value_study(suite, iterations, worlds, depth, compare_root_value);
         if (compare_root_value) return 0;
         if (verify || compare_glint) paired_glint(suite, compare_glint);

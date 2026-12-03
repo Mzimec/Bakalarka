@@ -45,11 +45,14 @@ class Agent(c.Structure):
     _fields_ = [*((name, c.c_int32) for name in ("backend", "selection", "worlds", "iterations", "depth", "settlement")),
                 ("model", c.c_void_p)]
 
+class SearchWork(c.Structure):
+    _fields_ = [(name, c.c_int64) for name in ("trajectories", "neural_priors", "neural_values")]
+
 
 class NativeSearch:
     """Own the checkpoint and import each public snapshot into a disposable native position."""
 
-    def __init__(self, path, model, prior_only, backend, worlds, iterations, depth):
+    def __init__(self, path, model, prior_only, backend, worlds, iterations, depth, time_ms=0):
         self.dll = c.CDLL(str(path.resolve(strict=True)))
         ptr = c.POINTER
         for symbol, result, args in (
@@ -65,12 +68,18 @@ class NativeSearch:
         ):
             function = getattr(self.dll, symbol)
             function.argtypes, function.restype = args, result
+        self.budget_ns = time_ms * 1_000_000
+        self.work = SearchWork()
+        if self.budget_ns:
+            timed = self.dll.cards_choose_projected_duel_timed
+            timed.restype = c.c_int
+            timed.argtypes = (*self.dll.cards_choose_projected_duel.argtypes, c.c_int64, ptr(SearchWork))
         self.model = self.dll.cards_pooled_model_load(str(model.resolve()).encode()) if model else None
         if model and (not self.model or self.dll.cards_native_model_schema(self.model) != 2):
             self.close()
             raise ValueError("The bridge requires a native schema-2 checkpoint.")
-        backend_code = 3 if backend == "modular" else 16 if prior_only else 0
-        selection = 0 if backend == "modular" else 3 if model else 2
+        backend_code = 27 if backend == "uct-uniform" else 3 if backend == "modular" else 16 if prior_only else 0
+        selection = 0 if backend in ("modular", "uct-uniform") else 3 if model else 2
         self.agent = Agent(backend_code, selection, worlds, iterations, depth, 8, self.model)
         self.kinds = {}
 
@@ -88,9 +97,15 @@ class NativeSearch:
         return self.kinds[name]
 
     @contextmanager
-    def position(self, duel, rows):
+    def position(self, duel, rows, damage=None):
         cards = (ProjectedCard * len(rows))(*rows)
-        position = self.dll.cards_project_duel(c.byref(duel), cards, len(cards))
+        if damage and any(damage):
+            project = self.dll.cards_project_duel_with_damage
+            project.argtypes = (*self.dll.cards_project_duel.argtypes, c.POINTER(c.c_int32))
+            project.restype = c.c_void_p
+            position = project(c.byref(duel), cards, len(cards), (c.c_int32 * len(rows))(*damage))
+        else:
+            position = self.dll.cards_project_duel(c.byref(duel), cards, len(cards))
         if not position:
             raise ValueError("Native engine rejected the XMage projection.")
         try:
@@ -107,8 +122,12 @@ class NativeSearch:
 
     def choose(self, position, seed, capacity):
         actions, size = (Action * capacity)(), c.c_size_t()
-        if not self.dll.cards_choose_projected_duel(position, c.byref(self.agent), seed,
-                                                   actions, capacity, c.byref(size)):
+        args = (position, c.byref(self.agent), seed, actions, capacity, c.byref(size))
+        if self.budget_ns:
+            ok = self.dll.cards_choose_projected_duel_timed(*args, self.budget_ns, c.byref(self.work))
+        else:
+            ok = self.dll.cards_choose_projected_duel(*args)
+        if not ok:
             raise ValueError("Native search could not choose from the projected state.")
         return actions[:size.value]
 
@@ -230,7 +249,10 @@ def decide(search, request, rosters, seed):
                             if entry["id"] in eligible and entry["name"] in FLYERS}
             if not eligible:
                 return "forced_no_block", {"choice": "no"}
-    with search.position(duel, rows) as position:
+    marked = {card["id"]: card["marked_damage"] for player in request["board"] for card in player.get("battlefield", [])
+              if card.get("marked_damage")}
+    damage = [marked.get(identifier, 0) for identifier in identifiers] if marked else None
+    with search.position(duel, rows, damage) as position:
         if declaration is None:
             expected = {(DISCARD_CARD if decision == DISCARD else LAND if row["action"] == "land" else CAST,
                          row["id"]) for row in choices}
@@ -240,9 +262,14 @@ def decide(search, request, rosters, seed):
                 expected.add((PASS, None))
             if menu != expected:
                 raise ValueError(f"Engine menus diverge: native={sorted(menu)}, XMage={sorted(expected)}")
-        moves = search.choose(position, seed, len(rows) if declaration else 1)
+        discard_count = request.get("discard_count", 1) if decision == DISCARD else 1
+        moves = search.choose(position, seed, len(rows) if declaration else discard_count)
 
     if declaration is None:
+        if decision == DISCARD and "discard_count" in request:
+            if len(moves) != discard_count or any(move.kind != DISCARD_CARD for move in moves):
+                raise ValueError("Native cleanup did not choose the requested discards.")
+            return "search", {"discards": [identifiers[move.card] for move in moves]}
         move = moves[0]
         return "search", {"choice": "no" if move.kind == PASS else identifiers[move.card], "auto_tap": True}
     if {identifiers[move.card] for move in moves} != eligible:

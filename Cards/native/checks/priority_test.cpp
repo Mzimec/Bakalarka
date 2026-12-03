@@ -541,6 +541,19 @@ void test_setup() {
     require(std::memcmp(&first_opening, &same_opening, sizeof first_opening) == 0
             && cards_priority_hash(first_deal.get()) == cards_priority_hash(same_deal.get()),
             "setup is not deterministic");
+    const SampledSearchConfig uniform{19, 2, 8, 4, {}, SearchSelection::uct};
+    constexpr auto backend = SearchBackend::ismcts_terminal_uniform;
+    const auto opening_key = cards_priority_hash(first_deal.get());
+    SampledSearchResult opening{}, reported{};
+    RolloutStatistics rollouts{};
+    std::size_t root_count = 0;
+    require(cards_priority_rollout_report(first_deal.get(), &uniform, backend, &opening, &rollouts)
+            && rollouts.runs == uniform.iterations && rollouts.terminal + rollouts.capped == rollouts.runs
+            && cards_priority_search_report(first_deal.get(), &uniform, backend, &reported, nullptr, 0, &root_count)
+            && root_count > 1 && opening.search.choice == reported.search.choice
+            && opening.search.advances == reported.search.advances && opening.mean_value == reported.mean_value,
+            "uniform UCT opening must use the same terminal rollouts as the rest of the game");
+    check_undo(first_deal.get(), 0, first_opening, opening_key);
     decks.deck_size[0] = 59;
     require(cards_start_game(&decks) == nullptr, "undersized deck accepted");
     decks.deck_size[0] = 60;
@@ -697,23 +710,49 @@ struct RecordedGame {
         image = after;
     }
 
-    SampledSearchResult search(bool use_history = true, std::uint32_t options = default_history_options) const {
+    SampledSearchResult search(bool use_history = true, std::uint32_t options = default_history_options,
+                               SearchBackend backend = SearchBackend::ismcts) const {
         SampledSearchConfig config{19, 4, 32, 4, knowledge};
         if (use_history) config.history = history.get();
         config.history_options = options;
-        InformationSearchResult result{};
+        SampledSearchResult result{};
         const auto key = cards_priority_hash(position.get());
         require(cards_priority_actor(position.get()) == 0, "fixture did not return priority to the observer");
-        require(cards_priority_information_search(position.get(), &config, &result)
-                && result.summary.search.trajectories == 32, "search with recorded history failed");
+        require(cards_priority_choose_search(position.get(), &config, backend, &result)
+                && result.search.trajectories == 32, "search with recorded history failed");
         check_undo(position.get(), 0, image, key);
-        return result.summary;
+        return result;
     }
 };
 
 bool same_search(const SampledSearchResult& a, const SampledSearchResult& b) {
     return a.search.choice == b.search.choice && a.mean_value == b.mean_value
         && a.search.advances == b.search.advances && a.search.nodes == b.search.nodes;
+}
+
+void test_public_history_features() {
+    auto image = position_image(true);
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 2;
+    image.active = image.priority = 1;
+    RecordedGame counterspell(image);
+    image.cards[4].kind = static_cast<int>(CardKind::island);
+    RecordedGame island(image);
+    const auto observe_pass = [](RecordedGame& game) {
+        cards_priority_history_enable_features(game.history.get());
+        game.play(pass);
+        const auto* history = cards_priority_public_history(game.history.get(), game.position.get());
+        require(history && history->player[1][6] == 1 && history->player[1][10] == 2
+                && history->player[1][11 + static_cast<int>(Color::blue)] == 2,
+                "public history did not record the main-phase pass and untapped lands");
+        return *history;
+    };
+    const auto first = observe_pass(counterspell);
+    const auto second = observe_pass(island);
+    require(std::memcmp(&first, &second, sizeof(first)) == 0, "public features depend on a hidden hand card");
+    counterspell.play(pass);
+    const auto* continued = cards_priority_public_history(counterspell.history.get(), counterspell.position.get());
+    require(continued && continued->player[1][6] == 1, "public history lost the previous player's evidence");
 }
 
 /*!
@@ -858,6 +897,11 @@ void test_history_hides_opponent_scry() {
     require(a.history_worlds == 4 && a.history_draws == 0 && b.history_draws == 0 && a.history_attempts == b.history_attempts
             && a.history_advances == b.history_advances && a.history_worlds == b.history_worlds && same_search(a, b),
             "replay or search used the opponent's actual private scry and draw");
+    constexpr auto uniform = SearchBackend::ismcts_terminal_uniform;
+    const auto uniform_a = keep.search(true, default_history_options, uniform);
+    const auto uniform_b = bottom.search(true, default_history_options, uniform);
+    require(uniform_a.history_worlds == 4 && uniform_b.history_worlds == 4 && same_search(uniform_a, uniform_b),
+            "uniform replay used the opponent's actual private scry decision");
 }
 
 void test_exile_knowledge() {
@@ -1216,6 +1260,7 @@ int main() {
     test_sampled_search();
     test_sampled_scry();
     test_history_replays_public_actions();
+    test_public_history_features();
     test_history_conditions_own_draw();
     test_history_hides_opponent_scry();
     test_exile_knowledge();

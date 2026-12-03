@@ -1,0 +1,434 @@
+"""Run the paired leaf evaluator games and value calibration checks."""
+
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+import ctypes as c
+import csv
+import json
+from pathlib import Path
+import random
+from statistics import mean, median
+import sys
+from time import perf_counter
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+import evaluate_native_prior as evaluator
+import train_native as native
+from game.ai.training.training_model import PolicyValueModel
+from xmage_duel import load_deck
+
+
+BACKENDS = {"material": 16, "neural": 0, "playout": 17, "mixed": 18}
+ROLLOUT_BACKENDS = {"final-material": 19, "greedy-8": 20, "greedy-32": 21, "terminal-greedy": 22,
+                    "terminal-softmax": 23, "terminal-softmax-2": 24, "softmax-8-2": 25, "softmax-32-2": 26}
+BACKENDS.update(ROLLOUT_BACKENDS)
+UCT_BACKENDS = {"uct-uniform": 27, "uct-softmax": 23, "uct-greedy-32": 21}
+BACKENDS.update(UCT_BACKENDS)
+NEURAL_VALUE = {"neural", "mixed"}
+OUTCOMES = ("win", "draw", "turn_limit", "decision_limit")
+_custom_decks = {}
+
+
+def initialize_matches(library, model, budget, custom_paths, clock_ns):
+    evaluator.initialize(library, model, budget, False)
+    if clock_ns:
+        timed = native._library.cards_play_timed_match
+        timed.argtypes = (c.POINTER(native._GameConfig), c.POINTER(native._Agent), c.c_int, c.c_int,
+                          c.POINTER(native._Report), evaluator._Observer, c.c_void_p, c.c_int64)
+        timed.restype = c.c_int
+    _custom_decks.clear()
+    for path in custom_paths:
+        definitions = []
+        for name, count in load_deck(path).items():
+            encoded = name.encode("utf-8")
+            definition = native._library.cards_definition_id(encoded, len(encoded))
+            if not definition:
+                raise ValueError(f"Unsupported card {name} in {path}")
+            definitions.extend([definition] * count)
+        _custom_decks[str(path)] = definitions
+
+
+def play_pair(task):
+    matchup, repeat, variant, baseline, candidate_iterations, clock_ns, custom_paths = task
+    colors = tuple(Path(path).stem for path in custom_paths) if custom_paths else native.PAIRINGS[matchup]
+    seed = 193_000_003 + matchup * 10_000 + repeat
+    starter = repeat % 2
+    if custom_paths:
+        first, second = (_custom_decks[path] for path in custom_paths)
+        game = native._GameConfig(seed, starter, 20, 7, 60, 0)
+        if min(len(first), len(second)) < 60 or len(first) + len(second) > len(game.definitions):
+            raise ValueError(f"Invalid deck sizes for {colors}")
+        game.deck_size[:] = (len(first), len(second))
+        game.definitions[:len(first) + len(second)] = first + second
+    else:
+        game = native.create_game(colors, seed, starter)
+    rows = []
+    for seat in (starter, 1 - starter):
+        names = [baseline, baseline]
+        names[seat] = variant
+        worlds, iterations, depth, settlement = native._budget
+        agents = (native._Agent * 2)(*(native._Agent(BACKENDS[name], 0 if name in UCT_BACKENDS else 3, worlds,
+                     candidate_iterations if index == seat else iterations, depth, settlement,
+                     None if name in UCT_BACKENDS else native._encoder)
+                     for index, name in enumerate(names)))
+        report = native._Report()
+        values, priors, fallbacks, search_ns = ([0, 0] for _ in range(4))
+        timed_trajectories, timed_advances = [0, 0], [0, 0]
+        decision_ns = ([], [])
+
+        @evaluator._Observer
+        def observe(_, pointer):
+            event = pointer.contents
+            actor = event.actor
+            values[actor] += event.neural_values
+            priors[actor] += event.neural_priors
+            fallbacks[actor] += event.heuristic_values
+            if event.trajectories:
+                search_ns[actor] += event.elapsed_ns
+                if clock_ns and event.phase != 16:  # Phase::pregame has a shared opening policy.
+                    decision_ns[actor].append(event.elapsed_ns)
+                    timed_trajectories[actor] += event.trajectories
+                    timed_advances[actor] += event.advances
+            return 1
+
+        start = perf_counter()
+        match = native._library.cards_play_timed_match if clock_ns else native._library.cards_play_match
+        ok = match(c.byref(game), agents, 100, 8000, c.byref(report), observe, None, clock_ns)
+        seconds = perf_counter() - start
+        if not ok or not 0 <= report.status < len(OUTCOMES) or any(
+                values[actor] and names[actor] not in NEURAL_VALUE for actor in range(2)):
+            raise RuntimeError(f"Invalid match for {variant}, {colors}, seed {seed}, status {report.status}")
+        winner = OUTCOMES[report.status]
+        if winner == "win":
+            winner = baseline if report.lost_players & (1 << seat) else variant
+        rows.append(dict(matchup="/".join(colors), seed=seed, starting_seat=starter, variant=variant, baseline=baseline,
+                         variant_seat=seat, winner=winner, turn=report.turn, seconds=seconds,
+                         searches=list(report.searches), trajectories=list(report.trajectories),
+                         advances=list(report.advances), neural_priors=priors, neural_values=values,
+                         value_fallbacks=fallbacks, search_ns=search_ns, decision_ns=decision_ns,
+                         timed_trajectories=timed_trajectories, timed_advances=timed_advances))
+    return rows
+
+
+def match_summary(pairs, variant, baseline, clock_ns):
+    games = [game for pair in pairs for game in pair]
+    outcome = {baseline: 0, "draw": 0.5, variant: 1}
+    groups = defaultdict(list)
+    for pair in pairs:
+        if all(game["winner"] in outcome for game in pair):
+            groups[pair[0]["matchup"]].append(mean(outcome[game["winner"]] for game in pair))
+    scores = [score for group in groups.values() for score in group]
+    rng = random.Random(72)
+    bootstrap = sorted(mean(score for group in groups.values() for score in rng.choices(group, k=len(group)))
+                       for _ in range(6000)) if len(scores) >= 2 else []
+    counts = {}
+    for name in (variant, baseline):
+        seats = [(game, game["variant_seat"] if name == variant else 1 - game["variant_seat"]) for game in games]
+        counts[name] = {field: sum(game[field][seat] for game, seat in seats)
+                        for field in ("searches", "trajectories", "advances", "neural_priors", "neural_values",
+                                      "value_fallbacks", "search_ns")}
+        row = counts[name]
+        row["ms_per_search"] = row["search_ns"] / (1e6 * row["searches"]) if row["searches"] else None
+        if bool(row["neural_priors"]) != (name not in UCT_BACKENDS) or (
+                name in NEURAL_VALUE and not row["neural_values"]):
+            raise RuntimeError(f"Unexpected neural inference in {name} versus {variant}")
+        if clock_ns:
+            durations = sorted(nanos for game, seat in seats for nanos in game["decision_ns"][seat])
+            if not durations:
+                raise RuntimeError(f"No timed decisions in {name} versus {variant}")
+            row.update(timed_decisions=len(durations), timed_ms_mean=mean(durations) / 1e6,
+                       timed_ms_median=median(durations) / 1e6, timed_ms_p95=durations[int(0.95 * len(durations))] / 1e6,
+                       timed_ms_max=durations[-1] / 1e6,
+                       timed_over_budget_plus_ms=sum(nanos > clock_ns + 1_000_000 for nanos in durations),
+                       trajectories_per_timed_decision=sum(game["timed_trajectories"][seat] for game, seat in seats) / len(durations),
+                       timed_total_steps_per_second=1e9 * sum(game["timed_advances"][seat] for game, seat in seats) / sum(durations))
+    return dict(winners=dict(Counter(game["winner"] for game in games)), completed_pairs=len(scores),
+                paired_score=mean(scores) if scores else None,
+                paired_bootstrap_95=[bootstrap[150], bootstrap[5849]] if bootstrap else None, work=counts)
+
+
+def write_json(path, data):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(data, stream, indent=2)
+        stream.write("\n")
+
+
+def matches(args):
+    candidate_iterations = args.candidate_iterations or args.iterations
+    if (not 1 <= args.worlds <= min(args.iterations, candidate_iterations, 64)
+            or max(args.iterations, candidate_iterations) > 1_000_000 or args.depth > 128):
+        raise ValueError("Invalid search budget")
+    if args.jobs > 61 or args.seeds > 10_000:
+        raise ValueError("Maximums are 61 workers and 10000 seeds per matchup")
+    library, model = (path.resolve(strict=True) for path in (args.library, args.model))
+    variants = args.variants or (list(ROLLOUT_BACKENDS)[1:] if args.baseline == "final-material"
+                                 else ["neural", "playout", "mixed"])
+    if len(set(variants)) != len(variants) or args.baseline in variants:
+        raise ValueError("Select each evaluator at most once and keep it distinct from the baseline")
+    clock_ns = (args.clock_ms or 0) * 1_000_000
+    if args.clock_ms and (args.clock_ms > 60000 or not set([args.baseline, *variants]) <= (ROLLOUT_BACKENDS | UCT_BACKENDS).keys()):
+        raise ValueError("The timed arena requires final-leaf agents and at most 60 s per decision")
+    deck_pairs = [tuple(str(path.resolve(strict=True)) for path in pair) for pair in args.decks] if args.decks else [None] * len(native.PAIRINGS)
+    custom_paths = sorted({Path(path) for pair in deck_pairs if pair for path in pair})
+    tasks = [(matchup, repeat, name, args.baseline, candidate_iterations, clock_ns, paths) for repeat in range(args.seeds)
+             for matchup, paths in enumerate(deck_pairs) for name in variants]
+    budget = (args.worlds, args.iterations, args.depth, 8)
+    pairs = defaultdict(list)
+    start = perf_counter()
+    args.output.mkdir(parents=True, exist_ok=True)
+    with (args.output / "matches.jsonl").open("x", encoding="utf-8") as log, ProcessPoolExecutor(
+        max_workers=args.jobs, initializer=initialize_matches, initargs=(library, model, budget, custom_paths, clock_ns)
+    ) as pool:
+        for done, pair in enumerate(pool.map(play_pair, tasks), 1):
+            pairs[pair[0]["variant"]].append(pair)
+            for game in pair:
+                log.write(json.dumps(game) + "\n")
+            log.flush()
+            if done % 10 == 0 or done == len(tasks):
+                print(f"{done}/{len(tasks)} pairs in {perf_counter() - start:.1f} s", flush=True)
+    write_json(args.output / "matches-summary.json", dict(
+        worlds=args.worlds, iterations=args.iterations, candidate_iterations=candidate_iterations,
+        baseline=args.baseline, depth=args.depth, settlement=8, jobs=args.jobs, clock_ms=args.clock_ms,
+        deck_pairs=deck_pairs if args.decks else native.PAIRINGS,
+        seeds_per_matchup=args.seeds, model_sha256=native.digest(model), library_sha256=native.digest(library),
+        elapsed_seconds=perf_counter() - start,
+        comparisons={name: match_summary(pairs[name], name, args.baseline, clock_ns) for name in variants}))
+
+
+def tactics(args):
+    path = args.output / "tactics.csv"
+    with path.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row["mode"]].append(row)
+    expected = ("material", "neural", "playout", "mixed", "reference")
+    keys = {(row["checkpoint"], row["seed"]) for row in rows}
+    if not keys or any(len(groups[mode]) != len(keys) or
+                       {(row["checkpoint"], row["seed"]) for row in groups[mode]} != keys for mode in expected):
+        raise ValueError("Incomplete paired tactical matrix")
+    summary = {}
+    for mode in expected:
+        trials = groups[mode]
+        summary[mode] = {field: sum(int(row[field]) for row in trials) for field in (
+            "hit", "reference_agreement", "advances", "neural_priors", "neural_values", "value_fallbacks")}
+        milliseconds = [float(row["ms"]) for row in trials]
+        summary[mode].update(cases=len(keys), total_ms=sum(milliseconds), median_ms=median(milliseconds),
+                             iterations=int(trials[0]["iterations"]))
+    write_json(args.output / "tactics-summary.json", dict(checkpoints=len({case for case, _ in keys}),
+               worlds=sorted({int(row["worlds"]) for row in rows}), depth=int(rows[0]["depth"]), modes=summary))
+
+
+def rollouts(args):
+    def read(name):
+        with (args.output / name).open(encoding="utf-8", newline="") as stream:
+            return list(csv.DictReader(stream))
+
+    kernels = defaultdict(list)
+    for row in read("kernel.csv"):
+        kernels[row["mode"]].append(row)
+    kernel = {}
+    for name, rows in kernels.items():
+        totals = {field: sum(int(row[field]) for row in rows)
+                  for field in ("runs", "steps", "terminal", "capped", "deck_outs")}
+        totals["steps_per_second"] = 1000 * totals["steps"] / sum(float(row["ms"]) for row in rows)
+        totals["steps_per_rollout"] = totals["steps"] / totals["runs"]
+        kernel[name] = totals
+
+    cases = defaultdict(list)
+    for row in read("tactics.csv"):
+        cases[row["mode"]].append(row)
+    baseline = cases["final-material"]
+    keys = {(row["checkpoint"], row["seed"]) for row in baseline}
+    if not keys or set(cases) != set(ROLLOUT_BACKENDS) or any(
+        len(rows) != len(keys) or {(row["checkpoint"], row["seed"]) for row in rows} != keys
+        for rows in cases.values()
+    ):
+        raise ValueError("Incomplete paired rollout matrix")
+
+    def by_checkpoint(rows):
+        hits = defaultdict(list)
+        for row in rows:
+            hits[row["checkpoint"]].append(int(row["hit"]))
+        return {name: mean(values) for name, values in hits.items()}
+
+    base_hits = by_checkpoint(baseline)
+    modes = {}
+    for name, rows in cases.items():
+        hits = by_checkpoint(rows)
+        totals = {field: sum(int(row[field]) for row in rows)
+                  for field in ("hit", "advances", "runs", "rollout_steps", "terminal", "capped", "deck_outs")}
+        totals.update(median_ms=median(float(row["ms"]) for row in rows),
+                      mean_ms=mean(float(row["ms"]) for row in rows),
+                      checkpoints_majority=sum(rate > 0.5 for rate in hits.values()),
+                      better_than_material=sum(rate > base_hits[case] for case, rate in hits.items()),
+                      worse_than_material=sum(rate < base_hits[case] for case, rate in hits.items()))
+        modes[name] = totals
+    write_json(args.output / "rollout-summary.json", dict(kernel=kernel, tactics=modes, checkpoints=len(base_hits),
+               cases=len(keys), iterations=int(baseline[0]["iterations"]), depth=int(baseline[0]["depth"]),
+               worlds=sorted({int(row["worlds"]) for row in baseline})))
+
+
+def summarize_t1(args):
+    with (args.output / "kernel.csv").open(encoding="utf-8", newline="") as stream:
+        kernel_rows = list(csv.DictReader(stream))
+    kernel = {field: sum(int(row[field]) for row in kernel_rows)
+              for field in ("runs", "steps", "terminal", "capped", "deck_outs")}
+    kernel["steps_per_second"] = 1000 * kernel["steps"] / sum(float(row["ms"]) for row in kernel_rows)
+    kernel["steps_per_rollout"] = kernel["steps"] / kernel["runs"]
+
+    with (args.output / "tactics.csv").open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    by_mode = defaultdict(lambda: defaultdict(list))
+    keys = {(row["checkpoint"], row["seed"]) for row in rows}
+    for row in rows:
+        by_mode[row["mode"]][row["checkpoint"]].append(row)
+    modes = {}
+    for name in (*UCT_BACKENDS, "greedy-32"):
+        positions = by_mode[name]
+        trials = [row for seeds in positions.values() for row in seeds]
+        if not keys or len(trials) != len(keys) or {(row["checkpoint"], row["seed"]) for row in trials} != keys:
+            raise ValueError(f"Incomplete tactical cases for {name}")
+        regrets, agreements = [], []
+        per_position = {}
+        for position, seeds in positions.items():
+            regret = [float(row["regret"]) for row in seeds if row["regret"]]
+            rank = [float(row["rank_correct"]) / int(row["rank_pairs"]) for row in seeds if int(row["rank_pairs"])]
+            if regret:
+                regrets.append(mean(regret))
+            if rank:
+                agreements.append(mean(rank))
+            per_position[position] = dict(hit=mean(int(row["hit"]) for row in seeds),
+                                          gold_hit=mean(int(row["gold_hit"]) for row in seeds),
+                                          gold_reference_hit=mean(int(row["gold_reference_hit"]) for row in seeds),
+                                          regret=mean(regret) if regret else None, rank=mean(rank) if rank else None)
+        modes[name] = dict(checkpoints=len(positions), majority_hits=sum(item["hit"] > 0.5 for item in per_position.values()),
+                           witness_agreement=mean(item["hit"] for item in per_position.values()),
+                           gold_agreement=mean(item["gold_hit"] for item in per_position.values()),
+                           gold_reference_witness=mean(item["gold_reference_hit"] for item in per_position.values()),
+                           regret=mean(regrets) if regrets else None, regret_positions=len(regrets),
+                           sibling_order=mean(agreements) if agreements else None, order_positions=len(agreements),
+                           median_ms=median(float(row["ms"]) for row in trials), per_position=per_position)
+    write_json(args.output / "t1-summary.json", dict(kernel=kernel, tactics=modes, iterations=int(rows[0]["iterations"]),
+                                                     worlds=int(rows[0]["worlds"]), depth=int(rows[0]["depth"])))
+
+
+def collect_calibration(args):
+    manifest = json.loads((args.data / "dataset.json").read_text(encoding="utf-8"))
+    teacher = args.teacher.resolve(strict=True)
+    if native.digest(teacher) != manifest["native"]:
+        raise ValueError("Use the original library that generated the validation features")
+    if args.games > 10_000:
+        raise ValueError("Use at most 10000 fresh games per matchup")
+    native.initialize(teacher, args.data / "encoder-v2.pv", tuple(manifest["budget"]))
+    args.output.mkdir(parents=True, exist_ok=False)
+    seed_base = 243_000_000
+    for matchup, colors in enumerate(native.PAIRINGS):
+        rows = []
+        skipped = 0
+        for game in range(args.games):
+            seed = seed_base + matchup * 1_000_000 + game
+            for retry in range(20):
+                result = native.play(colors, seed + retry * 10_000, game % 2, manifest["examples"])
+                if result is not None:
+                    rows.extend(result)
+                    break
+                skipped += 1
+            else:
+                raise RuntimeError(f"Unable to finish {colors} for seed {seed}")
+        path = args.output / f"validation-{'-'.join(colors)}-0000.npz"
+        native.save_shard(path, rows, args.games, skipped)
+        print(f"{'/'.join(colors)}: {args.games} games, {len(rows)} positions", flush=True)
+    write_json(args.output / "dataset.json", dict(manifest, games=0, validation_games=args.games,
+               fresh_seed_base=seed_base))
+
+
+def calibration(args):
+    manifest = json.loads((args.data / "dataset.json").read_text(encoding="utf-8"))
+    if native.digest(args.teacher) != manifest["native"]:
+        raise ValueError("Use the original library that generated the validation features")
+    model = PolicyValueModel.load(args.checkpoint)
+    semantics = native.semantic_bundles(native.bind(args.teacher.resolve(strict=True)))
+    shards = sorted(args.data.glob("validation-*.npz"))
+    if not shards:
+        raise ValueError("The dataset has no validation shards")
+    args.output.mkdir(parents=True, exist_ok=True)
+    saved_games, bins = 0, defaultdict(list)
+    with (args.output / "calibration-positions.csv").open("x", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("matchup", "seed", "seat", "phase", "turn", "prediction", "observed_score"))
+        for path in shards:
+            shard = native.Shard(path, semantics)
+            saved_games += int(shard.data["completed_games"])
+            matchup = path.stem.rsplit("-", 1)[0].removeprefix("validation-")
+            for start in range(0, len(shard), 128):
+                batch = [shard.item(i) for i in range(start, min(start + 128, len(shard)))]
+                values = model.predict_batch([(item.state, ()) for item in batch])
+                for index, (_, value) in enumerate(values, start):
+                    state = shard.data["state"][index]
+                    phase = int(state[8:24].argmax()) + 1
+                    group = {4: "main1", 13: "main2", 14: "end", 15: "end"}.get(
+                        phase, "combat" if 5 <= phase <= 12 else "other")
+                    turn = round(float(native.np.expm1(state[0])))
+                    prediction = (float(value) + 1) / 2
+                    observed = (int(shard.data["outcome"][index]) + 1) / 2
+                    bins[group].append((prediction, observed))
+                    writer.writerow((matchup, int(shard.data["seeds"][index]), int(shard.data["seats"][index]),
+                                     group, turn, prediction, observed))
+
+    bins["all"] = [row for rows in bins.values() for row in rows]
+    summary = {}
+    for group, rows in sorted(bins.items()):
+        buckets = defaultdict(list)
+        for prediction, observed in rows:
+            buckets[min(9, int(prediction * 10))].append((prediction, observed))
+        reliability = [dict(lower=i / 10, upper=(i + 1) / 10, positions=len(cell),
+                            prediction=mean(p for p, _ in cell), observed=mean(y for _, y in cell))
+                       for i, cell in sorted(buckets.items())]
+        summary[group] = dict(positions=len(rows), brier=mean((p - y) ** 2 for p, y in rows),
+                              brier_constant_half=mean((0.5 - y) ** 2 for _, y in rows),
+                              calibration_error=sum(cell["positions"] * abs(cell["prediction"] - cell["observed"])
+                                                    for cell in reliability) / len(rows), reliability=reliability)
+    split = "fresh self-play" if "fresh_seed_base" in manifest else "checkpoint validation"
+    if saved_games != manifest["validation_games"] * len(native.PAIRINGS):
+        raise ValueError("The calibration dataset is missing games")
+    write_json(args.output / "calibration-summary.json", dict(games=saved_games, split=split,
+               checkpoint_sha256=native.digest(args.checkpoint), phases=summary))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="check", required=True)
+    match = commands.add_parser("matches", help="compare every selected evaluator against material")
+    match.add_argument("--model", type=Path, required=True)
+    match.add_argument("--library", type=Path, default=native.LIBRARY)
+    match.add_argument("--worlds", type=native.count_arg, default=4)
+    match.add_argument("--iterations", type=native.count_arg, default=128)
+    match.add_argument("--candidate-iterations", type=native.count_arg, help="override the variant budget only")
+    match.add_argument("--baseline", choices=BACKENDS, default="material")
+    match.add_argument("--clock-ms", type=native.count_arg, help="same cooperative time budget for both agents")
+    match.add_argument("--decks", type=Path, nargs=2, action="append", metavar=("DECK_A", "DECK_B"),
+                       help="replace the ANB pairings with one or more .dck pairs")
+    match.add_argument("--depth", type=native.count_arg, default=16)
+    match.add_argument("--seeds", type=native.count_arg, default=4, help="seeds per ANB matchup and comparison")
+    match.add_argument("--jobs", type=native.count_arg, default=4)
+    match.add_argument("--variants", choices=list(BACKENDS)[1:], nargs="+")
+    calibrate = commands.add_parser("calibration", help="score the value head on held-out self-play games")
+    for name in ("data", "teacher", "checkpoint"):
+        calibrate.add_argument("--" + name, type=Path, required=True)
+    fresh = commands.add_parser("collect-calibration", help="collect new games from the original teacher")
+    fresh.add_argument("--data", type=Path, required=True, help="original training dataset and encoder scaffold")
+    fresh.add_argument("--teacher", type=Path, required=True)
+    fresh.add_argument("--games", type=native.count_arg, default=20, help="fresh games per ANB matchup")
+    for command in (match, calibrate, fresh, commands.add_parser("tactics", help="summarize the native tactical CSV"),
+                    commands.add_parser("rollouts", help="summarize rollout kernel and length ablation CSVs"),
+                    commands.add_parser("t1", help="summarize UCT rollout, tactical hit, regret and sibling ranking")):
+        command.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    {"matches": matches, "calibration": calibration, "collect-calibration": collect_calibration,
+     "tactics": tactics, "rollouts": rollouts, "t1": summarize_t1}[args.check](args)
+
+
+if __name__ == "__main__":
+    main()

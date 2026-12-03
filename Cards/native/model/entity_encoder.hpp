@@ -27,5 +27,5 @@ void prepare_entity_model(PooledModel& model);
  */
 bool predict_entities(const PooledModel& model, const PriorityPosition& position, int viewer,
                       const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
-                      std::vector<double>& logits, double& value);
+                      std::vector<double>& logits, double& value, const PublicHistorySummary* history);
 }

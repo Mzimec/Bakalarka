@@ -46,6 +46,7 @@ struct PooledModel {
     std::vector<double> storage;
     PolicyValueWeights weights{};
     int schema = 1;
+    bool extended_entities = false, encode_history = false;
     std::vector<double> semantic_embeddings;
     std::array<DeckModelProfile, 2> decks;
 };
@@ -86,6 +87,9 @@ using EntityFeatureVisitor = void (*)(void*, const PolicyValueBatch*, const doub
 CARDS_API int cards_visit_entity_features(const PooledModel* model, const PriorityPosition* position,
     const SearchKnowledge* knowledge, const PriorityAction* actions, std::size_t count,
     EntityFeatureVisitor visit, void* context) noexcept;
+CARDS_API int cards_visit_entity_features_with_history(const PooledModel* model, const PriorityPosition* position,
+    const SearchKnowledge* knowledge, const PublicHistorySummary* history, const PriorityAction* actions,
+    std::size_t count, EntityFeatureVisitor visit, void* context) noexcept;
 /*! @brief Write the raw semantic rows of a generated bundle for training. Query count with a null buffer. */
 CARDS_API int cards_entity_semantic_bundle(std::size_t bundle, double* output, std::size_t rows, std::size_t* count) noexcept;
 }
@@ -101,7 +105,7 @@ namespace cards::detail {
 struct PooledEncoder {
     using Node = std::array<int, 68>;
     PooledEncoder(const PriorityPosition& position, int viewer, const SearchKnowledge& knowledge,
-                  int known_locations = -1, bool pool = true);
+                  int known_locations = -1, bool pool = true, bool allow_temporary = false);
     bool encode_action(PriorityAction action, std::span<double, pooled_action_width> output) const;
 
     std::array<double, pooled_state_width> state{};
@@ -123,7 +127,8 @@ private:
  */
 struct PooledInference {
     bool predict(const PooledModel& model, const PriorityPosition& position, int viewer,
-                 const SearchKnowledge& knowledge, std::span<const PriorityAction> menu);
+                 const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
+                 const PublicHistorySummary* history = nullptr);
     std::vector<double> logits;
     double value = 0;
 

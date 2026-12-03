@@ -14,10 +14,24 @@
 #include <new>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <tuple>
 #include <unordered_map>
 
 namespace cards::detail {
+struct GreedyPlayoutTrace {
+    GreedyTraceObserver observer;
+    void* context;
+    std::int32_t trajectory = 0, world = 0;
+    GreedyTraceStage leaf = GreedyTraceStage::leaf_start;
+
+    void record(const PriorityPosition& position, GreedyTraceStage stage, int step = 0,
+                PriorityAction action = {-1, no_target, no_target}, double value = 0) const {
+        const GreedyTraceEvent event{stage, trajectory, world, step, action, value};
+        observer(context, &position, &event);
+    }
+};
+
 namespace {
 using Index = std::uint32_t;
 using ActionKey = std::array<Word, 8>;
@@ -472,6 +486,7 @@ struct InformationView {
             announced.add(actor);
             for (const Word entry : *visible) announced.add(entry);
             public_history.recall.add(announced);
+            if (track_public_features) record_public_features(position, move, actor);
         }
         if (position.current_decision() != Decision::scry) return;
         const auto type = static_cast<ActionKind>(move.kind);
@@ -498,9 +513,42 @@ struct InformationView {
     }
 
     const SearchKnowledge& encoder_knowledge() const noexcept { return known; }
+    bool track_public_features = false;
+    PublicHistorySummary public_features{};
     Word public_target(Word slot) const noexcept { return public_ref(slot); }
 
 private:
+    void record_public_features(const PriorityPosition& position, PriorityAction move, Word actor) noexcept {
+        auto& features = public_features.player[actor];
+        const auto& fields = position.fields;
+        switch (static_cast<ActionKind>(move.kind)) {
+        case ActionKind::cast: ++features[0]; return;
+        case ActionKind::activate: ++features[1]; return;
+        case ActionKind::play_land: ++features[2]; return;
+        case ActionKind::attack: ++features[3]; return;
+        case ActionKind::block: ++features[4]; return;
+        case ActionKind::pass: break;
+        default: return;
+        }
+        const auto stage = static_cast<Phase>(fields[phase]);
+        if (stage == Phase::pregame) return;
+        if (fields[stack_size]) ++features[5];
+        features[10] = fields[turn];
+        Word sources = 0;
+        for (int color = 0; color < color_count; ++color) {
+            auto available = fields[mana + 2 * color + actor];
+            for (int block = 0; block < position.layout.blocks; ++block) {
+                available += std::popcount(position.untapped_lands(actor, color, block));
+            }
+            features[11 + color] = available;
+            sources += available;
+        }
+        if (!sources || fields[stack_size]) return;
+        if (stage == Phase::precombat_main) ++features[6];
+        else if (stage >= Phase::begin_combat && stage <= Phase::end_combat) ++features[7];
+        else if (stage == Phase::postcombat_main) ++features[8];
+        else if (stage == Phase::end_step) ++features[9];
+    }
     bool known_hand(Word slot) const noexcept {
         return zones[slot] == Zone::hand && (known.public_hand[block(slot)] & bit(slot));
     }
@@ -742,6 +790,101 @@ void collect_menu(std::vector<Candidate>& menu, const PriorityPosition& position
         menu.push_back({{}, action});
     });
 }
+
+enum class RolloutPolicy { greedy, softmax, uniform };
+
+struct RolloutOptions {
+    int steps = 0, samples = 1;
+    bool terminal_only = false;
+    RolloutPolicy policy = RolloutPolicy::greedy;
+};
+
+constexpr RolloutOptions rollout_options(SearchBackend backend) {
+    constexpr int full_cap = 1000;
+    switch (backend) {
+    case SearchBackend::ismcts_greedy_playout:
+    case SearchBackend::ismcts_neural_playout:
+    case SearchBackend::ismcts_final_greedy_8: return {8};
+    case SearchBackend::ismcts_final_greedy_32: return {32};
+    case SearchBackend::ismcts_terminal_greedy: return {full_cap, 1, true};
+    case SearchBackend::ismcts_terminal_softmax: return {full_cap, 1, true, RolloutPolicy::softmax};
+    case SearchBackend::ismcts_terminal_softmax_twice: return {full_cap, 2, true, RolloutPolicy::softmax};
+    case SearchBackend::ismcts_final_softmax_8_twice: return {8, 2, false, RolloutPolicy::softmax};
+    case SearchBackend::ismcts_final_softmax_32_twice: return {32, 2, false, RolloutPolicy::softmax};
+    case SearchBackend::ismcts_terminal_uniform: return {full_cap, 1, true, RolloutPolicy::uniform};
+    default: return {};
+    }
+}
+
+// Reuse the sampled world for each continuation. The journal restores its
+// rules and chance cursor while the rollout policy keeps its own RNG stream.
+class RolloutEvaluator {
+    RolloutOptions options;
+    std::uint32_t seed, cursor = 0;
+    std::vector<std::pair<PriorityAction, double>> alternatives;
+
+    std::pair<PriorityAction, double> choose(const PriorityPosition& world) {
+        std::pair<PriorityAction, double> best{pass_action, -std::numeric_limits<double>::infinity()};
+        alternatives.clear();
+        if (options.policy == RolloutPolicy::uniform) {
+            world.enumerate_sampled_search([&](PriorityAction action) { alternatives.emplace_back(action, 0.0); });
+            if (alternatives.empty()) throw std::logic_error("rollout has no legal choice");
+            const auto count = static_cast<Word>(alternatives.size());
+            return alternatives[count == 1 ? 0 : bounded_random(seed, cursor, count)];
+        }
+        world.enumerate_sampled_search([&](PriorityAction action) {
+            const auto score = world.prior_score(action);
+            if (score > best.second) best = {action, score};
+            if (options.policy == RolloutPolicy::softmax) alternatives.emplace_back(action, score);
+        });
+        if (!std::isfinite(best.second)) throw std::logic_error("rollout has no legal choice");
+        if (alternatives.size() < 2) return best;
+        constexpr double temperature = 1.0;
+        double total = 0;
+        for (auto& [action, score] : alternatives) {
+            score = std::exp((score - best.second) / temperature);
+            total += score;
+        }
+        constexpr auto range = std::numeric_limits<Word>::max();
+        double sample = total * (static_cast<double>(bounded_random(seed, cursor, range)) / range);
+        for (const auto& candidate : alternatives) {
+            if ((sample -= candidate.second) < 0) return candidate;
+        }
+        return best;
+    }
+
+public:
+    RolloutEvaluator(RolloutOptions settings, std::uint32_t policy_seed) : options(settings), seed(policy_seed) {}
+
+    double run(PriorityPosition& world, Word observer, RolloutStatistics& work, const GreedyPlayoutTrace* trace = nullptr) {
+        const auto mark = world.changes.size();
+        const auto key = world.key;
+        double total = 0;
+        for (int sample = 0; sample < options.samples; ++sample) {
+            if (trace) trace->record(world, trace->leaf, 0, {-1, no_target, no_target}, world.material_value(observer));
+            int step = 0;
+            for (; step < options.steps && !world.fields[closed]; ++step) {
+                const auto [action, score] = choose(world);
+                if (trace) trace->record(world, GreedyTraceStage::playout_step, step, action, score);
+                world.apply_legal(action);
+            }
+            const auto lost = world.fields[lost_players];
+            const bool terminal = lost != 0;
+            const auto score = options.terminal_only && !terminal ? 0.0 : world.material_value(observer);
+            if (trace) trace->record(world, GreedyTraceStage::playout_end, step, {-1, no_target, no_target}, score);
+            ++work.runs;
+            work.steps += step;
+            work.terminal += terminal;
+            work.capped += !terminal;
+            // Concessions are filtered out of the rollout menu. A single player
+            // losing with positive life here failed to draw for the turn.
+            work.deck_outs += (lost == 1 && world.fields[life] > 0) || (lost == 2 && world.fields[life + 1] > 0);
+            total += score;
+            world.restore(mark, key);
+        }
+        return total / options.samples;
+    }
+};
 
 /*!
  * @brief Map concrete actions to keys suitable for sharing statistics across worlds.
@@ -1188,7 +1331,7 @@ private:
 std::unique_ptr<PriorityPosition> replay_history(const SearchHistory& history, Word observer,
         const SampledSearchConfig& config, std::uint32_t& cursor, InformationView& view,
         std::vector<Candidate>& menu, std::vector<float>& scores, SampledSearchResult& summary,
-        std::span<const Word> observed_draws) {
+        std::span<const Word> observed_draws, bool uniform_private_choices) {
     auto image = history.anchor;
     auto proposal = config;
     proposal.knowledge = history.anchor_knowledge;
@@ -1216,11 +1359,13 @@ std::unique_ptr<PriorityPosition> replay_history(const SearchHistory& history, W
                 return InformationView::announcement(row.move, row.key) == step.public_action;
             });
         } else {
-            // Sample a private decision from the rules and the sampled actor's view.
-            // A positive uniform component leaves every compatible choice possible.
+            // Strict UCT proposes all private choices uniformly. Other backends
+            // retain the prior mixture with support for every compatible choice.
             std::erase_if(menu, [](const Candidate& row) { return InformationView::announcement(row.move, row.key).has_value(); });
             if (menu.size() == 1) {
                 chosen = menu.begin();
+            } else if (uniform_private_choices && !menu.empty()) {
+                chosen = menu.begin() + bounded_random(config.seed, cursor, static_cast<Word>(menu.size()));
             } else if (menu.size() > 1) {
                 prepare_priors(menu, *world, scores);
                 const auto chance = bounded_random(config.seed, cursor, 1000000);
@@ -1390,14 +1535,18 @@ void describe_belief(const PositionImage& root, Word opponent, Word tracked,
 bool information_search(const PriorityPosition& position, const SampledSearchConfig& config,
                         InformationSearchResult& output, std::vector<RootActionStatistics>* rows,
                         SearchBackend backend, std::vector<PriorityAction>* plan,
-                        BeliefDiagnostics* diagnostics, Word tracked_definition, PairedRootProbe* paired) {
+                        BeliefDiagnostics* diagnostics, Word tracked_definition, PairedRootProbe* paired,
+                        GreedyPlayoutTrace* trace, RolloutStatistics* rollout_work,
+                        const std::chrono::steady_clock::time_point* deadline) {
+    const bool uniform_uct = uniform_rollout_uct(backend, config);
     if (position.fields[closed] || position.fields[phase] == code(Phase::isolated)
-            || position.fields[phase] == code(Phase::pregame)) return false;
+            || (position.fields[phase] == code(Phase::pregame) && !uniform_uct)) return false;
     PositionImage original;
     position.export_image(original);
     const Word observer = position.actor();
     const auto* history = config.history && config.history->matches(position) ? config.history : nullptr;
     InformationView root_view(config.knowledge, observer);
+    if (history && config.model && config.model->encode_history) root_view.public_features = history->view.public_features;
     const auto prefix = history ? history->view.prefix() : RecallPrefix{};
     root_view.inherit(prefix, observer);
     root_view.observe(position);
@@ -1472,7 +1621,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         if (config.model) {
             inference_menu.clear();
             for (const auto& row : candidates) inference_menu.push_back(row.move);
-            if (inference->predict(*config.model, world, world.actor(), view.encoder_knowledge(), inference_menu)) {
+            if (inference->predict(*config.model, world, world.actor(), view.encoder_knowledge(), inference_menu,
+                                   &view.public_features)) {
                 const double maximum = *std::max_element(inference->logits.begin(), inference->logits.end());
                 double total = 0.;
                 for (double& logit : inference->logits) {
@@ -1491,22 +1641,43 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         if (config.model) ++summary.heuristic_priors;
         prepare_priors(candidates, world, scores);
     };
-    const bool neural_value = config.model && backend != SearchBackend::ismcts_neural_prior;
-    const auto evaluate = [&](const PriorityPosition& world, const InformationView& view) {
-        if (neural_value && !world.fields[lost_players]) {
+    const auto rollout = rollout_options(backend);
+    const bool final_only = final_leaf_backend(backend);
+    if (final_only && static_cast<std::int64_t>(config.iterations) * (config.depth + config.settlement_steps
+            + rollout.steps * rollout.samples) > std::numeric_limits<std::int32_t>::max()) return false;
+    RolloutStatistics local_work{};
+    RolloutEvaluator continuation(rollout, config.seed ^ 0xa6c72551U);
+    const auto simulate = [&](PriorityPosition& world) {
+        const auto steps = local_work.steps;
+        const auto result = continuation.run(world, observer, local_work, trace);
+        summary.search.advances += static_cast<std::int32_t>(local_work.steps - steps);
+        return result;
+    };
+    const bool neural_value = config.model && backend != SearchBackend::ismcts_neural_prior
+        && backend != SearchBackend::ismcts_greedy_playout && !final_only;
+    const auto evaluate = [&](PriorityPosition& world, const InformationView& view) {
+        if (world.fields[lost_players]) return world.material_value(observer);
+        double score;
+        if (neural_value) {
             if ((config.model->schema >= 2 || world.current_decision() == Decision::priority)
-                    && inference->predict(*config.model, world, observer, view.encoder_knowledge(), {})
+                    && inference->predict(*config.model, world, observer, view.encoder_knowledge(), {}, &view.public_features)
                     && std::isfinite(inference->value)) {
                 ++summary.neural_values;
-                return inference->value;
+                score = inference->value;
+            } else {
+                ++summary.heuristic_values;
+                score = world.material_value(observer);
             }
-            ++summary.heuristic_values;
+            if (!rollout.steps) return score;
+            return 0.5 * (score + simulate(world));
         }
-        return world.material_value(observer);
+        return rollout.steps ? simulate(world) : world.material_value(observer);
     };
     // Use the root identity and canonical menu as separate checks on sample admission.
     const auto admit_world = [&](std::unique_ptr<PriorityPosition> world, const InformationView* replayed) {
         InformationView view(config.knowledge, observer);
+        view.track_public_features = config.model && config.model->encode_history;
+        if (view.track_public_features && history) view.public_features = history->view.public_features;
         if (replayed) {
             // Public hand slot IDs can differ from the live position after replay.
             auto knowledge = config.knowledge;
@@ -1548,7 +1719,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         InformationView replayed({}, observer);
         const int attempts = history_attempts_per_world * config.worlds;
         for (int i = 0; i < attempts && worlds.size() < static_cast<std::size_t>(config.worlds); ++i) {
-            auto world = replay_history(*history, observer, config, cursor, replayed, menu, scores, summary, observed_draws);
+            auto world = replay_history(*history, observer, config, cursor, replayed, menu, scores, summary,
+                                        observed_draws, uniform_uct);
             if (world) admit_world(std::move(world), &replayed);
         }
         summary.history_candidates = static_cast<Word>(worlds.size());
@@ -1623,8 +1795,9 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     std::vector<Edge> edges;
     EdgeDirectory edge_directory;
     std::vector<ActionKey> selected_root_keys;
-    nodes.reserve(config.iterations + 1);
-    edges.reserve(2 * config.iterations);
+    const int initial_capacity = deadline ? std::min(config.iterations, 1024) : config.iterations;
+    nodes.reserve(initial_capacity + 1);
+    edges.reserve(2 * initial_capacity);
     std::array<std::pair<Index, Index>, search_depth_limit + search_settlement_limit> path;
     const int limit = config.depth + config.settlement_steps;
     constexpr int world_mask_capacity = std::numeric_limits<std::uint64_t>::digits;
@@ -1632,7 +1805,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     std::array<Word, world_mask_capacity> world_order;
     std::uint32_t order_cursor = 0;
     if (shuffle_worlds) std::iota(world_order.begin(), world_order.begin() + world_count, Word{0});
-    for (int iteration = 0; iteration < config.iterations; ++iteration) {
+    int iteration = 0;
+    for (; iteration < config.iterations; ++iteration) {
+        // Complete the current trajectory and make its result available to the caller.
+        if (deadline && iteration && std::chrono::steady_clock::now() >= *deadline) break;
         const int ordinal = (paired ? iteration / 2 : iteration) % world_count;
         // Both arms start from the same world and its restored chance cursor.
         // Alternate which arm goes first between successive traversals of that world.
@@ -1645,6 +1821,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             }
         }
         const int sample = shuffle_worlds ? world_order[ordinal] : ordinal;
+        if (trace) {
+            trace->trajectory = iteration;
+            trace->world = sample;
+        }
         auto& world = *worlds[sample];
         const auto saved_key = world.key;
         auto view = initial_views[sample];
@@ -1698,6 +1878,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             }
             view.record(world, move.move, move.continuation.empty() ? move.key : view.action(world, move.move));
             const auto mark = world.changes.size();
+            if (trace) trace->record(world, GreedyTraceStage::tree, step, move.move);
             world.apply_legal(move.move);
             ++summary.search.advances;
             for (const auto action : move.continuation) {
@@ -1714,15 +1895,19 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             if (current_view && ((!stop && step + 1 < limit) || (neural_value && !world.fields[lost_players]))) {
                 view.observe(world);
             }
-            // If the neural evaluation would read the same final position twice, use it once.
-            if (settled && !evaluated_early && (!neural_value || (!stop && step + 1 < limit))) {
+            // Avoid repeating a costly evaluation at the same final position.
+            if (!final_only && settled && !evaluated_early
+                && ((!neural_value && !rollout.steps) || (!stop && step + 1 < limit))) {
+                if (trace) trace->leaf = GreedyTraceStage::early_start;
                 early = evaluate(world, view);
                 evaluated_early = true;
             }
             if (stop) break;
         }
+        if (trace) trace->leaf = GreedyTraceStage::leaf_start;
         double score = evaluate(world, view);
         if (evaluated_early && !world.fields[lost_players]) score = 0.75 * score + 0.25 * early;
+        if (trace) trace->record(world, GreedyTraceStage::backup, 0, {-1, no_target, no_target}, score);
         if (paired) {
             auto& row = paired->report.samples[sample].arms[arm];
             const auto lost = world.fields[lost_players];
@@ -1804,7 +1989,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         plan->assign(1, chosen.move);
         plan->insert(plan->end(), chosen.continuation.begin(), chosen.continuation.end());
     }
-    summary.search.trajectories = config.iterations;
+    summary.search.trajectories = iteration;
     summary.search.nodes = static_cast<Word>(nodes.size());
     summary.mean_value = best->total / best->visits;
     for (std::size_t i = 0; i < nodes.size(); ++i) {
@@ -1814,6 +1999,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         }
         result.opponent_nodes += nodes[i].actor != observer;
     }
+    if (rollout_work) *rollout_work = local_work;
     output = result;
     return true;
 }
@@ -1821,6 +2007,16 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
 
 SearchHistory* cards_priority_history_create() noexcept {
     return new (std::nothrow) SearchHistory;
+}
+
+void cards_priority_history_enable_features(SearchHistory* history) noexcept {
+    if (history) history->view.track_public_features = true;
+}
+
+const PublicHistorySummary* cards_priority_public_history(const SearchHistory* history,
+    const PriorityPosition* position) noexcept {
+    return history && position && history->matches(*position) && history->view.track_public_features
+        ? &history->view.public_features : nullptr;
 }
 
 bool cards_priority_can_defer_cast(const PriorityPosition* position, const SearchKnowledge* knowledge,
@@ -1866,6 +2062,8 @@ int cards_priority_apply_with_history(PriorityPosition* position, PriorityAction
     auto view = continuing ? history->view : InformationView(previous_knowledge, no_target);
     if (new_anchor || !continuing) {
         view = InformationView(previous_knowledge, no_target);
+        view.track_public_features = history->view.track_public_features;
+        if (continuing && view.track_public_features) view.public_features = history->view.public_features;
         view.inherit(prior, no_target);
         if (observable) view.observe(*position);
     }
@@ -1950,6 +2148,57 @@ int cards_priority_compare_root_pair(const PriorityPosition* position, const Sam
         PairedRootProbe probe{std::span<const PriorityAction, 2>(actions, 2), result};
         if (!information_search(*position, *config, search, nullptr, backend, nullptr, nullptr, tracked_definition, &probe)) return 0;
         *output = result;
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int cards_priority_trace_greedy_playout(const PriorityPosition* position, const SampledSearchConfig* config,
+    GreedyTraceObserver observer, void* context, SampledSearchResult* output) noexcept {
+    using namespace cards::detail;
+    if (!position || !config || !observer || !output || !valid_sampled_search_config(*config)) return 0;
+    try {
+        InformationSearchResult result{};
+        GreedyPlayoutTrace trace{observer, context};
+        if (!information_search(*position, *config, result, nullptr, SearchBackend::ismcts_greedy_playout,
+                                nullptr, nullptr, 0, nullptr, &trace)) return 0;
+        *output = result.summary;
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int cards_priority_rollout_report(const PriorityPosition* position, const SampledSearchConfig* config,
+    SearchBackend backend, SampledSearchResult* output, RolloutStatistics* work) noexcept {
+    using namespace cards::detail;
+    if (!position || !config || !output || !work || !final_leaf_backend(backend)
+            || !valid_sampled_search_config(*config)) return 0;
+    try {
+        InformationSearchResult result{};
+        if (!information_search(*position, *config, result, nullptr, backend, nullptr, nullptr, 0, nullptr,
+                                nullptr, work)) return 0;
+        *output = result.summary;
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int cards_priority_rollout_kernel(const PriorityPosition* position, SearchBackend backend, std::uint32_t seed,
+    std::int32_t repeats, RolloutStatistics* work) noexcept {
+    using namespace cards::detail;
+    const auto options = rollout_options(backend);
+    if (!position || !work || !final_leaf_backend(backend) || !options.steps || repeats < 1
+            || position->fields[closed]) return 0;
+    try {
+        auto world = *position;
+        const auto observer = world.actor();
+        RolloutEvaluator evaluator(options, seed);
+        RolloutStatistics counts{};
+        for (int repeat = 0; repeat < repeats; ++repeat) evaluator.run(world, observer, counts);
+        *work = counts;
         return 1;
     } catch (...) {
         return 0;
