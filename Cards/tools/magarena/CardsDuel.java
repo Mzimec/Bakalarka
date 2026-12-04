@@ -21,6 +21,7 @@ import magic.model.MagicCard;
 import magic.model.MagicDeck;
 import magic.model.MagicDuel;
 import magic.model.MagicGame;
+import magic.model.MagicGameLog;
 import magic.model.MagicPermanent;
 import magic.model.MagicPermanentState;
 import magic.model.MagicPlayer;
@@ -249,6 +250,7 @@ public final class CardsDuel {
     public static void main(String[] args) throws Exception {
         System.setOut(System.err);
         MagicSystem.initialize(new ProgressReporter());
+        if (System.getProperty("game.log") != null) MagicGameLog.initialize();
         MagicAI.setMaxThreads(Integer.parseInt(args[6]));
         MagicAIImpl ai = MagicAIImpl.valueOf(args[2]);
         boolean sharedMulligan = args.length > 7 && args[7].equals("1");
@@ -308,6 +310,7 @@ public final class CardsDuel {
             .put("turn", game.getTurn()).put("opponent_decisions", opponentDecisions)
             .put("opponent_choice_ns", opponentChoiceNanos)
             .put("life", new JSONArray().put(game.getPlayer(0).getLife()).put(game.getPlayer(1).getLife())));
+        MagicGameLog.close();
         System.exit(0);
     }
 }

@@ -280,11 +280,16 @@ constexpr bool delay_backend(SearchBackend backend) noexcept {
 constexpr bool current_belief_backend(SearchBackend backend) noexcept {
     return backend == SearchBackend::ismcts_current_belief || backend == SearchBackend::ismcts_oracle_hand;
 }
+constexpr bool experimental_uct_backend(SearchBackend backend) noexcept {
+    return backend >= SearchBackend::ismcts_uct_c04 && backend <= SearchBackend::ismcts_uct_staged_amaf_legal;
+}
 constexpr bool final_leaf_backend(SearchBackend backend) noexcept {
-    return backend >= SearchBackend::ismcts_final_material && backend <= SearchBackend::ismcts_terminal_uniform;
+    return (backend >= SearchBackend::ismcts_final_material && backend <= SearchBackend::ismcts_terminal_uniform)
+        || experimental_uct_backend(backend);
 }
 constexpr bool uniform_rollout_uct(SearchBackend backend, const SampledSearchConfig& config) noexcept {
-    return backend == SearchBackend::ismcts_terminal_uniform && config.selection == SearchSelection::uct && !config.model;
+    return (backend == SearchBackend::ismcts_terminal_uniform || experimental_uct_backend(backend))
+        && config.selection == SearchSelection::uct && !config.model;
 }
 constexpr bool information_backend(SearchBackend backend) noexcept {
     return backend == SearchBackend::ismcts || backend == SearchBackend::ismcts_flat
@@ -302,19 +307,26 @@ constexpr bool information_model_backend(SearchBackend backend) noexcept {
     return information_backend(backend) && !flat_backend(backend) && !symmetric_target_backend(backend)
         && !delay_backend(backend) && backend != SearchBackend::ismcts_scheduled
         && !current_belief_backend(backend) && backend != SearchBackend::ismcts_shuffled_worlds
-        && backend != SearchBackend::ismcts_root_value;
+        && backend != SearchBackend::ismcts_root_value && !experimental_uct_backend(backend);
 }
 struct PairedRootProbe {
     std::span<const PriorityAction, 2> actions;
     PairedRootResult& report;
 };
 struct GreedyPlayoutTrace;
+constexpr bool combat_declaration(Decision choice) noexcept {
+    return choice == Decision::attackers || choice == Decision::blockers;
+}
 bool information_search(const PriorityPosition& position, const SampledSearchConfig& config, InformationSearchResult& output,
                         std::vector<RootActionStatistics>* rows, SearchBackend backend = SearchBackend::ismcts,
                         std::vector<PriorityAction>* plan = nullptr, BeliefDiagnostics* diagnostics = nullptr,
                         Word tracked_definition = 0, PairedRootProbe* paired = nullptr, GreedyPlayoutTrace* trace = nullptr,
                         RolloutStatistics* rollout_work = nullptr,
-                        const std::chrono::steady_clock::time_point* deadline = nullptr);
+                        const std::chrono::steady_clock::time_point* deadline = nullptr, bool combat_plans = false,
+                        UctExperimentWork* experiment = nullptr, TreeUpdateWork* tree_work = nullptr,
+                        SimulatorChoiceWork* choice_work = nullptr, std::int64_t choice_budget = 0, int frontier_expansions = 1,
+                        UctReuseWork* reuse_work = nullptr, const UctMastBucket* mast_prior = nullptr,
+                        UctMastBucket* mast_output = nullptr);
 struct InformationView;
 struct PooledEncoder;
 struct EntityEncoder;
@@ -509,6 +521,9 @@ static_assert(sizeof(Change) == 8);
  * journal so a failed action can reverse changes made across several modules.
  */
 struct PriorityPosition {
+    cards::detail::Word catalog_id(cards::detail::Word card) const noexcept {
+        return valid_card(card) ? definition_id(card) : 0;
+    }
     friend struct ModularPolicy;
     friend struct cards::detail::InformationView;
     friend struct cards::detail::PooledEncoder;
@@ -587,6 +602,7 @@ struct PriorityPosition {
     /*! @brief Check the size of the remaining combat declaration before building its combinations. */
     bool declaration_fits(std::size_t maximum) const noexcept;
     std::size_t remaining_declarations() const noexcept;
+    template<class Consumer> void enumerate_declaration(Consumer consume) const;
 
     /*! @brief Report the next construction decision when one player's action still needs input. */
     Decision composition_after(PriorityAction action) const noexcept {
@@ -1309,6 +1325,7 @@ private:
     void begin_cleanup();
     void finish_cleanup();
     template<class Consumer> void enumerate_combat(Consumer consume) const;
+    template<class Consumer> void enumerate_declaration_card(Decision type, Word card, Consumer& consume) const;
     bool legal_combat(PriorityAction action) const noexcept;
     void apply_combat(PriorityAction action);
     void begin_declaration(Decision type);
@@ -2038,6 +2055,23 @@ void PriorityPosition::enumerate_combat(Consumer consume) const {
         }
         return;
     }
+    enumerate_declaration_card(type, card, consume);
+}
+
+template<class Consumer>
+void PriorityPosition::enumerate_declaration(Consumer consume) const {
+    using namespace cards::detail;
+    const auto type = current_decision();
+    if (!combat_declaration(type)) return;
+    // Choices for one creature do not alter the other creatures' declaration menus.
+    for (Word card = fields[decision_card] - 1; card != no_target; card = next_declaration_card(type, card)) {
+        enumerate_declaration_card(type, card, consume);
+    }
+}
+
+template<class Consumer>
+void PriorityPosition::enumerate_declaration_card(Decision type, Word card, Consumer& consume) const {
+    using namespace cards::detail;
     if (type == Decision::attackers) {
         consume(PriorityAction{code(ActionKind::skip_combat_card), card, no_target});
         consume(PriorityAction{code(ActionKind::attack), card, first_player_target + 1 - fields[active]});

@@ -78,9 +78,11 @@ def bind(path):
 def initialize(library, scaffold, budget, extended=False, teacher="heuristic", teacher_model=None):
     global _library, _encoder, _rosters, _budget, _teacher
     _library = bind(library)
-    _encoder = _library.cards_pooled_model_load(str(scaffold).encode("utf-8"))
-    if not _encoder or _library.cards_native_model_schema(_encoder) != 2:
-        raise RuntimeError("The schema-2 native encoder scaffold could not be loaded.")
+    _encoder = None
+    if scaffold is not None:
+        _encoder = _library.cards_pooled_model_load(str(scaffold).encode("utf-8"))
+        if not _encoder or _library.cards_native_model_schema(_encoder) != 2:
+            raise RuntimeError("The schema-2 native encoder scaffold could not be loaded.")
     _budget = budget
     _teacher = (0, 2, None)
     if extended:

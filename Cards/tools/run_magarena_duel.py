@@ -4,15 +4,19 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from time import perf_counter_ns
 
-from xmage_duel import LIBRARY, NativeSearch, decide, load_deck
+from xmage_duel import LIBRARY, ChoiceSearchWork, NativeSearch, TreeSearchWork, decide, load_deck
 
 
 HOST = Path(__file__).resolve().with_name("magarena") / "CardsDuel.java"
+MCTS_WORK = re.compile(r"^MCTS_WORK target=(\d+) cache=(true|false) tree=(\d+) forced=(\d+) rollout=(\d+)$", re.MULTILINE)
+MCTS_CACHE = re.compile(r"^MCTS cached=(\d+)$", re.MULTILINE)
 OPPONENTS = {"minimax": "MMAB", "mcts": "MCTS", "vegas": "VEGAS"}
+MCTS_SAMPLE = re.compile(r"^MCTS cheat=(false|true).*\bsims=(\d+) time=(\d+)$", re.MULTILINE)
 
 
 def compile_host(args, runtime, output):
@@ -20,16 +24,33 @@ def compile_host(args, runtime, output):
     classes = output / "classes"
     classes.mkdir()
     with (output / "compile.log").open("x", encoding="utf-8") as build_log:
-        subprocess.run([args.javac, "--release", "8", "-cp", classpath, "-d", str(classes), str(HOST)],
+        sources = [str(HOST)]
+        count_choices = getattr(args, "choice_telemetry", False)
+        if count_choices:
+            sources.append(str(HOST.with_name("MctsWork.java")))
+        subprocess.run([args.javac, "--release", "8", "-cp", classpath, "-d", str(classes), *sources],
                        stdout=build_log, stderr=subprocess.STDOUT, check=True)
-    return os.pathsep.join((str(classes), classpath))
+        classpath = os.pathsep.join((str(classes), classpath))
+        if count_choices:
+            subprocess.run([args.java, "-cp", classpath, "magic.ai.MctsWork", str(classes)],
+                           stdout=build_log, stderr=subprocess.STDOUT, check=True)
+    return classpath
 
 
 def play(args, search, rosters, runtime, output, classpath):
     decks = ["\n".join(roster.elements()) for roster in rosters]
-    command = [args.java, "-Xmx768m", "-Djava.awt.headless=true", "-cp", classpath, "magic.model.choice.CardsDuel",
+    telemetry = getattr(args, "magarena_telemetry", False)
+    mcts_log = output / "magarena-mcts.log"
+    vm_options = [f"-Dgame.log={mcts_log}"] if telemetry else []
+    choice_budget = getattr(args, "choice_budget", 0)
+    magarena_cache = getattr(args, "magarena_cache", True)
+    if search.track_choices:
+        vm_options.append(f"-Dcards.mcts.choiceBudget={choice_budget}")
+        if not magarena_cache:
+            vm_options.append("-Dcards.mcts.disableCache=true")
+    command = [args.java, "-Xmx768m", "-Djava.awt.headless=true", *vm_options, "-cp", classpath, "magic.model.choice.CardsDuel",
                *decks, OPPONENTS[args.opponent], str(args.level), str(args.seed), str(int(args.start == "cpu")),
-               str(args.threads), str(int(bool(args.cards_time_ms)))]
+               str(args.threads), str(int(search.track_work))]
     with (output / "magarena.log").open("x", encoding="utf-8") as runtime_log, \
             (output / "decisions.jsonl").open("x", encoding="utf-8") as log, \
             subprocess.Popen(command, cwd=runtime, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -37,17 +58,48 @@ def play(args, search, rosters, runtime, output, classpath):
         try:
             requests = 0
             decisions = cards_ns = trajectories = neural_priors = neural_values = 0
+            tree_fields = tuple(name for name, _ in TreeSearchWork._fields_) if search.track_tree_work else ()
+            tree_totals = dict.fromkeys(tree_fields, 0)
+            choice_fields = tuple(name for name, _ in ChoiceSearchWork._fields_) if search.track_choices else ()
+            choice_totals = dict.fromkeys(choice_fields, 0)
+            choice_counts = []
             for line in game.stdout:
                 message = json.loads(line)
                 if message["type"] == "result":
                     if game.wait() or not requests or not message["opponent_decisions"]:
                         raise RuntimeError("Magarena did not complete a duel with both agents.")
-                    return {**message, "opponent": args.opponent, "level": args.level, "seed": args.seed,
+                    opponent_work = {}
+                    if telemetry:
+                        game_log = mcts_log.read_text(encoding="utf-8")
+                        rows = MCTS_SAMPLE.findall(game_log)
+                        if not rows or any(cheat != "false" for cheat, _, _ in rows):
+                            raise RuntimeError("Missing non-cheating Magarena MCTS telemetry.")
+                        opponent_work = dict(magarena_tree_updates=[int(sims) for _, sims, _ in rows],
+                                             magarena_search_ms=[int(ms) for _, _, ms in rows])
+                    if choice_fields:
+                        counts = MCTS_WORK.findall((output / "magarena.log").read_text(encoding="utf-8"))
+                        if len(counts) != len(opponent_work["magarena_tree_updates"]):
+                            raise RuntimeError("Magarena choice counts do not match its logged searches.")
+                        if any(int(row[0]) != choice_budget for row in counts):
+                            raise RuntimeError("Magarena did not receive the requested choice budget.")
+                        cached = list(map(int, MCTS_CACHE.findall(game_log)))
+                        if (len(cached) != len(counts) or any((row[1] == "true") != magarena_cache for row in counts)
+                                or (not magarena_cache and any(cached))):
+                            raise RuntimeError("Magarena cache telemetry differs from the requested cache policy.")
+                        opponent_work["magarena_choice_work"] = [
+                            dict(zip(choice_fields, map(int, row[2:]))) for row in counts
+                        ]
+                        opponent_work["magarena_cached_visits"] = cached
+                    return {**message, **opponent_work, "opponent": args.opponent, "level": args.level, "seed": args.seed,
                             "start": args.start, "searches": requests, "worlds": args.worlds,
                             "iterations": args.iterations, "depth": args.depth, "threads": args.threads,
                             "cards_backend": args.cards_backend, "cards_time_ms": args.cards_time_ms,
                             "cards_search_decisions": decisions, "cards_search_ns": cards_ns,
-                            "trajectories": trajectories, "neural_priors": neural_priors, "neural_values": neural_values}
+                            "trajectories": trajectories, "neural_priors": neural_priors, "neural_values": neural_values,
+                            **({"cards_tree_work": tree_totals} if tree_fields else {}),
+                            **({"cards_choice_work": choice_totals, "cards_simulated_choices": choice_counts,
+                                "choice_budget": choice_budget, "cards_frontier_expansions": search.frontier_expansions,
+                                "magarena_cache": magarena_cache} if choice_fields else {})}
                 if message["type"] != "decision":
                     raise ValueError(f"Unknown Magarena message: {message['type']}")
                 request = message["request"]
@@ -64,6 +116,17 @@ def play(args, search, rosters, runtime, output, classpath):
                     cards_ns += elapsed
                     work = {key: getattr(search.work, key) for key in ("trajectories", "neural_priors", "neural_values")}
                     entry.update(work)
+                    for key in tree_fields:
+                        entry[key] = getattr(search.work, key)
+                        tree_totals[key] += entry[key]
+                    for key in choice_fields:
+                        entry[key] = getattr(search.work, key)
+                        choice_totals[key] += entry[key]
+                    if choice_fields:
+                        choice_counts.append(sum(entry[key] for key in choice_fields))
+                    if tree_fields and (entry["tree_updates"] != entry["trajectories"] + entry["deadline_stops"]
+                                        or entry["rollout_calls"] > entry["trajectories"]):
+                        raise RuntimeError("Invalid native tree update counts.")
                     trajectories += work["trajectories"]
                     neural_priors += work["neural_priors"]
                     neural_values += work["neural_values"]
@@ -93,6 +156,7 @@ def main():
     parser.add_argument("--model", type=Path)
     parser.add_argument("--cards-backend", choices=("ismcts", "uct-uniform"), default="ismcts")
     parser.add_argument("--cards-time-ms", type=int, default=0, help="time budget per projected decision, or zero for fixed iterations")
+    parser.add_argument("--magarena-telemetry", action="store_true", help="record Magarena MCTS tree updates")
     parser.add_argument("--worlds", type=int, default=4)
     parser.add_argument("--iterations", type=int, default=128)
     parser.add_argument("--depth", type=int, default=16)
@@ -103,6 +167,8 @@ def main():
         parser.error("invalid Magarena level, thread count, seed or search budget")
     if args.model and args.cards_backend == "uct-uniform":
         parser.error("UCT with uniform rollouts does not use a model")
+    if args.magarena_telemetry and args.opponent != "mcts":
+        parser.error("Magarena telemetry requires --opponent mcts")
     try:
         runtime = args.magarena.resolve(strict=True)
         if not (runtime / "Magarena.jar").is_file() or not (runtime / "lib").is_dir():

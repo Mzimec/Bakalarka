@@ -505,7 +505,12 @@ enum class SearchBackend : std::int32_t {
     ismcts_greedy_playout, ismcts_neural_playout,
     ismcts_final_material, ismcts_final_greedy_8, ismcts_final_greedy_32,
     ismcts_terminal_greedy, ismcts_terminal_softmax, ismcts_terminal_softmax_twice,
-    ismcts_final_softmax_8_twice, ismcts_final_softmax_32_twice, ismcts_terminal_uniform
+    ismcts_final_softmax_8_twice, ismcts_final_softmax_32_twice, ismcts_terminal_uniform,
+    ismcts_uct_c04, ismcts_uct_robust, ismcts_uct_c04_robust, ismcts_uct_reuse, ismcts_uct_terminal,
+    ismcts_uct_reuse_stats, ismcts_uct_fresh, ismcts_uct_tuned, ismcts_uct_fpu, ismcts_uct_mast,
+    ismcts_uct_adaptive, ismcts_uct_staged, ismcts_uct_paired, ismcts_uct_legal,
+    ismcts_uct_anchor_pool, ismcts_uct_anchor_reuse, ismcts_uct_staged_amaf, ismcts_uct_mast_frozen,
+    ismcts_uct_solved, ismcts_uct_staged_amaf_legal
 };
 
 struct RolloutStatistics {
@@ -572,6 +577,16 @@ struct NativeDecisionEvent {
 };
 
 using NativeDecisionObserver = int (*)(void*, const NativeDecisionEvent*);
+
+struct UctExperimentWork {
+    std::int64_t reuse_searches, reuse_matches, reuse_orderings;
+    std::int64_t terminal_probes, terminal_proofs, terminal_cache_hits;
+};
+
+struct UctReuseWork {
+    UctExperimentWork experiment;
+    std::int64_t retained_nodes, incompatible_worlds, imported_searches, imported_visits;
+};
 
 struct PriorityPosition;
 // Positions are borrowed for the callback and include the sampled world's private state.
@@ -782,6 +797,14 @@ CARDS_API int cards_definition_id(const char* name, std::size_t size) noexcept;
 CARDS_API int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
                                NativeMatchReport* output, NativeDecisionObserver observer, void* context,
                                std::int32_t report_roots) noexcept;
+/*! @brief Run a measured UCT match and report search reuse and exact terminal work by seat. */
+CARDS_API int cards_play_uct_experiment_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+    std::int64_t budget_ns, UctExperimentWork* work) noexcept;
+/*! @brief Measure a UCT match, including statistics imported from prior sampled positions. */
+CARDS_API int cards_play_uct_reuse_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+    std::int64_t budget_ns, UctReuseWork* work) noexcept;
 /*! @brief Match two final-leaf agents under the same cooperative decision deadline. */
 CARDS_API int cards_play_timed_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, NativeDecisionObserver observer, void* context, std::int64_t budget_ns) noexcept;
@@ -799,8 +822,63 @@ CARDS_API int cards_choose_projected_duel(PriorityPosition* position, const Matc
 struct ProjectedSearchWork {
     std::int64_t trajectories, neural_priors, neural_values;
 };
-/*! @brief Spend one cooperative time budget across an entire external choice. */
+/*! @brief Share a time budget (or an iteration budget when zero) across an entire external choice. */
 CARDS_API int cards_choose_projected_duel_timed(PriorityPosition* position, const MatchAgent* agent, std::uint32_t seed,
+    PriorityAction* plan, std::size_t capacity, std::size_t* count, std::int64_t budget_ns,
+    ProjectedSearchWork* work) noexcept;
+struct TreeUpdateWork {
+    std::int64_t tree_updates, rollout_calls, deadline_stops;
+};
+struct ProjectedTreeSearchWork {
+    ProjectedSearchWork search;
+    TreeUpdateWork tree;
+};
+/*! @brief Measure uniform UCT with a deadline check after tree traversal, as in Magarena. */
+CARDS_API int cards_choose_projected_duel_tree_work(PriorityPosition* position, const MatchAgent* agent, std::uint32_t seed,
+    PriorityAction* plan, std::size_t capacity, std::size_t* count, std::int64_t budget_ns,
+    ProjectedTreeSearchWork* work) noexcept;
+struct SimulatorChoiceWork {
+    std::int64_t tree_choices, forced_tree_choices, rollout_choices;
+};
+struct UctChoiceMatchWork {
+    SimulatorChoiceWork choices;
+    std::int64_t reached_budget, sampled_worlds;
+};
+struct UctChoiceReuseWork {
+    UctChoiceMatchWork work;
+    UctReuseWork reuse;
+};
+struct UctMastBucket {
+    std::uint64_t count;
+    double total;
+};
+/*! @brief Match uniform-rollout UCT variants at the same simulated-choice budget. */
+CARDS_API int cards_play_uct_choice_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+    std::int64_t choice_budget, UctChoiceMatchWork* work) noexcept;
+CARDS_API int cards_play_uct_choice_reuse_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+    std::int64_t choice_budget, UctChoiceReuseWork* work) noexcept;
+CARDS_API std::size_t cards_uct_mast_bucket_count() noexcept;
+/*! @brief Collect action returns or use a frozen table. One bucket per action kind and catalog ID. */
+CARDS_API int cards_play_uct_mast_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+    std::int64_t choice_budget, UctChoiceMatchWork* work, const UctMastBucket* frozen,
+    UctMastBucket* learned, std::size_t buckets) noexcept;
+struct ProjectedChoiceSearchWork {
+    ProjectedTreeSearchWork update;
+    SimulatorChoiceWork choices;
+};
+/*! @brief Use a simulated-choice budget (or just count choices when zero) in projected uniform UCT. */
+CARDS_API int cards_choose_projected_duel_choice_work(PriorityPosition* position, const MatchAgent* agent, std::uint32_t seed,
+    PriorityAction* plan, std::size_t capacity, std::size_t* count, std::int64_t budget_ns,
+    std::int64_t choice_budget, ProjectedChoiceSearchWork* work) noexcept;
+/*! @brief Vary how many newly visited tree edges a uniform UCT trajectory can expand. */
+CARDS_API int cards_choose_projected_duel_frontier_work(PriorityPosition* position, const MatchAgent* agent, std::uint32_t seed,
+    PriorityAction* plan, std::size_t capacity, std::size_t* count, std::int64_t budget_ns,
+    std::int64_t choice_budget, std::int32_t frontier_expansions, ProjectedChoiceSearchWork* work) noexcept;
+/*! @brief Use one search per creature as the comparison baseline for projected combat. */
+CARDS_API int cards_choose_projected_duel_staged(PriorityPosition* position, const MatchAgent* agent, std::uint32_t seed,
     PriorityAction* plan, std::size_t capacity, std::size_t* count, std::int64_t budget_ns,
     ProjectedSearchWork* work) noexcept;
 // Advance search knowledge after applying one real action. Before/after must be consecutive game images.

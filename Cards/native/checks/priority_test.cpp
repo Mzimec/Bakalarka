@@ -528,6 +528,184 @@ void test_removed_trigger_source() {
     check_undo(guardian.get(), 0, triggered, guardian_hash);
 }
 
+void test_complete_combat_plans() {
+    constexpr auto backend = SearchBackend::ismcts_terminal_uniform;
+    constexpr auto battlefield = static_cast<std::int32_t>(Zone::battlefield);
+    constexpr auto library = static_cast<std::int32_t>(Zone::library);
+    const auto creature = static_cast<std::int32_t>(CardKind::nest_robber);
+    const auto forest = static_cast<std::int32_t>(CardKind::forest);
+    const SampledSearchConfig config{19, 2, 64, 4, {}, SearchSelection::uct};
+    const MatchAgent agent{backend, SearchSelection::uct, 2, 64, 4, 8};
+    for (const bool attack : {true, false}) {
+        ProjectedDuel duel{};
+        duel.life[0] = duel.life[1] = 20;
+        duel.turn = 5;
+        duel.active = attack ? 0 : 1;
+        duel.phase = static_cast<std::int32_t>(attack ? Phase::declare_attackers : Phase::declare_blockers);
+        duel.decision = static_cast<std::int32_t>(attack ? Decision::attackers : Decision::blockers);
+        const std::size_t participants = attack ? 9 : 2;
+        std::vector<ProjectedDuelCard> cards(participants, {creature, 0, battlefield, 0, 0, 0});
+        if (!attack) cards.insert(cards.end(), 2, {creature, 1, battlefield, 1, 0, 1});
+        cards.push_back({forest, 0, library, 0, 0, 0});
+        cards.push_back({forest, 1, library, 0, 0, 0});
+        Position position(cards_project_duel(&duel, cards.data(), cards.size()), &cards_priority_destroy);
+        require(static_cast<bool>(position), "combat test projection rejected");
+
+        const auto before = cards_priority_hash(position.get());
+        const auto original = view(position.get());
+        std::array<PriorityAction, cards_capacity> plan{};
+        SampledSearchResult result{};
+        std::size_t count = 0;
+        require(cards_priority_choose_plan(position.get(), &config, backend, &result, plan.data(), plan.size(), &count)
+                && count == participants && result.root_actions == (attack ? 64 : 9)
+                && result.search.trajectories == 64,
+                "UCT must search complete combat declarations with exhaustive or bounded candidates");
+        check_undo(position.get(), 0, original, before);
+        for (const auto staged : {SearchBackend::ismcts_uct_staged, SearchBackend::ismcts_uct_staged_amaf,
+                                  SearchBackend::ismcts_uct_staged_amaf_legal}) {
+            require(cards_priority_choose_plan(position.get(), &config, staged, &result, plan.data(), plan.size(), &count)
+                    && count == participants && result.root_actions == (attack ? 2 : 3)
+                    && result.search.trajectories == 64,
+                    "staged UCT must expand atomic actions and return the full declaration within one budget");
+            check_undo(position.get(), 0, original, before);
+        }
+
+        ProjectedSearchWork work{};
+        require(!cards_choose_projected_duel_timed(position.get(), &agent, 19, plan.data(), participants - 1,
+                                                   &count, 0, &work),
+                "projected combat accepted an incomplete output buffer");
+        check_undo(position.get(), 0, original, before);
+        require(cards_choose_projected_duel_timed(position.get(), &agent, 19, plan.data(), plan.size(), &count, 0, &work)
+                && count == participants && work.trajectories == 64 && view(position.get()).decision != duel.decision,
+                "projected combat must spend one fixed budget and apply the complete declaration");
+    }
+}
+
+void test_projected_tree_update_work() {
+    auto image = position_image(false);
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 5;
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "tree work test position rejected");
+    const auto key = cards_priority_hash(position.get());
+    const auto before = view(position.get());
+    constexpr MatchAgent agent{SearchBackend::ismcts_terminal_uniform, SearchSelection::uct, 2, 64, 4, 8};
+    PriorityAction control{}, measured{};
+    std::size_t count = 0;
+    ProjectedSearchWork ordinary{};
+    ProjectedTreeSearchWork work{};
+    require(cards_choose_projected_duel_timed(position.get(), &agent, 19, &control, 1, &count, 0, &ordinary)
+            && count == 1, "fixed search rejected the tree work test position");
+    require(cards_choose_projected_duel_tree_work(position.get(), &agent, 19, &measured, 1, &count, 0, &work)
+            && count == 1 && measured == control && work.search.trajectories == ordinary.trajectories
+            && work.tree.tree_updates == 64 && work.tree.deadline_stops == 0
+            && work.tree.rollout_calls > 0 && work.tree.rollout_calls <= work.search.trajectories,
+            "fixed budget must score every tree update and preserve the chosen move");
+    check_undo(position.get(), 0, before, key);
+    require(cards_choose_projected_duel_tree_work(position.get(), &agent, 19, &measured, 1, &count, 1, &work)
+            && count == 1 && work.search.trajectories == 1 && work.tree.tree_updates == 2
+            && work.tree.deadline_stops == 1 && work.tree.rollout_calls <= 1,
+            "late traversal must count as an update while keeping only the scored trajectory");
+    check_undo(position.get(), 0, before, key);
+
+    ProjectedChoiceSearchWork choices{};
+    require(cards_choose_projected_duel_choice_work(position.get(), &agent, 19, &measured, 1, &count, 0, 0, &choices)
+            && count == 1 && measured == control && choices.update.search.trajectories == 64
+            && choices.choices.tree_choices > 0 && choices.choices.rollout_choices > 0,
+            "choice telemetry must preserve the fixed iteration search");
+    check_undo(position.get(), 0, before, key);
+    require(cards_choose_projected_duel_choice_work(position.get(), &agent, 19, &measured, 1, &count, 0, 16, &choices)
+            && count == 1 && choices.update.search.trajectories > 0 && choices.update.search.trajectories < 64
+            && choices.update.tree.tree_updates == choices.update.search.trajectories
+            && choices.update.tree.deadline_stops == 0
+            && choices.choices.tree_choices + choices.choices.forced_tree_choices + choices.choices.rollout_choices >= 16,
+            "the choice budget must stop uniform UCT after reaching the target without a deadline");
+    check_undo(position.get(), 0, before, key);
+
+    PriorityAction expanded{};
+    ProjectedChoiceSearchWork frontier{};
+    require(cards_choose_projected_duel_frontier_work(position.get(), &agent, 19, &expanded, 1, &count, 0, 16, 1, &frontier)
+            && count == 1 && expanded == measured
+            && frontier.update.search.trajectories == choices.update.search.trajectories
+            && frontier.choices.tree_choices == choices.choices.tree_choices
+            && frontier.choices.forced_tree_choices == choices.choices.forced_tree_choices
+            && frontier.choices.rollout_choices == choices.choices.rollout_choices,
+            "one frontier expansion must reproduce the existing work-limited search");
+    require(cards_choose_projected_duel_frontier_work(position.get(), &agent, 19, &expanded, 1, &count, 0, 16, 3, &frontier)
+            && count == 1 && frontier.update.search.trajectories > 0
+            && frontier.update.tree.tree_updates == frontier.update.search.trajectories
+            && frontier.update.tree.deadline_stops == 0
+            && frontier.choices.tree_choices + frontier.choices.forced_tree_choices + frontier.choices.rollout_choices >= 16,
+            "multiple frontier expansions must respect the same choice budget");
+    check_undo(position.get(), 0, before, key);
+    apply(position.get(), expanded);
+    check_undo(position.get(), 0, before, key);
+    require(!cards_choose_projected_duel_frontier_work(position.get(), &agent, 19, &expanded, 1, &count, 0, 16, 0, &frontier),
+            "frontier expansion limit must be positive");
+}
+
+void test_exact_terminal_search() {
+    constexpr auto terminal = SearchBackend::ismcts_uct_terminal;
+    constexpr auto uniform = SearchBackend::ismcts_terminal_uniform;
+    const SampledSearchConfig config{19, 2, 64, 4};
+    for (bool hidden : {false, true}) {
+        auto image = position_image(false);
+        image.phase = static_cast<int>(Phase::precombat_main);
+        image.turn = 5;
+        image.life[0] = 2;
+        if (hidden) {
+            image.card_count = 3;
+            image.cards[2] = {static_cast<int>(CardKind::mountain), 0, static_cast<int>(Zone::library),
+                              0, 1, 0, no_target, no_target};
+            image.library_top[0] = 2;
+        }
+        Position position(cards_priority_create(&image), &cards_priority_destroy);
+        require(static_cast<bool>(position), "terminal test position rejected");
+        // The player receiving priority can let the opposing Shock on its own caster resolve.
+        apply(position.get(), {static_cast<int>(ActionKind::cast), 1, first_player_target});
+        apply(position.get(), pass);
+        const auto before = view(position.get());
+        const auto mark = cards_priority_mark(position.get());
+        const auto key = cards_priority_hash(position.get());
+        SampledSearchResult result{}, control{};
+        require(cards_priority_choose_search(position.get(), &config, terminal, &result)
+                && result.search.choice == pass && result.mean_value == 1.0,
+                "terminal test must choose to resolve lethal Shock");
+        if (hidden) {
+            require(cards_priority_choose_search(position.get(), &config, uniform, &control)
+                    && result.search.trajectories == config.iterations
+                    && result.mean_value == control.mean_value && result.search.advances < control.search.advances,
+                    "hidden-state terminal cache must keep the same budget and outcome");
+        } else {
+            require(result.search.trajectories == 0 && result.search.advances == 0,
+                    "known terminal win must bypass sampling and trajectories");
+        }
+        check_undo(position.get(), mark, before, key);
+    }
+}
+
+void test_bounded_public_solver() {
+    auto image = position_image(false);
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 5;
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "public solver position rejected");
+    const auto key = cards_priority_hash(position.get());
+    const auto before = view(position.get());
+    SampledSearchConfig config{19, 2, 64, 5};
+    config.knowledge.public_hand[0] = 1u << 1;
+    constexpr auto solved = SearchBackend::ismcts_uct_solved;
+    SampledSearchResult result{};
+    require(cards_priority_choose_search(position.get(), &config, solved, &result)
+            && result.search.trajectories == 0 && result.search.advances >= 3 && result.mean_value == 1.0,
+            "public solver must prove lethal Shock across the stack and priority passes");
+    check_undo(position.get(), 0, before, key);
+    config.knowledge.public_hand[0] = 0;
+    require(cards_priority_choose_search(position.get(), &config, solved, &result) && result.search.trajectories == 64,
+            "a private card must keep multi-step proofs out of the public solver");
+    check_undo(position.get(), 0, before, key);
+}
+
 void test_setup() {
     GameConfig decks{98, 0, 20, 7, 60, 4, {60, 60}, {}, 0};
     for (int i = 0; i < 120; ++i) {
@@ -554,6 +732,29 @@ void test_setup() {
             && opening.search.advances == reported.search.advances && opening.mean_value == reported.mean_value,
             "uniform UCT opening must use the same terminal rollouts as the rest of the game");
     check_undo(first_deal.get(), 0, first_opening, opening_key);
+    for (const auto backend : {SearchBackend::ismcts_uct_c04, SearchBackend::ismcts_uct_robust,
+                               SearchBackend::ismcts_uct_c04_robust, SearchBackend::ismcts_uct_fresh,
+                               SearchBackend::ismcts_uct_tuned, SearchBackend::ismcts_uct_fpu,
+                               SearchBackend::ismcts_uct_mast, SearchBackend::ismcts_uct_adaptive,
+                               SearchBackend::ismcts_uct_paired}) {
+        auto experiment = uniform;
+        experiment.iterations = 128;
+        SampledSearchResult result{};
+        RolloutStatistics work{};
+        require(cards_priority_rollout_report(first_deal.get(), &experiment, backend, &result, &work)
+                && result.search.trajectories == experiment.iterations
+                && work.runs <= experiment.iterations
+                && work.runs == work.terminal + work.capped && work.runs > 0,
+                "experimental UCT must use the uniform terminal rollout path");
+        if (backend == SearchBackend::ismcts_uct_fresh) {
+            require(result.worlds == result.search.trajectories && result.worlds > 64,
+                    "fresh UCT must admit a new draw per trajectory without a 64-world ceiling");
+        }
+        check_undo(first_deal.get(), 0, first_opening, opening_key);
+        experiment.selection = SearchSelection::heuristic_puct;
+        require(!cards_priority_rollout_report(first_deal.get(), &experiment, backend, &result, &work),
+                "experimental UCT must reject PUCT");
+    }
     decks.deck_size[0] = 59;
     require(cards_start_game(&decks) == nullptr, "undersized deck accepted");
     decks.deck_size[0] = 60;
@@ -728,6 +929,52 @@ struct RecordedGame {
 bool same_search(const SampledSearchResult& a, const SampledSearchResult& b) {
     return a.search.choice == b.search.choice && a.mean_value == b.mean_value
         && a.search.advances == b.search.advances && a.search.nodes == b.search.nodes;
+}
+
+void test_uct_reuse_statistics() {
+    auto image = position_image(false);
+    image.life[1] = 20;
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.priority = 1;
+    image.turn = 5;
+    constexpr auto reuse = SearchBackend::ismcts_uct_reuse_stats;
+    constexpr int iterations = 128;
+    const auto visits = [&](const RecordedGame& game, int worlds, std::uint32_t seed) {
+        SampledSearchConfig config{seed, worlds, iterations, 12, game.knowledge};
+        config.history = game.history.get();
+        SampledSearchResult result{};
+        std::array<RootActionStatistics, 8> rows{};
+        std::size_t count = 0;
+        const auto key = cards_priority_hash(game.position.get());
+        require(cards_priority_search_report(game.position.get(), &config, reuse, &result, rows.data(), rows.size(), &count)
+                && result.search.trajectories == iterations && count >= 2 && count <= rows.size(),
+                "reuse fixture must evaluate the complete fresh budget and report all actions");
+        check_undo(game.position.get(), 0, game.image, key);
+        int total = 0;
+        for (const auto& row : std::span{rows}.first(count)) total += row.visits;
+        return total;
+    };
+    for (const int resumed_worlds : {2, 4}) {
+        RecordedGame game(image);
+        game.play(pass);
+        require(visits(game, 4, 17) == iterations, "fresh history should begin with zero retained visits");
+        game.play(pass);
+        const auto total = visits(game, resumed_worlds, 18);
+        if (resumed_worlds == 4) {
+            require(total > iterations && total <= iterations + 16,
+                    "the same sampled pool must import a bounded number of root visits");
+        } else {
+            require(total == iterations, "a different sample multiplicity must discard the previous root statistics");
+        }
+    }
+    image.card_count = 3;
+    image.cards[2] = {static_cast<int>(CardKind::mountain), 0, static_cast<int>(Zone::hand),
+                      0, 1, 0, no_target, no_target};
+    RecordedGame revealed(image);
+    revealed.play(pass);
+    require(visits(revealed, 4, 17) == iterations, "the disclosure fixture must start without retained visits");
+    revealed.play({static_cast<int>(ActionKind::play_land), 2, no_target});
+    require(visits(revealed, 4, 18) == iterations, "revealing a card from hand must clear the cached statistics");
 }
 
 void test_public_history_features() {
@@ -1257,9 +1504,14 @@ int main() {
     test_token_slots();
     test_two_abilities_on_one_source();
     test_setup();
+    test_complete_combat_plans();
+    test_exact_terminal_search();
+    test_bounded_public_solver();
+    test_projected_tree_update_work();
     test_sampled_search();
     test_sampled_scry();
     test_history_replays_public_actions();
+    test_uct_reuse_statistics();
     test_public_history_features();
     test_history_conditions_own_draw();
     test_history_hides_opponent_scry();

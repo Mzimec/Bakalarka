@@ -2,7 +2,7 @@
 
 import argparse
 from collections import Counter, defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import ctypes as c
 import csv
 import json
@@ -16,22 +16,91 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import evaluate_native_prior as evaluator
 import train_native as native
 from game.ai.training.training_model import PolicyValueModel
-from xmage_duel import load_deck
+from uct_arena_stats import sweep_sprt
+from xmage_duel import UNIFORM_UCT_BACKENDS, load_deck
 
 
 BACKENDS = {"material": 16, "neural": 0, "playout": 17, "mixed": 18}
 ROLLOUT_BACKENDS = {"final-material": 19, "greedy-8": 20, "greedy-32": 21, "terminal-greedy": 22,
                     "terminal-softmax": 23, "terminal-softmax-2": 24, "softmax-8-2": 25, "softmax-32-2": 26}
 BACKENDS.update(ROLLOUT_BACKENDS)
-UCT_BACKENDS = {"uct-uniform": 27, "uct-softmax": 23, "uct-greedy-32": 21}
+UCT_REUSE_STATS = "uct-reuse-stats"
+UCT_STATE_REUSE = {UCT_REUSE_STATS, "uct-anchor-pool", "uct-anchor-reuse"}
+UCT_DETAILED_WORK = UCT_STATE_REUSE | {"uct-terminal", "uct-solved"}
+UCT_EXPERIMENTS = {"uct-reuse": 31, "uct-terminal": 32, UCT_REUSE_STATS: 33,
+                   "uct-anchor-pool": 42, "uct-anchor-reuse": 43, "uct-solved": 46}
+CHOICE_UCT = {**UNIFORM_UCT_BACKENDS, **UCT_EXPERIMENTS,
+              "uct-pool": UNIFORM_UCT_BACKENDS["uct-uniform"], "uct-mast-frozen": 45}
+UCT_BACKENDS = {**CHOICE_UCT, "uct-softmax": 23, "uct-greedy-32": 21}
 BACKENDS.update(UCT_BACKENDS)
 NEURAL_VALUE = {"neural", "mixed"}
 OUTCOMES = ("win", "draw", "turn_limit", "decision_limit")
 _custom_decks = {}
+_mast_buckets = 0
+_mast_table = None
 
 
-def initialize_matches(library, model, budget, custom_paths, clock_ns):
+class UctExperimentWork(c.Structure):
+    _fields_ = [(name, c.c_int64) for name in (
+        "reuse_searches", "reuse_matches", "reuse_orderings",
+        "terminal_probes", "terminal_proofs", "terminal_cache_hits",
+    )]
+
+
+class UctReuseWork(c.Structure):
+    _fields_ = [("experiment", UctExperimentWork), *[(name, c.c_int64) for name in (
+        "retained_nodes", "incompatible_worlds", "imported_searches", "imported_visits",
+    )]]
+
+class UctChoiceWork(c.Structure):
+    _fields_ = [(name, c.c_int64) for name in (
+        "tree_choices", "forced_tree_choices", "rollout_choices", "reached_budget", "sampled_worlds",
+    )]
+
+
+class UctChoiceReuseWork(c.Structure):
+    _fields_ = [("work", UctChoiceWork), ("reuse", UctReuseWork)]
+
+
+class MastBucket(c.Structure):
+    _fields_ = [("count", c.c_uint64), ("total", c.c_double)]
+
+
+def initialize_matches(library, model, budget, custom_paths, clock_ns, uct_experiment, choice_budget,
+                       choice_reuse, collect_mast, mast_table):
+    global _mast_buckets, _mast_table
     evaluator.initialize(library, model, budget, False)
+    if choice_budget:
+        measured = native._library.cards_play_uct_choice_match
+        measured.argtypes = (*native._library.cards_play_match.argtypes[:-1], c.c_int64, c.POINTER(UctChoiceWork))
+        measured.restype = c.c_int
+        if choice_reuse:
+            measured = native._library.cards_play_uct_choice_reuse_match
+            measured.argtypes = (*native._library.cards_play_match.argtypes[:-1], c.c_int64, c.POINTER(UctChoiceReuseWork))
+            measured.restype = c.c_int
+        if collect_mast or mast_table:
+            count = native._library.cards_uct_mast_bucket_count
+            count.argtypes, count.restype = (), c.c_size_t
+            _mast_buckets = count()
+            measured = native._library.cards_play_uct_mast_match
+            measured.argtypes = (*native._library.cards_play_match.argtypes[:-1], c.c_int64, c.POINTER(UctChoiceWork),
+                                 c.POINTER(MastBucket), c.POINTER(MastBucket), c.c_size_t)
+            measured.restype = c.c_int
+            if mast_table:
+                if len(mast_table) != _mast_buckets:
+                    raise ValueError("Frozen MAST table length differs from the native catalog")
+                _mast_table = (MastBucket * _mast_buckets)(*(MastBucket(*row) for row in mast_table))
+    if uct_experiment:
+        use_stats = uct_experiment == UCT_REUSE_STATS
+        measured = (native._library.cards_play_uct_reuse_match if use_stats
+                    else native._library.cards_play_uct_experiment_match)
+        measured.argtypes = (*native._library.cards_play_match.argtypes[:-1], c.c_int64,
+                             c.POINTER(UctReuseWork if use_stats else UctExperimentWork))
+        measured.restype = c.c_int
+        if use_stats:
+            previous = native._library.cards_play_uct_experiment_match
+            previous.argtypes = (*native._library.cards_play_match.argtypes[:-1], c.c_int64, c.POINTER(UctExperimentWork))
+            previous.restype = c.c_int
     if clock_ns:
         timed = native._library.cards_play_timed_match
         timed.argtypes = (c.POINTER(native._GameConfig), c.POINTER(native._Agent), c.c_int, c.c_int,
@@ -50,9 +119,10 @@ def initialize_matches(library, model, budget, custom_paths, clock_ns):
 
 
 def play_pair(task):
-    matchup, repeat, variant, baseline, candidate_iterations, clock_ns, custom_paths = task
+    (matchup, repeat, seed_base, variant, baseline, candidate_iterations, candidate_worlds, clock_ns,
+     choice_budget, collect_mast, custom_paths) = task
     colors = tuple(Path(path).stem for path in custom_paths) if custom_paths else native.PAIRINGS[matchup]
-    seed = 193_000_003 + matchup * 10_000 + repeat
+    seed = seed_base + matchup * 10_000 + repeat
     starter = repeat % 2
     if custom_paths:
         first, second = (_custom_decks[path] for path in custom_paths)
@@ -68,14 +138,25 @@ def play_pair(task):
         names = [baseline, baseline]
         names[seat] = variant
         worlds, iterations, depth, settlement = native._budget
-        agents = (native._Agent * 2)(*(native._Agent(BACKENDS[name], 0 if name in UCT_BACKENDS else 3, worlds,
+        agents = (native._Agent * 2)(*(native._Agent(BACKENDS[name], 0 if name in UCT_BACKENDS else 3,
+                     candidate_worlds if index == seat else worlds,
                      candidate_iterations if index == seat else iterations, depth, settlement,
                      None if name in UCT_BACKENDS else native._encoder)
                      for index, name in enumerate(names)))
         report = native._Report()
         values, priors, fallbacks, search_ns = ([0, 0] for _ in range(4))
+        history_attempts, history_advances = [0, 0], [0, 0]
         timed_trajectories, timed_advances = [0, 0], [0, 0]
         decision_ns = ([], [])
+        choice_reuse = bool(choice_budget and set(names) & UCT_DETAILED_WORK)
+        uct_experiment = choice_reuse or (not choice_budget and bool(set(names) & UCT_EXPERIMENTS.keys()))
+        use_stats = not choice_budget and bool(set(names) & UCT_STATE_REUSE)
+        experiment = (UctExperimentWork * 2)()
+        reuse_work = (UctReuseWork * 2)() if use_stats else None
+        choice_work = (UctChoiceWork * 2)() if choice_budget else None
+        extended = (UctChoiceReuseWork * 2)() if choice_reuse else None
+        learned = (MastBucket * _mast_buckets)() if collect_mast else None
+        observed_proofs = [0, 0]
 
         @evaluator._Observer
         def observe(_, pointer):
@@ -84,7 +165,11 @@ def play_pair(task):
             values[actor] += event.neural_values
             priors[actor] += event.neural_priors
             fallbacks[actor] += event.heuristic_values
-            if event.trajectories:
+            history_attempts[actor] += event.history_attempts
+            history_advances[actor] += event.history_advances
+            proofs = (reuse_work[actor].experiment if use_stats else experiment[actor]).terminal_proofs
+            if event.trajectories or event.advances or proofs != observed_proofs[actor]:
+                observed_proofs[actor] = proofs
                 search_ns[actor] += event.elapsed_ns
                 if clock_ns and event.phase != 16:  # Phase::pregame has a shared opening policy.
                     decision_ns[actor].append(event.elapsed_ns)
@@ -93,8 +178,23 @@ def play_pair(task):
             return 1
 
         start = perf_counter()
-        match = native._library.cards_play_timed_match if clock_ns else native._library.cards_play_match
-        ok = match(c.byref(game), agents, 100, 8000, c.byref(report), observe, None, clock_ns)
+        match_args = (c.byref(game), agents, 100, 8000, c.byref(report), observe, None, clock_ns)
+        if collect_mast or _mast_table is not None:
+            ok = native._library.cards_play_uct_mast_match(*match_args[:-1], choice_budget, choice_work,
+                                                          _mast_table, learned, _mast_buckets)
+        elif choice_reuse:
+            ok = native._library.cards_play_uct_choice_reuse_match(*match_args[:-1], choice_budget, extended)
+            choice_work = [row.work for row in extended]
+            reuse_work = [row.reuse for row in extended]
+        elif choice_budget:
+            ok = native._library.cards_play_uct_choice_match(*match_args[:-1], choice_budget, choice_work)
+        elif use_stats:
+            ok = native._library.cards_play_uct_reuse_match(*match_args, reuse_work)
+        elif uct_experiment:
+            ok = native._library.cards_play_uct_experiment_match(*match_args, experiment)
+        else:
+            match = native._library.cards_play_timed_match if clock_ns else native._library.cards_play_match
+            ok = match(*match_args)
         seconds = perf_counter() - start
         if not ok or not 0 <= report.status < len(OUTCOMES) or any(
                 values[actor] and names[actor] not in NEURAL_VALUE for actor in range(2)):
@@ -107,17 +207,31 @@ def play_pair(task):
                          searches=list(report.searches), trajectories=list(report.trajectories),
                          advances=list(report.advances), neural_priors=priors, neural_values=values,
                          value_fallbacks=fallbacks, search_ns=search_ns, decision_ns=decision_ns,
-                         timed_trajectories=timed_trajectories, timed_advances=timed_advances))
+                         history_attempts=history_attempts, history_advances=history_advances,
+                         timed_trajectories=timed_trajectories, timed_advances=timed_advances,
+                         uct_experiment=[{key: getattr(work, key) for key, _ in UctExperimentWork._fields_}
+                                         for work in ([row.experiment for row in reuse_work] if reuse_work is not None else experiment)]
+                         if uct_experiment else None,
+                         **({"uct_reuse": [{key: getattr(work, key) for key, _ in UctReuseWork._fields_ if key != "experiment"}
+                                           for work in reuse_work]} if reuse_work is not None else {}),
+                         **({"choice_work": [{key: getattr(work, key) for key, _ in UctChoiceWork._fields_}
+                                             for work in choice_work]} if choice_budget else {}),
+                         **({"mast_training": [(i, row.count, row.total) for i, row in enumerate(learned) if row.count],
+                             "mast_buckets": _mast_buckets} if collect_mast else {})))
     return rows
 
 
-def match_summary(pairs, variant, baseline, clock_ns):
+def match_summary(pairs, variant, baseline, clock_ns, sprt=False):
     games = [game for pair in pairs for game in pair]
     outcome = {baseline: 0, "draw": 0.5, variant: 1}
     groups = defaultdict(list)
+    outcomes_by_matchup = defaultdict(Counter)
+    sweep_pairs = {}
     for pair in pairs:
+        outcomes_by_matchup[pair[0]["matchup"]].update(row["winner"] for row in pair)
         if all(game["winner"] in outcome for game in pair):
             groups[pair[0]["matchup"]].append(mean(outcome[game["winner"]] for game in pair))
+            sweep_pairs[pair[0]["matchup"], pair[0]["seed"]] = [outcome[row["winner"]] for row in pair]
     scores = [score for group in groups.values() for score in group]
     rng = random.Random(72)
     bootstrap = sorted(mean(score for group in groups.values() for score in rng.choices(group, k=len(group)))
@@ -127,9 +241,18 @@ def match_summary(pairs, variant, baseline, clock_ns):
         seats = [(game, game["variant_seat"] if name == variant else 1 - game["variant_seat"]) for game in games]
         counts[name] = {field: sum(game[field][seat] for game, seat in seats)
                         for field in ("searches", "trajectories", "advances", "neural_priors", "neural_values",
-                                      "value_fallbacks", "search_ns")}
+                                      "value_fallbacks", "search_ns", "history_attempts", "history_advances")}
         row = counts[name]
         row["ms_per_search"] = row["search_ns"] / (1e6 * row["searches"]) if row["searches"] else None
+        if name in UCT_EXPERIMENTS and games[0]["uct_experiment"] is not None:
+            row["uct_experiment"] = {field: sum(game["uct_experiment"][seat][field] for game, seat in seats)
+                                     for field, _ in UctExperimentWork._fields_}
+        if name in UCT_STATE_REUSE and "uct_reuse" in games[0]:
+            row["uct_reuse"] = {field: sum(game["uct_reuse"][seat][field] for game, seat in seats)
+                                for field, _ in UctReuseWork._fields_ if field != "experiment"}
+        if "choice_work" in games[0]:
+            row["choice_work"] = {field: sum(game["choice_work"][seat][field] for game, seat in seats)
+                                  for field, _ in UctChoiceWork._fields_}
         if bool(row["neural_priors"]) != (name not in UCT_BACKENDS) or (
                 name in NEURAL_VALUE and not row["neural_values"]):
             raise RuntimeError(f"Unexpected neural inference in {name} versus {variant}")
@@ -145,7 +268,9 @@ def match_summary(pairs, variant, baseline, clock_ns):
                        timed_total_steps_per_second=1e9 * sum(game["timed_advances"][seat] for game, seat in seats) / sum(durations))
     return dict(winners=dict(Counter(game["winner"] for game in games)), completed_pairs=len(scores),
                 paired_score=mean(scores) if scores else None,
-                paired_bootstrap_95=[bootstrap[150], bootstrap[5849]] if bootstrap else None, work=counts)
+                paired_bootstrap_95=[bootstrap[150], bootstrap[5849]] if bootstrap else None, work=counts,
+                by_matchup=dict(outcomes_by_matchup),
+                **({"sprt": sweep_sprt(sweep_pairs)} if sprt else {}))
 
 
 def write_json(path, data):
@@ -156,44 +281,93 @@ def write_json(path, data):
 
 def matches(args):
     candidate_iterations = args.candidate_iterations or args.iterations
-    if (not 1 <= args.worlds <= min(args.iterations, candidate_iterations, 64)
+    candidate_worlds = args.candidate_worlds or args.worlds
+    if (not 1 <= args.worlds <= min(args.iterations, 64) or not 1 <= candidate_worlds <= min(candidate_iterations, 64)
             or max(args.iterations, candidate_iterations) > 1_000_000 or args.depth > 128):
         raise ValueError("Invalid search budget")
     if args.jobs > 61 or args.seeds > 10_000:
         raise ValueError("Maximums are 61 workers and 10000 seeds per matchup")
-    library, model = (path.resolve(strict=True) for path in (args.library, args.model))
+    library = args.library.resolve(strict=True)
+    model = args.model.resolve(strict=True) if args.model else None
     variants = args.variants or (list(ROLLOUT_BACKENDS)[1:] if args.baseline == "final-material"
                                  else ["neural", "playout", "mixed"])
     if len(set(variants)) != len(variants) or args.baseline in variants:
         raise ValueError("Select each evaluator at most once and keep it distinct from the baseline")
+    if model is None and not set([args.baseline, *variants]) <= UCT_BACKENDS.keys():
+        raise ValueError("--model is required for an evaluator that uses a neural prior or value")
+    names = {args.baseline, *variants}
+    choice_budget = args.choice_budget or 0
+    if choice_budget and (args.clock_ms or choice_budget > 10_000_000 or not names <= CHOICE_UCT.keys()):
+        raise ValueError("Choice budgeting requires uniform UCT on both sides and no deadline")
+    choice_reuse = bool(choice_budget and names & UCT_DETAILED_WORK)
+    uct_experiment = UCT_REUSE_STATS if names & UCT_STATE_REUSE else bool(names & UCT_EXPERIMENTS.keys())
+    if uct_experiment and not names <= CHOICE_UCT.keys():
+        raise ValueError("Measured reuse and terminal backends require uniform UCT on both sides")
+    if bool(args.mast_table) != ("uct-mast-frozen" in names):
+        raise ValueError("uct-mast-frozen requires --mast-table")
+    if (args.collect_mast or args.mast_table) and (not choice_budget or len(variants) != 1 or choice_reuse
+            or (args.collect_mast and (args.mast_table or "uct-mast" not in names))):
+        raise ValueError("MAST training and evaluation each require a single choice-budgeted comparison")
+    mast_table = None
+    if args.mast_table:
+        source = json.loads(args.mast_table.read_text(encoding="utf-8"))
+        if source["library_sha256"] != native.digest(library):
+            raise ValueError("The frozen MAST table requires the same native catalog build used for training")
+        mast_table = source["buckets"]
     clock_ns = (args.clock_ms or 0) * 1_000_000
     if args.clock_ms and (args.clock_ms > 60000 or not set([args.baseline, *variants]) <= (ROLLOUT_BACKENDS | UCT_BACKENDS).keys()):
         raise ValueError("The timed arena requires final-leaf agents and at most 60 s per decision")
     deck_pairs = [tuple(str(path.resolve(strict=True)) for path in pair) for pair in args.decks] if args.decks else [None] * len(native.PAIRINGS)
     custom_paths = sorted({Path(path) for pair in deck_pairs if pair for path in pair})
-    tasks = [(matchup, repeat, name, args.baseline, candidate_iterations, clock_ns, paths) for repeat in range(args.seeds)
-             for matchup, paths in enumerate(deck_pairs) for name in variants]
+    if args.seed + (len(deck_pairs) - 1) * 10_000 + args.seeds > 2**32:
+        raise ValueError("The chosen seeds do not fit the native 32-bit seed")
+    tasks = [(matchup, repeat, args.seed, name, args.baseline, candidate_iterations, candidate_worlds, clock_ns,
+              choice_budget, args.collect_mast, paths)
+             for repeat in range(args.seeds) for matchup, paths in enumerate(deck_pairs) for name in variants]
     budget = (args.worlds, args.iterations, args.depth, 8)
     pairs = defaultdict(list)
     start = perf_counter()
     args.output.mkdir(parents=True, exist_ok=True)
+    mast_totals = None
     with (args.output / "matches.jsonl").open("x", encoding="utf-8") as log, ProcessPoolExecutor(
-        max_workers=args.jobs, initializer=initialize_matches, initargs=(library, model, budget, custom_paths, clock_ns)
+        max_workers=args.jobs, initializer=initialize_matches,
+        initargs=(library, model, budget, custom_paths, clock_ns, uct_experiment and not choice_budget, choice_budget,
+                  choice_reuse, args.collect_mast, mast_table),
     ) as pool:
-        for done, pair in enumerate(pool.map(play_pair, tasks), 1):
-            pairs[pair[0]["variant"]].append(pair)
-            for game in pair:
-                log.write(json.dumps(game) + "\n")
-            log.flush()
-            if done % 10 == 0 or done == len(tasks):
-                print(f"{done}/{len(tasks)} pairs in {perf_counter() - start:.1f} s", flush=True)
+        pending = [pool.submit(play_pair, task) for task in tasks]
+        try:
+            for done, future in enumerate(as_completed(pending), 1):
+                pair = future.result()
+                pairs[pair[0]["variant"]].append(pair)
+                for game in pair:
+                    if args.collect_mast:
+                        buckets = game.pop("mast_buckets")
+                        if mast_totals is None:
+                            mast_totals = [[0, 0.0] for _ in range(buckets)]
+                        for index, count, value in game.pop("mast_training"):
+                            mast_totals[index][0] += count
+                            mast_totals[index][1] += value
+                    log.write(json.dumps(game) + "\n")
+                log.flush()
+                if done % 10 == 0 or done == len(tasks):
+                    print(f"{done}/{len(tasks)} pairs in {perf_counter() - start:.1f} s", flush=True)
+        except BaseException:
+            for future in pending:
+                future.cancel()
+            raise
+    if mast_totals is not None:
+        write_json(args.output / "mast-table.json", dict(library_sha256=native.digest(library),
+                   seed=args.seed, seeds_per_matchup=args.seeds, buckets=mast_totals))
     write_json(args.output / "matches-summary.json", dict(
-        worlds=args.worlds, iterations=args.iterations, candidate_iterations=candidate_iterations,
+        worlds=args.worlds, candidate_worlds=candidate_worlds, iterations=args.iterations,
+        candidate_iterations=candidate_iterations, choice_budget=choice_budget,
         baseline=args.baseline, depth=args.depth, settlement=8, jobs=args.jobs, clock_ms=args.clock_ms,
         deck_pairs=deck_pairs if args.decks else native.PAIRINGS,
-        seeds_per_matchup=args.seeds, model_sha256=native.digest(model), library_sha256=native.digest(library),
-        elapsed_seconds=perf_counter() - start,
-        comparisons={name: match_summary(pairs[name], name, args.baseline, clock_ns) for name in variants}))
+        seed=args.seed, seeds_per_matchup=args.seeds, model_sha256=native.digest(model) if model else None,
+        library_sha256=native.digest(library), elapsed_seconds=perf_counter() - start,
+        mast_table_sha256=native.digest(args.mast_table) if args.mast_table else None,
+        comparisons={name: match_summary(sorted(pairs[name], key=lambda pair: pair[0]["seed"]), name,
+                                         args.baseline, clock_ns, args.sprt) for name in variants}))
 
 
 def tactics(args):
@@ -285,7 +459,7 @@ def summarize_t1(args):
     for row in rows:
         by_mode[row["mode"]][row["checkpoint"]].append(row)
     modes = {}
-    for name in (*UCT_BACKENDS, "greedy-32"):
+    for name in ("uct-uniform", "uct-softmax", "uct-greedy-32", "greedy-32"):
         positions = by_mode[name]
         trials = [row for seeds in positions.values() for row in seeds]
         if not keys or len(trials) != len(keys) or {(row["checkpoint"], row["seed"]) for row in trials} != keys:
@@ -401,16 +575,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="check", required=True)
     match = commands.add_parser("matches", help="compare every selected evaluator against material")
-    match.add_argument("--model", type=Path, required=True)
+    match.add_argument("--model", type=Path, help="required for agents with neural policy or value")
     match.add_argument("--library", type=Path, default=native.LIBRARY)
     match.add_argument("--worlds", type=native.count_arg, default=4)
     match.add_argument("--iterations", type=native.count_arg, default=128)
     match.add_argument("--candidate-iterations", type=native.count_arg, help="override the variant budget only")
+    match.add_argument("--candidate-worlds", type=native.count_arg, help="override the variant's world pool size only")
+    match.add_argument("--choice-budget", type=native.count_arg, help="common simulated choices per search")
+    match.add_argument("--sprt", action="store_true", help="report the first sweep SPRT boundary")
+    match.add_argument("--collect-mast", action="store_true", help="aggregate terminal rollout returns for later use")
+    match.add_argument("--mast-table", type=Path, help="frozen table from an earlier --collect-mast run")
     match.add_argument("--baseline", choices=BACKENDS, default="material")
     match.add_argument("--clock-ms", type=native.count_arg, help="same cooperative time budget for both agents")
     match.add_argument("--decks", type=Path, nargs=2, action="append", metavar=("DECK_A", "DECK_B"),
                        help="replace the ANB pairings with one or more .dck pairs")
     match.add_argument("--depth", type=native.count_arg, default=16)
+    match.add_argument("--seed", type=native.count_arg, default=193_000_003, help="base seed for paired openings")
     match.add_argument("--seeds", type=native.count_arg, default=4, help="seeds per ANB matchup and comparison")
     match.add_argument("--jobs", type=native.count_arg, default=4)
     match.add_argument("--variants", choices=list(BACKENDS)[1:], nargs="+")

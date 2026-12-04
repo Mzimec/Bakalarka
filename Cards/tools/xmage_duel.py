@@ -18,6 +18,12 @@ CREATURES = {"Sworn Guardian", "Nest Robber", "Rumbling Baloth", "Gigantosaurus"
              "Serra Angel", "Volcanic Dragon"}
 FLYERS = {"Serra Angel", "Volcanic Dragon"}
 COLORS = "WUBRG"
+UNIFORM_UCT_BACKENDS = {
+    "uct-uniform": 27, "uct-c04": 28, "uct-robust": 29, "uct-c04-robust": 30, "uct-terminal": 32,
+    "uct-fresh": 34, "uct-tuned": 35, "uct-fpu": 36, "uct-mast": 37,
+    "uct-adaptive": 38, "uct-staged": 39, "uct-paired": 40, "uct-legal": 41, "uct-staged-amaf": 44, "uct-solved": 46,
+    "uct-staged-amaf-legal": 47,
+}
 ZONE = {"library": 1, "hand": 2, "battlefield": 3, "graveyard": 5, "exile": 6}
 PRIORITY, ATTACKERS, BLOCKERS, DISCARD = 0, 1, 2, 4
 PASS, CAST, LAND, SKIP, ATTACK, BLOCK, DISCARD_CARD = 0, 1, 2, 3, 4, 5, 7
@@ -49,10 +55,27 @@ class SearchWork(c.Structure):
     _fields_ = [(name, c.c_int64) for name in ("trajectories", "neural_priors", "neural_values")]
 
 
+class TreeSearchWork(SearchWork):
+    _fields_ = [(name, c.c_int64) for name in ("tree_updates", "rollout_calls", "deadline_stops")]
+
+
+class ChoiceSearchWork(TreeSearchWork):
+    _fields_ = [(name, c.c_int64) for name in ("tree_choices", "forced_tree_choices", "rollout_choices")]
+
+
 class NativeSearch:
     """Own the checkpoint and import each public snapshot into a disposable native position."""
 
-    def __init__(self, path, model, prior_only, backend, worlds, iterations, depth, time_ms=0):
+    def __init__(self, path, model, prior_only, backend, worlds, iterations, depth, time_ms=0,
+                 track_work=False, combat_plans=True, track_tree_work=False, track_choices=False, choice_budget=0,
+                 frontier_expansions=1):
+        if frontier_expansions != 1 and not track_choices:
+            raise ValueError("Frontier experiments require simulator choice telemetry.")
+        if track_choices and (backend not in UNIFORM_UCT_BACKENDS or not combat_plans or model):
+            raise ValueError("Choice budgets require a projected UCT backend with complete combat output.")
+        if track_tree_work and not track_choices and (backend != "uct-uniform" or not combat_plans or model):
+            raise ValueError("Unbudgeted tree telemetry requires baseline UCT with complete combat declarations.")
+        track_tree_work |= track_choices
         self.dll = c.CDLL(str(path.resolve(strict=True)))
         ptr = c.POINTER
         for symbol, result, args in (
@@ -69,17 +92,34 @@ class NativeSearch:
             function = getattr(self.dll, symbol)
             function.argtypes, function.restype = args, result
         self.budget_ns = time_ms * 1_000_000
-        self.work = SearchWork()
-        if self.budget_ns:
-            timed = self.dll.cards_choose_projected_duel_timed
+        self.track_work = track_work or bool(time_ms) or track_tree_work
+        self.track_tree_work = track_tree_work
+        self.track_choices = track_choices
+        self.choice_budget = choice_budget
+        self.frontier_expansions = frontier_expansions
+        self.work = ChoiceSearchWork() if track_choices else TreeSearchWork() if track_tree_work else SearchWork()
+        if self.track_work:
+            if frontier_expansions != 1:
+                self.choose_measured = self.dll.cards_choose_projected_duel_frontier_work
+            elif track_choices:
+                self.choose_measured = self.dll.cards_choose_projected_duel_choice_work
+            elif track_tree_work:
+                self.choose_measured = self.dll.cards_choose_projected_duel_tree_work
+            else:
+                self.choose_measured = (self.dll.cards_choose_projected_duel_timed if combat_plans
+                                        else self.dll.cards_choose_projected_duel_staged)
+            timed = self.choose_measured
             timed.restype = c.c_int
-            timed.argtypes = (*self.dll.cards_choose_projected_duel.argtypes, c.c_int64, ptr(SearchWork))
+            limits = (c.c_int64, c.c_int64) if track_choices else (c.c_int64,)
+            if frontier_expansions != 1:
+                limits += (c.c_int32,)
+            timed.argtypes = (*self.dll.cards_choose_projected_duel.argtypes, *limits, ptr(type(self.work)))
         self.model = self.dll.cards_pooled_model_load(str(model.resolve()).encode()) if model else None
         if model and (not self.model or self.dll.cards_native_model_schema(self.model) != 2):
             self.close()
             raise ValueError("The bridge requires a native schema-2 checkpoint.")
-        backend_code = 27 if backend == "uct-uniform" else 3 if backend == "modular" else 16 if prior_only else 0
-        selection = 0 if backend in ("modular", "uct-uniform") else 3 if model else 2
+        backend_code = UNIFORM_UCT_BACKENDS.get(backend, 3 if backend == "modular" else 16 if prior_only else 0)
+        selection = 0 if backend == "modular" or backend in UNIFORM_UCT_BACKENDS else 3 if model else 2
         self.agent = Agent(backend_code, selection, worlds, iterations, depth, 8, self.model)
         self.kinds = {}
 
@@ -123,8 +163,13 @@ class NativeSearch:
     def choose(self, position, seed, capacity):
         actions, size = (Action * capacity)(), c.c_size_t()
         args = (position, c.byref(self.agent), seed, actions, capacity, c.byref(size))
-        if self.budget_ns:
-            ok = self.dll.cards_choose_projected_duel_timed(*args, self.budget_ns, c.byref(self.work))
+        if self.frontier_expansions != 1:
+            ok = self.choose_measured(*args, self.budget_ns, self.choice_budget,
+                                      self.frontier_expansions, c.byref(self.work))
+        elif self.track_choices:
+            ok = self.choose_measured(*args, self.budget_ns, self.choice_budget, c.byref(self.work))
+        elif self.track_work:
+            ok = self.choose_measured(*args, self.budget_ns, c.byref(self.work))
         else:
             ok = self.dll.cards_choose_projected_duel(*args)
         if not ok:

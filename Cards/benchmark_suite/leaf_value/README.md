@@ -68,6 +68,135 @@ tři varianty. `--seeds 4 --jobs 4` spustí kratší běh 240 partií.
 každou partii a `matches-summary.json` výsledky, čas a 95% bootstrap
 interval skóre přes celé dvojice, se stratifikací po matchupech.
 
+### Nativní turnaj variant UCT
+
+Čisté UCT lze porovnat bez načtení modelu. Používají se nativní
+partie s úplnými deklaracemi boje, historii udržuje nativní engine.
+
+```powershell
+$run = 'Cards/benchmark_suite/leaf_value/runs/my-uct-variants-anb-3000'
+& .venv/Scripts/python.exe -B Cards/benchmark_suite/leaf_value/bench.py matches --output $run --baseline uct-uniform --variants uct-c04 uct-robust uct-c04-robust --iterations 316 --worlds 8 --depth 16 --seed 51200003 --seeds 50 --jobs 10
+```
+
+Pět startovních ANB balíků dává deset různých dvojic barev. Každá
+varianta hraje proti `uct-uniform` 50 seedů na každou dvojici balíků
+a na každý seed dvě partie s vyměněnými agenty. Tím si vymění balík
+a kdo začne. Celkem jde o 500 párů a 1 000 partií na variantu.
+Herní limity se evidují odděleně od remíz a interval se počítá z
+párů s oběma dohranými partiemi.
+
+Výsledky níže jsou z `runs/uct-variants-anb-3000/`. Sloupec
+skóre počítá půl bodu za remízu a zahrnuje jen páry se dvěma
+dohranými partiemi. 95% bootstrap převzorkovává celé spárované seedy
+samostatně pro každou kombinaci balíků. Čas zahrnuje hledání
+ve skutečných pozicích dosažených při deseti souběžných zápasech.
+
+| Varianta proti výchozímu UCT | Výhry–prohry–remízy | Limity | Párové skóre | 95% interval | ms na search varianta / výchozí |
+|---|---:|---:|---:|---:|---:|
+| C = 0,4 | 478–516–0 | 6 | 48,0 % | 45,4 % až 50,7 % | 58,13 / 57,79 |
+| Robust-max | 509–486–0 | 5 | 51,1 % | 48,5 % až 53,6 % | 59,00 / 58,82 |
+| C = 0,4 + robust-max | 499–499–0 | 2 | 49,9 % | 47,3 % až 52,7 % | 58,99 / 58,81 |
+
+Dokončené páry z 500 na variantu: C = 0,4 494, Robust-max 495, C = 0,4 + robust-max 498.
+Běh trval 34,66 min a provedl 347 873 hledání.
+
+
+V jednotlivých dvojicích balíků následují výhry–prohry–remízy
+z pohledu varianty. Každá buňka odpovídá 100 naplánovaným partiím.
+Rozdíl do 100 tvoří partie ukončené herním limitem.
+
+| Dvojice balíků | C = 0,4 | Robust-max | C = 0,4 + robust-max |
+|---|---:|---:|---:|
+| white/blue | 51–49–0 | 48–52–0 | 52–48–0 |
+| white/black | 40–59–0 | 51–46–0 | 51–48–0 |
+| white/red | 49–48–0 | 52–47–0 | 56–44–0 |
+| white/green | 51–48–0 | 52–48–0 | 48–51–0 |
+| blue/black | 45–55–0 | 48–51–0 | 43–57–0 |
+| blue/red | 54–46–0 | 52–48–0 | 54–46–0 |
+| blue/green | 49–51–0 | 56–44–0 | 43–57–0 |
+| black/red | 44–56–0 | 53–47–0 | 53–47–0 |
+| black/green | 52–48–0 | 53–47–0 | 52–48–0 |
+| red/green | 43–56–0 | 44–56–0 | 47–53–0 |
+
+### Znovupoužití stromu a přesné koncové stavy
+
+`uct-reuse` pro každého hráče uchovává až 512 doporučených akcí z
+předchozího searchu. Při shodě pozorované cesty a viditelných faktů
+může jednu aktuálně legální akci přesunout na začátek menu. Nový strom
+počítá návštěvy i hodnoty od začátku. Protože klíče složených plánů
+platí jen uvnitř jednoho stromu, takové plány se nepřenášejí.
+
+`uct-terminal` ukládá výsledek přímého terminálního kořenového přechodu
+v rámci jednoho vzorkovaného světa. Při opakování přeskočí stejný
+přechod a stále zaúčtuje trajektorii i odměnu. Předčasné ukončení celého
+searchu je omezené na přímou deterministickou výhru, když jsou obě
+knihovny prázdné a celá soupeřova ruka je veřejně známá.
+
+```powershell
+$bench = 'Cards/benchmark_suite/leaf_value/bench.py'
+$runs = 'Cards/benchmark_suite/leaf_value/runs'
+$common = @('--baseline', 'uct-uniform', '--variants', 'uct-reuse', 'uct-terminal', '--worlds', '8', '--depth', '16', '--jobs', '8')
+& .venv/Scripts/python.exe -B $bench matches @common --output "$runs/my-uct-reuse-terminal-fixed" --iterations 316 --seed 51510003 --seeds 5
+& .venv/Scripts/python.exe -B $bench matches @common --output "$runs/my-uct-reuse-terminal-timed" --iterations 4096 --clock-ms 16 --seed 51610003 --seeds 3
+```
+
+Nativní aréna použila všech deset dvojic ANB balíků a oba starty.
+Ve 40 kontrolních partiích v `uct-reuse-terminal-smoke` vyšlo pořadí
+akcí 14–6 a terminální režim 10–10. Hlavní série používají nové seedy.
+Časovaný běh vyhradí pro úvodní hledání 32 trajektorií na obou stranách.
+Časy v tabulce zahrnují souběh osmi zápasů.
+
+| Rozpočet | Varianta | Výhry–prohry–remízy | Limity | Párový 95% interval | ms na search varianta / výchozí |
+|---|---|---:|---:|---:|---:|
+| 316 trajektorií | Pořadí akcí z minulého stromu | 55–44–0 | 1 | 50,0 % až 62,2 % | 62,98 / 63,74 |
+| 316 trajektorií | Terminální režim | 50–50–0 | 0 | 50,0 % až 50,0 % | 65,31 / 65,04 |
+| 16 ms | Pořadí akcí z minulého stromu | 30–30–0 | 0 | 41,7 % až 58,3 % | 16,13 / 16,14 |
+| 16 ms | Terminální režim | 30–30–0 | 0 | 40,0 % až 60,0 % | 16,14 / 16,12 |
+
+Interval vychází z celých dvojic partií, vzorkovaných po kombinacích
+balíků. Při 316 trajektoriích se shodný uzel našel u 1 713 z 5 675
+hledání. Pořadí se změnilo u 1 068 z nich. Při 16 ms se pořadí změnilo
+u 1 100 z 4 724 hledání.
+
+Terminální režim při 316 trajektoriích zachoval vítěznou stranu, délku
+i počty trajektorií ve všech 50 dvojicích zápasů. Ušetřil 228 z
+438 961 218 simulátorových posunů. V hlavních sériích se podmínka pro
+prokázanou výhru před searchem nevyskytla. Pokrývá ji nativní test
+s vyhodnocením smrtícího Shocku a s variantou se skrytou kartou
+v knihovně.
+
+#### Rozšířená série na nových seedech
+
+Série přidává 1 000 partií se stejnou nativní knihovnou, všemi deseti
+dvojicemi ANB balíků a osmi souběžnými zápasy. Každá varianta má
+100 párů při 316 trajektoriích a 150 párů při limitu 16 ms. Z obou
+sériích se používají jiné seedy než v pilotu.
+
+```powershell
+$bench = 'Cards/benchmark_suite/leaf_value/bench.py'
+$runs = 'Cards/benchmark_suite/leaf_value/runs'
+$common = @('--baseline', 'uct-uniform', '--variants', 'uct-reuse', 'uct-terminal', '--worlds', '8', '--depth', '16', '--jobs', '8')
+& .venv/Scripts/python.exe -B $bench matches @common --output "$runs/my-uct-reuse-terminal-600-timed" --iterations 4096 --clock-ms 16 --seed 51800003 --seeds 15
+& .venv/Scripts/python.exe -B $bench matches @common --output "$runs/my-uct-reuse-terminal-400-fixed" --iterations 316 --seed 52000003 --seeds 10
+```
+
+Naměřené série jsou `uct-reuse-terminal-anb-400-fixed` a
+`uct-reuse-terminal-anb-600-timed` v adresáři `runs`. Interval počítá
+dvojice seedů, v nichž se dohrály obě partie, s půlbodem za remízu.
+
+| Rozpočet | Varianta | Výhry–prohry–remízy | Limity | Párový 95% interval | ms na search varianta / výchozí |
+|---|---|---:|---:|---:|---:|---:|
+| 316 trajektorií | Přenesené pořadí akcí | 99–100–0 | 1 | 44,9 % až 54,5 % | 64,73 / 63,63 |
+| 316 trajektorií | Terminální režim | 99–99–0 | 2 | 50,0 % až 50,0 % | 60,41 / 60,61 |
+| 16 ms | Přenesené pořadí akcí | 145–154–0 | 1 | 43,6 % až 53,0 % | 16,10 / 16,09 |
+| 16 ms | Terminální režim | 151–147–1 | 1 | 45,8 % až 55,0 % | 16,09 / 16,09 |
+
+Přenesené pořadí se použilo u 2 130 z 11 264 hledání při 316 trajektoriích a u 4 318 z 20 801 hledání při 16 ms.
+Terminální cache při stejném počtu trajektorií zachovala vítěznou stranu, délku i počty trajektorií ve všech 100 párech a ušetřila 1 002 z 920 244 201 simulátorových posunů.
+Podmínka pro přímou prokázanou výhru před searchem se v těchto partiích nevyskytla.
+
+Časy a trajektorie za 16 ms se měřily ve skutečných pozicích dosažených jednotlivými variantami.
+
 ### Kalibrace value
 
 ```powershell
@@ -203,3 +332,53 @@ xychart-beta
 Validační výsledky jsou v `runs/local-128/calibration-validation/` a čerstvá
 kalibrace v `runs/local-128/calibration-fresh/`. Souhrny obsahují také
 body pro vykreslení kalibrační křivky po fázích.
+
+### Podmíněný přenos kořenových statistik
+
+Experimentální `uct-reuse-stats` používá stávající doporučení pro pořadí
+akcí a může navíc převzít kořenové návštěvy a součty hodnot z uzlu
+předchozího hledání. Vyžaduje stejnou pozorovanou cestu, pohled hráče,
+nastavení horizontu a historie i stejný multiset plochých stavů
+vzorkovaných světů. Otisk světa vynechává interní seed a kurzor zdroje
+náhody, aby nový search mohl použít vlastní proud náhodných čísel.
+Ukládá se pouze uzel, který ve starém hledání navštívily všechny vzorky
+a každý v něm měl jediný konzistentní stav.
+
+Po události, která může změnit znalost skrytých karet, se statistiky
+zahodí. Doporučená akce může dál ovlivnit pořadí, pokud její klíč odpovídá
+nové pozici a je legální. Import má strop 16 návštěv a zhruba osminu
+konfigurovaného počtu trajektorií. Počty návštěv se oříznou poměrně podle
+jednotlivých hran a jejich průměry se zachovají. Nový search stále dokončí
+plný počet nových trajektorií. Předchozí uzel mohl mít kratší zbývající
+horizont, proto mají přenesené hodnoty omezenou váhu.
+
+```powershell
+$bench = 'Cards/benchmark_suite/leaf_value/bench.py'
+$runs = 'Cards/benchmark_suite/leaf_value/runs'
+cmake --build --preset msvc-release --target cards_priority
+& .venv/Scripts/python.exe -B $bench matches --baseline uct-uniform --variants uct-reuse uct-reuse-stats --worlds 8 --depth 16 --iterations 128 --seed 52240003 --seeds 4 --jobs 4 --output "$runs/my-uct-reuse-stats"
+```
+
+Běh `runs/uct-reuse-stats-anb-160-fixed` srovnal obě varianty s čistým
+UCT na stejných 80 zápasech pro každou variantu. Každá z deseti dvojic ANB
+měla čtyři seedy a dvě přiřazení agentů k hráčům.
+
+| Varianta proti čistému UCT | Výhry–prohry | Hledání varianty | Změny pořadí | Hledání s přenosem statistik | Průměr ms na hledání |
+|---|---:|---:|---:|---:|---:|
+| `uct-reuse` | 33–47 | 5 228 | 1 054 | 0 | 19,39 |
+| `uct-reuse-stats` | 33–47 | 5 228 | 1 054 | 0 | 19,49 |
+
+V každé odpovídající dvojici zápasů se shodl výsledek, počet tahů
+i počty hledání, trajektorií a simulátorových posunů na obou stranách.
+Pořadí mělo v každé sérii 1 696 nalezených doporučení. Zkušební režim
+v součtu uložil 9 860 kandidátních uzlů. V 687 hledáních nalezl uzel
+odpovídající pozorované cestě, ale odmítl jeho statistiky kvůli jiné sadě
+světů. Výsledek proto měří přenos pořadí a četnost příležitostí k bezpečnému
+importu. Vliv importovaných návštěv na sílu při běžné hře zůstává otevřený.
+Časy zahrnují čtyři souběžné zápasy.
+
+Nativní kontrola ověřuje nenulový omezený import v připravené pozici,
+odmítnutí po změně počtu vzorků, vyčištění statistik po zahrání karty
+z ruky, zachování rozpočtu a obnovu živé pozice. Prošly čtyři sady CTest.
+
+Navazující [experimenty s čistým UCT](PURE_UCT.md) srovnávají varianty při shodném rozpočtu simulovaných voleb.

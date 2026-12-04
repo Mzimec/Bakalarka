@@ -173,7 +173,6 @@ int main(int argc, char** argv) {
     cards_priority_image(position.get(), &image);
     const bool track_history = search_config.worlds
         && (search_backend == SearchBackend::ismcts || search_backend >= SearchBackend::ismcts_flat);
-    const bool flat = search_backend == SearchBackend::ismcts_flat || search_backend == SearchBackend::ismcts_flat_widening;
     using ModularHandle = std::unique_ptr<ModularPolicy, decltype(&cards_modular_destroy)>;
     std::array policies{ModularHandle(nullptr, cards_modular_destroy), ModularHandle(nullptr, cards_modular_destroy)};
     if (search_backend == SearchBackend::modular) {
@@ -247,16 +246,14 @@ int main(int argc, char** argv) {
             } else {
                 const auto backend = search_config.worlds == 0 ? SearchBackend::perfect_information : search_backend;
                 SampledSearchResult result{};
-                const bool found = flat
-                    ? cards_priority_choose_plan(position.get(), &search_config, backend, &result,
-                                                 ai_plan.data(), ai_plan.size(), &ai_plan_size)
-                    : cards_priority_choose_search(position.get(), &search_config, backend, &result);
+                const bool found = cards_priority_choose_plan(position.get(), &search_config, backend, &result,
+                                                               ai_plan.data(), ai_plan.size(), &ai_plan_size);
                 if (!found) {
                     std::cerr << "Native search rejected the current position.\n";
                     return 1;
                 }
                 ++search_config.seed;
-                if (flat) next_ai_choice = 1;
+                next_ai_choice = 1;
                 choice = result.search.choice;
                 if (search_backend == SearchBackend::ismcts_scheduled) {
                     choice = schedulers[actor].schedule(position.get(), image, search_config.knowledge, choice);
