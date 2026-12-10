@@ -382,3 +382,125 @@ odmítnutí po změně počtu vzorků, vyčištění statistik po zahrání kart
 z ruky, zachování rozpočtu a obnovu živé pozice. Prošly čtyři sady CTest.
 
 Navazující [experimenty s čistým UCT](PURE_UCT.md) srovnávají varianty při shodném rozpočtu simulovaných voleb.
+
+[Heuristické řazení velkých bojových deklarací](COMBAT_ORDERING.md) ověřuje volitelný režim UCT na kontrolních pozicích a v aréně.
+
+## Široké a vícekrokové requesty
+
+`uct-ranked-requests` je volitelný nativní režim se stejnými 64
+deklaracemi útoku a bloku a se stejným uniformním rolloutem jako
+`uct-combat-ranked`. U širokých menu cílů kombinuje přednostní návrhy,
+náhodné kandidáty a průchod napříč skupinami prvních cílů. Malá menu
+zůstávají úplná. Na nativní cestě, která umí provést celý plán, skládá
+víceslotový targeting, přidělení poškození jednoho útočníka, vícenásobné
+zahození či obětování a pořadí současných triggerů stejného hráče.
+Pravidlový engine nadále rozhoduje o přerušení kvůli nové volbě,
+reakci nebo replacement efektu.
+
+Pro vybrané akce s generickou cenou přidává na kořeni až čtyři
+alternativní platby celkem. Jedna alternativa obsahuje tapnutí konkrétní
+země a hned poté platbu stejné akce. Rozlišuje dostupné barvy a stav
+manových bytostí po zaplacení. Slučování triggerů se opírá o stávající
+ekvivalenci řádků. Generátor pro složenou volbu omezuje počet návrhů.
+U atomických dvojic cílů engine stále nejdřív vypíše legální dvojice
+a poté se omezuje stromové menu.
+
+Z kořene repozitáře.
+
+```powershell
+cmake --build --preset msvc-release --target cards_native cards_tactical_benchmark
+$native = 'Cards/artifacts/cpp-priority-build/Release/cards_tactical_benchmark.exe'
+& $native --request-study 32 2 16 32
+& Cards/artifacts/cpp-priority-build/Release/cards_native.exe --search uct-ranked-requests --selection uct --worlds 8 --iterations 128 --depth 16 --random-candidates 32
+$root = 'Cards/benchmark_suite/leaf_value'
+& .venv/Scripts/python.exe -B "$root/bench.py" matches --baseline uct-combat-ranked --variants uct-ranked-requests --worlds 8 --depth 16 --iterations 4096 --choice-budget 6000 --seed 57220003 --seeds 11 --jobs 6 --sprt --output "$root/runs/uct-ranked-requests-6000-220"
+```
+
+Volba `--random-candidates` přijímá 0 až 62, výchozí hodnota je 14.
+Určuje počet míst pro náhodně vybrané kandidáty v širokém menu
+`uct-ranked-requests`, včetně deklarací útoku a bloku. Dvě místa jsou
+vyhrazená pro přednostní návrhy. Při hodnotě 32 zbývá 30 míst pro
+heuristicky seřazené kandidáty. Malé nabídky, které lze projít celé,
+zůstávají úplné. Poslední argument `--request-study` přidá srovnání
+zvolené hodnoty s výchozí hodnotou 14 na stejných pozicích a seedech.
+Pro přímé srovnání v celé partii použij výchozí a konfigurovanou
+variantu téhož search při stejném rozpočtu.
+
+```powershell
+& .venv/Scripts/python.exe -B Cards/benchmark_suite/leaf_value/bench.py matches --baseline uct-ranked-requests --variants uct-ranked-requests-custom --random-candidates 32 --choice-budget 6000 --worlds 8 --depth 16 --iterations 4096 --seeds 11 --jobs 6 --output Cards/benchmark_suite/leaf_value/runs/uct-ranked-requests-random32
+```
+
+V kontrolní pozici s 197 akcemi kleslo menu na 64. Při 32 trajektoriích
+a dvou světech se průměrný počet navštívených prvních cílů zvýšil z 3 na
+14 a medián klesl z 0,96 na 0,87 ms. Správnou dvojici navštívily obě
+varianty ve všech 32 seedech. Vybraly ji v 0 a 1 případu. Při 128
+trajektoriích vyšly zásahy 0 a 2. Kontrolní pozice s 17 akcemi měla v obou
+režimech shodný počet zásahů v každém měřeném rozpočtu.
+
+V aréně při cíli 6 000 simulovaných voleb na hledání měla nová varianta
+104 výher, 115 proher a jednu remízu. Párové skóre 47,5 % mělo 95%
+bootstrapový interval 43,2–51,6 %. Průměrná doba hledání při souběhu
+šesti partií byla 5,04 ms pro novou variantu a 4,83 ms pro kontrolu.
+Výsledek dokládá lepší pokrytí v širokém targetingu, celkové zlepšení
+síly zůstává otevřené.
+
+## Alternativní plány placení many
+
+`uct-mana-requests` předkládá UCT celé akce s odlišnou platbou.
+Běžná automatická platba je jeden z kandidátů. Další kandidáti
+obsahují legální posloupnost tapnutí zemí nebo aktivací manových
+schopností a původní kouzlo či aktivaci. Před vložením do nabídky
+generátor ověří každý krok a obnoví stav. Při provedení plánu engine
+zaplatí cenu z připravené many. Plán je součást rozhodnutí o akci
+a mezi jeho kroky se nepředává priorita.
+
+Při široké nabídce platí společný limit 64 akcí a volba
+`--random-candidates`. Generátor zkouší nejvýše osm různých cenových
+requestů v jedné nabídce a omezený počet kombinací zdrojů. Varianty
+se stejnou zbylou manou, počty dostupných zemí po barvách a stejnými
+tapnutými manovými bytostmi mají jednoho zástupce. Již připravený
+mana pool a případy vyžadující replacement volbu obslouží běžný
+platič. Benchmark povoluje legální manuální mana akce oběma agentům.
+
+Z kořene repozitáře.
+
+```powershell
+cmake --build --preset msvc-release --target cards_native
+& Cards/artifacts/cpp-priority-build/Release/cards_native.exe --search uct-mana-requests --selection uct --random-candidates 32
+& .venv/Scripts/python.exe -B Cards/benchmark_suite/leaf_value/bench.py matches --baseline uct-ranked-requests --variants uct-mana-requests --choice-budget 6000 --worlds 8 --depth 16 --iterations 4096 --seeds 11 --jobs 6 --output Cards/benchmark_suite/leaf_value/runs/uct-mana-requests-6000
+```
+
+V kontrolní pozici s `Counterspell` vznikl vedle automatické platby
+dvěma ostrovy druhý plán, který použil ostrov a `Ilysian Caryatid`
+a ponechal druhý ostrov volný. Kontrola ověřila proveditelnost
+a obnovu stavu. V pilotu deseti párů při 6 000 simulovaných volbách
+na hledání měl nový režim 11 výher a 9 proher. Průměrná doba hledání
+při souběhu dvou partií byla 5,19 ms oproti 4,96 ms. Pilot ověřuje
+průchod partií, na závěr o síle je potřeba více nezávislých seedů.
+
+Pro učitele tréninku sítě přidává sada režim `uct-uniform-mana`
+(`--teacher uct-uniform-mana` v `Cards/tools/train_native.py`).
+Ve stromu předkládá MCTS alternativní platební plány stejně jako
+`uct-mana-requests` (bez heuristického skórování zdrojů; ořez na 64
+položek vždy zachová po jednom zástupci od každé základní akce).
+V rolloutu používá pro zrychlení zkratku přes běžný automatický
+platič (`pay_mana`) bez rozvětvování platebních kombinací. Na kořeni
+slučuje návštěvy a hodnoty všech platebních variant téže akce do
+jednoho řádku statistik a učiteli předá cílovou akci (`plan.back()`),
+takže slovník akcí modelu zůstává nezměněný. Zápasový runner také
+přeskakuje hledání na prioritě bez jiných voleb než `Pass` (i když
+je povolený `MenuFlag::offer_mana`), čímž snižuje počet hledání u
+`uct-uniform-mana` i `uct-mana-requests` na úroveň výchozího UCT.
+
+```powershell
+& .venv/Scripts/python.exe -B Cards/benchmark_suite/leaf_value/bench.py matches --baseline uct-uniform --variants uct-uniform-mana --worlds 8 --depth 16 --iterations 4096 --choice-budget 6000 --seed 57250003 --seeds 11 --jobs 6 --sprt --output Cards/benchmark_suite/leaf_value/runs/uct-uniform-mana-6000-220
+& .venv/Scripts/python.exe -B Cards/tools/train_native.py collect --teacher uct-uniform-mana --games-per-matchup 50 --validation-games 10 --iterations 128 --worlds 4 --depth 8 --jobs 6 --output Cards/artifacts/runs/uct-uniform-mana-data
+```
+
+V plné aréně 220 partií při cíli 6 000 simulovaných voleb na hledání
+dosáhl `uct-uniform-mana` proti výchozímu `uct-uniform` výsledku
+**105–114** (1 limit tahů, 109 dokončených párů, párové skóre **47,7 %**,
+95% bootstrapový interval **44,5–50,9 %**). Počet hledání byl
+srovnatelný (17 684 oproti 18 194) a průměrný čas při souběhu šesti
+partií byl 9,39 ms oproti 8,60 ms. Sběr i jednoepochový trénink na
+20 kouřových partiích v `train_native.py` prošly bez chyb.

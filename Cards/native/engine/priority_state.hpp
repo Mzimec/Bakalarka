@@ -281,7 +281,7 @@ constexpr bool current_belief_backend(SearchBackend backend) noexcept {
     return backend == SearchBackend::ismcts_current_belief || backend == SearchBackend::ismcts_oracle_hand;
 }
 constexpr bool experimental_uct_backend(SearchBackend backend) noexcept {
-    return backend >= SearchBackend::ismcts_uct_c04 && backend <= SearchBackend::ismcts_uct_staged_amaf_legal;
+    return backend >= SearchBackend::ismcts_uct_c04 && backend <= SearchBackend::ismcts_uct_uniform_mana;
 }
 constexpr bool final_leaf_backend(SearchBackend backend) noexcept {
     return (backend >= SearchBackend::ismcts_final_material && backend <= SearchBackend::ismcts_terminal_uniform)
@@ -326,8 +326,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         UctExperimentWork* experiment = nullptr, TreeUpdateWork* tree_work = nullptr,
                         SimulatorChoiceWork* choice_work = nullptr, std::int64_t choice_budget = 0, int frontier_expansions = 1,
                         UctReuseWork* reuse_work = nullptr, const UctMastBucket* mast_prior = nullptr,
-                        UctMastBucket* mast_output = nullptr);
+                        UctMastBucket* mast_output = nullptr,
+                        int random_candidates = default_ranked_random_candidates);
 struct InformationView;
+class CombatOrdering;
 struct PooledEncoder;
 struct EntityEncoder;
 constexpr int search_depth_limit = 128, search_settlement_limit = 64;
@@ -526,6 +528,7 @@ struct PriorityPosition {
     }
     friend struct ModularPolicy;
     friend struct cards::detail::InformationView;
+    friend class cards::detail::CombatOrdering;
     friend struct cards::detail::PooledEncoder;
     friend struct cards::detail::EntityEncoder;
     using Word = cards::detail::Word;
@@ -590,6 +593,21 @@ struct PriorityPosition {
             consume(action);
         }, bindings);
     }
+
+    // These describe prefixes of a single actor's decision. A plan ends before a new decision.
+    bool may_extend_search_request(PriorityAction action) const noexcept;
+    bool may_try_search_payment(PriorityAction action) const noexcept;
+    std::vector<PriorityAction> search_payment_prefixes(PriorityAction action);
+    struct SearchManaPayment {
+        std::vector<PriorityAction> sources;
+        double score;
+    };
+    bool search_payment_request(PriorityAction action, cards::ManaCost& cost, Word& reserved) const noexcept;
+    std::vector<SearchManaPayment> search_mana_payments(PriorityAction action, std::uint32_t seed,
+                                                     bool score_sources = true);
+    double search_request_score(PriorityAction action) const noexcept;
+    std::pair<cards::detail::Word, cards::detail::Word> search_damage_range() const noexcept;
+    cards::detail::Word search_damage_lethal(PriorityAction action) const noexcept;
 
     /*! @brief Test whether the next stack item can make a mana source unavailable. */
     bool mana_source_threatened(Word card) const noexcept;

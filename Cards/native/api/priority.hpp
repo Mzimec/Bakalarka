@@ -510,8 +510,13 @@ enum class SearchBackend : std::int32_t {
     ismcts_uct_reuse_stats, ismcts_uct_fresh, ismcts_uct_tuned, ismcts_uct_fpu, ismcts_uct_mast,
     ismcts_uct_adaptive, ismcts_uct_staged, ismcts_uct_paired, ismcts_uct_legal,
     ismcts_uct_anchor_pool, ismcts_uct_anchor_reuse, ismcts_uct_staged_amaf, ismcts_uct_mast_frozen,
-    ismcts_uct_solved, ismcts_uct_staged_amaf_legal
+    ismcts_uct_solved, ismcts_uct_staged_amaf_legal, ismcts_uct_ranked_combat, ismcts_uct_ranked_combat_80,
+    ismcts_uct_ranked_requests, ismcts_uct_mana_requests, ismcts_uct_uniform_mana
 };
+
+// Two slots in a wide 64-action menu are reserved for anchors.
+inline constexpr int default_ranked_random_candidates = 14;
+inline constexpr int max_ranked_random_candidates = 62;
 
 struct RolloutStatistics {
     std::int64_t runs, steps, terminal, capped, deck_outs;
@@ -757,6 +762,14 @@ CARDS_API int cards_priority_choose_search(PriorityPosition* position, const Sam
 CARDS_API int cards_priority_choose_plan(PriorityPosition* position, const SampledSearchConfig* config,
     SearchBackend backend, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
     std::size_t* count) noexcept;
+/*! @brief Return a ranked-request plan with an explicit number of random candidates. */
+CARDS_API int cards_priority_choose_ranked_plan(PriorityPosition* position, const SampledSearchConfig* config,
+    int random_candidates, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
+    std::size_t* count) noexcept;
+/*! @brief Return a ranked plan using the alternative mana payment solver. */
+CARDS_API int cards_priority_choose_mana_plan(PriorityPosition* position, const SampledSearchConfig* config,
+    int random_candidates, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
+    std::size_t* count) noexcept;
 // One search with detached root statistics. A short buffer receives no partial rows.
 /*!
  * @brief Run one sampled search and return detached root statistics.
@@ -767,6 +780,10 @@ CARDS_API int cards_priority_choose_plan(PriorityPosition* position, const Sampl
 CARDS_API int cards_priority_search_report(const PriorityPosition* position, const SampledSearchConfig* config,
                                            SearchBackend backend, SampledSearchResult* output,
                                            RootActionStatistics* rows, std::size_t capacity, std::size_t* count) noexcept;
+/*! @brief Report root statistics with the selected ranked-request sampling budget. */
+CARDS_API int cards_priority_ranked_search_report(const PriorityPosition* position, const SampledSearchConfig* config,
+    int random_candidates, SampledSearchResult* output, RootActionStatistics* rows,
+    std::size_t capacity, std::size_t* count) noexcept;
 /*! @brief Trace the regular greedy playout search for offline benchmark diagnostics. */
 CARDS_API int cards_priority_trace_greedy_playout(const PriorityPosition* position, const SampledSearchConfig* config,
     GreedyTraceObserver observer, void* context, SampledSearchResult* output) noexcept;
@@ -856,6 +873,10 @@ struct UctMastBucket {
 CARDS_API int cards_play_uct_choice_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
     int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
     std::int64_t choice_budget, UctChoiceMatchWork* work) noexcept;
+/*! @brief Match with a shared simulator-choice budget and a custom quota for one ranked-request seat. */
+CARDS_API int cards_play_ranked_choice_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+    std::int64_t choice_budget, UctChoiceMatchWork* work, int ranked_seat, int random_candidates) noexcept;
 CARDS_API int cards_play_uct_choice_reuse_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
     int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
     std::int64_t choice_budget, UctChoiceReuseWork* work) noexcept;

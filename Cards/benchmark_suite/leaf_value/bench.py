@@ -30,9 +30,13 @@ UCT_DETAILED_WORK = UCT_STATE_REUSE | {"uct-terminal", "uct-solved"}
 UCT_EXPERIMENTS = {"uct-reuse": 31, "uct-terminal": 32, UCT_REUSE_STATS: 33,
                    "uct-anchor-pool": 42, "uct-anchor-reuse": 43, "uct-solved": 46}
 CHOICE_UCT = {**UNIFORM_UCT_BACKENDS, **UCT_EXPERIMENTS,
-              "uct-pool": UNIFORM_UCT_BACKENDS["uct-uniform"], "uct-mast-frozen": 45}
+              "uct-pool": UNIFORM_UCT_BACKENDS["uct-uniform"], "uct-mast-frozen": 45,
+              "uct-ranked-requests-custom": UNIFORM_UCT_BACKENDS["uct-ranked-requests"],
+              "uct-mana-requests-custom": UNIFORM_UCT_BACKENDS["uct-mana-requests"]}
 UCT_BACKENDS = {**CHOICE_UCT, "uct-softmax": 23, "uct-greedy-32": 21}
 BACKENDS.update(UCT_BACKENDS)
+RANKED_CUSTOM = {"uct-ranked-requests-custom", "uct-mana-requests-custom"}
+MANA_REQUEST_MODES = {"uct-mana-requests", "uct-mana-requests-custom", "uct-uniform-mana"}
 NEURAL_VALUE = {"neural", "mixed"}
 OUTCOMES = ("win", "draw", "turn_limit", "decision_limit")
 _custom_decks = {}
@@ -67,13 +71,18 @@ class MastBucket(c.Structure):
 
 
 def initialize_matches(library, model, budget, custom_paths, clock_ns, uct_experiment, choice_budget,
-                       choice_reuse, collect_mast, mast_table):
+                       choice_reuse, collect_mast, mast_table, random_candidates):
     global _mast_buckets, _mast_table
     evaluator.initialize(library, model, budget, False)
     if choice_budget:
         measured = native._library.cards_play_uct_choice_match
         measured.argtypes = (*native._library.cards_play_match.argtypes[:-1], c.c_int64, c.POINTER(UctChoiceWork))
         measured.restype = c.c_int
+        if random_candidates is not None:
+            measured = native._library.cards_play_ranked_choice_match
+            measured.argtypes = (*native._library.cards_play_match.argtypes[:-1], c.c_int64, c.POINTER(UctChoiceWork),
+                                 c.c_int, c.c_int)
+            measured.restype = c.c_int
         if choice_reuse:
             measured = native._library.cards_play_uct_choice_reuse_match
             measured.argtypes = (*native._library.cards_play_match.argtypes[:-1], c.c_int64, c.POINTER(UctChoiceReuseWork))
@@ -120,7 +129,7 @@ def initialize_matches(library, model, budget, custom_paths, clock_ns, uct_exper
 
 def play_pair(task):
     (matchup, repeat, seed_base, variant, baseline, candidate_iterations, candidate_worlds, clock_ns,
-     choice_budget, collect_mast, custom_paths) = task
+     choice_budget, collect_mast, custom_paths, random_candidates) = task
     colors = tuple(Path(path).stem for path in custom_paths) if custom_paths else native.PAIRINGS[matchup]
     seed = seed_base + matchup * 10_000 + repeat
     starter = repeat % 2
@@ -133,6 +142,8 @@ def play_pair(task):
         game.definitions[:len(first) + len(second)] = first + second
     else:
         game = native.create_game(colors, seed, starter)
+    if MANA_REQUEST_MODES.intersection((variant, baseline)):
+        game.menu_flags |= 1  # Both agents can execute native mana actions.
     rows = []
     for seat in (starter, 1 - starter):
         names = [baseline, baseline]
@@ -186,6 +197,9 @@ def play_pair(task):
             ok = native._library.cards_play_uct_choice_reuse_match(*match_args[:-1], choice_budget, extended)
             choice_work = [row.work for row in extended]
             reuse_work = [row.reuse for row in extended]
+        elif variant in RANKED_CUSTOM:
+            ok = native._library.cards_play_ranked_choice_match(*match_args[:-1], choice_budget, choice_work,
+                                                                seat, random_candidates)
         elif choice_budget:
             ok = native._library.cards_play_uct_choice_match(*match_args[:-1], choice_budget, choice_work)
         elif use_stats:
@@ -300,6 +314,11 @@ def matches(args):
     if choice_budget and (args.clock_ms or choice_budget > 10_000_000 or not names <= CHOICE_UCT.keys()):
         raise ValueError("Choice budgeting requires uniform UCT on both sides and no deadline")
     choice_reuse = bool(choice_budget and names & UCT_DETAILED_WORK)
+    if bool(RANKED_CUSTOM.intersection(variants)) != (args.random_candidates is not None) or args.baseline in RANKED_CUSTOM:
+        raise ValueError("--random-candidates requires a custom ranked-request or mana-request variant")
+    if args.random_candidates is not None and (not 0 <= args.random_candidates <= 62
+            or not choice_budget or choice_reuse or args.collect_mast or args.mast_table):
+        raise ValueError("--random-candidates requires a choice-budgeted arena and a quota from 0 to 62")
     uct_experiment = UCT_REUSE_STATS if names & UCT_STATE_REUSE else bool(names & UCT_EXPERIMENTS.keys())
     if uct_experiment and not names <= CHOICE_UCT.keys():
         raise ValueError("Measured reuse and terminal backends require uniform UCT on both sides")
@@ -322,7 +341,7 @@ def matches(args):
     if args.seed + (len(deck_pairs) - 1) * 10_000 + args.seeds > 2**32:
         raise ValueError("The chosen seeds do not fit the native 32-bit seed")
     tasks = [(matchup, repeat, args.seed, name, args.baseline, candidate_iterations, candidate_worlds, clock_ns,
-              choice_budget, args.collect_mast, paths)
+              choice_budget, args.collect_mast, paths, args.random_candidates)
              for repeat in range(args.seeds) for matchup, paths in enumerate(deck_pairs) for name in variants]
     budget = (args.worlds, args.iterations, args.depth, 8)
     pairs = defaultdict(list)
@@ -332,7 +351,7 @@ def matches(args):
     with (args.output / "matches.jsonl").open("x", encoding="utf-8") as log, ProcessPoolExecutor(
         max_workers=args.jobs, initializer=initialize_matches,
         initargs=(library, model, budget, custom_paths, clock_ns, uct_experiment and not choice_budget, choice_budget,
-                  choice_reuse, args.collect_mast, mast_table),
+                  choice_reuse, args.collect_mast, mast_table, args.random_candidates),
     ) as pool:
         pending = [pool.submit(play_pair, task) for task in tasks]
         try:
@@ -361,6 +380,7 @@ def matches(args):
     write_json(args.output / "matches-summary.json", dict(
         worlds=args.worlds, candidate_worlds=candidate_worlds, iterations=args.iterations,
         candidate_iterations=candidate_iterations, choice_budget=choice_budget,
+        random_candidates=args.random_candidates,
         baseline=args.baseline, depth=args.depth, settlement=8, jobs=args.jobs, clock_ms=args.clock_ms,
         deck_pairs=deck_pairs if args.decks else native.PAIRINGS,
         seed=args.seed, seeds_per_matchup=args.seeds, model_sha256=native.digest(model) if model else None,
@@ -582,6 +602,7 @@ def main():
     match.add_argument("--candidate-iterations", type=native.count_arg, help="override the variant budget only")
     match.add_argument("--candidate-worlds", type=native.count_arg, help="override the variant's world pool size only")
     match.add_argument("--choice-budget", type=native.count_arg, help="common simulated choices per search")
+    match.add_argument("--random-candidates", type=int, help="override the quota for the custom ranked-request or mana-request variant")
     match.add_argument("--sprt", action="store_true", help="report the first sweep SPRT boundary")
     match.add_argument("--collect-mast", action="store_true", help="aggregate terminal rollout returns for later use")
     match.add_argument("--mast-table", type=Path, help="frozen table from an earlier --collect-mast run")

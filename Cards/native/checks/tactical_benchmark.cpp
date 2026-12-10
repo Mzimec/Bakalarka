@@ -161,8 +161,14 @@ SearchKnowledge revealed_in_hand(int slot) {
     return knowledge;
 }
 
-void removal(Suite& suite, bool wide = false) {
+void removal(Suite& suite, bool wide = false, bool bounded = false) {
     Board board(4);
+    if (bounded) {
+        for (int i = 0; i < 10; ++i) {
+            board.image.cards[board.add(CardKind::sworn_guardian, 0, Zone::battlefield)].tapped = 1;
+            board.add(CardKind::sworn_guardian, 1, Zone::battlefield);
+        }
+    }
     const int attacker = board.add(CardKind::serra_angel, 0, Zone::battlefield);
     const int spider = board.add(CardKind::sentinel_spider, 1, Zone::battlefield);
     const int rats = board.add(CardKind::typhoid_rats, 1, Zone::battlefield);
@@ -177,7 +183,9 @@ void removal(Suite& suite, bool wide = false) {
     }
     board.image.mana[code(Color::green)][0] = 2;
     auto good = load(board.image);
-    record(suite, wide ? "removal/wide-target-menu" : "removal/blocker-enables-lethal", good, cast(bite, attacker, spider));
+    const auto name = bounded ? "removal/bounded-target-menu"
+        : wide ? "removal/wide-target-menu" : "removal/blocker-enables-lethal";
+    record(suite, name, good, cast(bite, attacker, spider));
     play(good, cast(bite, attacker, spider));
     settle_stack(good);
     declare_attack(good, attacker);
@@ -911,6 +919,7 @@ struct Mode {
     std::string_view name;
     SearchBackend backend;
     SearchSelection selection;
+    int random_candidates = no_target;
 };
 constexpr Mode modes[]{{"uct", SearchBackend::ismcts, SearchSelection::uct},
                        {"heuristic-puct", SearchBackend::ismcts, SearchSelection::heuristic_puct},
@@ -1018,14 +1027,53 @@ Trial search(const Checkpoint& point, const Mode& mode, std::uint32_t seed, int 
     trial.rows.resize(cards_priority_actions(position.get(), nullptr, 0));
     std::size_t count = 0;
     const auto start = std::chrono::steady_clock::now();
-    const auto ok = cards_priority_search_report(position.get(), &settings, mode.backend,
-        &trial.result, trial.rows.data(), trial.rows.size(), &count);
+    const auto ok = mode.random_candidates == no_target
+        ? cards_priority_search_report(position.get(), &settings, mode.backend,
+                                       &trial.result, trial.rows.data(), trial.rows.size(), &count)
+        : cards_priority_ranked_search_report(position.get(), &settings, mode.random_candidates,
+                                              &trial.result, trial.rows.data(), trial.rows.size(), &count);
     trial.milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     require(ok && count <= trial.rows.size() && trial.result.search.trajectories == iterations, point.name);
     require(cards_priority_hash(position.get()) == key && cards_priority_mark(position.get()) == mark,
             "search mutated its tactical checkpoint");
     trial.rows.resize(count);
     return trial;
+}
+
+void request_study(const Suite& suite, int iterations, int worlds, int depth, int random_candidates) {
+    constexpr auto ranked = SearchBackend::ismcts_uct_ranked_requests;
+    std::vector<Mode> variants{
+        {"uct-combat-ranked", SearchBackend::ismcts_uct_ranked_combat, SearchSelection::uct},
+        {"uct-ranked-requests", ranked, SearchSelection::uct, default_ranked_random_candidates},
+    };
+    if (random_candidates != default_ranked_random_candidates) {
+        variants.push_back({"uct-ranked-requests-custom", ranked, SearchSelection::uct, random_candidates});
+    }
+    std::cout << "checkpoint,seed,mode,random_candidates,iterations,worlds,depth,hit,expected_visits,first_targets,root_actions,covered,advances,ms\n"
+              << std::setprecision(9);
+    for (const auto& checkpoint : suite) {
+        for (std::uint32_t seed = 1; seed <= 32; ++seed) {
+            for (std::size_t offset = 0; offset < std::size(variants); ++offset) {
+                const auto& mode = variants[(seed + offset) % std::size(variants)];
+                const auto trial = search(checkpoint, mode, seed, iterations, worlds, depth);
+                std::array<bool, cards_capacity> first{};
+                int expected_visits = 0;
+                for (const auto& row : trial.rows) {
+                    if (row.action == checkpoint.expected) expected_visits = row.visits;
+                    if (row.visits && row.action.kind == checkpoint.expected.kind && row.action.card == checkpoint.expected.card) {
+                        first[row.action.target] = true;
+                    }
+                }
+                std::cout << checkpoint.name << ',' << seed << ',' << mode.name << ','
+                          << (mode.random_candidates == no_target ? default_ranked_random_candidates : mode.random_candidates)
+                          << ',' << iterations << ','
+                          << trial.result.worlds << ',' << depth << ',' << (trial.result.search.choice == checkpoint.expected)
+                          << ',' << expected_visits << ',' << std::ranges::count(first, true) << ','
+                          << trial.result.root_actions << ',' << trial.result.covered_actions << ','
+                          << trial.result.search.advances << ',' << trial.milliseconds << '\n';
+            }
+        }
+    }
 }
 
 void t1_study(const Suite& suite, const PooledModel* model, int iterations, int worlds, int depth, int reference_budget) {
@@ -1903,6 +1951,19 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         const auto mode = argc > 1 ? std::string_view(argv[1]) : "";
+        if (mode == "--request-study") {
+            require(argc <= 6, "--request-study [ITERATIONS [WORLDS [DEPTH [RANDOM_CANDIDATES]]]]");
+            const int iterations = argc >= 3 ? read_count(argv[2], 1, 1000000) : 32;
+            const int worlds = argc >= 4 ? read_count(argv[3], 1, std::min(64, iterations)) : std::min(2, iterations);
+            const int depth = argc >= 5 ? read_count(argv[4], 1, 128) : 16;
+            Suite suite;
+            removal(suite, true);
+            removal(suite, true, true);
+            const int random = argc >= 6 ? read_count(argv[5], 0, max_ranked_random_candidates)
+                : default_ranked_random_candidates;
+            request_study(suite, iterations, worlds, depth, random);
+            return 0;
+        }
         if (mode == "--rollout-kernel" || mode == "--t1-kernel") {
             require(argc == 2 || argc == 3, "--rollout-kernel | --t1-kernel [REPEATS]");
             rollout_kernel_study(argc == 3 ? read_count(argv[2], 1, 100000) : 40, mode == "--t1-kernel");

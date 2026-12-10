@@ -54,6 +54,7 @@ int main(int argc, char** argv) {
     SampledSearchConfig search_config{0, 4, 128, 8, {}};
     std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> model(nullptr, cards_pooled_model_destroy);
     int max_turns = 100, max_decisions = 10000, external_seat = no_target;
+    int random_candidates = no_target;
     const auto read_count = [](std::string_view value, std::string_view name, int minimum, int maximum) {
         int count = 0;
         const auto end = value.data() + value.size();
@@ -95,6 +96,8 @@ int main(int argc, char** argv) {
                 search_config.depth = read_count(argv[++i], "Depth", 1, 128);
             } else if (arg == "--settlement-steps" && argc - i > 1) {
                 search_config.settlement_steps = read_count(argv[++i], "Settlement steps", 0, 64);
+            } else if (arg == "--random-candidates" && argc - i > 1) {
+                random_candidates = read_count(argv[++i], "Random candidates", 0, max_ranked_random_candidates);
             } else if (arg == "--selection" && argc - i > 1) {
                 const std::string_view mode(argv[++i]);
                 if (mode == "uct") search_config.selection = SearchSelection::uct;
@@ -108,6 +111,12 @@ int main(int argc, char** argv) {
             } else if (arg == "--search" && argc - i > 1) {
                 const std::string_view backend(argv[++i]);
                 if (backend == "ismcts") search_backend = SearchBackend::ismcts;
+                else if (backend == "uct-uniform") search_backend = SearchBackend::ismcts_terminal_uniform;
+                else if (backend == "uct-uniform-mana") search_backend = SearchBackend::ismcts_uct_uniform_mana;
+                else if (backend == "uct-combat-ranked") search_backend = SearchBackend::ismcts_uct_ranked_combat;
+                else if (backend == "uct-combat-ranked-80") search_backend = SearchBackend::ismcts_uct_ranked_combat_80;
+                else if (backend == "uct-ranked-requests") search_backend = SearchBackend::ismcts_uct_ranked_requests;
+                else if (backend == "uct-mana-requests") search_backend = SearchBackend::ismcts_uct_mana_requests;
                 else if (backend == "ismcts-neural-prior") search_backend = SearchBackend::ismcts_neural_prior;
                 else if (backend == "pimc") search_backend = SearchBackend::pimc;
                 else if (backend == "modular") search_backend = SearchBackend::modular;
@@ -140,6 +149,18 @@ int main(int argc, char** argv) {
         if (search_backend == SearchBackend::modular && search_config.selection != SearchSelection::uct) {
             throw std::runtime_error("Modular uses its own heuristic selection.");
         }
+        if ((search_backend == SearchBackend::ismcts_terminal_uniform || search_backend == SearchBackend::ismcts_uct_ranked_combat
+                || search_backend == SearchBackend::ismcts_uct_ranked_combat_80
+                || search_backend == SearchBackend::ismcts_uct_ranked_requests
+                || search_backend == SearchBackend::ismcts_uct_mana_requests
+                || search_backend == SearchBackend::ismcts_uct_uniform_mana)
+                && (!search_config.worlds || search_config.selection != SearchSelection::uct)) {
+            throw std::runtime_error("Uniform rollout backends require sampled worlds and UCT selection.");
+        }
+        if (random_candidates != no_target && ((search_backend != SearchBackend::ismcts_uct_ranked_requests
+                && search_backend != SearchBackend::ismcts_uct_mana_requests) || external_seat != no_target)) {
+            throw std::runtime_error("--random-candidates requires uct-ranked-requests or uct-mana-requests in native play.");
+        }
         if (!search_config.worlds && search_config.selection != SearchSelection::uct) {
             throw std::runtime_error("PUCT requires at least one sampled world.");
         }
@@ -149,10 +170,11 @@ int main(int argc, char** argv) {
     } catch (const std::runtime_error& error) {
         std::cerr << error.what() << '\n'
             << "Usage: cards_native [--auto] [--external-seat 1|2] [--no-autopass] [--seed N] [--starting-player 1|2] [--max-turns N] [--max-decisions N]"
-               " [--worlds N] [--iterations N] [--depth N] [--settlement-steps N]"
+               " [--worlds N] [--iterations N] [--depth N] [--settlement-steps N] [--random-candidates 0..62]"
                " [--selection uct|puct|heuristic_puct|neural_puct] [--model FILE]"
                " [--search ismcts|ismcts-neural-prior|pimc|modular|ismcts-flat|ismcts-widening|ismcts-flat-widening"
-               "|ismcts-target-symmetry|ismcts-widening-target-symmetry|ismcts-delay-tiebreak|ismcts-delay-prior|ismcts-scheduled]"
+               "|ismcts-target-symmetry|ismcts-widening-target-symmetry|ismcts-delay-tiebreak|ismcts-delay-prior|ismcts-scheduled"
+               "|uct-uniform|uct-uniform-mana|uct-combat-ranked|uct-combat-ranked-80|uct-ranked-requests|uct-mana-requests]"
                " [--decks FIRST SECOND]\n";
         return 2;
     }
@@ -246,8 +268,13 @@ int main(int argc, char** argv) {
             } else {
                 const auto backend = search_config.worlds == 0 ? SearchBackend::perfect_information : search_backend;
                 SampledSearchResult result{};
-                const bool found = cards_priority_choose_plan(position.get(), &search_config, backend, &result,
-                                                               ai_plan.data(), ai_plan.size(), &ai_plan_size);
+                const auto choose_ranked = backend == SearchBackend::ismcts_uct_mana_requests
+                    ? cards_priority_choose_mana_plan : cards_priority_choose_ranked_plan;
+                const bool found = random_candidates == no_target
+                    ? cards_priority_choose_plan(position.get(), &search_config, backend, &result,
+                                                 ai_plan.data(), ai_plan.size(), &ai_plan_size)
+                    : choose_ranked(position.get(), &search_config, random_candidates, &result,
+                                    ai_plan.data(), ai_plan.size(), &ai_plan_size);
                 if (!found) {
                     std::cerr << "Native search rejected the current position.\n";
                     return 1;

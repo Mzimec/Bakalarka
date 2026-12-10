@@ -23,6 +23,11 @@ UNIFORM_UCT_BACKENDS = {
     "uct-fresh": 34, "uct-tuned": 35, "uct-fpu": 36, "uct-mast": 37,
     "uct-adaptive": 38, "uct-staged": 39, "uct-paired": 40, "uct-legal": 41, "uct-staged-amaf": 44, "uct-solved": 46,
     "uct-staged-amaf-legal": 47,
+    "uct-combat-ranked": 48,
+    "uct-combat-ranked-80": 49,
+    "uct-ranked-requests": 50,
+    "uct-mana-requests": 51,
+    "uct-uniform-mana": 52,
 }
 ZONE = {"library": 1, "hand": 2, "battlefield": 3, "graveyard": 5, "exile": 6}
 PRIORITY, ATTACKERS, BLOCKERS, DISCARD = 0, 1, 2, 4

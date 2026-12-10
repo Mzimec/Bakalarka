@@ -216,6 +216,36 @@ void test_widening_target_prefix() {
         apply(position.get(), plan[0]);
         check_undo(position.get(), 0, image, hash);
     }
+    settings.iterations = 16;
+    constexpr auto ranked = SearchBackend::ismcts_uct_ranked_requests;
+    require(cards_priority_search_report(position.get(), &settings, ranked, &result, prefix.data(), prefix.size(), &count)
+            && count == 64 && result.covered_actions == 16, "wide targeting did not respect the menu or visit budget");
+    std::array<bool, 13> sources{};
+    for (const auto& row : std::span(prefix).first(count)) {
+        if (row.visits && row.action.kind == static_cast<int>(ActionKind::cast)) sources[row.action.target] = true;
+    }
+    require(std::ranges::count(sources, true) >= 6, "early visits clustered around too few first targets");
+    const auto collect = [&](int random, auto& rows) {
+        require(cards_priority_ranked_search_report(position.get(), &settings, random, &result,
+                                                    rows.data(), rows.size(), &count)
+                && count == 64 && result.covered_actions == 16, "random quota changed the menu or visit budget");
+        check_undo(position.get(), 0, image, hash);
+    };
+    std::array<RootActionStatistics, 64> defaults{}, scored{}, random{}, repeat{};
+    collect(default_ranked_random_candidates, defaults);
+    require(std::ranges::equal(defaults, std::span(prefix).first(defaults.size()), std::equal_to<>{},
+                               &RootActionStatistics::action, &RootActionStatistics::action),
+            "an explicit default quota changed the existing menu");
+    collect(0, scored);
+    collect(max_ranked_random_candidates, random);
+    collect(max_ranked_random_candidates, repeat);
+    require(std::ranges::equal(random, repeat, std::equal_to<>{}, &RootActionStatistics::action, &RootActionStatistics::action),
+            "the random menu must be reproducible with the same seed");
+    require(std::ranges::any_of(random, [&](const auto& row) {
+        return std::ranges::find(scored, row.action, &RootActionStatistics::action) == scored.end();
+    }), "the increased quota must admit different candidates");
+    require(!cards_priority_ranked_search_report(position.get(), &settings, max_ranked_random_candidates + 1, &result,
+                                                 repeat.data(), repeat.size(), &count), "accepted an excessive random quota");
 }
 
 void test_target_symmetry() {
@@ -561,6 +591,24 @@ void test_complete_combat_plans() {
                 && result.search.trajectories == 64,
                 "UCT must search complete combat declarations with exhaustive or bounded candidates");
         check_undo(position.get(), 0, original, before);
+        const auto uniform_plan = plan;
+        const auto uniform_advances = result.search.advances;
+        for (const auto& [ranked, width] : {std::pair{SearchBackend::ismcts_uct_ranked_combat, 64},
+                                           std::pair{SearchBackend::ismcts_uct_ranked_combat_80, 80}}) {
+            require(cards_priority_choose_plan(position.get(), &config, ranked,
+                                               &result, plan.data(), plan.size(), &count)
+                    && count == participants && result.root_actions == (attack ? width : 9)
+                    && result.search.trajectories == 64,
+                    "ranked combat must return a complete declaration at the configured width");
+            check_undo(position.get(), 0, original, before);
+            if (!attack) {
+                require(plan == uniform_plan && result.search.advances == uniform_advances,
+                        "ranked combat must preserve the exhaustive small menu");
+            }
+            for (const auto action : std::span(plan).first(count)) apply(position.get(), action);
+            require(view(position.get()).decision != duel.decision, "ranked combat did not complete the declaration");
+            check_undo(position.get(), 0, original, before);
+        }
         for (const auto staged : {SearchBackend::ismcts_uct_staged, SearchBackend::ismcts_uct_staged_amaf,
                                   SearchBackend::ismcts_uct_staged_amaf_legal}) {
             require(cards_priority_choose_plan(position.get(), &config, staged, &result, plan.data(), plan.size(), &count)
@@ -578,6 +626,335 @@ void test_complete_combat_plans() {
         require(cards_choose_projected_duel_timed(position.get(), &agent, 19, plan.data(), plan.size(), &count, 0, &work)
                 && count == participants && work.trajectories == 64 && view(position.get()).decision != duel.decision,
                 "projected combat must spend one fixed budget and apply the complete declaration");
+    }
+}
+
+void test_ranked_requests() {
+    constexpr auto backend = SearchBackend::ismcts_uct_ranked_requests;
+    constexpr int board = static_cast<int>(Zone::battlefield);
+    const SampledSearchConfig settings{19, 2, 128, 12};
+    std::array<PriorityAction, cards_capacity> plan{};
+    std::size_t count = 0;
+    SampledSearchResult result{};
+    {
+        PositionImage image{};
+        image.life[0] = 20;
+        image.life[1] = 100;
+        image.library_top[0] = image.library_top[1] = no_target;
+        image.phase = static_cast<int>(Phase::declare_blockers);
+        image.turn = 5;
+        image.had_attackers = 1;
+        image.card_count = 3;
+        image.cards[0] = {static_cast<int>(CardKind::wildwood_patrol), 0, board, 1, 1, 0,
+            no_target, no_target, 0, CombatFlag::attacking | CombatFlag::blocked};
+        image.cards[0].temporary_power = 102;
+        for (auto& row : std::span(image.cards).subspan(1, 2)) {
+            row = {static_cast<int>(CardKind::sworn_guardian), 1, board, 0, 1, 0, no_target, no_target};
+            row.blocking_card = 1;
+        }
+        Position position(cards_priority_create(&image), &cards_priority_destroy);
+        require(static_cast<bool>(position), "ranked damage fixture rejected");
+        apply(position.get(), pass);
+        apply(position.get(), pass);
+        const auto before = view(position.get());
+        const auto key = cards_priority_hash(position.get());
+        const auto mark = cards_priority_mark(position.get());
+        require(before.decision == static_cast<int>(Decision::combat_damage), "damage assignment did not open");
+        require(cards_priority_choose_plan(position.get(), &settings, backend, &result, plan.data(), plan.size(), &count)
+                && result.root_actions == 64 && count == 2, "expected a bounded menu of complete damage plans");
+        check_undo(position.get(), mark, before, key);
+        for (const auto& action : std::span(plan).first(count)) apply(position.get(), action);
+        require(view(position.get()).lost_players == 2, "damage plan missed lethal trample");
+        check_undo(position.get(), mark, before, key);
+    }
+    {
+        PositionImage image{};
+        image.life[0] = image.life[1] = 20;
+        image.library_top[0] = image.library_top[1] = no_target;
+        image.turn = 5;
+        image.phase = static_cast<int>(Phase::end_step);
+        image.card_count = 9;
+        for (int card = 0; card < 9; ++card) {
+            image.cards[card] = {static_cast<int>(CardKind::plains), 0, static_cast<int>(Zone::hand),
+                0, 1, 0, no_target, no_target};
+        }
+        Position position(cards_priority_create(&image), &cards_priority_destroy);
+        require(static_cast<bool>(position), "ranked discard fixture rejected");
+        apply(position.get(), pass);
+        apply(position.get(), pass);
+        const auto before = view(position.get());
+        const auto key = cards_priority_hash(position.get());
+        const auto mark = cards_priority_mark(position.get());
+        require(cards_priority_choose_plan(position.get(), &settings, backend, &result, plan.data(), plan.size(), &count)
+                && result.root_actions == 36 && count == 2 && plan[0].card < plan[1].card,
+                "discard menu must contain the 36 unordered pairs");
+        check_undo(position.get(), mark, before, key);
+        for (const auto& action : std::span(plan).first(count)) apply(position.get(), action);
+        require(view(position.get()).decision != static_cast<int>(Decision::discard), "discard plan stopped early");
+
+        check_undo(position.get(), mark, before, key);
+    }
+    {
+        PositionImage image{};
+        image.life[0] = image.life[1] = 20;
+        image.library_top[0] = image.library_top[1] = no_target;
+        image.phase = static_cast<int>(Phase::declare_attackers);
+        image.turn = 5;
+        image.had_attackers = 1;
+        image.passes = 3;
+        image.decision = static_cast<int>(Decision::trigger_order);
+        image.card_count = 2;
+        image.cards[0] = {static_cast<int>(CardKind::siege_dragon), 0, board, 1, 1, 0,
+            no_target, no_target, 0, CombatFlag::attacking};
+        image.cards[1] = {static_cast<int>(CardKind::wall_of_runes), 1, board, 0, 1, 0, no_target, no_target};
+        image.pending_size = 3;
+        image.pending[0] = image.pending[1] = {0, 0, no_target, 1, 0};
+        image.pending[2] = {0, 1, first_player_target + 1, 1, 0};
+        Position position(cards_priority_create(&image), &cards_priority_destroy);
+        require(static_cast<bool>(position), "ranked trigger order fixture rejected");
+        const auto key = cards_priority_hash(position.get());
+        require(cards_priority_choose_plan(position.get(), &settings, backend, &result, plan.data(), plan.size(), &count)
+                && result.root_actions == 3 && count >= 1 && count <= 2,
+                "three triggers with a duplicate should have three distinct orders");
+        check_undo(position.get(), 0, image, key);
+        for (const auto& action : std::span(plan).first(count)) apply(position.get(), action);
+        const auto after = view(position.get());
+        require(after.stack_size == 3 && after.pending_size == 0
+                && after.decision == static_cast<int>(Decision::priority), "trigger plan crossed the stack priority boundary");
+        check_undo(position.get(), 0, image, key);
+    }
+    {
+        PositionImage image{};
+        image.life[0] = image.life[1] = 20;
+        image.library_top[0] = image.library_top[1] = no_target;
+        image.phase = static_cast<int>(Phase::precombat_main);
+        image.main_phase = 1;
+        image.turn = 5;
+        image.menu_flags = MenuFlag::offer_mana;
+        image.card_count = 4;
+        image.cards[0] = {static_cast<int>(CardKind::mountain), 0, board, 0, 1, 0, no_target, no_target};
+        image.cards[1] = {static_cast<int>(CardKind::plains), 0, board, 0, 1, 0, no_target, no_target};
+        image.cards[2] = {static_cast<int>(CardKind::forest), 0, board, 0, 1, 0, no_target, no_target};
+        image.cards[3] = {static_cast<int>(CardKind::woodland_mystic), 0, static_cast<int>(Zone::hand),
+            0, 1, 0, no_target, no_target};
+        Position position(cards_priority_create(&image), &cards_priority_destroy);
+        require(static_cast<bool>(position), "ranked payment fixture rejected");
+        const auto key = cards_priority_hash(position.get());
+        require(cards_priority_choose_plan(position.get(), &settings, backend, &result, plan.data(), plan.size(), &count)
+                && result.root_actions == 3, "the pass, default payment and red-saving payment should each be searchable");
+        check_undo(position.get(), 0, image, key);
+        const PriorityAction cast{static_cast<int>(ActionKind::cast), 3, no_target};
+        apply(position.get(), cast);
+        require(view(position.get()).cards[0].tapped, "the ordinary payment should spend the red source");
+        check_undo(position.get(), 0, image, key);
+        apply(position.get(), {static_cast<int>(ActionKind::tap_mana), 1, no_target});
+        apply(position.get(), cast);
+        const auto after = view(position.get());
+        require(!after.cards[0].tapped && after.cards[1].tapped && after.cards[2].tapped,
+                "the alternative payment should preserve the red source");
+        check_undo(position.get(), 0, image, key);
+    }
+}
+
+void test_complete_mana_requests() {
+    auto image = position_image(true);
+    image.life[0] = 2;
+    image.life[1] = 20;
+    image.priority = 1;
+    image.active = 0;
+    image.main_phase = 1;
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 5;
+    image.menu_flags = MenuFlag::offer_mana;
+    image.card_count = 6;
+    image.cards[1].zone = static_cast<int>(Zone::stack);
+    image.stack_size = 1;
+    image.stack[0] = {1, first_player_target + 1, 0, static_cast<int>(StackKind::spell)};
+    image.cards[5] = {static_cast<int>(CardKind::ilysian_caryatid), 1, static_cast<int>(Zone::battlefield),
+        0, 1, 0, no_target, no_target};
+    image.life[1] = 2;
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "complete mana fixture rejected");
+    const auto original = view(position.get());
+    const auto key = cards_priority_hash(position.get());
+    const SampledSearchConfig settings{19, 2, 128, 12};
+    SampledSearchResult old_result{}, result{};
+    std::array<PriorityAction, cards_capacity> plan{};
+    std::size_t count = 0;
+    require(cards_priority_choose_plan(position.get(), &settings, SearchBackend::ismcts_uct_ranked_requests,
+        &old_result, plan.data(), plan.size(), &count) && old_result.root_actions == 2,
+        "ordinary ranked menu should offer only pass and automatic Counterspell payment");
+    require(cards_priority_choose_mana_plan(position.get(), &settings, 32, &result, plan.data(), plan.size(), &count)
+        && result.root_actions == 3 && result.search.trajectories == settings.iterations,
+        "search should add the distinct two-source blue payment");
+    check_undo(position.get(), 0, original, key);
+    for (const auto& action : std::span(plan).first(count)) apply(position.get(), action);
+    check_undo(position.get(), 0, original, key);
+
+    constexpr auto teacher = SearchBackend::ismcts_uct_uniform_mana;
+    require(cards_priority_choose_plan(position.get(), &settings, teacher, &result, plan.data(), plan.size(), &count)
+        && result.root_actions == 3, "the uniform teacher did not search the alternative payment");
+    const auto chosen_action = plan[count - 1];
+    std::array<RootActionStatistics, 2> rows{};
+    require(cards_priority_search_report(position.get(), &settings, teacher, &result, rows.data(), rows.size(), &count)
+        && count == 2 && result.root_actions == 2 && result.search.choice == chosen_action
+        && rows[0].visits + rows[1].visits == settings.iterations
+        && std::ranges::count(rows, counter, &RootActionStatistics::action) == 1,
+        "teacher statistics should merge payments into the action and preserve visits");
+    RolloutStatistics plain{}, shortcut{};
+    require(cards_priority_rollout_kernel(position.get(), SearchBackend::ismcts_terminal_uniform, 31, 16, &plain)
+        && cards_priority_rollout_kernel(position.get(), teacher, 31, 16, &shortcut)
+        && plain.steps == shortcut.steps && plain.runs == shortcut.runs && plain.terminal == shortcut.terminal
+        && plain.capped == shortcut.capped && plain.deck_outs == shortcut.deck_outs,
+        "the teacher rollout did not match the ordinary uniform kernel");
+    check_undo(position.get(), 0, original, key);
+
+    apply(position.get(), {static_cast<int>(ActionKind::tap_mana), 2, no_target});
+    apply(position.get(), {static_cast<int>(ActionKind::activate), 5, no_target, static_cast<int>(Color::blue)});
+    apply(position.get(), counter);
+    const auto paid = view(position.get());
+    require(paid.cards[2].tapped && !paid.cards[3].tapped && paid.cards[5].tapped
+        && paid.mana[static_cast<int>(Color::blue)][1] == 0, "counter payment did not preserve the other Island");
+    check_undo(position.get(), 0, original, key);
+}
+
+void test_uniform_mana_preserves_base_actions() {
+    PositionImage image{};
+    image.life[0] = image.life[1] = 20;
+    image.library_top[0] = image.library_top[1] = no_target;
+    image.main_phase = 1;
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 6;
+    image.menu_flags = MenuFlag::offer_mana;
+    const auto battlefield = static_cast<int>(Zone::battlefield);
+    const auto hand = static_cast<int>(Zone::hand);
+    int slot = 0;
+    for (const auto land : {CardKind::plains, CardKind::plains, CardKind::forest, CardKind::forest,
+                            CardKind::island, CardKind::island, CardKind::mountain, CardKind::mountain,
+                            CardKind::ilysian_caryatid, CardKind::ilysian_caryatid}) {
+        image.cards[slot++] = {static_cast<int>(land), 0, battlefield, 0, 1, 0, no_target, no_target};
+    }
+    const int angel = slot;
+    image.cards[slot++] = {static_cast<int>(CardKind::serra_angel), 0, hand, 0, 1, 0, no_target, no_target};
+    const int baloth = slot;
+    image.cards[slot++] = {static_cast<int>(CardKind::rumbling_baloth), 0, hand, 0, 1, 0, no_target, no_target};
+    const int dragon = slot;
+    image.cards[slot++] = {static_cast<int>(CardKind::volcanic_dragon), 0, hand, 0, 1, 0, no_target, no_target};
+    const int prophet = slot;
+    image.cards[slot++] = {static_cast<int>(CardKind::octoprophet), 0, hand, 0, 1, 0, no_target, no_target};
+    const int shock_card = slot;
+    image.cards[slot++] = {static_cast<int>(CardKind::shock), 0, hand, 0, 1, 0, no_target, no_target};
+    const int land_card = slot;
+    image.cards[slot++] = {static_cast<int>(CardKind::mountain), 0, hand, 0, 1, 0, no_target, no_target};
+    image.card_count = slot;
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "wide uniform mana fixture rejected");
+    const auto original = view(position.get());
+    const auto key = cards_priority_hash(position.get());
+
+    const SampledSearchConfig settings{23, 2, 128, 12};
+    SampledSearchResult result{};
+    std::array<PriorityAction, cards_capacity> plan{};
+    std::size_t count = 0;
+    require(cards_priority_choose_plan(position.get(), &settings, SearchBackend::ismcts_uct_uniform_mana,
+        &result, plan.data(), plan.size(), &count)
+        && result.root_actions == 64 && count >= 1 && result.search.trajectories == settings.iterations,
+        "wide uniform mana menu should fill the 64-action cap");
+    check_undo(position.get(), 0, original, key);
+    for (const auto& action : std::span(plan).first(count)) apply(position.get(), action);
+    check_undo(position.get(), 0, original, key);
+
+    std::array<RootActionStatistics, 64> rows{};
+    require(cards_priority_search_report(position.get(), &settings, SearchBackend::ismcts_uct_uniform_mana,
+        &result, rows.data(), rows.size(), &count) && count <= rows.size(),
+        "wide uniform mana search report failed");
+    const auto present = [&](PriorityAction action) {
+        return std::ranges::any_of(std::span(rows).first(count), [&](const auto& row) {
+            return row.action == action && row.visits > 0;
+        });
+    };
+    const auto cast_kind = static_cast<int>(ActionKind::cast);
+    require(present(pass)
+        && present({static_cast<int>(ActionKind::play_land), land_card, no_target})
+        && present({cast_kind, angel, no_target})
+        && present({cast_kind, baloth, no_target})
+        && present({cast_kind, dragon, no_target})
+        && present({cast_kind, prophet, no_target})
+        && present({cast_kind, shock_card, first_player_target + 1}),
+        "uniform mana trimming dropped a distinct base action");
+    check_undo(position.get(), 0, original, key);
+}
+
+void test_mana_match_skips_forced_pass_searches() {
+    GameConfig lands_only{41, 0, 20, 7, 60, 0, {}, {}, 0};
+    lands_only.deck_size[0] = lands_only.deck_size[1] = 60;
+    std::ranges::fill(lands_only.definitions, static_cast<int>(CardKind::mountain));
+
+    const auto run_match = [&](const GameConfig& game, SearchBackend seat0, SearchBackend seat1,
+                               int max_turns, int iterations) {
+        std::array<MatchAgent, 2> agents{{
+            {seat0, SearchSelection::uct, 2, iterations, 4, 4},
+            {seat1, SearchSelection::uct, 2, iterations, 4, 4},
+        }};
+        NativeMatchReport report{};
+        std::array<UctChoiceMatchWork, 2> work{};
+        require(cards_play_uct_choice_match(&game, agents.data(), max_turns, 400, &report, nullptr, nullptr,
+                                            500, work.data())
+                && (report.status == MatchStatus::win || report.status == MatchStatus::turn_limit),
+                "mana match failed");
+        return report;
+    };
+    const auto plain = run_match(lands_only, SearchBackend::ismcts_terminal_uniform,
+                                 SearchBackend::ismcts_terminal_uniform, 4, 16);
+    const auto mana = run_match(lands_only, SearchBackend::ismcts_uct_uniform_mana,
+                                SearchBackend::ismcts_uct_uniform_mana, 4, 16);
+    require(mana.searches[0] == plain.searches[0] && mana.searches[1] == plain.searches[1],
+            "offer_mana caused extra MCTS searches on forced-pass priority windows");
+
+    GameConfig burn_match = lands_only;
+    for (int seat = 0; seat < 2; ++seat) {
+        for (int i = 0; i < 20; ++i) burn_match.definitions[seat * 60 + i] = static_cast<int>(CardKind::shock);
+    }
+    const auto duel = run_match(burn_match, SearchBackend::ismcts_uct_uniform_mana,
+                                SearchBackend::ismcts_terminal_uniform, 12, 32);
+    require(duel.searches[0] > 0 && duel.searches[1] > 0, "burn mana match did not execute searches");
+}
+
+void test_ranked_wide_blocks() {
+    const auto battlefield = static_cast<int>(Zone::battlefield);
+    ProjectedDuel duel{};
+    duel.life[0] = 10;
+    duel.life[1] = 20;
+    duel.turn = 5;
+    duel.active = 1;
+    duel.phase = static_cast<int>(Phase::declare_blockers);
+    duel.decision = static_cast<int>(Decision::blockers);
+    std::vector<ProjectedDuelCard> cards(3, {static_cast<int>(CardKind::nest_robber), 0, battlefield, 0, 0, 0});
+    cards.insert(cards.end(), 3, {static_cast<int>(CardKind::rumbling_baloth), 1, battlefield, 1, 0, 1});
+    cards.insert(cards.end(), 9, {static_cast<int>(CardKind::sworn_guardian), 1, battlefield, 1, 0, 1});
+    cards.push_back({static_cast<int>(CardKind::forest), 0, static_cast<int>(Zone::library), 0, 0, 0});
+    Position position(cards_project_duel(&duel, cards.data(), cards.size()), &cards_priority_destroy);
+    require(static_cast<bool>(position), "wide block position rejected");
+    const auto original = view(position.get());
+    const auto key = cards_priority_hash(position.get());
+    const SampledSearchConfig config{19, 2, 128, 16};
+    std::array<PriorityAction, 3> plan{};
+    std::size_t count = 0;
+    SampledSearchResult result{};
+    for (const auto& [ranked, width] : {std::pair{SearchBackend::ismcts_uct_ranked_combat, 64},
+                                       std::pair{SearchBackend::ismcts_uct_ranked_combat_80, 80}}) {
+        require(cards_priority_choose_plan(position.get(), &config, ranked, &result, plan.data(), plan.size(), &count)
+                && count == plan.size() && result.root_actions == width,
+                "ranked combat must include legal responses in a wide blocking menu");
+        std::array<bool, 3> covered{};
+        for (const auto action : plan) {
+            require(action.kind == static_cast<int>(ActionKind::block) && action.target >= 3 && action.target < 6,
+                    "ranked combat missed the blocks needed to survive");
+            covered[action.target - 3] = true;
+            apply(position.get(), action);
+        }
+        require(std::ranges::all_of(covered, std::identity{}), "ranked combat blocked the same threat twice");
+        check_undo(position.get(), 0, original, key);
     }
 }
 
@@ -1505,6 +1882,11 @@ int main() {
     test_two_abilities_on_one_source();
     test_setup();
     test_complete_combat_plans();
+    test_ranked_wide_blocks();
+    test_ranked_requests();
+    test_complete_mana_requests();
+    test_uniform_mana_preserves_base_actions();
+    test_mana_match_skips_forced_pass_searches();
     test_exact_terminal_search();
     test_bounded_public_solver();
     test_projected_tree_update_work();

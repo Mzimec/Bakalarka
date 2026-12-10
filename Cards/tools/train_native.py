@@ -94,6 +94,8 @@ def initialize(library, scaffold, budget, extended=False, teacher="heuristic", t
         _library.cards_visit_entity_features_with_history.restype = c.c_int
         if teacher == "uct-uniform":
             _teacher = (27, 0, None)
+        elif teacher == "uct-uniform-mana":
+            _teacher = (52, 0, None)
         elif teacher == "uct-greedy-32":
             _teacher = (21, 0, None)
         elif teacher == "puct-greedy-32":
@@ -703,7 +705,7 @@ def main():
     collect_args.add_argument("--examples-per-seat", type=count_arg, default=3)
     collect_args.add_argument("--tactical-per-seat", type=int, default=2, help="extra candidates per tactical bucket and seat")
     collect_args.add_argument("--holdout-deck", choices=COLORS, help="reserve every matchup with this ANB deck for validation")
-    collect_args.add_argument("--teacher", choices=("heuristic", "uct-uniform", "uct-greedy-32", "puct-greedy-32"),
+    collect_args.add_argument("--teacher", choices=("heuristic", "uct-uniform", "uct-uniform-mana", "uct-greedy-32", "puct-greedy-32"),
                               default="heuristic")
     collect_args.add_argument("--teacher-model", type=Path, help="native model for the PUCT teacher")
     collect_args.add_argument("--legacy", action="store_true", help="keep the previous dataset format and collection policy")

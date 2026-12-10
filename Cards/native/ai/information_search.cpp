@@ -8,6 +8,7 @@
  */
 #include "../engine/priority_state.hpp"
 #include "../model/encoder.hpp"
+#include "combat_ordering.hpp"
 
 #include <cmath>
 #include <map>
@@ -930,6 +931,11 @@ constexpr RolloutOptions rollout_options(SearchBackend backend) {
     case SearchBackend::ismcts_uct_anchor_pool:
     case SearchBackend::ismcts_uct_anchor_reuse:
     case SearchBackend::ismcts_uct_staged_amaf:
+    case SearchBackend::ismcts_uct_ranked_combat:
+    case SearchBackend::ismcts_uct_ranked_combat_80:
+    case SearchBackend::ismcts_uct_ranked_requests:
+    case SearchBackend::ismcts_uct_mana_requests:
+    case SearchBackend::ismcts_uct_uniform_mana:
     case SearchBackend::ismcts_terminal_uniform: return {full_cap, 1, true, RolloutPolicy::uniform};
     case SearchBackend::ismcts_uct_mast:
     case SearchBackend::ismcts_uct_mast_frozen: return {full_cap, 1, true, RolloutPolicy::mast};
@@ -1311,14 +1317,120 @@ void flatten_menu(std::vector<Candidate>& menu, PriorityPosition& world, const I
     }), menu.end());
 }
 
-/* Build a complete declaration from the same atomic legality rules used by combat.
- * Small products are exhaustive. Large products get a reproducible pool without
- * making a human strategy part of UCT's candidate generation.
+constexpr std::size_t ranked_combat_proposals = 256;
+
+struct CombatMenuBudget {
+    std::size_t width, exploration;
+    bool reserve_extremes = false;
+};
+
+constexpr CombatMenuBudget combat_menu_budget(SearchBackend backend, std::size_t random_candidates) noexcept {
+    switch (backend) {
+    case SearchBackend::ismcts_uct_mana_requests:
+    case SearchBackend::ismcts_uct_ranked_requests: return {64, random_candidates + 2, true};
+    case SearchBackend::ismcts_uct_ranked_combat: return {64, 16, true};
+    case SearchBackend::ismcts_uct_ranked_combat_80: return {80, 32};
+    default: return {64, 0};
+    }
+}
+
+std::vector<std::vector<std::size_t>> rank_combat_declarations(const PriorityPosition& world,
+        const std::vector<std::vector<Candidate>>& groups, std::span<const std::size_t> order,
+        std::size_t combinations, CombatMenuBudget budget, std::uint32_t seed) {
+    constexpr auto proposal_limit = ranked_combat_proposals;
+    const CombatOrdering ordering(world);
+    std::set<std::vector<std::size_t>> seen;
+    std::vector<std::vector<std::size_t>> selected;
+    std::vector<std::pair<double, std::vector<std::size_t>>> ranked;
+    std::vector<std::size_t> indices(groups.size());
+    std::vector<PriorityAction> moves;
+    moves.reserve(groups.size());
+    const auto propose = [&] {
+        if (!seen.insert(indices).second) return;
+        if (selected.size() < budget.exploration) {
+            selected.push_back(indices);
+            return;
+        }
+        moves.clear();
+        for (const auto i : order) moves.push_back(groups[i][indices[i]].move);
+        const auto score = std::round(1000 * ordering.score(moves));
+        ranked.emplace_back(score, indices);
+    };
+    const auto propose_extremes = [&] {
+        std::ranges::fill(indices, 0);
+        propose();
+        for (const auto i : order) indices[i] = groups[i].size() - 1;
+        propose();
+    };
+    if (budget.reserve_extremes) propose_extremes();
+    std::uint32_t cursor = 0;
+    const auto sample = [&] {
+        for (const auto i : order) indices[i] = bounded_random(seed, cursor, static_cast<Word>(groups[i].size()));
+        propose();
+    };
+    const auto enumerate = [&](std::size_t ordinal) {
+        for (const auto i : order) {
+            indices[i] = ordinal % groups[i].size();
+            ordinal /= groups[i].size();
+        }
+        propose();
+    };
+    // Reserve unique random plans before scoring alternatives.
+    for (std::size_t i = 0; i < proposal_limit && selected.size() < budget.exploration; ++i) sample();
+    if (selected.size() < budget.exploration && combinations <= proposal_limit && budget.exploration > 16) {
+        // Near a full random menu, fill rare collision shortfalls without systematic ordinal bias.
+        std::vector<std::size_t> ordinals(combinations);
+        std::iota(ordinals.begin(), ordinals.end(), 0);
+        for (std::size_t i = 0; i < ordinals.size() && selected.size() < budget.exploration; ++i) {
+            const auto next = i + bounded_random(seed, cursor, static_cast<Word>(ordinals.size() - i));
+            std::swap(ordinals[i], ordinals[next]);
+            enumerate(ordinals[i]);
+        }
+    }
+    if (!budget.reserve_extremes) propose_extremes();
+    if (combinations <= proposal_limit) {
+        for (std::size_t i = 0; i < combinations; ++i) enumerate(i);
+    } else {
+        // Start near the per-creature policy and improve some complete plans
+        // with single-creature substitutions evaluated by the joint score.
+        for (const auto i : order) {
+            indices[i] = std::ranges::max_element(groups[i], {}, &Candidate::compound_score) - groups[i].begin();
+        }
+        propose();
+        for (std::size_t i = 0; i < 128 && seen.size() < 128; ++i) sample();
+        for (int pass = 0; pass < 2 && !ranked.empty() && seen.size() < proposal_limit; ++pass) {
+            const auto best = std::ranges::max_element(ranked, {}, [](const auto& row) { return row.first; })->second;
+            indices = best;
+            for (const auto i : order) {
+                for (std::size_t option = 0; option < groups[i].size() && seen.size() < proposal_limit; ++option) {
+                    indices[i] = option;
+                    propose();
+                }
+                indices[i] = best[i];
+                if (seen.size() == proposal_limit) break;
+            }
+        }
+        for (std::size_t i = 0; i < proposal_limit && seen.size() < proposal_limit; ++i) sample();
+        // Repeated samples cannot leave the menu short when the product is large.
+        for (std::size_t i = 0; i < budget.width && seen.size() < budget.width; ++i) enumerate(i);
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (auto& row : ranked) {
+        if (selected.size() == budget.width) break;
+        selected.push_back(std::move(row.second));
+    }
+    return selected;
+}
+
+/* Build complete declarations from the atomic legality rules used by combat.
+ * Small menus are exhaustive. Large menus use either a reproducible sample
+ * or a mix of sampled and scored declarations, depending on the backend.
  */
 void collect_combat_plans(std::vector<Candidate>& menu, const PriorityPosition& world,
                           const InformationView& view, PlanDirectory& plans, bool score_options,
-                          std::uint32_t seed) {
-    constexpr std::size_t exhaustive_limit = 64;
+                          std::uint32_t seed, CombatMenuBudget budget) {
+    const bool rank_candidates = budget.exploration != 0;
+    constexpr auto proposal_limit = ranked_combat_proposals;
     std::vector<std::vector<Candidate>> groups;
     world.enumerate_declaration([&](PriorityAction action) {
         if (groups.empty() || groups.back().front().move.card != action.card) groups.emplace_back();
@@ -1335,19 +1447,47 @@ void collect_combat_plans(std::vector<Candidate>& menu, const PriorityPosition& 
     std::ranges::sort(order, {}, [&](std::size_t group) {
         return view.public_target(groups[group].front().move.card);
     });
+    const auto count_limit = rank_candidates ? proposal_limit : budget.width;
     std::size_t combinations = 1;
     for (auto& group : groups) {
         std::ranges::sort(group, {}, &Candidate::key);
-        if (combinations <= exhaustive_limit) {
-            combinations = group.size() > exhaustive_limit / combinations
-                ? exhaustive_limit + 1 : combinations * group.size();
+        if (combinations <= count_limit) {
+            combinations = group.size() > count_limit / combinations
+                ? count_limit + 1 : combinations * group.size();
         }
     }
 
     menu.clear();
-    const bool exhaustive = combinations <= exhaustive_limit;
-    const auto limit = exhaustive ? combinations : exhaustive_limit;
+    const bool exhaustive = combinations <= budget.width;
+    const auto limit = exhaustive ? combinations : budget.width;
     menu.reserve(limit);
+    const auto add_plan = [&](std::span<const std::size_t> indices) {
+        Candidate declaration = groups[0][indices[0]];
+        declaration.continuation.reserve(groups.size() - 1);
+        for (std::size_t i = 1; i < groups.size(); ++i) {
+            const auto& option = groups[i][indices[i]];
+            declaration.continuation.push_back(option.move);
+            declaration.compound_score += option.compound_score;
+        }
+        // Canonical identity uses visible coordinates. Execution follows slot order.
+        std::vector<ActionKey> sequence;
+        sequence.reserve(groups.size());
+        for (const auto index : order) sequence.push_back(groups[index][indices[index]].key);
+        declaration.key = sequence.front();
+        const auto id = static_cast<Word>(plans.size() + 1);
+        declaration.key[6] = plans.try_emplace(std::move(sequence), id).first->second;
+        menu.push_back(std::move(declaration));
+    };
+    if (rank_candidates && !exhaustive) {
+        if (!score_options && combinations > proposal_limit) {
+            for (auto& group : groups) {
+                for (auto& candidate : group) candidate.compound_score = world.prior_score(candidate.move);
+            }
+        }
+        for (const auto& plan : rank_combat_declarations(world, groups, order, combinations, budget, seed)) add_plan(plan);
+        std::ranges::sort(menu, {}, &Candidate::key);
+        return;
+    }
     std::set<std::vector<std::size_t>> seen;
     std::vector<std::size_t> indices(groups.size());
     std::uint32_t cursor = 0;
@@ -1366,23 +1506,409 @@ void collect_combat_plans(std::vector<Candidate>& menu, const PriorityPosition& 
             }
         }
         if (!exhaustive && !seen.insert(indices).second) continue;
-        Candidate declaration = groups[0][indices[0]];
-        declaration.continuation.reserve(groups.size() - 1);
-        for (std::size_t i = 1; i < groups.size(); ++i) {
-            const auto& option = groups[i][indices[i]];
-            declaration.continuation.push_back(option.move);
-            declaration.compound_score += option.compound_score;
-        }
-        // Canonical identity uses visible coordinates. Execution follows slot order.
-        std::vector<ActionKey> sequence;
-        sequence.reserve(groups.size());
-        for (const auto index : order) sequence.push_back(groups[index][indices[index]].key);
-        declaration.key = sequence.front();
-        const auto id = static_cast<Word>(plans.size() + 1);
-        declaration.key[6] = plans.try_emplace(std::move(sequence), id).first->second;
-        menu.push_back(std::move(declaration));
+        add_plan(indices);
     }
     std::ranges::sort(menu, {}, &Candidate::key);
+}
+
+constexpr std::size_t request_width = 64;
+constexpr std::size_t request_proposals = 256;
+static_assert(request_width == max_ranked_random_candidates + 2);
+
+// A source, mode and first target identify a branch of a broad targeting menu.
+// Other requests already have one canonical branch per atomic choice.
+auto request_branch(const Candidate& row) {
+    auto key = row.key;
+    if (key[0] == code(ActionKind::cast) || key[0] == code(ActionKind::activate)) {
+        key[4] = key[5] = key[6] = 0;
+    }
+    return key;
+}
+
+void limit_request_menu(std::vector<Candidate>& menu, const PriorityPosition& world, std::uint32_t seed,
+                        std::size_t random_count) {
+    if (menu.size() <= request_width) return;
+    std::map<ActionKey, std::vector<std::size_t>> branches;
+    for (std::size_t i = 0; i < menu.size(); ++i) {
+        if (menu[i].continuation.empty()) menu[i].compound_score = world.search_request_score(menu[i].move);
+        branches[request_branch(menu[i])].push_back(i);
+    }
+    std::vector<Candidate> selected;
+    std::vector<bool> used(menu.size());
+    const auto add = [&](std::size_t i) {
+        if (used[i]) return;
+        used[i] = true;
+        selected.push_back(std::move(menu[i]));
+    };
+    const auto pass = std::ranges::find(menu, pass_action, &Candidate::move);
+    if (pass != menu.end()) add(pass - menu.begin());
+    const auto score_order = [&](std::size_t a, std::size_t b) {
+        if (menu[a].compound_score != menu[b].compound_score) return menu[a].compound_score > menu[b].compound_score;
+        return menu[a].key < menu[b].key;
+    };
+    std::vector<const std::vector<std::size_t>*> groups;
+    for (auto& [key, branch] : branches) {
+        std::ranges::sort(branch, score_order);
+        groups.push_back(&branch);
+    }
+    std::ranges::sort(groups, [&](const auto* a, const auto* b) { return score_order(a->front(), b->front()); });
+    add(groups.front()->front());
+    if (selected.size() < 2) {
+        for (const auto* group : groups) {
+            add(group->front());
+            if (selected.size() == 2) break;
+        }
+    }
+    auto cursor = std::uint32_t{};
+    const auto random_limit = selected.size() + random_count;
+    for (std::size_t i = 0; i < request_proposals && selected.size() < random_limit; ++i) {
+        const auto& branch = *groups[bounded_random(seed, cursor, static_cast<Word>(groups.size()))];
+        add(branch[bounded_random(seed, cursor, static_cast<Word>(branch.size()))]);
+    }
+    if (selected.size() < random_limit) {
+        std::vector<std::size_t> unused;
+        for (std::size_t i = 0; i < menu.size(); ++i) {
+            if (!used[i]) unused.push_back(i);
+        }
+        for (std::size_t i = 0; selected.size() < random_limit; ++i) {
+            const auto next = i + bounded_random(seed, cursor, static_cast<Word>(unused.size() - i));
+            std::swap(unused[i], unused[next]);
+            add(unused[i]);
+        }
+    }
+    for (std::size_t rank = 0; selected.size() < request_width; ++rank) {
+        for (const auto* group : groups) {
+            if (rank < group->size()) add((*group)[rank]);
+            if (selected.size() == request_width) break;
+        }
+    }
+    menu = std::move(selected);
+}
+
+void limit_uniform_request_menu(std::vector<Candidate>& menu, std::uint32_t seed) {
+    if (menu.size() <= request_width) return;
+    std::vector<Candidate> base_actions, alternatives;
+    std::set<ActionKey> seen_bases;
+    for (auto& candidate : menu) {
+        auto base = candidate.key;
+        base[6] = 0;
+        if (seen_bases.insert(base).second) {
+            base_actions.push_back(std::move(candidate));
+        } else {
+            alternatives.push_back(std::move(candidate));
+        }
+    }
+    const auto shuffle_prefix = [&](std::vector<Candidate>& items, std::size_t keep, std::size_t start,
+                                    std::uint32_t& cursor) {
+        for (std::size_t i = start; i < keep; ++i) {
+            const auto next = i + bounded_random(seed, cursor, static_cast<Word>(items.size() - i));
+            std::swap(items[i], items[next]);
+        }
+    };
+    const auto pass = std::ranges::find(base_actions, pass_action, &Candidate::move);
+    const std::size_t reserved = pass != base_actions.end();
+    if (reserved) std::iter_swap(base_actions.begin(), pass);
+    std::uint32_t cursor = 0;
+    if (base_actions.size() >= request_width) {
+        shuffle_prefix(base_actions, request_width, reserved, cursor);
+        base_actions.resize(request_width);
+        menu = std::move(base_actions);
+        return;
+    }
+    const std::size_t extra = std::min(alternatives.size(), request_width - base_actions.size());
+    shuffle_prefix(alternatives, extra, 0, cursor);
+    menu = std::move(base_actions);
+    menu.insert(menu.end(), std::make_move_iterator(alternatives.begin()),
+                std::make_move_iterator(alternatives.begin() + extra));
+}
+
+void collect_request_menu(std::vector<Candidate>& menu, const PriorityPosition& world, const InformationView& view,
+                          bool full_menu, bool ranked, std::uint32_t seed) {
+    if (ranked && world.current_decision() == Decision::combat_damage) {
+        const auto [low, high] = world.search_damage_range();
+        if (high - low + 1 > static_cast<Word>(request_width)) {
+            menu.clear();
+            const auto card = world.fields[decision_card] - 1;
+            const auto emit = [&](Word amount) { menu.push_back({{}, {code(ActionKind::assign_damage), card, amount}}); };
+            const Word lethal = world.search_damage_lethal({code(ActionKind::assign_damage), card, low});
+            const Word face = world.fields[life + 1 - world.actor()];
+            for (const Word boundary : {low, high, lethal, high - face}) {
+                for (Word offset = -1; offset <= 1; ++offset) emit(std::clamp(boundary + offset, low, high));
+            }
+            std::uint32_t cursor = 0;
+            for (std::size_t i = menu.size(); i < request_proposals; ++i) {
+                emit(low + bounded_random(seed, cursor, high - low + 1));
+            }
+            identify_menu(menu, world, view);
+            return;
+        }
+    }
+    collect_menu(menu, world, full_menu);
+    identify_menu(menu, world, view);
+}
+
+struct RequestPlan {
+    std::vector<PriorityAction> moves;
+    std::vector<ActionKey> keys;
+    double score = 0;
+};
+
+// Probe only the construction of the current request. The final action of a
+// cast, damage assignment or discard can resume rules, so it is left unapplied.
+class RequestPlanBuilder {
+public:
+    RequestPlanBuilder(PriorityPosition& state, const InformationView& information, std::uint32_t request_seed,
+                       std::size_t random_candidates)
+        : world(state), view(information), seed(request_seed), random_count(random_candidates), actor(state.actor()),
+          attacker(state.current_decision() == Decision::combat_damage ? state.fields[damage_source] : 0) {}
+
+    std::vector<RequestPlan> build(const std::vector<Candidate>& roots) {
+        for (const auto& root : roots) {
+            if (!enumerate(root.move, 0)) {
+                complete.clear();
+                sample(roots);
+                break;
+            }
+        }
+        return std::move(complete);
+    }
+
+private:
+    template<class Next>
+    bool walk(PriorityAction move, double score, Next next) {
+        current.moves.push_back(move);
+        current.keys.push_back(view.action(world, move));
+        score += world.search_request_score(move) / current.moves.size();
+        bool result;
+        if (!world.may_extend_search_request(move)) {
+            result = finish(score);
+        } else {
+            const auto mark = world.changes.size();
+            const auto key = world.key;
+            const auto before = world.current_decision();
+            world.apply_legal(move);
+            const auto after = world.current_decision();
+            const bool same_request = !world.fields[closed] && world.actor() == actor
+                && (before == after || (before == Decision::priority && after == Decision::spell_target))
+                && (!attacker || world.fields[damage_source] == attacker);
+            result = same_request ? next(score) : finish(score);
+            world.restore(mark, key);
+        }
+        current.moves.pop_back();
+        current.keys.pop_back();
+        return result;
+    }
+
+    bool finish(double score) {
+        if (exhaustive && complete.size() == request_width) return false;
+        current.score = score;
+        complete.push_back(current);
+        return true;
+    }
+
+    bool enumerate(PriorityAction move, double score) {
+        if (!remaining || current.moves.size() == 24) return false;
+        --remaining;
+        return walk(move, score, [&](double value) {
+            std::vector<Candidate> next;
+            collect_request_menu(next, world, view, false, true, seed);
+            if (next.size() > request_width) return false;
+            for (const auto& row : next) {
+                if (!enumerate(row.move, value)) return false;
+            }
+            return true;
+        });
+    }
+
+    bool draw(PriorityAction move, double score, bool random) {
+        if (current.moves.size() == 24) return false;
+        return walk(move, score, [&](double value) {
+            std::vector<Candidate> next;
+            collect_request_menu(next, world, view, false, true, seed ^ cursor);
+            if (next.empty()) return false;
+            if (random) {
+                return draw(next[bounded_random(seed, cursor, static_cast<Word>(next.size()))].move, value, true);
+            }
+            const auto best = std::ranges::max_element(next, {}, [&](const auto& option) {
+                return world.search_request_score(option.move);
+            });
+            return draw(best->move, value, false);
+        });
+    }
+
+    void sample(const std::vector<Candidate>& roots) {
+        exhaustive = false;
+        std::set<std::vector<ActionKey>> seen;
+        std::vector<RequestPlan> ranked, sampled;
+        const auto propose = [&](std::size_t root, bool random, bool reserve) {
+            if (!draw(roots[root].move, 0, random)) return;
+            auto plan = std::move(complete.back());
+            complete.pop_back();
+            if (!seen.insert(plan.keys).second) return;
+            (reserve ? sampled : ranked).push_back(std::move(plan));
+        };
+        // One scored completion per first action, then draw additional legal paths.
+        for (std::size_t i = 0; i < roots.size(); ++i) propose(i, false, false);
+        for (std::size_t i = roots.size(); i < request_proposals; ++i) {
+            const auto root = bounded_random(seed, cursor, static_cast<Word>(roots.size()));
+            propose(root, true, sampled.size() < random_count);
+        }
+        std::ranges::stable_sort(ranked, std::greater<>{}, &RequestPlan::score);
+        // Keep the ordinary pass and the best scored option in the initial prefix.
+        const auto pass = std::ranges::find_if(ranked, [](const auto& plan) { return plan.moves.front() == pass_action; });
+        if (pass != ranked.end()) std::rotate(ranked.begin(), pass, pass + 1);
+        while (sampled.size() < random_count && ranked.size() > 2) {
+            const auto index = 2 + bounded_random(seed, cursor, static_cast<Word>(ranked.size() - 2));
+            sampled.push_back(std::move(ranked[index]));
+            ranked.erase(ranked.begin() + index);
+        }
+        for (auto& row : ranked) {
+            if (complete.size() == 2) break;
+            complete.push_back(std::move(row));
+        }
+        for (auto& row : sampled) complete.push_back(std::move(row));
+        for (std::size_t i = 2; i < ranked.size() && complete.size() < request_width; ++i) {
+            complete.push_back(std::move(ranked[i]));
+        }
+    }
+
+    PriorityPosition& world;
+    const InformationView& view;
+    std::uint32_t seed, cursor = 0;
+    std::size_t random_count;
+    Word actor, attacker;
+    std::size_t remaining = request_proposals;
+    bool exhaustive = true;
+    RequestPlan current;
+    std::vector<RequestPlan> complete;
+};
+
+bool composes_search_request(const std::vector<Candidate>& menu, const PriorityPosition& world) {
+    return world.fields[phase] != code(Phase::pregame)
+        && std::ranges::any_of(menu, [&](const auto& row) { return world.may_extend_search_request(row.move); });
+}
+
+void prepare_search_request(std::vector<Candidate>& menu, PriorityPosition& world, const InformationView& view,
+                            PlanDirectory& plans, std::uint32_t seed, bool compound, std::size_t random_count) {
+    limit_request_menu(menu, world, seed, random_count);
+    if (!compound || !composes_search_request(menu, world)) return;
+    const auto complete = RequestPlanBuilder(world, view, seed, random_count).build(menu);
+    if (complete.empty()) return;
+    menu.clear();
+    for (const auto& row : complete) {
+        Candidate candidate{row.keys.front(), row.moves.front()};
+        candidate.compound_score = row.score;
+        if (row.moves.size() > 1) {
+            candidate.continuation.assign(row.moves.begin() + 1, row.moves.end());
+            const auto id = static_cast<Word>(plans.size() + 1);
+            candidate.key[6] = plans.try_emplace(row.keys, id).first->second;
+        }
+        menu.push_back(std::move(candidate));
+    }
+}
+
+void add_search_payments(std::vector<Candidate>& menu, PriorityPosition& world, const InformationView& view,
+                         PlanDirectory& plans) {
+    const auto count = menu.size();
+    if (count + 4 > request_width) return;
+    std::set<std::tuple<Word, Word, Word>> tried;
+    for (std::size_t i = 0; i < count && menu.size() < count + 4 && tried.size() < 4; ++i) {
+        const auto move = menu[i].move;
+        if (!menu[i].continuation.empty() || !world.may_try_search_payment(move)
+                || !tried.emplace(move.kind, move.card, move.ability).second) continue;
+        for (const auto tap : world.search_payment_prefixes(move)) {
+            const auto key = view.action(world, tap);
+            Candidate candidate{key, tap};
+            candidate.continuation.push_back(move);
+            const auto id = static_cast<Word>(plans.size() + 1);
+            candidate.key[6] = plans.try_emplace(std::vector{key, menu[i].key}, id).first->second;
+            menu.push_back(std::move(candidate));
+            if (menu.size() == count + 4) break;
+        }
+    }
+}
+
+bool validates_mana_plan(PriorityPosition& world, const Candidate& base, std::span<const PriorityAction> sources) {
+    const auto mark = world.changes.size();
+    const auto key = world.key;
+    // Validate target bindings after producing mana. Leave the final action
+    // unapplied so probing cannot resolve the spell or open an opponent choice.
+    const auto execute = [&](PriorityAction action) {
+        if (!world.legal(action)) return false;
+        world.apply_legal(action);
+        return true;
+    };
+    bool valid = std::ranges::all_of(sources, execute) && world.legal(base.move);
+    auto previous = base.move;
+    for (const auto& next : base.continuation) {
+        if (!valid || !execute(previous) || !world.legal(next)) {
+            valid = false;
+            break;
+        }
+        previous = next;
+    }
+    world.restore(mark, key);
+    return valid;
+}
+
+void add_mana_plans(std::vector<Candidate>& menu, PriorityPosition& world, const InformationView& view,
+                    PlanDirectory& plans, std::uint32_t seed, std::size_t random_count, bool score_sources = true) {
+    if (world.current_decision() != Decision::priority) return;
+    const auto count = menu.size();
+    if (count < request_proposals) {
+        std::map<std::tuple<Word, Word, Word>, std::vector<PriorityPosition::SearchManaPayment>> payments;
+        struct PendingBase {
+            std::size_t index;
+            const std::vector<PriorityPosition::SearchManaPayment>* list;
+            std::size_t next = 0;
+        };
+        std::vector<PendingBase> pending;
+        // Keep at most eight distinct priced requests and distribute proposals
+        // round-robin across eligible moves up to the joint cap.
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto move = menu[i].move;
+            const auto price = std::tuple{move.kind, move.card, move.ability};
+            auto found = payments.find(price);
+            if (found == payments.end()) {
+                cards::ManaCost cost{};
+                Word reserved;
+                if (payments.size() == 8 || !world.search_payment_request(move, cost, reserved)) continue;
+                found = payments.emplace(price, world.search_mana_payments(move, seed, score_sources)).first;
+            }
+            if (!found->second.empty()) pending.push_back({i, &found->second});
+        }
+        for (bool progress = true; progress && menu.size() < request_proposals;) {
+            progress = false;
+            for (auto& entry : pending) {
+                if (menu.size() == request_proposals) break;
+                while (entry.next < entry.list->size()) {
+                    const auto& payment = (*entry.list)[entry.next++];
+                    const auto& base = menu[entry.index];
+                    if (!validates_mana_plan(world, base, payment.sources)) continue;
+                    Candidate candidate{base.key, payment.sources.front()};
+                    if (score_sources) {
+                        candidate.compound_score = base.continuation.empty()
+                            ? world.search_request_score(base.move) : base.compound_score;
+                        candidate.compound_score += payment.score;
+                    }
+                    candidate.continuation.assign(payment.sources.begin() + 1, payment.sources.end());
+                    candidate.continuation.push_back(base.move);
+                    candidate.continuation.insert(candidate.continuation.end(),
+                                                  base.continuation.begin(), base.continuation.end());
+                    std::vector<ActionKey> sequence;
+                    sequence.reserve(payment.sources.size() + 1);
+                    for (const auto& source : payment.sources) sequence.push_back(view.action(world, source));
+                    sequence.push_back(base.key);
+                    const auto id = static_cast<Word>(plans.size() + 1);
+                    candidate.key[6] = plans.try_emplace(std::move(sequence), id).first->second;
+                    menu.push_back(std::move(candidate));
+                    progress = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (score_sources) limit_request_menu(menu, world, seed, random_count);
 }
 
 /*!
@@ -2089,7 +2615,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         GreedyPlayoutTrace* trace, RolloutStatistics* rollout_work,
                         const std::chrono::steady_clock::time_point* deadline, bool combat_plans, UctExperimentWork* experiment,
                         TreeUpdateWork* tree_work, SimulatorChoiceWork* choice_work, std::int64_t choice_budget, int frontier_expansions,
-                        UctReuseWork* reuse_work, const UctMastBucket* mast_prior, UctMastBucket* mast_output) {
+                        UctReuseWork* reuse_work, const UctMastBucket* mast_prior, UctMastBucket* mast_output,
+                        int random_candidates) {
     const bool uniform_uct = uniform_rollout_uct(backend, config);
     if (experimental_uct_backend(backend) && !uniform_uct) return false;
     const bool frozen_mast = backend == SearchBackend::ismcts_uct_mast_frozen;
@@ -2115,6 +2642,12 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     const bool clean_amaf = backend == SearchBackend::ismcts_uct_staged_amaf_legal;
     const bool amaf = backend == SearchBackend::ismcts_uct_staged_amaf || clean_amaf;
     const bool staged_combat = backend == SearchBackend::ismcts_uct_staged || amaf;
+    const auto random_count = static_cast<std::size_t>(random_candidates);
+    const auto combat_budget = combat_menu_budget(backend, random_count);
+    const bool uniform_mana = backend == SearchBackend::ismcts_uct_uniform_mana;
+    const bool mana_requests = backend == SearchBackend::ismcts_uct_mana_requests;
+    const bool ranked_requests = mana_requests || backend == SearchBackend::ismcts_uct_ranked_requests;
+    const bool compound_root = ranked_requests && plan && !rows;
     const bool solved = backend == SearchBackend::ismcts_uct_solved;
     const bool full_menu = backend == SearchBackend::ismcts_uct_legal || solved || clean_amaf;
     const auto total_choices = [&] {
@@ -2144,7 +2677,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         choices.identify(state, view);
         if (groups_combat(state)) {
             choices.expand(menu);
-            collect_combat_plans(menu, state, view, plans, weighted || widening, config.seed);
+            collect_combat_plans(menu, state, view, plans, weighted || widening, config.seed, combat_budget);
             choices.assign_flat(menu);
         } else if (flat && choices.composes(state)) {
             choices.expand(menu);
@@ -2162,10 +2695,34 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         root_widening.collect(position);
         prepare_ranked_menu(root_widening, position, root_view, nullptr);
     } else {
-        collect_menu(root_menu, position, full_menu);
-        identify_menu(root_menu, position, root_view);
+        collect_request_menu(root_menu, position, root_view, full_menu, ranked_requests, config.seed);
         if (groups_combat(position)) {
-            collect_combat_plans(root_menu, position, root_view, plans, weighted || widening, config.seed);
+            collect_combat_plans(root_menu, position, root_view, plans, weighted || widening, config.seed, combat_budget);
+        } else if (uniform_mana) {
+            const bool may_pay = plan && std::ranges::any_of(root_menu, [&](const auto& candidate) {
+                cards::ManaCost cost{};
+                Word reserved;
+                return position.search_payment_request(candidate.move, cost, reserved);
+            });
+            if (may_pay) {
+                auto scratch = position;
+                add_mana_plans(root_menu, scratch, root_view, plans, config.seed, random_count, false);
+            }
+            limit_uniform_request_menu(root_menu, config.seed);
+        } else if (ranked_requests) {
+            const bool may_pay = (mana_requests || root_menu.size() + 4 <= request_width)
+                && std::ranges::any_of(root_menu, [&](const auto& candidate) {
+                    cards::ManaCost cost{};
+                    Word reserved;
+                    return mana_requests ? position.search_payment_request(candidate.move, cost, reserved)
+                        : position.may_try_search_payment(candidate.move);
+                });
+            if (compound_root && (may_pay || composes_search_request(root_menu, position))) {
+                auto scratch = position;
+                prepare_search_request(root_menu, scratch, root_view, plans, config.seed, true, random_count);
+                if (mana_requests) add_mana_plans(root_menu, scratch, root_view, plans, config.seed, random_count);
+                else if (may_pay) add_search_payments(root_menu, scratch, root_view, plans);
+            } else limit_request_menu(root_menu, position, config.seed, random_count);
         } else if (flat && std::ranges::any_of(root_menu, [&](const Candidate& candidate) {
             return position.composition_after(candidate.move) != Decision::priority;
         })) {
@@ -2355,10 +2912,18 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             if (!widening_menu.matches(root_widening)) return false;
             initial_widening.push_back(std::move(widening_menu));
         } else {
-            collect_menu(menu, *world, full_menu);
-            identify_menu(menu, *world, view);
+            collect_request_menu(menu, *world, view, full_menu, ranked_requests, config.seed);
             if (groups_combat(*world)) {
-                collect_combat_plans(menu, *world, view, plans, weighted || widening, config.seed);
+                collect_combat_plans(menu, *world, view, plans, weighted || widening, config.seed, combat_budget);
+            } else if (uniform_mana) {
+                if (plan) add_mana_plans(menu, *world, view, plans, config.seed, random_count, false);
+                limit_uniform_request_menu(menu, config.seed);
+            } else if (ranked_requests) {
+                prepare_search_request(menu, *world, view, plans, config.seed, compound_root, random_count);
+                if (compound_root) {
+                    if (mana_requests) add_mana_plans(menu, *world, view, plans, config.seed, random_count);
+                    else add_search_payments(menu, *world, view, plans);
+                }
             } else if (flat) flatten_menu(menu, *world, view, plans, weighted || widening);
             if (menu.size() != root_menu.size() || !std::ranges::equal(menu, root_menu,
                     std::equal_to<>{}, &Candidate::key, &Candidate::key)) return false;
@@ -2592,12 +3157,22 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             } else if (step == 0) {
                 menu = initial_menus[sample];
             } else {
-                collect_menu(menu, world, full_menu);
-                const bool forced_pass = menu.size() == 1 && menu.front().move == pass_action;
-                if (!current_view && !forced_pass) view.observe(world);
-                identify_menu(menu, world, view);
+                if (!ranked_requests || world.current_decision() != Decision::combat_damage) {
+                    collect_menu(menu, world, full_menu);
+                    const bool forced_pass = menu.size() == 1 && menu.front().move == pass_action;
+                    if (!current_view && !forced_pass) view.observe(world);
+                } else if (!current_view) view.observe(world);
+                if (ranked_requests && world.current_decision() == Decision::combat_damage) {
+                    collect_request_menu(menu, world, view, full_menu, true, config.seed);
+                } else identify_menu(menu, world, view);
                 if (groups_combat(world)) {
-                    collect_combat_plans(menu, world, view, plans, weighted || widening, config.seed);
+                    collect_combat_plans(menu, world, view, plans, weighted || widening, config.seed, combat_budget);
+                } else if (uniform_mana) {
+                    add_mana_plans(menu, world, view, plans, config.seed, random_count, false);
+                    limit_uniform_request_menu(menu, config.seed);
+                } else if (ranked_requests) {
+                    prepare_search_request(menu, world, view, plans, config.seed, true, random_count);
+                    if (mana_requests) add_mana_plans(menu, world, view, plans, config.seed, random_count);
                 } else if (flat) flatten_menu(menu, world, view, plans, weighted || widening);
                 priors(menu, world, view);
             }
@@ -2670,6 +3245,18 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             for (const auto action : move.continuation) {
                 view.observe(world);
                 record_move(action, view.action(world, action));
+                if ((ranked_requests || uniform_mana) && choice_work && new_simulator_choice(previous_choice, world.current_decision())) {
+                    if (world.current_decision() == Decision::combat_damage) {
+                        const auto [low, high] = world.search_damage_range();
+                        if (low < high) ++choice_work->tree_choices;
+                        else ++choice_work->forced_tree_choices;
+                    } else {
+                        int legal = 0;
+                        enumerate_uct_menu(world, full_menu, [&](PriorityAction) { ++legal; });
+                        if (legal > 1) ++choice_work->tree_choices;
+                        else ++choice_work->forced_tree_choices;
+                    }
+                }
                 world.apply_legal(action);
                 ++advances;
             }
@@ -2755,13 +3342,40 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     std::size_t pass_index = 0;
     const int supported_visits = std::max(4, world_count);
     double best_supported_mean = -std::numeric_limits<double>::infinity();
+    struct PaymentGroup {
+        RootActionStatistics report{};
+        const Edge* best_edge = nullptr;
+        std::size_t best_index = 0;
+    };
     if (rows) rows->reserve(root_menu.size());
+    const bool group_payments = uniform_mana && plan && position.current_decision() == Decision::priority
+        && std::ranges::any_of(root_menu, [](const auto& candidate) { return !candidate.continuation.empty(); });
+    std::map<ActionKey, std::size_t> payment_rows;
+    std::vector<PaymentGroup> payment_groups;
     for (std::size_t i = 0; i < root_menu.size(); ++i) {
         const auto& move = root_menu[i];
         const auto found = edge_directory.find({0, move.key});
         const Edge* edge = found == edge_directory.end() ? nullptr : &edges[found->second];
         const int visits = edge ? edge->visits : 0;
-        if (rows) rows->push_back({move.move, visits, visits ? edge->total / visits : 0.0});
+        if (group_payments) {
+            auto base = move.key;
+            base[6] = 0;
+            const auto [row, inserted] = payment_rows.try_emplace(base, payment_groups.size());
+            if (inserted) {
+                auto& group = payment_groups.emplace_back();
+                group.report.action = move.continuation.empty() ? move.move : move.continuation.back();
+            }
+            auto& group = payment_groups[row->second];
+            group.report.visits += visits;
+            if (visits) {
+                group.report.mean_value += edge->total;
+                if (!group.best_edge || std::pair{visits, edge->total}
+                        > std::pair{group.best_edge->visits, group.best_edge->total}) {
+                    group.best_edge = edge;
+                    group.best_index = i;
+                }
+            }
+        } else if (rows) rows->push_back({move.move, visits, visits ? edge->total / visits : 0.0});
         if (!visits) continue;
         ++summary.covered_actions;
         if (!deferred.empty() && visits >= supported_visits) {
@@ -2777,6 +3391,27 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         }
     }
     if (!best) return false;
+    if (group_payments) {
+        // Choose the policy action by its total visits, then execute its
+        // strongest payment edge. The training report uses the same grouping.
+        const auto group = std::ranges::max_element(payment_groups, {}, [](const auto& entry) {
+            return std::pair{entry.report.visits, entry.report.mean_value};
+        });
+        best = group->best_edge;
+        best_index = group->best_index;
+        if (rows) {
+            summary.root_actions = static_cast<Word>(payment_groups.size());
+            summary.covered_actions = 0;
+            for (auto& entry : payment_groups) {
+                auto& row = entry.report;
+                if (row.visits) {
+                    ++summary.covered_actions;
+                    row.mean_value /= row.visits;
+                }
+                rows->push_back(row);
+            }
+        }
+    }
     if (adaptive_pick) {
         best_index = *adaptive_pick;
         best = &edges[edge_directory.at({0, root_menu[best_index].key})];

@@ -7,6 +7,10 @@
  */
 #include "engine/priority_state.hpp"
 
+#include <numeric>
+#include <set>
+#include <utility>
+
 using namespace cards;
 using namespace cards::detail;
 
@@ -44,6 +48,186 @@ bool consume_mana(Pool& pool, const ManaCost& cost) noexcept {
     }
     return generic == 0;
 }
+}
+
+bool PriorityPosition::search_payment_request(PriorityAction action, ManaCost& cost, Word& reserved) const noexcept {
+    if (current_decision() != Decision::priority || fields[phase] == code(Phase::pregame)
+            || !(fields[menu_flags] & MenuFlag::offer_mana) || has_replacements()) return false;
+    reserved = no_target;
+    if (action.kind == code(ActionKind::cast)) {
+        cost = spell_cost(actor(), definition(action.card), cards::cast_payment(action.ability));
+    } else if (action.kind == code(ActionKind::activate)) {
+        const auto& ability = definition(action.card).activations[cards::activation_index(action.ability)];
+        if (ability.mana) return false;
+        reserved = ability.tap ? action.card : no_target;
+        cost = cards::payment_cost(ability.cost, ability.payments, cards::activation_payment(action.ability));
+    } else {
+        return false;
+    }
+    return cost.generic || cost.colored || cost.multicolored();
+}
+
+/*!
+ * @brief Generate bounded, executable payment alternatives for one cast or activation.
+ *
+ * The search walker ranks and prunes the resulting complete actions. A proposal
+ * enters that menu only if its sources are legal in sequence and its pool alone
+ * pays the cost. The ordinary payer stays responsible for cost settlement.
+ */
+std::vector<PriorityPosition::SearchManaPayment> PriorityPosition::search_mana_payments(
+        PriorityAction action, std::uint32_t seed, bool score_sources) {
+    constexpr std::size_t max_alternatives = 64;
+    constexpr int visit_budget = 256;
+    struct Option {
+        PriorityAction action;
+        Word color, amount;
+    };
+    struct PaymentSource {
+        std::vector<Option> options;
+        double penalty;
+        bool land;
+    };
+    std::vector<SearchManaPayment> results;
+    ManaCost cost{};
+    Word reserved;
+    if (!search_payment_request(action, cost, reserved)) return results;
+    const Word who = actor();
+    const auto get_pool = [&] {
+        Pool pool{};
+        for (int c = 0; c < color_count; ++c) pool[c] = fields[mana + 2 * c + who];
+        return pool;
+    };
+    const auto starting_pool = get_pool();
+    auto scratch_pool = starting_pool;
+    if (consume_mana(scratch_pool, cost)) return results;
+
+    std::vector<PaymentSource> sources;
+    for (int b = 0; b < layout.blocks; ++b) {
+        Mask candidates = mana_creatures[b] & mask(layout.zone(Zone::battlefield) + b)
+            & controller_mask(who, b) & ~mask(layout.tapped + b);
+        for (int c = 0; c < color_count; ++c) candidates |= untapped_lands(who, c, b);
+        for (; candidates; candidates &= candidates - 1) {
+            const Word card = b * block_bits + std::countr_zero(candidates);
+            if (card == reserved) continue;
+            const auto& def = definition(card);
+            PaymentSource source{{}, score_sources && !def.land() ? permanent_value(card, true) : 0.0, def.land()};
+            if (def.land()) {
+                const PriorityAction tap{code(ActionKind::tap_mana), card, no_target};
+                if (legal(tap)) source.options.push_back({tap, static_cast<Word>(def.color), 1});
+            } else {
+                for (Word i = 0; i < static_cast<Word>(def.activations.size()); ++i) {
+                    const auto& ability = def.activations[i];
+                    if (!ability.mana || !ability.tap || ability.cost.generic || ability.cost.colored
+                            || ability.cost.multicolored() || !ability.payments.empty()
+                            || ability.sacrifice_subtype != Subtype::none) continue;
+                    const PriorityAction use{code(ActionKind::activate), card, no_target, i};
+                    if (legal(use)) {
+                        source.options.push_back({use, static_cast<Word>(ability.mana.color), produced_mana(who, ability.mana)});
+                    }
+                }
+            }
+            if (!source.options.empty()) sources.push_back(std::move(source));
+        }
+    }
+    if (sources.empty() || (sources.size() == 1 && sources[0].options.size() == 1)) return results;
+    if (std::ranges::all_of(sources, [&](const auto& source) {
+        return source.land && source.options.front().color == sources.front().options.front().color;
+    })) return results;
+
+    // Same floating mana, remaining lands by color, and tapped mana creatures
+    // are treated as the same payment result in this bounded search menu.
+    const auto signature = [&] {
+        std::array<Word, 2 * color_count + block_count> outcome{};
+        for (int c = 0; c < color_count; ++c) {
+            outcome[c] = fields[mana + 2 * c + who];
+            for (int b = 0; b < layout.blocks; ++b) outcome[color_count + c] += std::popcount(untapped_lands(who, c, b));
+        }
+        for (int b = 0; b < layout.blocks; ++b) {
+            outcome[2 * color_count + b] = std::bit_cast<Word>(mana_creatures[b] & mask(layout.tapped + b));
+        }
+        return outcome;
+    };
+    const auto mark = changes.size();
+    const auto saved_key = key;
+    pay_mana(who, cost, reserved);
+    std::set seen{signature()};
+    restore(mark, saved_key);
+    std::set<std::vector<std::pair<Word, Word>>> tried;
+    std::vector<PriorityAction> path;
+    std::vector<std::size_t> order(sources.size());
+    std::iota(order.begin(), order.end(), 0);
+    if (score_sources) std::ranges::stable_sort(order, {}, [&](std::size_t ix) { return sources[ix].penalty; });
+
+    const auto add = [&](double penalty) {
+        std::vector<std::pair<Word, Word>> id;
+        for (const auto& source : path) id.emplace_back(source.card, source.ability);
+        std::ranges::sort(id);
+        if (!tried.insert(std::move(id)).second) return;
+        bool valid = true;
+        for (const auto& source : path) {
+            if (!legal(source)) {
+                valid = false;
+                break;
+            }
+            apply_legal(source);
+        }
+        auto pool = get_pool();
+        if (valid && consume_mana(pool, cost) && legal(action)) {
+            pay_mana(who, cost, reserved);
+            if (seen.insert(signature()).second) results.push_back({path, -penalty});
+        }
+        restore(mark, saved_key);
+    };
+
+    std::uint32_t cursor = 0;
+    // Search a preferred order and two seeded permutations so a long tail of
+    // equivalent basic lands cannot consume all work ahead of other colors.
+    for (int pass = 0; pass < 3 && results.size() < max_alternatives; ++pass) {
+        if (pass || !score_sources) {
+            for (std::size_t i = order.size(); i > 1; --i) {
+                std::swap(order[i - 1], order[bounded_random(seed, cursor, static_cast<Word>(i))]);
+            }
+        }
+        std::vector<Pool> available(order.size() + 1);
+        for (std::size_t i = order.size(); i-- > 0;) {
+            Pool output{};
+            for (const auto& option : sources[order[i]].options) {
+                output[option.color] = std::max(output[option.color], option.amount);
+            }
+            for (int c = 0; c < color_count; ++c) available[i][c] = available[i + 1][c] + output[c];
+        }
+        int remaining = visit_budget;
+        const auto visit = [&](auto&& recurse, std::size_t start, Pool pool, double penalty) -> void {
+            if (!remaining || results.size() == max_alternatives) return;
+            --remaining;
+            auto paid = pool;
+            if (consume_mana(paid, cost)) {
+                add(penalty);
+                return;
+            }
+            if (path.size() == 24) return;
+            auto total = pool;
+            for (int c = 0; c < color_count; ++c) total[c] += available[start][c];
+            if (!consume_mana(total, cost)) return;
+            std::array<bool, color_count> used_lands{};
+            for (std::size_t i = start; i < order.size() && remaining && results.size() < max_alternatives; ++i) {
+                const auto& source = sources[order[i]];
+                if (source.land && std::exchange(used_lands[source.options.front().color], true)) continue;
+                for (const auto& option : source.options) {
+                    if (pool[option.color] >= cost.required(option.color) + cost.generic
+                            || pool[option.color] + option.amount > pool_limit) continue;
+                    path.push_back(option.action);
+                    pool[option.color] += option.amount;
+                    recurse(recurse, i + 1, pool, penalty + source.penalty + 0.05);
+                    pool[option.color] -= option.amount;
+                    path.pop_back();
+                }
+            }
+        };
+        visit(visit, 0, starting_pool, 0.0);
+        if (remaining) break; // An exhaustive traversal already found every result.
+    }
+    return results;
 }
 
 /*!

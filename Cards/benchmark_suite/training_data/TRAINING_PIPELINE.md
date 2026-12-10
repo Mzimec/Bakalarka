@@ -209,3 +209,40 @@ Na shodných 6 665 kořenech z 72 replayovaných tréninkových partií přijím
 původní encoder 5 888 kořenů (88,3 %) a rozšířený 6 646 (99,7 %). V tomto
 vzorku přibylo 758 dříve odmítnutých kořenů. Toto srovnání je v
 `runs/history-pipeline-final/coverage/audit.json`.
+
+## Učitel s volbou zdrojů many ve stromu
+
+`--teacher uct-uniform-mana` přidává do stromu alternativní legální
+platby. Vyhledávání používá uniformní rollout a terminální odměnu
+stejně jako `uct-uniform`. V rolloutu provede cenu běžný automatický
+platič a vynechá se sestavení platebních alternativ.
+
+Generátor plateb používá pořadí zdrojů promíchané ze seedu. Široká
+nabídka prioritních akcí zachovává `pass` a doplňuje náhodný výběr do
+64 kandidátů. Strom si počítá hodnotu jednotlivých plateb. Při výběru
+akce a v tréninkových datech se návštěvy všech plateb stejného kouzla
+nebo schopnosti sčítají a Q se váží počtem návštěv. Hra pak provede
+vybranou platbu. Encoder dál přijímá jeden záznam na kouzlo nebo
+aktivaci s danými cíli a cenovou variantou.
+
+Z kořene repozitáře.
+
+```powershell
+cmake --build --preset msvc-release --target cards_priority
+$run = 'Cards/benchmark_suite/training_data/runs/uct-uniform-mana-512'
+New-Item -ItemType Directory -Path $run
+$library = "$run/native-teacher.dll"
+Copy-Item Cards/artifacts/cpp-priority-build/Release/cards_priority.dll $library
+& .venv/Scripts/python.exe -B Cards/tools/train_native.py collect --output "$run/dataset" --library $library --teacher uct-uniform-mana --games-per-matchup 1000 --validation-games 100 --holdout-deck red --jobs 8 --worlds 8 --iterations 512 --depth 16
+```
+
+Ověřovací sběr při 64 trajektoriích vytvořil 199 tréninkových a 124
+validačních pozic z deseti partií. Audit přehrál šest tréninkových
+partií ze stejné kopie DLL. Nativní test potvrzuje sloučení statistik
+plateb za `Counterspell` a shodu počtů kroků i konců rolloutu s původním
+`uct-uniform` na stejné pozici a seedu.
+
+V pilotních 20 partiích při cíli 6 000 simulovaných voleb na hledání
+vyšel výsledek 10:10 proti `uct-uniform`. Průměrná doba hledání při
+souběhu dvou partií byla 6,79 ms oproti 6,21 ms. Takto malý běh
+ověřuje zapojení a dává orientační cenu prohledávání plateb.

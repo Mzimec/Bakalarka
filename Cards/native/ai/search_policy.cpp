@@ -5,12 +5,110 @@
  * Supplies action scores used to order candidates and construct heuristic search priors.
  * The scoring consumes the current decision and the legal action supplied by the rules.
  */
-#include "../engine/priority_state.hpp"
+#include "combat_ordering.hpp"
 
 #include <cmath>
 
 using namespace cards;
 using namespace cards::detail;
+
+CombatOrdering::CombatOrdering(const PriorityPosition& world)
+    : attacking(world.current_decision() == Decision::attackers) {
+    life = world.fields[cards::detail::life + (attacking ? 1 - world.actor() : world.actor())];
+    std::vector<Word> ready;
+    for (Word card = 0; card < world.fields[card_count]; ++card) {
+        if (!world.in_zone(card, Zone::battlefield) || !world.is_creature(card)) continue;
+        auto& row = creatures[card];
+        row.keywords = world.keywords(card);
+        row.damage = std::max(0, world.power(card)) * ((row.keywords & double_strike) ? 2 : 1);
+        row.health = std::max(1, world.toughness(card) - world.fields[world.layout.damage + card]);
+        row.value = world.permanent_value(card, true);
+        if (world.has_bit(world.layout.attackers, card)) attackers.push_back(card);
+        if (world.has_bit(world.layout.blockers, card)) {
+            committed_blocks.push_back({code(ActionKind::block), card, world.fields[world.layout.blocking + card] - 1});
+        }
+        if (attacking && world.controller_of(card) != world.actor() && !world.has_bit(world.layout.tapped, card)
+                && !(row.keywords & cant_block) && !world.attached_restricts(card, &AuraRule::restrict_combat)) {
+            ready.push_back(card);
+        }
+    }
+    defenders = static_cast<Word>(ready.size());
+    if (!attacking) return;
+    for (Word card = 0; card < world.fields[card_count]; ++card) {
+        const auto& attack = creatures[card];
+        if (!attack.damage || (attack.keywords & unblockable)) continue;
+        for (const auto blocker : ready) {
+            const auto& defense = creatures[blocker];
+            if ((attack.keywords & flying) && !(defense.keywords & (flying | reach))) continue;
+            const Word lethal = (attack.keywords & deathtouch) ? 1 : defense.health;
+            const Word prevented = (attack.keywords & trample) ? std::min(attack.damage, lethal) : attack.damage;
+            const bool kills_blocker = attack.damage >= lethal && !(defense.keywords & indestructible);
+            const bool first_kill = kills_blocker && (attack.keywords & (first_strike | double_strike))
+                && !(defense.keywords & (first_strike | double_strike));
+            const bool loses_attacker = !(attack.keywords & indestructible) && !first_kill && defense.damage
+                && ((defense.keywords & deathtouch) || defense.damage >= attack.health);
+            const BlockEstimate estimate{prevented, (loses_attacker ? attack.value : 0.0)
+                - (kills_blocker ? defense.value : 0.0)};
+            if (estimate.penalty() > defenses[card].penalty()) defenses[card] = estimate;
+        }
+    }
+}
+
+double CombatOrdering::score_attack(std::span<const PriorityAction> moves) const noexcept {
+    std::array<BlockEstimate, cards_capacity> estimates;
+    std::size_t count = 0;
+    Word damage = 0;
+    const auto include = [&](Word card) {
+        damage += creatures[card].damage;
+        if (defenses[card].penalty() > 0) estimates[count++] = defenses[card];
+    };
+    for (const auto card : attackers) include(card);
+    for (const auto& action : moves) {
+        if (action.kind == code(ActionKind::attack)) include(action.card);
+    }
+    std::ranges::sort(std::span(estimates).first(count), std::greater<>{}, [](const BlockEstimate& estimate) {
+        return std::pair{estimate.penalty(), estimate.prevented};
+    });
+    double losses = 0;
+    for (std::size_t i = 0; i < std::min(count, static_cast<std::size_t>(defenders)); ++i) {
+        damage -= estimates[i].prevented;
+        losses += estimates[i].loss;
+    }
+    return damage - losses + (damage >= life ? 48.0 : 0.0);
+}
+
+double CombatOrdering::score_block(std::span<const PriorityAction> moves) const noexcept {
+    struct Group { Word health = 0, damage = 0; bool deathtouch = false; };
+    std::array<Group, cards_capacity> groups{};
+    double value = 0;
+    const auto assign = [&](PriorityAction action) {
+        if (action.kind != code(ActionKind::block)) return;
+        const auto& blocker = creatures[action.card];
+        const auto& attacker = creatures[action.target];
+        auto& group = groups[action.target];
+        const Word needed = (attacker.keywords & deathtouch) ? 1 : blocker.health;
+        const bool dies = attacker.damage - group.health >= needed && !(blocker.keywords & indestructible);
+        if (dies) value -= blocker.value;
+        group.health += needed;
+        if (dies && (attacker.keywords & (first_strike | double_strike))
+                && !(blocker.keywords & (first_strike | double_strike))) return;
+        group.damage += blocker.damage;
+        group.deathtouch |= blocker.damage && (blocker.keywords & deathtouch);
+    };
+    for (const auto action : committed_blocks) assign(action);
+    for (const auto action : moves) assign(action);
+    Word damage = 0;
+    for (const auto card : attackers) {
+        const auto& attacker = creatures[card];
+        const auto& group = groups[card];
+        if ((group.damage >= attacker.health || group.deathtouch) && !(attacker.keywords & indestructible)) {
+            value += attacker.value;
+        }
+        if (!group.health) damage += attacker.damage;
+        else if (attacker.keywords & trample) damage += std::max(0, attacker.damage - group.health);
+    }
+    return value - damage - (damage >= life ? 48.0 : 0.0);
+}
 
 bool PriorityPosition::can_probe_delayed_cast(PriorityAction action) const noexcept {
     if (action.kind != code(ActionKind::cast) || action.target != no_target || action.second_target != no_target
@@ -164,6 +262,144 @@ double PriorityPosition::permanent_value(Word card, bool on_board) const noexcep
         if (!pacified && !(abilities & cant_block)) value += 0.3 * attack + 0.15 * health;
     }
     return value;
+}
+
+// Probe the existing payer with a land tapped first. A different physical copy
+// of the same land is only interesting when the remaining resources differ.
+bool PriorityPosition::may_try_search_payment(PriorityAction action) const noexcept {
+    using namespace cards::detail;
+    if (current_decision() != Decision::priority || fields[phase] == code(Phase::pregame)
+            || !(fields[menu_flags] & MenuFlag::offer_mana) || has_replacements()) return false;
+    if (action.kind == code(ActionKind::cast)) {
+        const auto& def = definition(action.card);
+        return !def.uses_target_draft(action.ability)
+            && spell_cost(actor(), def, cards::cast_payment(action.ability)).generic > 0;
+    }
+    if (action.kind == code(ActionKind::activate)) {
+        const auto& ability = definition(action.card).activations[cards::activation_index(action.ability)];
+        return !ability.mana && cards::payment_cost(ability.cost, ability.payments,
+            cards::activation_payment(action.ability)).generic > 0;
+    }
+    return false;
+}
+
+std::vector<PriorityAction> PriorityPosition::search_payment_prefixes(PriorityAction action) {
+    using namespace cards::detail;
+    std::vector<PriorityAction> options;
+    if (!may_try_search_payment(action)) return options;
+    const auto who = actor();
+    auto reserved = no_target;
+    const auto cost = [&] {
+        const auto& def = definition(action.card);
+        if (action.kind == code(ActionKind::cast)) return spell_cost(who, def, cards::cast_payment(action.ability));
+        const auto& ability = def.activations[cards::activation_index(action.ability)];
+        if (ability.tap) reserved = action.card;
+        return cards::payment_cost(ability.cost, ability.payments, cards::activation_payment(action.ability));
+    }();
+    const auto remaining = [&] {
+        std::array<Word, color_count + block_count> result{};
+        for (int c = 0; c < color_count; ++c) {
+            result[c] = fields[mana + 2 * c + who];
+            for (int b = 0; b < layout.blocks; ++b) result[c] += std::popcount(untapped_lands(who, c, b));
+        }
+        // A mana creature can have a separate tactical role even on the same color.
+        for (int b = 0; b < layout.blocks; ++b) {
+            result[color_count + b] = std::bit_cast<Word>(mana_creatures[b] & mask(layout.tapped + b));
+        }
+        return result;
+    };
+    const auto mark = changes.size();
+    const auto before = key;
+    pay_mana(who, cost, reserved);
+    const auto ordinary = remaining();
+    std::array<Word, color_count> spare;
+    spare.fill(no_target);
+    for (int c = 0; c < color_count; ++c) {
+        for (int b = 0; b < layout.blocks; ++b) {
+            const auto group = untapped_lands(who, c, b);
+            if (!group) continue;
+            spare[c] = b * block_bits + std::countr_zero(group);
+            break;
+        }
+    }
+    restore(mark, before);
+    auto previous = ordinary;
+    for (const auto land : spare) {
+        if (land == no_target) continue;
+        const PriorityAction tap{code(ActionKind::tap_mana), land, no_target};
+        if (!legal(tap)) continue;
+        apply_legal(tap);
+        if (legal(action)) {
+            pay_mana(who, cost, reserved);
+            const auto alternative = remaining();
+            if (alternative != ordinary && alternative != previous) {
+                options.push_back(tap);
+                previous = alternative;
+            }
+        }
+        restore(mark, before);
+        if (options.size() == 2) break;
+    }
+    return options;
+}
+
+bool PriorityPosition::may_extend_search_request(PriorityAction action) const noexcept {
+    const auto request = current_decision();
+    if (request == Decision::discard || request == Decision::choose_move) return fields[decision_remaining] > 1;
+    if (request == Decision::trigger_order) return true;
+    if (request == Decision::combat_damage) {
+        const Word attacker = fields[damage_source] - 1;
+        const Word next = next_blocker(attacker, action.card);
+        return action.target < fields[decision_remaining] && next != no_target
+            && ((keywords(attacker) & trample) || next_blocker(attacker, next) != no_target);
+    }
+    return (request == Decision::priority || request == Decision::spell_target)
+        && composition_after(action) == Decision::spell_target;
+}
+
+double PriorityPosition::search_request_score(PriorityAction action) const noexcept {
+    const auto kind = static_cast<ActionKind>(action.kind);
+    if (kind == ActionKind::cast && action.second_target != no_target
+            && definition(action.card).immediate.op == Op::creature_deals_damage) {
+        const Word target = action.second_target;
+        const Word amount = std::max(0, power(action.target));
+        const auto abilities = keywords(action.target);
+        const bool killed = !(keywords(target) & indestructible) && amount
+            && ((abilities & deathtouch) || amount >= toughness(target) - fields[layout.damage + target]);
+        return killed ? permanent_value(target, true) : 0.05 * amount;
+    }
+    if (kind == ActionKind::assign_damage) {
+        const Word attacker = fields[damage_source] - 1;
+        const Word lethal = std::max(1, toughness(action.card) - fields[layout.damage + action.card]);
+        const Word useful = (keywords(attacker) & deathtouch) ? 1 : lethal;
+        double score = prior_score(action) - 0.01 * std::max(0, action.target - useful);
+        if (!may_extend_search_request(action)) {
+            const Word rest = fields[decision_remaining] - action.target;
+            const Word next = next_blocker(attacker, action.card);
+            if (next != no_target && rest && !(keywords(attacker) & trample)) {
+                score += prior_score({code(ActionKind::assign_damage), next, rest});
+            } else if (next == no_target && (keywords(attacker) & trample)) {
+                score += rest >= fields[life + 1 - actor()] ? 1000.0 : 0.2 * rest;
+            }
+        }
+        return score;
+    }
+    if (kind == ActionKind::order_trigger) {
+        const auto row = pending_trigger(action.target);
+        const auto& rule = trigger_rule(row.card, row.ability, row.source_facts.kind);
+        // A draw put on the stack before scry lets the scry resolve first.
+        return rule.command.op == Op::draw ? 0.5 : 0.0;
+    }
+    return prior_score(action);
+}
+
+std::pair<Word, Word> PriorityPosition::search_damage_range() const noexcept {
+    return {minimum_damage_to_current_blocker(), fields[decision_remaining]};
+}
+
+Word PriorityPosition::search_damage_lethal(PriorityAction action) const noexcept {
+    const Word lethal = std::max(0, toughness(action.card) - fields[layout.damage + action.card]);
+    return (keywords(fields[damage_source] - 1) & deathtouch) ? std::min(1, lethal) : lethal;
 }
 
 /*!
