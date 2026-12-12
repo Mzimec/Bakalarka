@@ -15,6 +15,7 @@
 #include <iostream>
 #include <memory>
 #include <span>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -658,6 +659,20 @@ void test_complete_combat_plans() {
         for (const auto action : std::span(plan).first(count)) apply(position.get(), action);
         require(view(position.get()).decision != duel.decision, "bounded search did not complete the declaration");
         check_undo(position.get(), 0, original, before);
+        for (const int width : {8, 16, 32, 64}) {
+            CandidateSearchWork work{};
+            const CandidateSearchOptions random{width, width, 0};
+            require(cards_priority_candidate_search(position.get(), &config, &random, &result,
+                        plan.data(), plan.size(), &count, &work)
+                    && result.root_actions == (attack ? width : std::min(width, 9))
+                    && work.scored_proposals == 0 && work.ranking.calls == 0 && work.combat_plans > 0,
+                    "random-only search must honor its widths without ranking declarations");
+            if (attack) require(work.proposals > 0 && work.random_attempts > 0,
+                                "wide randomized combat must use the proposal sampler");
+            for (const auto action : std::span(plan).first(count)) apply(position.get(), action);
+            require(view(position.get()).decision != duel.decision, "random-only search did not complete the declaration");
+            check_undo(position.get(), 0, original, before);
+        }
         for (const auto staged : {SearchBackend::ismcts_uct_staged, SearchBackend::ismcts_uct_staged_amaf,
                                   SearchBackend::ismcts_uct_staged_amaf_legal}) {
             require(cards_priority_choose_plan(position.get(), &config, staged, &result, plan.data(), plan.size(), &count)
@@ -1425,6 +1440,32 @@ void test_bounded_search_hides_opponent_assignment(const PooledModel* model = nu
                     && results[i].search.trajectories == trajectories && results[i].worlds == 4
                     && results[i].root_actions > atomic_actions && results[i].search.nodes > 1,
                     "bounded search must visit multiple decisions and retain distinct payments");
+            check_undo(game.position.get(), 0, game.image, key);
+            const auto signature = [&](const SampledSearchResult& result) {
+                return std::tuple{result.search.choice, result.search.trajectories, result.search.nodes,
+                    result.search.advances, result.search.max_undo, result.worlds, result.root_actions,
+                    result.covered_actions, result.mean_value, result.history_worlds};
+            };
+            const CandidateSearchOptions reuse{0, 0, 1};
+            CandidateSearchWork cache_work{}, reference_work{};
+            SampledSearchResult cached{}, reference{};
+            std::array<PriorityAction, cards_capacity> cached_plan{};
+            std::size_t cached_count = 0;
+            const CandidateSearchOptions uncached{};
+            require(cards_priority_candidate_search(game.position.get(), &config, &uncached, &reference,
+                        cached_plan.data(), cached_plan.size(), &cached_count, &reference_work)
+                    && signature(reference) == signature(results[i]),
+                    "profiling must preserve the bounded search");
+            require(cards_priority_candidate_search(game.position.get(), &config, &reuse, &cached,
+                        cached_plan.data(), cached_plan.size(), &cached_count, &cache_work)
+                    && signature(cached) == signature(results[i])
+                    && std::ranges::equal(std::span(cached_plan).first(cached_count), std::span(plans[i]).first(counts[i]))
+                    && cache_work.trajectory_fingerprint == reference_work.trajectory_fingerprint
+                    && cache_work.cache_hits > 0 && cache_work.cache_entries > 0,
+                    "exact-path caching must preserve plan and search statistics in every hidden-hand fixture");
+            if (model) require(cache_work.cached_priors > 0 && cached.neural_priors < results[i].neural_priors
+                                && cached.neural_values == results[i].neural_values,
+                                "revisiting an exact decision path should skip policy inference");
             check_undo(game.position.get(), 0, game.image, key);
             if (!model) continue;
             require(results[i].neural_priors > 0 && results[i].neural_values > 0,

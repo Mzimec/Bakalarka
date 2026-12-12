@@ -463,6 +463,28 @@ struct SampledSearchResult {
     std::int32_t history_candidates, history_draws;
 };
 
+// Experimental settings for bounded neural search. A zero width uses ranked combat.
+struct CandidateSearchOptions {
+    std::int32_t root_random_width = 0, internal_random_width = 0;
+    std::int32_t cache_menus = 0;
+};
+
+struct SearchStageWork {
+    std::uint64_t calls, wall_ns;
+};
+
+struct CandidateSearchWork {
+    SearchStageWork atomic, combat, ranking, requests, mana, filtering, policy, value, apply, rollback, sampling, tree;
+    std::uint64_t state_encoding_ns, action_encoding_ns, forward_ns, encoded_actions;
+    std::uint64_t proposals, scored_proposals, random_attempts, combat_plans, request_plans, mana_plans;
+    std::uint64_t discarded_candidates;
+    std::uint64_t node_visits, internal_menus, repeated_internal_menus;
+    std::uint64_t cache_hits, cache_misses, cached_priors, cache_entries, cache_payload_bytes;
+    std::uint64_t trajectory_fingerprint;
+    struct MenuWork { std::uint64_t menus, candidates; };
+    MenuWork by_request[20], by_depth[192];
+};
+
 /*!
  * @brief Sampled result with statistics for nodes shared across worlds.
  */
@@ -791,6 +813,10 @@ CARDS_API int cards_priority_choose_search(PriorityPosition* position, const Sam
 CARDS_API int cards_priority_choose_plan(PriorityPosition* position, const SampledSearchConfig* config,
     SearchBackend backend, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
     std::size_t* count) noexcept;
+// Search with experimental combat limits and optional exact-path caching. Work scopes are opt-in.
+CARDS_API int cards_priority_candidate_search(const PriorityPosition* position, const SampledSearchConfig* config,
+    const CandidateSearchOptions* options, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
+    std::size_t* count, CandidateSearchWork* work) noexcept;
 /*! @brief Return a ranked-request plan with an explicit number of random candidates. */
 CARDS_API int cards_priority_choose_ranked_plan(PriorityPosition* position, const SampledSearchConfig* config,
     int random_candidates, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
@@ -868,6 +894,10 @@ CARDS_API int cards_play_uct_reuse_match(const GameConfig* game, const MatchAgen
 /*! @brief Match supported search agents under the same cooperative decision deadline. */
 CARDS_API int cards_play_timed_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, NativeDecisionObserver observer, void* context, std::int64_t budget_ns) noexcept;
+// Compare two bounded agents with independent combat limits and optional exact-path caching.
+CARDS_API int cards_play_candidate_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+    NativeMatchReport* output, NativeDecisionObserver observer, void* context, std::int64_t budget_ns,
+    const CandidateSearchOptions* seat_options) noexcept;
 /*! @brief Lend the live root, actor knowledge and canonical action visits before committing a searched move. */
 CARDS_API int cards_play_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, NativeTrainingObserver observer, void* context) noexcept;

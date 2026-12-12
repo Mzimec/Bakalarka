@@ -202,6 +202,40 @@ for 11 positions each. The ordinary and bounded fixed arms retained
 50 and 47 policy targets. The pilot checks the benchmark wiring and
 training masks. It does not estimate long-game tail performance.
 
+### Completed 100-seed collection
+
+All four arms completed the same 100 seeds. Times are worker CPU
+seconds per game. Every game remains in the timing summary, including
+games that reached a cap.
+
+| Arm | Mean | Median | p90 | p99 | Max | Positions | Policy targets | Positions at turn 30+ | Capped games |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ordinary fixed | 128.66 | 42.62 | 218.87 | 1,354.70 | 2,033.11 | 2,415 | 2,415 | 144 | 3 |
+| Bounded fixed | 84.72 | 28.77 | 122.48 | 967.07 | 1,598.69 | 2,426 | 2,426 | 159 | 4 |
+| Ordinary tiered | 33.65 | 11.11 | 55.70 | 482.40 | 588.48 | 2,417 | 611 | 168 | 3 |
+| Bounded tiered | 12.39 | 6.84 | 24.87 | 96.43 | 170.33 | 2,359 | 592 | 92 | 0 |
+
+Bounded fixed reduced total CPU by 34% versus ordinary fixed and was
+faster on 76 seeds. Bounded tiered reduced total CPU by 63% versus
+ordinary tiered and was faster on 82 seeds. Bounded tiered produced a retained
+policy target per 2.09 CPU seconds versus 3.49 for bounded fixed. It
+retained fewer examples at turn 30 or later. These are counts from the
+same reservoir settings, so they describe the training data actually
+saved.
+
+Gameplay divergence matters. White–red seed `133030006` took 71.73 s
+in ordinary fixed and 564.44 s in bounded fixed. They reached turns 15
+and 35 respectively. The same seed took 588.48 s in ordinary tiered
+and 19.14 s in bounded tiered, ending on turns 43 and 21. White–blue
+seed `129030008` finished naturally on turn 47 in ordinary fixed after
+2,033.11 s, and on turn 49 in bounded tiered after 170.33 s. The paired
+position experiments are needed to measure cost on the same board.
+
+The per-seed result is in `runs/bounded-architecture-100/summary.json`.
+This collection predates the opt-in random combat and menu cache
+experiments. Neither feature contributed to its timing improvements.
+Their follow-up is documented in [Bounded candidate generation and search-local reuse](MCTS_CANDIDATE_EXPERIMENT.md).
+
 ## Separate playing-strength arena
 
 Use the same model on both sides to isolate the architectural change.

@@ -61,6 +61,10 @@ class SelfPlayExploration(c.Structure):
                 ("move_temperature", c.c_double), ("temperature_turns", c.c_int32)]
 
 
+class CandidateSearchOptions(c.Structure):
+    _fields_ = [(name, c.c_int32) for name in ("root_random_width", "internal_random_width", "cache_menus")]
+
+
 EXPLORATION_DEFAULTS = dict(root_noise=0.0, root_concentration=10.0, move_temperature=0.0, temperature_turns=0)
 TRAINING_CHEAP_SEARCH = 4
 TIERED_BUDGET = dict(version=2, full_probability=0.25, main=[48, 256], attackers=[48, 256],

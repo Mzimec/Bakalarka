@@ -1337,18 +1337,20 @@ struct EntityEncoder {
 static bool predict_entities_impl(const PooledModel& model, const PriorityPosition& position, int viewer,
         const SearchKnowledge& knowledge, std::span<const PriorityAction> menu, std::vector<double>& logits,
         double& value, const PublicHistorySummary* history, std::unique_ptr<EntityWorkspace>& workspace,
-        bool dense, RequirementPredictionProfile* profile, bool track_growth) {
+        bool dense, RequirementPredictionProfile* profile, bool track_growth, CandidateSearchWork* search_work = nullptr) {
     using Clock = std::chrono::steady_clock;
-    auto started = profile ? Clock::now() : Clock::time_point{};
-    const auto finish = [&](std::uint64_t RequirementPredictionProfile::* section) {
-        if (!profile) return;
+    auto started = profile || search_work ? Clock::now() : Clock::time_point{};
+    const auto finish = [&]() {
+        if (!profile && !search_work) return std::uint64_t{0};
         const auto now = Clock::now();
-        profile->*section += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - started).count());
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - started).count();
         started = now;
+        return static_cast<std::uint64_t>(elapsed);
     };
     if (!workspace) workspace = std::make_unique<EntityWorkspace>();
     EntityEncoder encoder(model, position, viewer, knowledge, *workspace, dense, track_growth ? profile : nullptr);
     if (!encoder.board(history, true)) return false;
+    if (search_work) search_work->state_encoding_ns += finish();
     const std::array decks{encoder.cached_decks[0].get(), encoder.cached_decks[1].get()};
     const auto requirements = encoder.relation_requirements.view();
     if (profile) {
@@ -1358,10 +1360,14 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
     }
     logits.resize(menu.size());
     const auto predict_chunk = [&](double* scores) {
-        finish(&RequirementPredictionProfile::feature_ns);
+        const auto encoding = finish();
+        if (profile) profile->feature_ns += encoding;
+        if (search_work) search_work->action_encoding_ns += encoding;
         const bool ok = predict_embedded(model.weights, encoder.batch(), model.semantic_embeddings, scores, &value,
                                         workspace->prediction, decks, encoder.deck_relation_offset, requirements);
-        finish(&RequirementPredictionProfile::forward_ns);
+        const auto forward = finish();
+        if (profile) profile->forward_ns += forward;
+        if (search_work) search_work->forward_ns += forward;
         return ok;
     };
     if (menu.empty()) {
@@ -1377,6 +1383,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         encoder.checks.resize(board_checks);
         for (const auto move : menu.subspan(start, std::min(action_chunk, menu.size() - start))) {
             if (!encoder.action(move)) return false;
+            if (search_work) ++search_work->encoded_actions;
         }
         if (!predict_chunk(logits.data() + start)) return false;
     }
@@ -1386,9 +1393,9 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
 bool predict_entities(const PooledModel& model, const PriorityPosition& position, int viewer,
                       const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
                       std::vector<double>& logits, double& value, const PublicHistorySummary* history,
-                      std::unique_ptr<EntityWorkspace>& workspace) {
+                      std::unique_ptr<EntityWorkspace>& workspace, CandidateSearchWork* search_work) {
     return predict_entities_impl(model, position, viewer, knowledge, menu, logits, value, history, workspace,
-                                 false, nullptr, false);
+                                 false, nullptr, false, search_work);
 }
 }
 

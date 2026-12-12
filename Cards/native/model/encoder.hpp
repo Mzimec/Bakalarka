@@ -158,7 +158,7 @@ struct PooledInference {
     ~PooledInference();
     bool predict(const PooledModel& model, const PriorityPosition& position, int viewer,
                  const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
-                 const PublicHistorySummary* history = nullptr);
+                 const PublicHistorySummary* history = nullptr, CandidateSearchWork* search_work = nullptr);
     std::vector<double> logits;
     double value = 0;
 

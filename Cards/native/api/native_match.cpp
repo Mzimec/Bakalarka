@@ -19,6 +19,12 @@
 using namespace cards::detail;
 
 namespace {
+bool valid_candidate_options(const CandidateSearchOptions& options) noexcept {
+    const auto valid_width = [](int width) { return !width || (width >= 2 && width <= 64); };
+    return valid_width(options.root_random_width) && valid_width(options.internal_random_width)
+        && (options.cache_menus == 0 || options.cache_menus == 1);
+}
+
 SampledSearchConfig search_config(const MatchAgent& agent) noexcept {
     return {0, agent.worlds, agent.iterations, agent.depth, {}, agent.selection, agent.settlement_steps, agent.model};
 }
@@ -213,6 +219,29 @@ int cards_priority_choose_plan(PriorityPosition* position, const SampledSearchCo
     return choose_plan(position, config, backend, output, plan, capacity, count, default_ranked_random_candidates);
 }
 
+int cards_priority_candidate_search(const PriorityPosition* position, const SampledSearchConfig* config,
+        const CandidateSearchOptions* options, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
+        std::size_t* count, CandidateSearchWork* work) noexcept {
+    if (!position || !config || !options || !output || !plan || !capacity || !count
+            || !valid_sampled_search_config(*config) || !valid_candidate_options(*options)) return 0;
+    try {
+        if (work) *work = {};
+        InformationSearchResult result{};
+        std::vector<PriorityAction> sequence;
+        if (!information_search(*position, *config, result, nullptr, SearchBackend::ismcts_final_neural_bounded,
+                                &sequence, nullptr, 0, nullptr, nullptr, nullptr, nullptr, true,
+                                nullptr, nullptr, nullptr, 0, 1, nullptr, nullptr, nullptr,
+                                default_ranked_random_candidates, nullptr, nullptr, *options, work)
+                || sequence.size() > capacity) return 0;
+        *output = result.summary;
+        *count = sequence.size();
+        std::copy(sequence.begin(), sequence.end(), plan);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
 int cards_priority_choose_ranked_plan(PriorityPosition* position, const SampledSearchConfig* config,
         int random_candidates, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
         std::size_t* count) noexcept {
@@ -310,7 +339,8 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                       UctMastBucket* mast_output = nullptr, int ranked_seat = no_target,
                       int random_candidates = default_ranked_random_candidates,
                       NativeBeliefObserver belief_observer = nullptr, const SelfPlayExploration* exploration = nullptr,
-                      std::uint32_t exploration_seats = 0, bool tiered_budget = false) noexcept {
+                      std::uint32_t exploration_seats = 0, bool tiered_budget = false,
+                      const CandidateSearchOptions* candidate_options = nullptr) noexcept {
     if (!game || !agents || !output || max_turns < 1 || max_decisions < 1
             || (report_roots != 0 && (report_roots != 1 || !(observer || training || history_training)))
             || (external_seat != 0 && !supported_agent(agents[0]))
@@ -513,7 +543,8 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                                             nullptr, choice_match ? &choices : nullptr, choice_budget, 1,
                                             reuse_work ? &reuse_work[actor] : nullptr, mast_prior, mast_output,
                                             actor == ranked_seat ? random_candidates : default_ranked_random_candidates,
-                                            bounded ? root_exploration : nullptr, bounded ? &policy_choice : nullptr)) break;
+                                            bounded ? root_exploration : nullptr, bounded ? &policy_choice : nullptr,
+                                            candidate_options ? candidate_options[actor] : CandidateSearchOptions{})) break;
                     bounded_plan_actor = bounded ? actor : no_target;
                     search = result.summary;
                     if (choice_match) {
@@ -715,6 +746,18 @@ int cards_play_timed_match(const GameConfig* game, const MatchAgent* agents, int
             || budget_ns < 1 || budget_ns > 60'000'000'000LL) return 0;
     return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
                       no_target, nullptr, budget_ns);
+}
+
+int cards_play_candidate_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+        std::int64_t budget_ns, const CandidateSearchOptions* seat_options) noexcept {
+    if (!agents || !seat_options || budget_ns < 0 || budget_ns > 60'000'000'000LL
+            || agents[0].backend != SearchBackend::ismcts_final_neural_bounded
+            || agents[1].backend != SearchBackend::ismcts_final_neural_bounded
+            || !valid_candidate_options(seat_options[0]) || !valid_candidate_options(seat_options[1])) return 0;
+    return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
+                      no_target, nullptr, budget_ns, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                      no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, seat_options);
 }
 
 int cards_play_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,

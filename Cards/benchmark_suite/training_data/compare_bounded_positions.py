@@ -1,6 +1,7 @@
 """Replay an archived neural game and time matched searches on its live positions."""
 
 import argparse
+from contextlib import nullcontext
 import ctypes as c
 import json
 from pathlib import Path
@@ -126,6 +127,7 @@ def main():
     parser.add_argument("--repeats", type=native.count_arg, default=2)
     parser.add_argument("--offer-mana", action="store_true", help="enable explicit mana actions in both variants")
     parser.add_argument("--profile-root", action="store_true", help="time root encoding and inference separately")
+    parser.add_argument("--save-actions", type=Path, help="save the archived action prefix for later experiments")
     args = parser.parse_args()
     manifest = json.loads((args.archive / "dataset.json").read_text(encoding="utf-8"))
     if (native.digest(args.archive_library) != manifest["native"]
@@ -157,11 +159,16 @@ def main():
     archive.argtypes = (c.POINTER(native._GameConfig), c.POINTER(native._Agent), c.c_int, c.c_int,
                         c.POINTER(native._Report), _Observer, c.c_void_p, c.c_int)
     archive.restype = c.c_int
-    with args.output.open("x", encoding="utf-8", buffering=1) as output:
+    action_output = args.save_actions.open("x", encoding="utf-8", buffering=1) if args.save_actions else nullcontext()
+    with action_output as action_log, args.output.open("x", encoding="utf-8", buffering=1) as output:
         output.write(json.dumps(dict(seed=args.seed, starter=starter, turns=args.turn, budgets=args.budget,
                                      archive_budget=budget, library=native.digest(args.library),
                                      archive_library=manifest["native"], model=manifest["teacher_sha256"],
                                      mana_menu=bool(replay_game.menu_flags & OFFER_MANA))) + "\n")
+        if action_log:
+            action_log.write(json.dumps(dict(seed=args.seed, starter=starter, model=manifest["teacher_sha256"],
+                                             archive_library=manifest["native"], budget=budget,
+                                             open_lists=manifest["open_lists"])) + "\n")
 
         @_Observer
         def replay(_, pointer):
@@ -171,6 +178,10 @@ def main():
                 if (before.turn != event.turn or before.phase != event.phase
                         or dll.cards_priority_actor(position) != event.actor):
                     raise ValueError("Current engine diverged from the archived action sequence")
+                if action_log:
+                    row = {name: getattr(event, name) for name in
+                           ("turn", "phase", "decision", "actor", "options", "trajectories")}
+                    action_log.write(json.dumps(dict(row, action=actions_key((event.action,))[0])) + "\n")
                 if event.turn in wanted and event.trajectories > 0 and event.decision <= 3:
                     config = native.Config(seed[event.actor], budget[0], budget[1], budget[2], knowledge,
                                            3, budget[3], model, history, 3)

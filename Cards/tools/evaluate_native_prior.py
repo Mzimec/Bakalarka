@@ -22,12 +22,15 @@ _learner_backend = NEURAL_PRIOR
 _baseline_backend = NEURAL_PRIOR
 _baseline_model = None
 _clock_ns = 0
+_candidate_settings = None
 
 
 def initialize(library, model, budget, neural_value, baseline_model=None, clock_ms=0, final_neural_value=False,
-               bounded_candidate=False):
-    global _learner_backend, _baseline_backend, _baseline_model, _clock_ns
+               bounded_candidate=False, candidate_settings=None, baseline_candidate_settings=None):
+    global _learner_backend, _baseline_backend, _baseline_model, _clock_ns, _candidate_settings
     _baseline_backend = (FINAL_NEURAL_VALUE if final_neural_value else ISMCTS) if neural_value else NEURAL_PRIOR
+    if candidate_settings is not None:
+        _baseline_backend = BOUNDED_FINAL_NEURAL_VALUE
     _learner_backend = BOUNDED_FINAL_NEURAL_VALUE if bounded_candidate else _baseline_backend
     native.initialize(library, model, budget)
     _baseline_model = None
@@ -38,6 +41,11 @@ def initialize(library, model, budget, neural_value, baseline_model=None, clock_
                          c.POINTER(native._Report), _Observer, c.c_void_p, c.c_int)
     function.restype = c.c_int
     _clock_ns = int(clock_ms * 1_000_000)
+    _candidate_settings = (candidate_settings, baseline_candidate_settings or (0, 0, 0)) if candidate_settings else None
+    if _candidate_settings is not None:
+        experiment = native._library.cards_play_candidate_match
+        experiment.argtypes = (*function.argtypes[:-1], c.c_int64, c.POINTER(native.CandidateSearchOptions))
+        experiment.restype = c.c_int
     if _clock_ns:
         timed = native._library.cards_play_timed_match
         timed.argtypes = (*function.argtypes[:-1], c.c_int64)
@@ -77,8 +85,14 @@ def play_pair(task):
 
         start = perf_counter()
         arguments = (c.byref(game), agents, *limits, c.byref(report), observe, None)
-        ok = (native._library.cards_play_timed_match(*arguments, _clock_ns) if _clock_ns
-              else native._library.cards_play_match(*arguments, 0))
+        if _candidate_settings is not None:
+            seat_options = (native.CandidateSearchOptions * 2)()
+            for index, settings in zip((seat, 1 - seat), _candidate_settings):
+                seat_options[index] = native.CandidateSearchOptions(*settings)
+            ok = native._library.cards_play_candidate_match(*arguments, _clock_ns, seat_options)
+        else:
+            ok = (native._library.cards_play_timed_match(*arguments, _clock_ns) if _clock_ns
+                  else native._library.cards_play_match(*arguments, 0))
         seconds = perf_counter() - start
         if (not ok or not 0 <= report.status < len(OUTCOMES) or (not _baseline_model and (baseline_priors or baseline_values))
                 or (_learner_backend == NEURAL_PRIOR and (neural_values or baseline_values))):
@@ -118,6 +132,8 @@ def summarize(games, pairs_by_matchup, start, args):
                             clock_ms=args.clock_ms, turn_limit=args.turn_limit, decision_limit=args.decision_limit),
                 neural_leaf_evaluation=args.neural_value, final_neural_value=args.final_neural_value,
                 bounded_candidate=args.bounded_candidate,
+                candidate_settings=args.candidate_settings,
+                baseline_candidate_settings=args.baseline_candidate_settings,
                 model_sha256=native.digest(args.model), library_sha256=native.digest(args.library),
                 baseline_sha256=native.digest(args.baseline_model) if args.baseline_model else None,
                 holdout_deck=args.holdout_deck, holdout_card=args.holdout_card,
@@ -161,11 +177,27 @@ def main():
     parser.add_argument("--final-neural-value", action="store_true", help="evaluate only the final nonterminal leaf")
     parser.add_argument("--bounded-candidate", action="store_true",
                         help="use bounded complete-plan search for the candidate, ordinary for the baseline")
+    parser.add_argument("--candidate-settings", type=int, nargs=3, metavar=("ROOT_WIDTH", "INTERNAL_WIDTH", "CACHE"),
+                        help="compare experimental settings against ranked bounded search (0 width keeps ranked combat)")
+    parser.add_argument("--baseline-candidate-settings", type=int, nargs=3,
+                        metavar=("ROOT_WIDTH", "INTERNAL_WIDTH", "CACHE"),
+                        help="override ranked, uncached baseline settings in a candidate experiment")
     args = parser.parse_args()
     if args.final_neural_value and not args.neural_value:
         parser.error("--final-neural-value requires --neural-value")
     if args.bounded_candidate and not args.final_neural_value:
         parser.error("--bounded-candidate requires --final-neural-value")
+    if args.candidate_settings is not None:
+        if not args.bounded_candidate or not args.baseline_model:
+            parser.error("--candidate-settings requires --bounded-candidate and --baseline-model")
+    if args.baseline_candidate_settings is not None and args.candidate_settings is None:
+        parser.error("--baseline-candidate-settings requires --candidate-settings")
+    for settings in (args.candidate_settings, args.baseline_candidate_settings):
+        if settings is None:
+            continue
+        root, internal, cache = settings
+        if any(width != 0 and not 2 <= width <= 64 for width in (root, internal)) or cache not in (0, 1):
+            parser.error("candidate widths must be 0 or 2–64 and the cache must be 0 or 1")
     if not 1 <= args.worlds <= min(args.iterations, 64) or args.iterations > 1_000_000 or args.depth > 128:
         parser.error("invalid native search budget")
     if args.jobs > 61 or args.pairs_per_matchup > 10000:
@@ -190,7 +222,8 @@ def main():
     with (args.output / "games.jsonl").open("x", encoding="utf-8") as log, ProcessPoolExecutor(
         max_workers=args.jobs, initializer=initialize,
         initargs=(args.library, args.model, (args.worlds, args.iterations, args.depth, 8), args.neural_value,
-                  args.baseline_model, args.clock_ms, args.final_neural_value, args.bounded_candidate)
+                  args.baseline_model, args.clock_ms, args.final_neural_value, args.bounded_candidate,
+                  args.candidate_settings, args.baseline_candidate_settings)
     ) as pool:
         futures = [pool.submit(play_pair, task) for task in tasks]
         try:

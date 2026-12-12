@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace cards::detail {
 struct GreedyPlayoutTrace {
@@ -1326,10 +1327,30 @@ void flatten_menu(std::vector<Candidate>& menu, PriorityPosition& world, const I
 
 constexpr std::size_t ranked_combat_proposals = 256;
 
+class SearchStageTimer {
+    using Clock = std::chrono::steady_clock;
+    SearchStageWork* work;
+    Clock::time_point started;
+public:
+    SearchStageTimer(CandidateSearchWork* profile, SearchStageWork CandidateSearchWork::* section)
+        : work(profile ? &(profile->*section) : nullptr), started(work ? Clock::now() : Clock::time_point{}) {}
+    ~SearchStageTimer() {
+        if (!work) return;
+        ++work->calls;
+        work->wall_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count();
+    }
+};
+
 struct CombatMenuBudget {
     std::size_t width, exploration;
     bool reserve_extremes = false;
+    bool random_only = false;
 };
+
+constexpr CombatMenuBudget random_combat_budget(int width, CombatMenuBudget fallback) noexcept {
+    const auto limit = static_cast<std::size_t>(width);
+    return width ? CombatMenuBudget{limit, limit, true, true} : fallback;
+}
 
 constexpr CombatMenuBudget combat_menu_budget(SearchBackend backend, std::size_t random_candidates) noexcept {
     switch (backend) {
@@ -1344,24 +1365,30 @@ constexpr CombatMenuBudget combat_menu_budget(SearchBackend backend, std::size_t
 
 std::vector<std::vector<std::size_t>> rank_combat_declarations(const PriorityPosition& world,
         const std::vector<std::vector<Candidate>>& groups, std::span<const std::size_t> order,
-        std::size_t combinations, CombatMenuBudget budget, std::uint32_t seed) {
+        std::size_t combinations, CombatMenuBudget budget, std::uint32_t seed, CandidateSearchWork* work) {
     constexpr auto proposal_limit = ranked_combat_proposals;
-    const CombatOrdering ordering(world);
+    std::optional<CombatOrdering> ordering;
     std::set<std::vector<std::size_t>> seen;
     std::vector<std::vector<std::size_t>> selected;
     std::vector<std::pair<double, std::vector<std::size_t>>> ranked;
     std::vector<std::size_t> indices(groups.size());
     std::vector<PriorityAction> moves;
-    moves.reserve(groups.size());
     const auto propose = [&] {
         if (!seen.insert(indices).second) return;
+        if (work) ++work->proposals;
         if (selected.size() < budget.exploration) {
             selected.push_back(indices);
             return;
         }
+        SearchStageTimer timing(work, &CandidateSearchWork::ranking);
+        if (!ordering) {
+            ordering.emplace(world);
+            moves.reserve(groups.size());
+        }
+        if (work) ++work->scored_proposals;
         moves.clear();
         for (const auto i : order) moves.push_back(groups[i][indices[i]].move);
-        const auto score = std::round(1000 * ordering.score(moves));
+        const auto score = std::round(1000 * ordering->score(moves));
         ranked.emplace_back(score, indices);
     };
     const auto propose_extremes = [&] {
@@ -1375,7 +1402,7 @@ std::vector<std::vector<std::size_t>> rank_combat_declarations(const PriorityPos
     std::vector<std::size_t> flexible, sampled_groups;
     // On wide ranked menus, sample the number of participants first. Each
     // flexible group has skip as its first canonical choice.
-    if (budget.reserve_extremes && combinations > proposal_limit) {
+    if (budget.reserve_extremes && (budget.random_only || combinations > proposal_limit)) {
         for (const auto i : order) {
             if (groups[i].size() > 1) flexible.push_back(i);
         }
@@ -1384,6 +1411,7 @@ std::vector<std::vector<std::size_t>> rank_combat_declarations(const PriorityPos
             })) flexible.clear();
     }
     const auto sample = [&] {
+        if (work) ++work->random_attempts;
         if (flexible.empty()) {
             for (const auto i : order) indices[i] = bounded_random(seed, cursor, static_cast<Word>(groups[i].size()));
         } else {
@@ -1407,7 +1435,8 @@ std::vector<std::vector<std::size_t>> rank_combat_declarations(const PriorityPos
         propose();
     };
     // Reserve unique random plans before scoring alternatives.
-    for (std::size_t i = 0; i < proposal_limit && selected.size() < budget.exploration; ++i) sample();
+    const auto attempts = budget.random_only ? 8 * budget.width : proposal_limit;
+    for (std::size_t i = 0; i < attempts && selected.size() < budget.exploration; ++i) sample();
     if (selected.size() < budget.exploration && combinations <= proposal_limit && budget.exploration > 16) {
         // Near a full random menu, fill rare collision shortfalls without systematic ordinal bias.
         std::vector<std::size_t> ordinals(combinations);
@@ -1418,6 +1447,8 @@ std::vector<std::vector<std::size_t>> rank_combat_declarations(const PriorityPos
             enumerate(ordinals[i]);
         }
     }
+    // A filled random slate needs neither joint scoring nor local improvement.
+    if (budget.random_only || selected.size() == budget.width) return selected;
     if (!budget.reserve_extremes) propose_extremes();
     if (combinations <= proposal_limit) {
         for (std::size_t i = 0; i < combinations; ++i) enumerate(i);
@@ -1445,7 +1476,10 @@ std::vector<std::vector<std::size_t>> rank_combat_declarations(const PriorityPos
         // Repeated samples cannot leave the menu short when the product is large.
         for (std::size_t i = 0; i < budget.width && seen.size() < budget.width; ++i) enumerate(i);
     }
-    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    {
+        SearchStageTimer timing(work, &CandidateSearchWork::ranking);
+        std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    }
     for (auto& row : ranked) {
         if (selected.size() == budget.width) break;
         selected.push_back(std::move(row.second));
@@ -1459,7 +1493,9 @@ std::vector<std::vector<std::size_t>> rank_combat_declarations(const PriorityPos
  */
 void collect_combat_plans(std::vector<Candidate>& menu, const PriorityPosition& world,
                           const InformationView& view, PlanDirectory& plans, bool score_options,
-                          std::uint32_t seed, CombatMenuBudget budget) {
+                          std::uint32_t seed, CombatMenuBudget budget, CandidateSearchWork* work = nullptr) {
+    SearchStageTimer timing(work, &CandidateSearchWork::combat);
+    score_options &= !budget.random_only;
     const bool rank_candidates = budget.exploration != 0;
     constexpr auto proposal_limit = ranked_combat_proposals;
     std::vector<std::vector<Candidate>> groups;
@@ -1508,14 +1544,15 @@ void collect_combat_plans(std::vector<Candidate>& menu, const PriorityPosition& 
         const auto id = static_cast<Word>(plans.size() + 1);
         declaration.key[6] = plans.try_emplace(std::move(sequence), id).first->second;
         menu.push_back(std::move(declaration));
+        if (work) ++work->combat_plans;
     };
     if (rank_candidates && !exhaustive) {
-        if (!score_options && combinations > proposal_limit) {
+        if (!budget.random_only && !score_options && combinations > proposal_limit) {
             for (auto& group : groups) {
                 for (auto& candidate : group) candidate.compound_score = world.prior_score(candidate.move);
             }
         }
-        for (const auto& plan : rank_combat_declarations(world, groups, order, combinations, budget, seed)) add_plan(plan);
+        for (const auto& plan : rank_combat_declarations(world, groups, order, combinations, budget, seed, work)) add_plan(plan);
         std::ranges::sort(menu, {}, &Candidate::key);
         return;
     }
@@ -1557,8 +1594,10 @@ auto request_branch(const Candidate& row) {
 }
 
 void limit_request_menu(std::vector<Candidate>& menu, const PriorityPosition& world, std::uint32_t seed,
-                        std::size_t random_count) {
+                        std::size_t random_count, CandidateSearchWork* work = nullptr) {
     if (menu.size() <= request_width) return;
+    SearchStageTimer timing(work, &CandidateSearchWork::filtering);
+    if (work) work->discarded_candidates += menu.size() - request_width;
     std::map<ActionKey, std::vector<std::size_t>> branches;
     for (std::size_t i = 0; i < menu.size(); ++i) {
         if (menu[i].continuation.empty()) menu[i].compound_score = world.search_request_score(menu[i].move);
@@ -1654,7 +1693,8 @@ void limit_uniform_request_menu(std::vector<Candidate>& menu, std::uint32_t seed
 }
 
 void collect_request_menu(std::vector<Candidate>& menu, const PriorityPosition& world, const InformationView& view,
-                          bool full_menu, bool ranked, std::uint32_t seed) {
+                          bool full_menu, bool ranked, std::uint32_t seed, CandidateSearchWork* work = nullptr) {
+    SearchStageTimer timing(work, &CandidateSearchWork::atomic);
     if (ranked && world.current_decision() == Decision::combat_damage) {
         const auto [low, high] = world.search_damage_range();
         if (high - low + 1 > static_cast<Word>(request_width)) {
@@ -1820,11 +1860,14 @@ bool composes_search_request(const std::vector<Candidate>& menu, const PriorityP
 }
 
 void prepare_search_request(std::vector<Candidate>& menu, PriorityPosition& world, const InformationView& view,
-                            PlanDirectory& plans, std::uint32_t seed, bool compound, std::size_t random_count) {
-    limit_request_menu(menu, world, seed, random_count);
+                            PlanDirectory& plans, std::uint32_t seed, bool compound, std::size_t random_count,
+                            CandidateSearchWork* work = nullptr) {
+    SearchStageTimer timing(work, &CandidateSearchWork::requests);
+    limit_request_menu(menu, world, seed, random_count, work);
     if (!compound || !composes_search_request(menu, world)) return;
     const auto complete = RequestPlanBuilder(world, view, seed, random_count).build(menu);
     if (complete.empty()) return;
+    if (work) work->request_plans += complete.size();
     menu.clear();
     for (const auto& row : complete) {
         Candidate candidate{row.keys.front(), row.moves.front()};
@@ -1883,8 +1926,10 @@ bool validates_mana_plan(PriorityPosition& world, const Candidate& base, std::sp
 }
 
 void add_mana_plans(std::vector<Candidate>& menu, PriorityPosition& world, const InformationView& view,
-                    PlanDirectory& plans, std::uint32_t seed, std::size_t random_count, bool score_sources = true) {
+                    PlanDirectory& plans, std::uint32_t seed, std::size_t random_count, bool score_sources = true,
+                    CandidateSearchWork* work = nullptr) {
     if (world.current_decision() != Decision::priority) return;
+    SearchStageTimer timing(work, &CandidateSearchWork::mana);
     const auto count = menu.size();
     if (count < request_proposals) {
         std::map<std::tuple<Word, Word, Word>, std::vector<PriorityPosition::SearchManaPayment>> payments;
@@ -1934,13 +1979,14 @@ void add_mana_plans(std::vector<Candidate>& menu, PriorityPosition& world, const
                     const auto id = static_cast<Word>(plans.size() + 1);
                     candidate.key[6] = plans.try_emplace(std::move(sequence), id).first->second;
                     menu.push_back(std::move(candidate));
+                    if (work) ++work->mana_plans;
                     progress = true;
                     break;
                 }
             }
         }
     }
-    if (score_sources) limit_request_menu(menu, world, seed, random_count);
+    if (score_sources) limit_request_menu(menu, world, seed, random_count, work);
 }
 
 /*!
@@ -2497,6 +2543,16 @@ struct Node {
     }
 };
 
+// Each slot identifies one exact sequence of physical actions in one sampled
+// world. The information-set tree still shares canonical edges between worlds.
+constexpr Index uncached_menu = std::numeric_limits<Index>::max();
+struct CachedMenu {
+    std::vector<Candidate> menu;
+    std::vector<Index> children;
+    std::uint64_t position_key;
+    bool refresh_view;
+};
+
 struct UctSelectionOptions {
     bool lower_exploration, tuned, fpu;
     std::vector<double> squares, parent_totals;
@@ -2508,7 +2564,7 @@ struct UctSelectionOptions {
  * Updates action availability for the current menu and selects an edge using
  * the configured exploration rule.
  */
-Candidate pick(Index parent, const Node& node, std::vector<Edge>& edges, EdgeDirectory& edge_directory,
+const Candidate& pick(Index parent, const Node& node, std::vector<Edge>& edges, EdgeDirectory& edge_directory,
                std::span<Candidate> menu, SearchSelection selection, Word observer, bool widening,
                UctSelectionOptions& options, std::span<const RobustBackup> backups,
                const PriorityPosition& world, const CombatAverages* combat) {
@@ -2539,7 +2595,7 @@ Candidate pick(Index parent, const Node& node, std::vector<Edge>& edges, EdgeDir
         if (unexplored) return *unexplored;
     }
     double best = -std::numeric_limits<double>::infinity();
-    Candidate chosen = menu.front();
+    const Candidate* chosen = &menu.front();
     for (const auto& candidate : menu) {
         const auto& edge = edges[candidate.edge];
         if (!edge.visits && (!options.fpu || parent == 0 || !node.visits)) return candidate;
@@ -2559,11 +2615,11 @@ Candidate pick(Index parent, const Node& node, std::vector<Edge>& edges, EdgeDir
         }
         const double score = sign * mean + bonus;
         if (score > best) {
-            chosen = candidate;
+            chosen = &candidate;
             best = score;
         }
     }
-    return chosen;
+    return *chosen;
 }
 
 std::optional<std::size_t> separated_root(std::span<const Candidate> menu, const EdgeDirectory& directory,
@@ -2648,7 +2704,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         const std::chrono::steady_clock::time_point* deadline, bool combat_plans, UctExperimentWork* experiment,
                         TreeUpdateWork* tree_work, SimulatorChoiceWork* choice_work, std::int64_t choice_budget, int frontier_expansions,
                         UctReuseWork* reuse_work, const UctMastBucket* mast_prior, UctMastBucket* mast_output,
-                        int random_candidates, const SelfPlayExploration* exploration, PriorityAction* policy_choice) {
+                        int random_candidates, const SelfPlayExploration* exploration, PriorityAction* policy_choice,
+                        CandidateSearchOptions candidate_options, CandidateSearchWork* candidate_work) {
     const bool terminal_uct = terminal_rollout_uct(backend, config);
     if ((experimental_uct_backend(backend) || backend == SearchBackend::ismcts_uct_terminal_greedy)
             && !terminal_uct) return false;
@@ -2677,6 +2734,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     const bool staged_combat = backend == SearchBackend::ismcts_uct_staged || amaf;
     const auto random_count = static_cast<std::size_t>(random_candidates);
     const auto combat_budget = combat_menu_budget(backend, random_count);
+    const auto root_combat_budget = random_combat_budget(candidate_options.root_random_width, combat_budget);
+    const auto internal_combat_budget = random_combat_budget(candidate_options.internal_random_width, combat_budget);
     const bool uniform_mana = backend == SearchBackend::ismcts_uct_uniform_mana;
     const bool bounded = backend == SearchBackend::ismcts_final_neural_bounded;
     const bool mana_requests = bounded || backend == SearchBackend::ismcts_uct_mana_requests;
@@ -2729,9 +2788,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         root_widening.collect(position);
         prepare_ranked_menu(root_widening, position, root_view, nullptr);
     } else {
-        collect_request_menu(root_menu, position, root_view, full_menu, ranked_requests, config.seed);
+        collect_request_menu(root_menu, position, root_view, full_menu, ranked_requests, config.seed, candidate_work);
         if (groups_combat(position)) {
-            collect_combat_plans(root_menu, position, root_view, plans, weighted || widening, config.seed, combat_budget);
+            collect_combat_plans(root_menu, position, root_view, plans, weighted || widening, config.seed,
+                                 root_combat_budget, candidate_work);
         } else if (uniform_mana) {
             const bool may_pay = plan && std::ranges::any_of(root_menu, [&](const auto& candidate) {
                 cards::ManaCost cost{};
@@ -2753,10 +2813,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 });
             if (compound_root && (may_pay || composes_search_request(root_menu, position))) {
                 auto scratch = position;
-                prepare_search_request(root_menu, scratch, root_view, plans, config.seed, true, random_count);
-                if (mana_requests) add_mana_plans(root_menu, scratch, root_view, plans, config.seed, random_count);
+                prepare_search_request(root_menu, scratch, root_view, plans, config.seed, true, random_count, candidate_work);
+                if (mana_requests) add_mana_plans(root_menu, scratch, root_view, plans, config.seed, random_count, true, candidate_work);
                 else if (may_pay) add_search_payments(root_menu, scratch, root_view, plans);
-            } else limit_request_menu(root_menu, position, config.seed, random_count);
+            } else limit_request_menu(root_menu, position, config.seed, random_count, candidate_work);
         } else if (flat && std::ranges::any_of(root_menu, [&](const Candidate& candidate) {
             return position.composition_after(candidate.move) != Decision::priority;
         })) {
@@ -2837,6 +2897,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     auto& summary = result.summary;
     const auto priors = [&](std::vector<Candidate>& candidates, const PriorityPosition& world, const InformationView& view) {
         if ((!weighted && !widening) || candidates.size() <= 1) return;
+        SearchStageTimer timing(candidate_work, &CandidateSearchWork::policy);
         if (config.model) {
             inference_menu.clear();
             const bool grouped = groups_combat(world) && !candidates.front().continuation.empty();
@@ -2858,7 +2919,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 for (const auto& row : candidates) inference_menu.push_back(bounded ? row.policy_action() : row.move);
             }
             if (inference->predict(*config.model, world, world.actor(), view.encoder_knowledge(), inference_menu,
-                                   &view.public_features)) {
+                                   &view.public_features, candidate_work)) {
                 if (grouped) {
                     std::vector<double> logits;
                     logits.reserve(candidates.size());
@@ -2922,8 +2983,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         if (world.fields[lost_players]) return terminal_reward(world.fields[lost_players], observer);
         double score;
         if (neural_value) {
+            SearchStageTimer timing(candidate_work, &CandidateSearchWork::value);
             if ((config.model->schema >= 2 || world.current_decision() == Decision::priority)
-                    && inference->predict(*config.model, world, observer, view.encoder_knowledge(), {}, &view.public_features)
+                    && inference->predict(*config.model, world, observer, view.encoder_knowledge(), {}, &view.public_features,
+                                          candidate_work)
                     && std::isfinite(inference->value)) {
                 ++summary.neural_values;
                 score = inference->value;
@@ -2956,16 +3019,17 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             if (!widening_menu.matches(root_widening)) return false;
             initial_widening.push_back(std::move(widening_menu));
         } else {
-            collect_request_menu(menu, *world, view, full_menu, ranked_requests, config.seed);
+            collect_request_menu(menu, *world, view, full_menu, ranked_requests, config.seed, candidate_work);
             if (groups_combat(*world)) {
-                collect_combat_plans(menu, *world, view, plans, weighted || widening, config.seed, combat_budget);
+                collect_combat_plans(menu, *world, view, plans, weighted || widening, config.seed,
+                                     root_combat_budget, candidate_work);
             } else if (uniform_mana) {
                 if (plan) add_mana_plans(menu, *world, view, plans, config.seed, random_count, false);
                 limit_uniform_request_menu(menu, config.seed);
             } else if (ranked_requests) {
-                prepare_search_request(menu, *world, view, plans, config.seed, compound_root, random_count);
+                prepare_search_request(menu, *world, view, plans, config.seed, compound_root, random_count, candidate_work);
                 if (compound_root) {
-                    if (mana_requests) add_mana_plans(menu, *world, view, plans, config.seed, random_count);
+                    if (mana_requests) add_mana_plans(menu, *world, view, plans, config.seed, random_count, true, candidate_work);
                     else add_search_payments(menu, *world, view, plans);
                 }
             } else if (flat) flatten_menu(menu, *world, view, plans, weighted || widening);
@@ -3000,6 +3064,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     const auto observed_draws = std::span{draws}.first(summary.history_draws);
     std::uint32_t history_cursor = 0, direct_cursor = 0;
     const auto sample_history_pool = [&](int count) {
+        SearchStageTimer timing(candidate_work, &CandidateSearchWork::sampling);
         InformationView replayed({}, observer);
         const int attempts = history_attempts_per_world * count;
         for (int i = 0; i < attempts && worlds.size() < static_cast<std::size_t>(count); ++i) {
@@ -3015,6 +3080,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         initial_widening.clear();
     };
     const auto sample_direct_pool = [&](int count) {
+        SearchStageTimer timing(candidate_work, &CandidateSearchWork::sampling);
         auto sampling = sampling_config;
         if (backend == SearchBackend::ismcts_oracle_hand) {
             // Freeze the opponent's current hand in the proposal only.
@@ -3163,6 +3229,19 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     if (shuffle_worlds) std::iota(world_order.begin(), world_order.begin() + world_count, Word{0});
     int iteration = 0;
     std::optional<std::size_t> adaptive_pick;
+    std::vector<std::vector<Index>> root_children;
+    std::vector<CachedMenu> cached_menus;
+    constexpr std::size_t cache_limit = 8 * 1024 * 1024;
+    std::size_t cached_bytes = 0;
+    if (candidate_options.cache_menus) {
+        root_children.reserve(initial_menus.size());
+        for (const auto& candidates : initial_menus) {
+            root_children.emplace_back(candidates.size(), uncached_menu);
+            cached_bytes += candidates.size() * sizeof(Index);
+        }
+    }
+    std::unordered_set<Digest, DigestHash> profiled_states;
+    Digest profiled_trajectory;
     for (; iteration < config.iterations; ++iteration) {
         if (choice_budget && iteration && total_choices() - initial_choices >= choice_budget) break;
         if (paired_finish && (iteration >= config.iterations * 3 / 4
@@ -3190,6 +3269,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             }
         }
         const int sample = shuffle_worlds ? world_order[ordinal] : ordinal;
+        if (candidate_work) profiled_trajectory.add(sample);
         if (trace) {
             trace->trajectory = iteration;
             trace->world = sample;
@@ -3205,8 +3285,12 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         bool evaluated_early = false, current_view = true;
         int expanded_edges = 0;
         double early = 0;
+        Index* next_menu = nullptr;
         for (int step = 0; step < limit && !world.fields[closed]; ++step) {
             WideningMenu* choices = nullptr;
+            std::span<Candidate> active_menu;
+            std::span<Index> children;
+            const auto* cached = next_menu && *next_menu != uncached_menu ? &cached_menus[*next_menu] : nullptr;
             if (ranked_menu) {
                 choices = step == 0 ? &initial_widening[sample] : &widening_menu;
                 if (step != 0) {
@@ -3215,34 +3299,85 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                     prepare_ranked_menu(*choices, world, view, &world);
                 }
             } else if (step == 0) {
-                menu = initial_menus[sample];
+                if (candidate_options.cache_menus) {
+                    active_menu = initial_menus[sample];
+                    children = root_children[sample];
+                } else {
+                    menu = initial_menus[sample];
+                    active_menu = menu;
+                }
+            } else if (cached && cached->position_key == world.key) {
+                auto& entry = cached_menus[*next_menu];
+                if (!current_view && entry.refresh_view) view.observe(world);
+                active_menu = entry.menu;
+                children = entry.children;
+                if (candidate_work) {
+                    ++candidate_work->cache_hits;
+                    candidate_work->cached_priors += active_menu.size() > 1;
+                }
             } else {
+                bool refresh_view = true;
                 if (!ranked_requests || world.current_decision() != Decision::combat_damage) {
-                    collect_menu(menu, world, full_menu);
-                    const bool forced_pass = menu.size() == 1 && menu.front().move == pass_action;
-                    if (!current_view && !forced_pass) view.observe(world);
-                } else if (!current_view) view.observe(world);
+                    {
+                        SearchStageTimer timing(candidate_work, &CandidateSearchWork::atomic);
+                        collect_menu(menu, world, full_menu);
+                    }
+                    refresh_view = menu.size() != 1 || menu.front().move != pass_action;
+                }
+                if (!current_view && refresh_view) view.observe(world);
                 if (ranked_requests && world.current_decision() == Decision::combat_damage) {
-                    collect_request_menu(menu, world, view, full_menu, true, config.seed);
+                    collect_request_menu(menu, world, view, full_menu, true, config.seed, candidate_work);
                 } else identify_menu(menu, world, view);
                 if (groups_combat(world)) {
-                    collect_combat_plans(menu, world, view, plans, weighted || widening, config.seed, combat_budget);
+                    collect_combat_plans(menu, world, view, plans, weighted || widening, config.seed,
+                                         internal_combat_budget, candidate_work);
                 } else if (uniform_mana) {
                     add_mana_plans(menu, world, view, plans, config.seed, random_count, false);
                     limit_uniform_request_menu(menu, config.seed);
                 } else if (ranked_requests) {
-                    prepare_search_request(menu, world, view, plans, config.seed, true, random_count);
-                    if (mana_requests) add_mana_plans(menu, world, view, plans, config.seed, random_count);
+                    prepare_search_request(menu, world, view, plans, config.seed, true, random_count, candidate_work);
+                    if (mana_requests) add_mana_plans(menu, world, view, plans, config.seed, random_count, true, candidate_work);
                 } else if (flat) flatten_menu(menu, world, view, plans, weighted || widening);
                 priors(menu, world, view);
+                active_menu = menu;
+                if (candidate_work) {
+                    ++candidate_work->internal_menus;
+                    candidate_work->cache_misses += candidate_options.cache_menus != 0;
+                    auto identity = view.identity(world.actor());
+                    identity.add(Digest{world.key, static_cast<std::uint64_t>(sample)});
+                    candidate_work->repeated_internal_menus += !profiled_states.insert(identity).second;
+                }
+                if (next_menu && !cached) {
+                    std::size_t bytes = sizeof(CachedMenu) + menu.size() * (sizeof(Candidate) + sizeof(Index));
+                    for (const auto& candidate : menu) bytes += candidate.continuation.size() * sizeof(PriorityAction);
+                    if (cached_bytes + bytes <= cache_limit) {
+                        const auto index = static_cast<Index>(cached_menus.size());
+                        cached_menus.push_back({menu, std::vector<Index>(menu.size(), uncached_menu),
+                                               world.key, refresh_view});
+                        *next_menu = index;
+                        active_menu = cached_menus.back().menu;
+                        children = cached_menus.back().children;
+                        cached_bytes += bytes;
+                    }
+                }
             }
-            const auto count = choices ? choices->size() : menu.size();
+            const auto count = choices ? choices->size() : active_menu.size();
             if (!count) return false;
-            Candidate move;
+            const Candidate* selected;
             const Word actor = world.actor();
+            if (candidate_work) {
+                auto& request = candidate_work->by_request[code(world.current_decision())];
+                auto& depth = candidate_work->by_depth[step];
+                ++request.menus;
+                ++depth.menus;
+                request.candidates += count;
+                depth.candidates += count;
+            }
             // Keep forced continuations in the simulation. Only decisions with alternatives
             // and the initial decision participate in tree selection.
             if (step == 0 || count > 1) {
+                SearchStageTimer timing(candidate_work, &CandidateSearchWork::tree);
+                if (candidate_work) ++candidate_work->node_visits;
                 const auto key = view.identity(actor);
                 const auto [entry, inserted] = lookup.try_emplace(key, static_cast<Index>(nodes.size()));
                 if (inserted) {
@@ -3263,19 +3398,25 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 }
                 auto& node = nodes[entry->second];
                 node.observe_sample(fresh_world ? iteration : sample);
-                auto visible = choices ? choices->prefix(widening ? widening_width(node.visits) : count) : std::span{menu};
+                auto visible = choices ? choices->prefix(widening ? widening_width(node.visits) : count) : active_menu;
                 if (paired && step == 0) {
                     const auto forced = std::ranges::find(visible, paired_keys[arm], &Candidate::key);
                     if (forced == visible.end()) return false;
                     visible = visible.subspan(forced - visible.begin(), 1);
                 }
-                move = pick(entry->second, node, edges, edge_directory, visible, config.selection, observer,
-                            widening && !choices, selection_options, backups, world, combat_work);
-                if (choices && entry->second == 0 && !edges[move.edge].visits) selected_root_keys.push_back(move.key);
-                if (!edges[move.edge].visits) ++expanded_edges;
-                path[path_size++] = {entry->second, move.edge};
+                selected = &pick(entry->second, node, edges, edge_directory, visible, config.selection, observer,
+                                 widening && !choices, selection_options, backups, world, combat_work);
+                if (choices && entry->second == 0 && !edges[selected->edge].visits) selected_root_keys.push_back(selected->key);
+                if (!edges[selected->edge].visits) ++expanded_edges;
+                path[path_size++] = {entry->second, selected->edge};
             } else {
-                move = choices ? choices->prefix(1).front() : menu.front();
+                selected = &(choices ? choices->prefix(1).front() : active_menu.front());
+            }
+            const Candidate& move = *selected;
+            next_menu = children.empty() ? nullptr : &children[selected - active_menu.data()];
+            if (candidate_work) {
+                for (const auto word : move.key) profiled_trajectory.add(word);
+                profiled_trajectory.add(Digest{world.key, static_cast<std::uint64_t>(step)});
             }
             std::int8_t* terminal_result = nullptr;
             if (terminal && step == 0) {
@@ -3300,7 +3441,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 if (count > 1) ++choice_work->tree_choices;
                 else ++choice_work->forced_tree_choices;
             }
-            world.apply_legal(move.move);
+            {
+                SearchStageTimer timing(candidate_work, &CandidateSearchWork::apply);
+                world.apply_legal(move.move);
+            }
             ++advances;
             for (const auto action : move.continuation) {
                 view.observe(world);
@@ -3317,7 +3461,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         else ++choice_work->forced_tree_choices;
                     }
                 }
-                world.apply_legal(action);
+                {
+                    SearchStageTimer timing(candidate_work, &CandidateSearchWork::apply);
+                    world.apply_legal(action);
+                }
                 ++advances;
             }
             if (terminal_result && world.fields[lost_players]) {
@@ -3353,6 +3500,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         if (trace) trace->leaf = GreedyTraceStage::leaf_start;
         double score = terminal_score ? *terminal_score : evaluate(world, view, previous_choice);
         if (evaluated_early && !world.fields[lost_players]) score = 0.75 * score + 0.25 * early;
+        if (candidate_work) profiled_trajectory.add(Digest{std::bit_cast<std::uint64_t>(score), 0});
         if (trace) trace->record(world, GreedyTraceStage::backup, 0, {-1, no_target, no_target}, score);
         if (combat_work) combat_work->finish(score);
         if (paired) {
@@ -3389,7 +3537,15 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         }
         summary.search.max_undo = std::max(summary.search.max_undo, static_cast<Word>(world.changes.size()));
         // Reuse this world at its sampled root for its next trajectory.
-        world.restore(0, saved_key);
+        {
+            SearchStageTimer timing(candidate_work, &CandidateSearchWork::rollback);
+            world.restore(0, saved_key);
+        }
+    }
+    if (candidate_work) {
+        candidate_work->cache_entries = cached_menus.size();
+        candidate_work->cache_payload_bytes = cached_bytes;
+        candidate_work->trajectory_fingerprint = DigestHash{}(profiled_trajectory);
     }
 
     if (ranked_menu) {
