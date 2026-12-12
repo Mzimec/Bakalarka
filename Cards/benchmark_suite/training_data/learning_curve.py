@@ -69,6 +69,10 @@ def budget_options(budget):
     return [*common, "--iterations", budget]
 
 
+def valid_budget(budget):
+    return budget == "policy" or re.fullmatch(r"[1-9][0-9]*(?:ms)?", budget) is not None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, action="append", required=True, help="run directories in chronological order")
@@ -88,7 +92,7 @@ def main():
                         help="override the latest run's deck visibility for every arena")
     parser.add_argument("--summary-only", action="store_true", help="summarize training and archived arenas without new matches")
     args = parser.parse_args()
-    if any(b != "policy" and not re.fullmatch(r"[1-9][0-9]*(?:ms)?", b) for b in args.budgets):
+    if not all(map(valid_budget, args.budgets)):
         parser.error("budgets must be policy, a trajectory count, or a deadline such as 50ms")
     manifests = [read(run / "state.json") for run in args.run]
     open_lists = manifests[-1]["options"].get("open_lists", False) if args.open_lists is None else args.open_lists

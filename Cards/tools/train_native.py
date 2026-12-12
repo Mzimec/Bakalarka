@@ -5,6 +5,7 @@ from collections import defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import ctypes as c
 from hashlib import sha256
+from io import BytesIO
 from itertools import combinations
 import json
 from math import isfinite
@@ -43,6 +44,7 @@ from native.tools.compare.search_comparison import Config, Knowledge
 from transition_training import TRANSITION_FIELDS, TRANSITION_SCALE, TransitionPolicyValueModel
 
 COLORS = ("white", "blue", "black", "red", "green")
+TACTICAL_SCHEMAS = (4, 5)
 PAIRINGS = tuple(combinations(COLORS, 2))
 LEARNED_TEACHERS = {"puct-neural": 0, "puct-greedy-32": 21, "puct-final-neural": 54, "puct-final-bounded": 55}
 BUILTIN_TEACHERS = {"heuristic": (0, 2, None), "uct-uniform": (27, 0, None),
@@ -142,7 +144,7 @@ def bind(path):
     return dll
 
 
-def load_model(dll, path, schemas=(2, 4)):
+def load_model(dll, path, schemas=(2, *TACTICAL_SCHEMAS)):
     model = dll.cards_pooled_model_load(str(path).encode("utf-8"))
     if not model or dll.cards_native_model_schema(model) not in schemas:
         if model:
@@ -191,7 +193,7 @@ def initialize(library, scaffold, budget, extended=False, teacher="heuristic", t
     _library = bind(library)
     _encoder = None
     if scaffold is not None:
-        _encoder = load_model(_library, scaffold, (schema,) if extended else (2, 4))
+        _encoder = load_model(_library, scaffold, (schema,) if extended else (2, *TACTICAL_SCHEMAS))
     _budget = budget
     _teacher = BUILTIN_TEACHERS.get(teacher, BUILTIN_TEACHERS["heuristic"])
     _opponents = OPPONENTS.copy()
@@ -636,13 +638,34 @@ def export_extended(checkpoint, output, history):
             copyfileobj(source, stream)
 
 
-def export_tactical(model, output, flags):
+def export_tactical(model, output, flags, schema=4):
+    if schema not in TACTICAL_SCHEMAS:
+        raise ValueError(f"Unknown tactical export schema {schema}")
     layers = ("ws", "bs", "wa", "ba", "wsem", "bsem", "wentity", "bentity", "wrelation", "brelation",
               "wargument", "bargument", "wp", "wv", "bv", "wtree")
     with output.open("xb") as stream:
-        stream.write(pack("<8sII", b"CARDPV06", model.hidden, flags))
+        stream.write(pack("<8sII", b"CARDPV07" if schema == 5 else b"CARDPV06", model.hidden, flags))
         for layer in layers:
             stream.write(model.weights[layer].astype("<f8", copy=False).tobytes(order="C"))
+
+
+def training_checkpoint(model, schema):
+    snapshot = model.to_bytes()
+    if schema != 5:
+        return snapshot
+    # Schema 5 uses the tactical model's tensor shapes and optimizer, but its
+    # requirement inputs have different semantics.
+    with np.load(BytesIO(snapshot), allow_pickle=False) as archive, BytesIO() as stream:
+        np.savez(stream, **archive, native_schema=np.asarray(schema))
+        return stream.getvalue()
+
+
+def checkpoint_schema(path, model):
+    with np.load(path, allow_pickle=False) as archive:
+        schema = int(archive["native_schema"]) if "native_schema" in archive else model.feature_version
+    if schema not in (model.feature_version, 5) or (schema == 5 and model.feature_version != 4):
+        raise ValueError("Invalid native checkpoint schema")
+    return schema
 
 
 def collection_report(directory, completed, total, diagnostics, cutoff_value=None, attempt_fields=ATTEMPT_FIELDS):
@@ -735,7 +758,7 @@ def collect(args):
                       teacher=args.teacher, teacher_sha256=digest(args.teacher_model) if args.teacher_model else None,
                       train_matchups=["/".join(pair) for pair in partitions[0]],
                       validation_matchups=["/".join(pair) for pair in partitions[1]])
-    if args.schema == 4:
+    if args.schema in TACTICAL_SCHEMAS:
         config.update(format=4, open_lists=args.open_lists, feature_flags=args.feature_flags)
     if args.holdout_card:
         config["holdout_card"] = args.holdout_card
@@ -754,11 +777,12 @@ def collect(args):
             raise ValueError("This output directory already has a different dataset configuration.")
     else:
         manifest.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-    scaffold = directory / ("encoder-v4.pv" if args.schema == 4 else "encoder-history.pv" if extended else "encoder-v2.pv")
+    scaffold = directory / (f"encoder-v{args.schema}.pv" if args.schema in TACTICAL_SCHEMAS
+                            else "encoder-history.pv" if extended else "encoder-v2.pv")
     if not scaffold.exists():
         source = directory / "encoder-seed.npz"
-        if args.schema == 4:
-            export_tactical(TacticalPolicyValueModel(hidden=4, seed=13), scaffold, args.feature_flags | 1)
+        if args.schema in TACTICAL_SCHEMAS:
+            export_tactical(TacticalPolicyValueModel(hidden=4, seed=13), scaffold, args.feature_flags | 1, args.schema)
         elif extended:
             source.write_bytes(DeepSetsPolicyValueModel(hidden=4, seed=13).to_bytes())
             export_extended(source, scaffold, history=True)
@@ -821,7 +845,7 @@ class Shard:
     def __init__(self, path, semantics, *, history=True, value_teacher_weight=0, policy_q_weight=0,
                  q_temperature=0.25, min_q_visits=2, schema=2):
         self.semantics = semantics
-        self.tactical = schema == 4
+        self.tactical = schema in TACTICAL_SCHEMAS
         self.value_teacher_weight = value_teacher_weight
         self.policy_q_weight = policy_q_weight
         self.q_temperature = q_temperature
@@ -1032,9 +1056,9 @@ def fit(args):
     schema = manifest.get("schema", 2)
     enable_history = extended and args.history
     metadata = manifest.get("transitions", {})
-    if args.transition_weight and (schema != 4 or metadata.get("version") != 1
+    if args.transition_weight and (schema not in TACTICAL_SCHEMAS or metadata.get("version") != 1
                                    or metadata.get("fields") != list(TRANSITION_FIELDS)):
-        raise ValueError("Transition training requires schema-4 data collected with --transition-worlds.")
+        raise ValueError("Transition training requires Schema 4 or 5 data collected with --transition-worlds.")
     if digest(args.library) != manifest["native"]:
         raise ValueError("The native library differs from the build that generated this dataset.")
     training = sorted(directory.glob("train-*.npz"))
@@ -1089,9 +1113,9 @@ def fit(args):
             raise ValueError("Transition training requires labeled positions in both the active training data and validation.")
     dll = bind(args.library)
     semantics = semantic_bundles(dll)
-    model_type = TacticalPolicyValueModel if schema == 4 else DeepSetsPolicyValueModel
+    model_type = TacticalPolicyValueModel if schema in TACTICAL_SCHEMAS else DeepSetsPolicyValueModel
     warm = PolicyValueModel.load(args.warm_start) if args.warm_start else None
-    if warm and (warm.feature_version != schema or warm.hidden != args.hidden):
+    if warm and (checkpoint_schema(args.warm_start, warm) != schema or warm.hidden != args.hidden):
         raise ValueError("Warm-start checkpoint must match training schema and hidden width")
     if args.transition_weight or weighted:
         model = TransitionPolicyValueModel(transition_weight=args.transition_weight, hidden=args.hidden, seed=args.seed)
@@ -1204,7 +1228,7 @@ def fit(args):
             best_loss, best_epoch = loss, epoch
             model.training_games_seen = games
             temporary = args.checkpoint.with_suffix(".tmp")
-            temporary.write_bytes(model.to_bytes())
+            temporary.write_bytes(training_checkpoint(model, schema))
             temporary.replace(args.checkpoint)
         if loss < significant_loss - args.min_delta:
             significant_loss, stalled = loss, 0
@@ -1212,9 +1236,9 @@ def fit(args):
             stalled += 1
         if args.patience and stalled >= args.patience:
             break
-    if schema == 4:
+    if schema in TACTICAL_SCHEMAS:
         export_tactical(PolicyValueModel.load(args.checkpoint), args.model,
-                        (manifest["feature_flags"] | 1) if enable_history else (manifest["feature_flags"] & ~8))
+                        (manifest["feature_flags"] | 1) if enable_history else (manifest["feature_flags"] & ~8), schema)
     elif extended:
         export_extended(args.checkpoint, args.model, history=enable_history)
     else:
@@ -1267,9 +1291,9 @@ def main():
     collect_args.add_argument("--opponent", action="append", type=opponent_spec, default=[], metavar="NAME:WEIGHT")
     collect_args.add_argument("--opponent-model", type=Path, help="native model for the puct-checkpoint opponent")
     collect_args.add_argument("--opponent-features", action="store_true", help="encode a public behavior profile")
-    collect_args.add_argument("--schema", type=int, choices=(2, 4), default=2)
+    collect_args.add_argument("--schema", type=int, choices=(2, *TACTICAL_SCHEMAS), default=2)
     collect_args.add_argument("--seed", type=int, default=62_000_000, help="base seed for a dataset")
-    collect_args.add_argument("--open-lists", action="store_true", help="expose both deck profiles to the schema-4 encoder")
+    collect_args.add_argument("--open-lists", action="store_true", help="expose both deck profiles to the tactical encoder")
     collect_args.add_argument("--deck-features", action=argparse.BooleanOptionalAction, default=True)
     collect_args.add_argument("--live-features", action=argparse.BooleanOptionalAction, default=True)
     collect_args.add_argument("--legacy", action="store_true", help="keep the previous dataset format and collection policy")
@@ -1316,17 +1340,17 @@ def main():
     args = parser.parse_args()
     if args.command == "collect":
         args.exploration = exploration_options(args, parser)
-        if args.cache_menus and (args.schema != 4 or args.legacy or args.teacher != "puct-final-bounded"):
-            parser.error("--cache-menus requires the schema-4 puct-final-bounded teacher")
+        if args.cache_menus and (args.schema not in TACTICAL_SCHEMAS or args.legacy or args.teacher != "puct-final-bounded"):
+            parser.error("--cache-menus requires the schema 4 or 5 puct-final-bounded teacher")
         if args.games_per_matchup < 0:
             parser.error("--games-per-matchup must be nonnegative")
         if args.validation_games < 0:
             parser.error("--validation-games must be nonnegative")
         if args.games_per_matchup == args.validation_games == 0:
             parser.error("collect at least one training or validation game per matchup")
-        if args.tiered_budgets and (args.schema != 4 or args.legacy or args.teacher not in ("puct-neural", "puct-final-neural", "puct-final-bounded")
+        if args.tiered_budgets and (args.schema not in TACTICAL_SCHEMAS or args.legacy or args.teacher not in ("puct-neural", "puct-final-neural", "puct-final-bounded")
                                    or args.opponent or args.iterations != 256 or args.worlds > 8):
-            parser.error("tiered budgets require schema-4 neural self-play, a 256-trajectory ceiling and up to eight worlds")
+            parser.error("tiered budgets require Schema 4 or 5 neural self-play, a 256-trajectory ceiling and up to eight worlds")
         if max(args.turn_limit, args.decision_limit) > 2**31 - 1:
             parser.error("match limits must fit in a signed 32-bit integer")
         if args.cutoff_value is not None and (args.legacy or not -1 < args.cutoff_value < 0):
@@ -1334,8 +1358,8 @@ def main():
         args.feature_flags = 2 * (not args.deck_features) + 4 * (not args.live_features) + 8 * args.opponent_features
         if not 0 <= args.seed <= 0xFFFFFFFF - 20_000_000:
             parser.error("dataset seed is out of range")
-        if (args.schema == 4 and args.legacy) or (args.schema == 2 and (args.feature_flags or args.open_lists)):
-            parser.error("feature switches and --open-lists require non-legacy schema 4")
+        if (args.schema in TACTICAL_SCHEMAS and args.legacy) or (args.schema == 2 and (args.feature_flags or args.open_lists)):
+            parser.error("feature switches and --open-lists require non-legacy schema 4 or 5")
         if not 1 <= args.worlds <= min(args.iterations, 64) or args.depth > 128 or args.iterations > 1_000_000:
             parser.error("invalid native search budget")
         if max(args.games_per_matchup, args.validation_games) > 10000 or args.jobs > 61:
@@ -1350,8 +1374,8 @@ def main():
             parser.error("use unique opponents, at most 1000 total weight, and --opponent-model for puct-checkpoint")
         if (args.collection_diagnostics or args.game_timings) and args.legacy:
             parser.error("collection diagnostics require extended games")
-        if not 0 <= args.transition_worlds <= 64 or (args.transition_worlds and args.schema != 4):
-            parser.error("combat transition collection requires schema 4 and 1–64 transition worlds")
+        if not 0 <= args.transition_worlds <= 64 or (args.transition_worlds and args.schema not in TACTICAL_SCHEMAS):
+            parser.error("combat transition collection requires schema 4 or 5 and 1–64 transition worlds")
         if args.legacy and (args.holdout_deck or args.holdout_card or args.teacher != "heuristic" or args.opponent):
             parser.error("legacy collection uses the original teacher and all ANB deck pairs")
         collect(args)

@@ -1,4 +1,4 @@
-"""Check exported schema-4 inference on live native observations."""
+"""Check exported tactical inference on live native observations."""
 
 import argparse
 from collections import Counter
@@ -32,12 +32,13 @@ def check_ability_associations():
 
 def check(library, weights, exported):
     check_ability_associations()
-    native.initialize(library, exported, (2, 16, 8, 8), True, "uct-uniform-mana", schema=4)
-    dll = native._library
     model = native.PolicyValueModel.load(weights)
+    schema = native.checkpoint_schema(weights, model)
+    native.initialize(library, exported, (2, 16, 8, 8), True, "uct-uniform-mana", schema=schema)
+    dll = native._library
     with exported.open("rb") as stream:
         header = stream.read(16)
-    opponent_features = header.startswith(b"CARDPV06") and bool(unpack("<I", header[12:16])[0] & 8)
+    opponent_features = header[:8] in (b"CARDPV06", b"CARDPV07") and bool(unpack("<I", header[12:16])[0] & 8)
     semantics = native.semantic_bundles(dll)
     predict = dll.cards_native_predict_with_history
     predict.argtypes = (c.c_void_p, c.c_void_p, c.POINTER(native.Knowledge), c.POINTER(native.PUBLIC_HISTORY),

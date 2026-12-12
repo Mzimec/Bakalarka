@@ -217,7 +217,8 @@ def replay(data, teacher, manifest, seeds_by_matchup, games_per_matchup, teacher
             with np.load(path, allow_pickle=False) as shard:
                 for seed, opponent, seat, starter in shard["game_matchups"]:
                     assignments[int(seed)] = opponents[int(opponent)][0], int(seat), int(starter)
-    scaffold = data / ("encoder-v4.pv" if schema == 4 else "encoder-history.pv" if extended else "encoder-v2.pv")
+    scaffold = data / (f"encoder-v{schema}.pv" if schema in native.TACTICAL_SCHEMAS
+                       else "encoder-history.pv" if extended else "encoder-v2.pv")
     native.initialize(teacher.resolve(), scaffold, tuple(manifest["budget"]), extended,
                       manifest.get("teacher", "heuristic"), teacher_model.resolve() if teacher_model else None, schema,
                       opponent_model.resolve() if opponent_model else None)
@@ -329,8 +330,8 @@ def main():
         parser.error("--compare-encoder requires --teacher for replay")
     manifest_path = args.data / "dataset.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest["schema"] not in (2, 4):
-        raise ValueError("This audit expects schema 2 or 4")
+    if manifest["schema"] not in (2, 4, 5):
+        raise ValueError("This audit expects schema 2, 4, or 5")
     splits = {}
     seeds = {}
     for split in ("train", "validation"):

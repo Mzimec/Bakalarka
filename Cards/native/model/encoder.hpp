@@ -58,6 +58,7 @@ struct PooledModel {
     int schema = 1;
     bool extended_entities = false, encode_history = false, dynamic_decks = false;
     bool deck_features = true, live_features = true, opponent_features = false;
+    bool factorized_requirements = false;
     std::vector<double> semantic_embeddings, argument_semantic_projections;
     std::array<DeckModelProfile, 2> decks;
     mutable std::mutex deck_cache_mutex;

@@ -118,12 +118,14 @@ def option_flags(mode):
 
 
 def candidate_options(mode):
+    if mode == "schema5":
+        return MODES["ranked64-cache"]
     if mode.removesuffix("-cache") in FORWARD_OPTIONS:
         return MODES["ranked64-cache" if mode.endswith("-cache") else "ranked64"]
     return MODES[mode]
 
 
-def compare(dll, position, config, modes, repeats, profile_inference, detailed_profile=False):
+def compare(dll, position, config, modes, repeats, profile_inference, detailed_profile=False, factorized_model=None):
     function = dll.cards_priority_neural_search_v2 if profile_inference else dll.cards_priority_candidate_search
     before = dll.cards_priority_hash(position)
     output, count = Result(), c.c_size_t()
@@ -131,6 +133,9 @@ def compare(dll, position, config, modes, repeats, profile_inference, detailed_p
     work = NeuralWork() if profile_inference else Work()
     options = {name: candidate_options(name) for name in modes}
     settings = {name: native.CandidateSearchOptions(*options[name]) for name in modes}
+    factorized_config = native.Config.from_buffer_copy(config)
+    if factorized_model:
+        factorized_config.model = factorized_model
     scores = {name: {"options": options[name], "cpu_ns": [], "wall_ns": []} for name in modes}
     for repeat in range(repeats + 1):
         profiling = repeat == repeats
@@ -141,7 +146,8 @@ def compare(dll, position, config, modes, repeats, profile_inference, detailed_p
             cpu, wall = process_time_ns(), perf_counter_ns()
             flags = option_flags(name) | (32 if detailed_profile and profiling else 0)
             extra = (flags,) if profile_inference else ()
-            ok = function(position, c.byref(config), c.byref(settings[name]), *extra, c.byref(output), plan,
+            arm = factorized_config if name == "schema5" else config
+            ok = function(position, c.byref(arm), c.byref(settings[name]), *extra, c.byref(output), plan,
                           len(plan), c.byref(count), c.byref(work) if profiling else None)
             wall, cpu = perf_counter_ns() - wall, process_time_ns() - cpu
             if not ok or not count.value or output.search.trajectories != config.iterations:
@@ -186,6 +192,90 @@ def compare(dll, position, config, modes, repeats, profile_inference, detailed_p
                 "root_value_abs_diff": abs(row["result"]["mean_value"] - baseline["result"]["mean_value"]),
             }
     return scores
+
+
+def exported_features(dll, model, position, knowledge, history, actions):
+    """Own a copy of the exact native training export after the callback returns."""
+    features = {}
+
+    @native.FEATURE_VISITOR
+    def observe(_, pointer, _embeddings, _hidden):
+        batch = pointer.contents
+        features["states"] = native.matrix(batch.states).copy()
+        for name, columns in native.ROW_INDEXES.items():
+            rows = getattr(batch, name)
+            if name == "arguments":
+                columns += ("parent",)
+            values = native.matrix(rows).copy() if rows.count else native.np.empty((0, rows.width))
+            indices = native.np.column_stack([getattr(rows, key)[:rows.count] for key in columns])
+            features[name] = values, indices
+
+    if not dll.cards_visit_entity_features_with_history(model, position, c.byref(knowledge), history,
+                                                       actions, len(actions), observe, None):
+        raise RuntimeError("Unable to export factorized benchmark features")
+    return features
+
+
+def assert_same_rows(before, after):
+    native.np.testing.assert_array_equal(before["states"], after["states"])
+    for field in native.ROW_INDEXES:
+        for left, right in zip(before[field], after[field]):
+            native.np.testing.assert_array_equal(left, right, err_msg=field)
+
+
+def compare_factorized_features(dll, baseline, factorized, position, knowledge, history, image, actor):
+    count = dll.cards_priority_actions(position, None, 0)
+    actions = (native._Action * count)()
+    if dll.cards_priority_actions(position, actions, count) != count:
+        raise RuntimeError("The live menu changed during encoding measurement")
+    public = dll.cards_priority_public_history(history, position)
+    requirements = []
+    exports = [exported_features(dll, model, position, knowledge, public, actions) for model in (baseline, factorized)]
+    for features in exports:
+        values, indices = features["relations"]
+        requirement = values[:, 21] != 0  # Opportunity context starts at column 20.
+        requirements.append((values[requirement], indices[requirement]))
+        features["relations"] = values[~requirement], indices[~requirement]
+    assert_same_rows(*exports)
+    fact_rows, fact_indices = requirements[1]
+    if (len(fact_rows) > len(requirements[0][0])
+            or not native.np.all(native.np.abs(fact_rows[:, 0]) == math.log1p(1))
+            or not native.np.all(fact_indices[:, 0] == fact_indices[:, 1])):
+        raise RuntimeError("Factorized requirements must share pair trees and retain their bound entity and role")
+    hidden_check = check_hidden_swap(dll, factorized, knowledge, image, actor)
+    return {"requirements": [len(rows) for rows, _ in requirements], "invariant_rows": True,
+            "hidden_swap_checked": hidden_check,
+            "root_profiles": [profile_root(dll, position, model, knowledge, history) for model in (baseline, factorized)]}
+
+
+def check_hidden_swap(dll, model, knowledge, image, actor):
+    cards = image.cards[:image.card_count]
+    pairs = ((i, j) for i, card in enumerate(cards) for j, other in enumerate(cards)
+             if card.owner != actor and card.zone == 2 and not knowledge.public_hand[i // 32] & (1 << (i % 32))
+             and other.owner == card.owner and other.zone == 1 and card.kind != other.kind)
+    pair = next(pairs, None)
+    if pair is None:
+        return False
+    i, j = pair
+    swapped = PositionImage.from_buffer_copy(image)
+    swapped.cards[i].kind, swapped.cards[j].kind = cards[j].kind, cards[i].kind
+    public = [PositionImage.from_buffer_copy(frame) for frame in (image, swapped)]
+    for frame in public:
+        frame.cards[i].zone = 5  # Put the two different cards in a public graveyard as a positive control.
+    positions = [dll.cards_priority_create(c.byref(frame)) for frame in (image, swapped, *public)]
+    try:
+        if not all(positions):
+            raise RuntimeError("The hidden swap fixture could not be imported")
+        empty = (native._Action * 0)()
+        assert_same_rows(*(exported_features(dll, model, position, knowledge, None, empty) for position in positions[:2]))
+        left, right = (exported_features(dll, model, position, knowledge, None, empty) for position in positions[2:])
+        if all(native.np.array_equal(a, b) for a, b in zip(left["entities"], right["entities"])):
+            raise RuntimeError("The revealed card did not change the actor's public features")
+        return True
+    finally:
+        for position in positions:
+            if position:
+                dll.cards_priority_destroy(position)
 
 
 def projection_inputs(dll, model, position, knowledge, public, actions, count):
@@ -293,12 +383,20 @@ def main():
     parser.add_argument("--detailed-profile", action="store_true", help="also sample kernel timings and audit subtree identities")
     parser.add_argument("--width-model", action="append", type=Path, default=[],
                         help="profile this additional model on the same visible atomic root menu")
+    parser.add_argument("--factorized-model", type=Path,
+                        help="compare Schema 5 using the identical weights and flags as the archived Schema 4 model")
     args = parser.parse_args()
     modes = args.modes or (NEURAL_MODES if args.profile_inference else list(MODES))
     if args.detailed_profile and not args.profile_inference:
         parser.error("--detailed-profile requires --profile-inference")
     if any(name not in MODES for name in modes) and not args.profile_inference:
         parser.error("forward ablations require --profile-inference")
+    if args.factorized_model:
+        original, factorized = args.model.read_bytes(), args.factorized_model.read_bytes()
+        if (not args.profile_inference or original[:8] != b"CARDPV06" or factorized[:8] != b"CARDPV07"
+                or original[8:] != factorized[8:]):
+            parser.error("--factorized-model requires profiling and an identical model payload")
+        modes = (*modes, "schema5")
     with args.actions.open(encoding="utf-8") as stream:
         archive = json.loads(next(stream))
         events = [json.loads(line) for line in stream]
@@ -324,6 +422,7 @@ def main():
             c.c_size_t, c.c_int, c.POINTER(c.c_double), c.POINTER(c.c_double))
         dll.cards_predict_neural_menu.restype = c.c_int
     model = native.load_model(dll, args.model.resolve(), (4,))
+    factorized_model = None
     game = native.create_game(archive.get("matchup", ("white", "red")), archive["seed"], archive["starter"], archive["open_lists"])
     game.menu_flags |= OFFER_MANA
     position = dll.cards_start_game(c.byref(game))
@@ -333,6 +432,10 @@ def main():
         if not position or not history:
             raise RuntimeError("Could not initialise the benchmark position")
         dll.cards_priority_history_enable_features(history)
+        if args.factorized_model:
+            dll.cards_priority_create.argtypes = (c.POINTER(PositionImage),)
+            dll.cards_priority_create.restype = c.c_void_p
+            factorized_model = native.load_model(dll, args.factorized_model.resolve(), (5,))
         for path in args.width_model:
             if path.name in width_models:
                 raise ValueError(f"Duplicate width model name {path.name}")
@@ -345,7 +448,8 @@ def main():
         with args.output.open("x", encoding="utf-8", buffering=1) as output:
             output.write(json.dumps(dict(archive=archive, library=native.digest(args.library), modes=modes,
                                          turns=args.turn, iterations=args.iterations, repeats=args.repeats,
-                                         detailed_profile=args.detailed_profile)) + "\n")
+                                         detailed_profile=args.detailed_profile,
+                                         factorized_model=native.digest(args.factorized_model) if args.factorized_model else None)) + "\n")
             for event in events:
                 actor, turn, phase, decision = (event[name] for name in ("actor", "turn", "phase", "decision"))
                 if (before.turn, before.phase, dll.cards_priority_actor(position)) != (turn, phase, actor):
@@ -353,12 +457,16 @@ def main():
                 if turn in wanted and event["trajectories"] and decision in decisions:
                     config = native.Config(seeds[actor], worlds, args.iterations, depth, knowledge,
                                            3, settlement, model, history, 3)
-                    scores = compare(dll, position, config, modes, args.repeats, args.profile_inference, args.detailed_profile)
+                    scores = compare(dll, position, config, modes, args.repeats, args.profile_inference,
+                                     args.detailed_profile, factorized_model)
                     battlefield = sum(card.zone == 3 for card in before.cards[:before.card_count])
                     row = dict(turn=turn, phase=phase, decision=decision, actor=actor,
                                battlefield=battlefield, seed=seeds[actor], modes=scores)
                     if args.profile_inference:
                         row["prediction_agreement"] = compare_predictions(dll, position, model, knowledge, history, actor, modes)
+                    if factorized_model:
+                        row["factorized_features"] = compare_factorized_features(
+                            dll, model, factorized_model, position, knowledge, history, before, actor)
                     if width_models:
                         row["root_width_profiles"] = {
                             name: profile_root(dll, position, handle, knowledge, history)
@@ -380,6 +488,8 @@ def main():
             if wanted:
                 raise ValueError(f"No matching decision captured for turns {sorted(wanted)}")
     finally:
+        if factorized_model:
+            dll.cards_pooled_model_destroy(factorized_model)
         for handle in width_models.values():
             dll.cards_pooled_model_destroy(handle)
         if history:

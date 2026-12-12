@@ -1005,33 +1005,49 @@ struct EntityEncoder {
         while (i < recipe.features.end) emit(req_features[i++]);
     }
 
-    void relation_tree(const LiveLink& link, int id, int parent = -1, int depth = 0, int index = 0) {
+    struct RequirementContext {
+        int source, target, event, status;
+        int role = 0; // +1 producer, -1 consumer, zero for the original pair tree.
+        std::array<int, 3> compatible{};
+    };
+
+    void relation_tree(const RequirementContext& context, int id, int parent = -1, int depth = 0, int index = 0) {
         const auto& check = checks[id];
         if (detailed_work) {
             static_assert(live_event_count <= 32);
-            ++detailed_work->requirement_rows_by_mechanic[link.event];
+            ++detailed_work->requirement_rows_by_mechanic[context.event];
             detailed_work->graph_unsatisfied_rows += check.status == unsatisfied;
-            detailed_work->graph_inactive_rows += link.status == 2;
+            detailed_work->graph_inactive_rows += context.status == 2;
         }
         constexpr int prefix = 20;
         static_assert(prefix + tactical_prefix + requirement_width <= std::numeric_limits<std::uint16_t>::max());
-        const int source = visible[link.source].entity, target = visible[link.target].entity;
+        const auto write_context = [&](const auto& write) {
+            if (context.role) {
+                write(0, context.role * one);
+                if (!depth) {
+                    for (int i = 0; i < 3; ++i) write(1 + i, norm(context.compatible[i]));
+                }
+            }
+            context_features([&](int column, double value) { write(prefix + column, value); },
+                             context_opportunity, context.event, context.status);
+        };
         if (dense_requirements) {
-            auto row = relations.append(0, source, target).subspan(prefix);
-            context(row, context_opportunity, link.event, link.status);
-            requirement_features([row](int column, double value) { row[column] = value; }, check, parent, depth, index);
+            auto row = relations.append(0, context.source, context.target);
+            write_context([&](int column, double value) { row[column] = value; });
+            requirement_features([&](int column, double value) { row[prefix + column] = value; }, check, parent, depth, index);
             ++dense_requirement_count;
         } else {
             const auto offset = relation_requirements.features.size();
             const auto write = [&](int column, double value) {
-                relation_requirements.append_feature(static_cast<std::uint16_t>(prefix + column), value);
+                relation_requirements.append_feature(static_cast<std::uint16_t>(column), value);
             };
-            context_features(write, context_opportunity, link.event, link.status);
-            ordered_requirement_features(write, check, parent, depth, index);
-            relation_requirements.finish_row(offset, source, target);
+            write_context(write);
+            ordered_requirement_features([&](int column, double value) { write(prefix + column, value); },
+                                         check, parent, depth, index);
+            relation_requirements.finish_row(offset, context.source, context.target);
         }
         int order = 0;
-        for (const int child : check.children) relation_tree(link, child, req_templates[check.recipe].kind, depth + 1, order++);
+        for (const int child : check.children) relation_tree(context, child, req_templates[check.recipe].kind, depth + 1, order++);
     }
 
     /*!
@@ -1042,11 +1058,25 @@ struct EntityEncoder {
     void add_opportunities() {
         std::unordered_map<std::uint64_t, int> assessments;
         std::size_t row_count = 0;
+        struct BoundRequirement {
+            int check;
+            std::map<int, int> counterpart_status;
+        };
+        // The indices distinguish runtime ability instances. They are never emitted as features.
+        std::map<std::tuple<int, int, int, int, int>, BoundRequirement> bound_requirements;
         const auto assess_once = [&](int recipe, const LiveCard& card) {
             const auto key = (static_cast<std::uint64_t>(recipe) << 32) | static_cast<std::uint32_t>(card.slot);
             auto [entry, inserted] = assessments.try_emplace(key);
             if (inserted) entry->second = assess(recipe, card.slot, card.controller);
             return entry->second;
+        };
+        const auto relate_requirement = [&](int card, int ability, int recipe, int role, int counterpart,
+                                             int event, int status, int check) {
+            auto [entry, added] = bound_requirements.try_emplace({card, ability, recipe, event, role}, BoundRequirement{check});
+            if (added) row_count += requirement_tree_sizes[recipe];
+            // Count each compatible counterpart card once at its best available connection.
+            auto [partner, inserted] = entry->second.counterpart_status.try_emplace(counterpart, status);
+            if (!inserted) partner->second = std::min(partner->second, status);
         };
         for (auto& link : links) {
             const auto& producer = visible[link.source];
@@ -1065,7 +1095,12 @@ struct EntityEncoder {
             combined.status = checks[src].status == unsatisfied || checks[dst].status == unsatisfied ? unsatisfied : unknown;
             link.check = static_cast<int>(checks.size());
             checks.push_back(std::move(combined));
-            row_count += 1 + requirement_tree_sizes[recipe] + requirement_tree_sizes[payoff];
+            if (model.factorized_requirements) {
+                relate_requirement(link.source, link.source_ability, recipe, 1, link.target, link.event, link.status, src);
+                relate_requirement(link.target, link.target_ability, payoff, -1, link.source, link.event, link.status, dst);
+            } else {
+                row_count += 1 + requirement_tree_sizes[recipe] + requirement_tree_sizes[payoff];
+            }
         }
         if (!dense_requirements) relation_requirements.reserve(row_count);
         if (detailed_work) {
@@ -1079,8 +1114,20 @@ struct EntityEncoder {
             detailed_work->graph_entity_pairs += pairs.size();
             detailed_work->graph_unique_assessments += assessments.size();
         }
-        for (const auto& link : links) {
-            relation_tree(link, link.check);
+        if (model.factorized_requirements) {
+            for (const auto& [key, assessment] : bound_requirements) {
+                const auto [card, ability, recipe, event, role] = key;
+                const auto& binding = visible[card];
+                const bool ability_active = (live_abilities[ability].zones & (1 << binding.zone)) != 0;
+                const int status = ability_active ? 0 : binding.zone == code(Zone::hand) ? 1 : 2;
+                RequirementContext context{binding.entity, binding.entity, event, status, role};
+                for (const auto& [counterpart, available] : assessment.counterpart_status) ++context.compatible[available];
+                relation_tree(context, assessment.check);
+            }
+        } else {
+            for (const auto& link : links) {
+                relation_tree({visible[link.source].entity, visible[link.target].entity, link.event, link.status}, link.check);
+            }
         }
     }
 

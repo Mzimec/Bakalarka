@@ -58,15 +58,15 @@ def initial_teacher(args, root):
         weights = root / "initial.npz"
         model = root / "initial.pv"
         if not weights.exists():
-            model_type = native.TacticalPolicyValueModel if args.schema == 4 else native.DeepSetsPolicyValueModel
+            model_type = native.TacticalPolicyValueModel if args.schema in native.TACTICAL_SCHEMAS else native.DeepSetsPolicyValueModel
             temporary = weights.with_suffix(".tmp")
-            temporary.write_bytes(model_type(hidden=args.hidden, seed=args.seed).to_bytes())
+            temporary.write_bytes(native.training_checkpoint(model_type(hidden=args.hidden, seed=args.seed), args.schema))
             temporary.replace(weights)
         if not model.exists():
             with TemporaryDirectory(dir=root) as directory:
                 temporary = Path(directory) / "initial.pv"
-                if args.schema == 4:
-                    native.export_tactical(native.PolicyValueModel.load(weights), temporary, 1 | (8 * args.opponent_features))
+                if args.schema in native.TACTICAL_SCHEMAS:
+                    native.export_tactical(native.PolicyValueModel.load(weights), temporary, 1 | (8 * args.opponent_features), args.schema)
                 else:
                     native.export_extended(weights, temporary, history=True)
                 temporary.replace(model)
@@ -75,7 +75,7 @@ def initial_teacher(args, root):
     if not args.initial_checkpoint:
         return initial
     model = native.PolicyValueModel.load(args.initial_checkpoint)
-    if model.feature_version != args.schema or model.hidden != args.hidden:
+    if native.checkpoint_schema(args.initial_checkpoint, model) != args.schema or model.hidden != args.hidden:
         raise ValueError("Initial training checkpoint must match the requested schema and width")
     with args.initial_model.open("rb") as stream:
         magic = stream.read(8)
@@ -83,14 +83,14 @@ def initial_teacher(args, root):
         flags = int.from_bytes(stream.read(4), "little")
     with TemporaryDirectory(dir=root) as directory:
         export = Path(directory) / "check.pv"
-        if magic == b"CARDPV06":
-            native.export_tactical(model, export, flags)
+        if magic in (b"CARDPV06", b"CARDPV07"):
+            native.export_tactical(model, export, flags, args.schema)
         elif magic == b"CARDPV05":
             native.export_extended(args.initial_checkpoint, export, bool(flags))
         elif magic == b"CARDPV02":
             native.export_checkpoint(args.initial_checkpoint, export)
         else:
-            raise ValueError("Initial training checkpoint requires a schema-2 or portable schema-4 export")
+            raise ValueError("Initial checkpoint requires a Schema 2 export or a portable Schema 4 or 5 export")
         if native.digest(export) != initial["sha256"]:
             raise ValueError("The initial checkpoint and model export contain different weights")
     return initial
@@ -312,7 +312,7 @@ def main():
     holdout = parser.add_mutually_exclusive_group()
     holdout.add_argument("--holdout-deck", choices=native.COLORS)
     holdout.add_argument("--holdout-card")
-    parser.add_argument("--schema", type=int, choices=(2, 4), default=4)
+    parser.add_argument("--schema", type=int, choices=(2, *native.TACTICAL_SCHEMAS), default=4)
     parser.add_argument("--teacher", choices=(*native.BUILTIN_TEACHERS, *native.LEARNED_TEACHERS), default="puct-neural")
     parser.add_argument("--latest-self-play", action="store_true",
                         help="train the next generation from the latest fitted model while the arena gates deployment")
@@ -347,27 +347,28 @@ def main():
     native.add_collection_limit_args(parser)
     args = parser.parse_args()
     args.exploration = native.exploration_options(args, parser)
-    if args.cache_menus and (args.schema != 4 or args.teacher != "puct-final-bounded"):
-        parser.error("--cache-menus requires the schema-4 puct-final-bounded teacher")
-    if args.tiered_budgets and (args.schema != 4 or args.opponent or args.teacher_iterations != 256 or args.worlds > 8
+    if args.cache_menus and (args.schema not in native.TACTICAL_SCHEMAS or args.teacher != "puct-final-bounded"):
+        parser.error("--cache-menus requires the schema 4 or 5 puct-final-bounded teacher")
+    if args.tiered_budgets and (args.schema not in native.TACTICAL_SCHEMAS or args.opponent or args.teacher_iterations != 256 or args.worlds > 8
                                or args.teacher not in ("puct-neural", "puct-final-neural", "puct-final-bounded")):
-        parser.error("tiered budgets require schema-4 neural self-play, a 256-trajectory ceiling and up to eight worlds")
+        parser.error("tiered budgets require Schema 4 or 5 neural self-play, a 256-trajectory ceiling and up to eight worlds")
     if args.cutoff_value is not None and not -1 < args.cutoff_value < 0:
         parser.error("--cutoff-value must be strictly between -1 and 0")
     try:
         _, matchups = native.matchup_splits(args.holdout_deck, args.holdout_card)
     except ValueError as error:
         parser.error(str(error))
-    if (args.initial_checkpoint and not args.initial_model or args.opponent_features and args.schema != 4
+    if (args.initial_checkpoint and not args.initial_model or args.opponent_features and args.schema not in native.TACTICAL_SCHEMAS
             or args.latest_self_play and args.teacher not in native.LEARNED_TEACHERS
             or len({name for name, _ in args.opponent}) != len(args.opponent)
             or sum(weight for _, weight in args.opponent) > 1000):
         parser.error("check initial checkpoint, self-play teacher, opponent profile schema and opponent weights")
     if (not 0 <= args.transition_worlds <= 64 or not 0 <= args.transition_weight <= 1
-            or bool(args.transition_worlds) != bool(args.transition_weight) or args.transition_worlds and args.schema != 4):
-        parser.error("enable combat transitions with schema 4, 1–64 transition worlds and a positive weight up to 1")
+            or bool(args.transition_worlds) != bool(args.transition_weight)
+            or args.transition_worlds and args.schema not in native.TACTICAL_SCHEMAS):
+        parser.error("enable combat transitions with schema 4 or 5, 1–64 transition worlds and a positive weight up to 1")
     if (not 0 <= args.replay_generations <= 100 or args.replay_capacity < 0 or not 0.5 <= args.promotion_score <= 1 or args.generations > 100
-            or not 0 < args.alpha < 1 or not 0 <= args.seed < 500_000_000 or args.open_lists and args.schema != 4
+            or not 0 < args.alpha < 1 or not 0 <= args.seed < 500_000_000 or args.open_lists and args.schema not in native.TACTICAL_SCHEMAS
             or not isfinite(args.min_delta) or args.min_delta < 0 or not 0 <= args.arena_clock_ms <= 60000
             or 0 < args.arena_clock_ms < 0.001
             or args.min_pairs > args.pairs * len(matchups)

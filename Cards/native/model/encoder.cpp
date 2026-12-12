@@ -410,13 +410,14 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
         std::uint32_t hidden = 0;
         char magic[8]{};
         if (!file.read(magic, sizeof(magic)) || std::string_view(magic, 7) != "CARDPV0"
-                || magic[7] < '1' || magic[7] > '6'
+                || magic[7] < '1' || magic[7] > '7'
                 || !file.read(reinterpret_cast<char*>(&hidden), sizeof(hidden)) || !hidden || hidden > 1024) return nullptr;
         auto model = std::make_unique<PooledModel>();
         model->schema = magic[7] - '0';
         if (model->schema >= 5) {
             std::uint32_t flags = 0;
-            model->dynamic_decks = model->schema == 6;
+            model->dynamic_decks = model->schema >= 6;
+            model->factorized_requirements = model->schema == 7;
             if (!file.read(reinterpret_cast<char*>(&flags), sizeof(flags)) || flags > (model->dynamic_decks ? 15u : 1u)
                     || ((flags & 8u) && !(flags & 1u))) return nullptr;
             model->schema = model->dynamic_decks ? 4 : 2;
@@ -517,7 +518,9 @@ int cards_pooled_predict_v1(const PooledModel* model, const PriorityPosition* po
     return model && model->schema == 1 && cards_native_predict(model, position, knowledge, actions, count, logits, value);
 }
 
-int cards_native_model_schema(const PooledModel* model) noexcept { return model ? model->schema : 0; }
+int cards_native_model_schema(const PooledModel* model) noexcept {
+    return model ? (model->factorized_requirements ? 5 : model->schema) : 0;
+}
 
 /*!
  * @brief Compare the configured decks with the model's deck profiles when required.

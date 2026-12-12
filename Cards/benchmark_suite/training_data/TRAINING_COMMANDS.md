@@ -226,3 +226,7 @@ searches are counted separately for overshoot because they use their
 own fixed opening budget. The deadline is cooperative, so move generation,
 sampling, or a full trajectory can finish after it. Use the paired
 interval and completion count when interpreting each point.
+
+The [Schema 5 experiment](MCTS_SCHEMA5_REQUIREMENTS.md) includes a
+paired collection and training command for comparing the two requirement
+representations on one frozen teacher's games.
