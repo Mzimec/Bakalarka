@@ -164,3 +164,25 @@ fixed-position performance and correctness checks.
 
 Run the audit after both splits have finished to inspect late-game
 coverage, training masks, and graph size in the retained examples.
+
+## Train with the faster Schema 4 forward pass
+
+Build the new DLL into its own directory. Use a fresh run directory and
+seed stream with the cached iterative command above. Each run records
+the exact library digest. The width, tiered search settings, model format,
+game limits, and logging flags in that command apply here as well.
+
+```powershell
+$build = 'Cards/artifacts/sparse-inference-build'
+cmake -S . -B $build -G 'Visual Studio 17 2022' -A x64 -DBUILD_TESTING=ON
+cmake --build $build --config Release --target cards_priority --parallel 3 -- /nodeReuse:false
+$library = "$build/Release/cards_priority.dll"
+$run = "$runs/sparse-neural-cycle-20261212"
+```
+
+In the launch command, use these values for `$library` and `$run`.
+Set `--seed 220030000 --validation-games 5` for 50 held-out games across
+the ten matchups. To warm-start from a later generation, point
+`--initial-model` and `--initial-checkpoint` at that generation's model
+and optimizer checkpoint. Keep the original `--arena-reference-model`
+when comparing generations against the same starting reference.

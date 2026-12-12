@@ -97,21 +97,40 @@ struct SparseRelationView {
     std::span<const SparseRelationFeature> features;
 };
 
+struct SparseArgumentView {
+    std::span<const std::size_t> ends;
+    std::span<const SparseRelationFeature> features;
+
+    std::span<const SparseRelationFeature> row(std::size_t index) const {
+        const auto start = index ? ends[index - 1] : 0;
+        return features.subspan(start, ends[index] - start);
+    }
+};
+
+struct EntityProjection {
+    std::vector<double> rows;
+    std::vector<unsigned char> ready;
+};
+
 struct PredictionWorkspace {
     std::vector<double> states, actions, semantics, entities, groups, relations, arguments, children;
     std::vector<double> group_counts, relation_counts, row;
     std::vector<std::size_t> depths;
     std::vector<std::vector<std::size_t>> levels;
+    std::array<EntityProjection, 2> relation_endpoints, argument_endpoints;
 };
 
 void semantic_embedding(const PolicyValueWeights& weights, std::span<const double> features, std::span<double> hidden);
+void prepare_argument_semantics(const PolicyValueWeights& weights, std::size_t feature_width,
+                                std::span<const double> semantics, std::vector<double>& projections);
 void embed_deck_features(const PolicyValueWeights& weights, const PolicyValueRows& entities,
                          const PolicyValueRows& relations, std::span<const double> semantics, DeckFeatureEmbeddings& deck);
 bool predict_embedded(const PolicyValueWeights& weights, const PolicyValueBatch& batch,
                       std::span<const double> semantics, double* logits, double* values,
                       PredictionWorkspace& workspace, std::array<const DeckFeatureEmbeddings*, 2> decks = {},
                       std::size_t deck_relation_offset = 0, SparseRelationView requirements = {},
-                      bool reuse_state = false, NeuralForwardWork* work = nullptr);
+                      bool reuse_state = false, NeuralForwardWork* work = nullptr, int forward_options = 0,
+                      std::span<const double> argument_semantics = {}, SparseArgumentView sparse_arguments = {});
 double pooled_value(const PolicyValueWeights& weights, std::span<const double> features, std::span<double> hidden);
 double pooled_logit(const PolicyValueWeights& weights, std::span<const double> features,
                     std::span<const double> state_hidden, std::span<double> hidden, double scale);

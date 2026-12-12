@@ -119,7 +119,7 @@ generating its action log. This sweep used blue–green `141030000` and
 white–black `131030000` in addition to white–red `133030006`.
 
 ```powershell
-$build = 'Cards/artifacts/inference-search-build'
+$build = 'Cards/artifacts/sparse-inference-build'
 $archive = 'Cards/artifacts/request-search-build'
 $lib = "$build/Release/cards_priority.dll"
 $model = "$archive/archived-validation-model.pv"
@@ -131,15 +131,145 @@ ctest --test-dir $build -C Release -R '^cards_priority_test$' --output-on-failur
 
 & .venv/Scripts/python.exe -B Cards/benchmark_suite/training_data/benchmark_candidate_search.py `
     --library $lib --model $model --actions $actions --profile-inference `
-    --turn 8 20 38 44 --iterations 128 --repeats 2 --output "$build/neural-white-red-128.jsonl"
+    --turn 8 20 38 44 --iterations 128 --repeats 3 --output "$build/neural-white-red-128.jsonl"
 ```
 
 Use `--combat --turn 38` for the wide combat root and a fresh output file.
+`--modes ranked64-repeat ranked64-original ranked64-original-cache`
+isolates the earlier shared-board and menu-cache experiment.
 `--width-model` can be repeated to profile additional portable models on
 the same atomic root menu. The raw results are under
 `Cards/artifacts/inference-search-build/neural-*.jsonl`.
 The [cached generation command](TRAINING_COMMANDS.md) starts collection
 and writes game wall/CPU timing and model milestones.
+
+## Endpoint projections and sparse arguments
+
+The Schema 4 forward pass now projects each live relation endpoint
+only when first referenced. The source and target matrices have
+separate caches. Ordinary and requirement relations share those
+projections. Every relation is still activated and added in the same
+order, including repeated rows. Static deck contributions still come
+from the model's deck cache.
+
+Action arguments use their own endpoint matrices. Their projections
+live for one encoded board, including its subsequent action chunks.
+The model also precomputes the argument-layer projection of each
+printed semantic bundle on load. The checkpoint format and the
+bottom-up argument tree are unchanged.
+
+Native inference writes argument features as ordered column/value
+pairs. It emits these directly from the encoder and skips zero-valued
+features at emission. Training uses the existing dense feature export.
+The raw batch API and models older than Schema 4 use their existing
+arithmetic. Endpoint caching can change double-precision summation
+order in Schema 4. The benchmark checks logits, normalized policy
+probabilities, and values for both viewers separately from path,
+root-visit, and selected-plan agreement.
+
+The default benchmark profiles these arms separately. CPU and elapsed
+times use rounds without profiling, alternating the arm order. Each
+profiled round also records endpoint projections and hits, argument
+sparsity, and forward workspace growth.
+
+| Arm | Forward pass | Menu cache |
+| --- | --- | --- |
+| `ranked64-original` | Shared board across chunks | Off |
+| `ranked64-relation` | Adds relation endpoint projections | Off |
+| `ranked64-endpoints` | Adds argument endpoint projections | Off |
+| `ranked64-semantics` | Adds projected argument semantic bundles | Off |
+| `ranked64` | Adds direct sparse argument emission and projection | Off |
+| `ranked64-original-cache` | Shared board across chunks | On |
+| `ranked64-cache` | All inference changes | On |
+
+Use the replay from the first command for white–red priority, and add
+`--combat --turn 38` for the wide combat root. The recorded
+`blue-green-actions.jsonl` and `white-black-actions.jsonl` in
+`Cards/artifacts/inference-search-build` cover turns 8/15 and 10/27,
+respectively. Keep the 128-trajectory budget and use a distinct output
+file for every invocation.
+
+### Results on the nine archived roots
+
+Each arm used 128 trajectories, four worlds, depth 16, and the same
+width-32 checkpoint, ranked menus, seeds, and recorded positions.
+Values are median process CPU milliseconds from three uninstrumented
+rounds. The development machine was also collecting a training
+generation during this sweep. The paired arms were interleaved within
+each round, and short samples were limited by the resolution of the
+Windows process CPU counter.
+
+| Root | Original | Relation endpoints | Both endpoints | Argument semantics | Sparse arguments | Original + cache | All changes + cache |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| White–red T8 | 266 | 234 | 188 | 188 | 172 | 156 | 94 |
+| White–red T20 | 1,656 | 1,266 | 1,172 | 1,188 | 938 | 1,000 | 516 |
+| White–red T38 priority | 1,984 | 1,047 | 1,203 | 1,141 | 1,188 | 2,125 | 1,188 |
+| White–red T38 combat | 2,281 | 1,391 | 1,641 | 1,469 | 1,312 | 2,234 | 1,266 |
+| White–red T44 | 2,375 | 1,375 | 1,438 | 1,375 | 1,266 | 2,250 | 1,234 |
+| Blue–green T8 | 109 | 78 | 78 | 109 | 78 | 47 | 47 |
+| Blue–green T15 | 328 | 312 | 250 | 250 | 250 | 188 | 141 |
+| White–black T10 | 125 | 125 | 141 | 109 | 125 | 78 | 47 |
+| White–black T27 | 1,188 | 891 | 734 | 750 | 594 | 359 | 234 |
+
+The sum of the nine medians fell from **10.31 to 5.92 CPU seconds**
+without the menu cache, and from **8.44 to 4.77 CPU seconds** with it.
+With the cache enabled this is 7.32 to 4.14 CPU milliseconds per
+trajectory across the corpus. On the uncached T20 root, the projected
+argument endpoints were reused 465,399 times after 3,015 initial
+projections. Argument projection and tree aggregation fell from
+about 1,234 to 703 ms of profiled thread CPU there. At T38 combat,
+requirements still took about 1,047 ms and relation pooling 500 ms
+in the instrumented optimized run. Use the uninstrumented medians for
+overall speed and the separate profile for attribution.
+
+Across the root predictions, the maximum absolute logit and value
+differences were both below `1e-15`, and the maximum probability
+difference was below `9e-17`. All root atomic policy rankings agreed
+on their top action. Sparse arguments alone preserved the complete
+trajectory-and-values fingerprint at every root. Across the complete
+optimization, trajectories and final plans matched the original at
+seven roots and the root visit distribution matched at eight.
+The T38 priority and T44 roots produced different plans after
+the relation projection changed the addition order. Their winning
+aggregate values differed by about `2.2e-16` and `1.5e-16` respectively.
+Both arms completed all 128 trajectories. The T38 priority case
+used 1,683 and 1,686 simulator advances. Playing strength needs a
+game-level comparison.
+
+### Duplicate features and remaining work
+
+The benchmark inspects the full visible atomic menu outside the timed
+search. It compares requirement rows by endpoint indices and complete
+feature vectors. It compares argument trees by endpoints, semantic
+bundle ID, feature vector, and ordered child identities. These are
+exact counts for the inspected menus. Argument storage in a search is
+bounded by the 32-action chunks.
+
+| Root | Requirements / unique | Arguments / unique complete subtrees | Nonzero argument cells |
+| --- | ---: | ---: | ---: |
+| White–red T20 | 880 / 766 | 213 / 51 | 2.19% |
+| White–red T38 priority | 2,080 / 1,782 | 155 / 96 | 2.24% |
+| White–red T44 | 2,324 / 1,990 | 4,114 / 2,563 | 2.63% |
+| White–black T27 | 537 / 392 | 184 / 116 | 2.42% |
+
+On the two largest requirement graphs, roughly 14% of rows repeat an
+exact input. Deduplication would add a lookup to every row while still
+adding every embedding to the pool. Repeated argument subtrees are
+more common in several of these menus. A subtree experiment should
+measure reuse within actual inference chunks now that the base
+projection is sparse. These measurements leave deduplication,
+subtree memoization, and low-level numeric changes as separate
+experiments. Detailed JSONL files are
+`Cards/artifacts/sparse-inference-build/final-*.jsonl`.
+
+The optimized DLL also completed ten tiered training and ten
+fixed-budget validation games across the ten matchups with a 12-turn
+cap. Collection saved 189 training and 193 validation examples. A
+one-epoch fit exported a Schema 4 checkpoint, which passed the
+native model test. The larger generation already in progress uses
+the DLL recorded at its launch. The
+[training commands](TRAINING_COMMANDS.md) cover starting a run with
+the optimized DLL and an existing checkpoint.
 
 ## Collection verification
 

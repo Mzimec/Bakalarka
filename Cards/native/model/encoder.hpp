@@ -58,7 +58,7 @@ struct PooledModel {
     int schema = 1;
     bool extended_entities = false, encode_history = false, dynamic_decks = false;
     bool deck_features = true, live_features = true, opponent_features = false;
-    std::vector<double> semantic_embeddings;
+    std::vector<double> semantic_embeddings, argument_semantic_projections;
     std::array<DeckModelProfile, 2> decks;
     mutable std::mutex deck_cache_mutex;
     mutable std::map<std::shared_ptr<const DeckModelProfile>, std::shared_ptr<const cards::detail::DeckFeatureEmbeddings>,
@@ -159,7 +159,7 @@ struct PooledInference {
     bool predict(const PooledModel& model, const PriorityPosition& position, int viewer,
                  const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
                  const PublicHistorySummary* history = nullptr, CandidateSearchWork* search_work = nullptr,
-                 NeuralForwardWork* forward_work = nullptr, bool repeat_chunk_state = false);
+                 NeuralForwardWork* forward_work = nullptr, int forward_options = neural_default_forward);
     std::vector<double> logits;
     double value = 0;
 

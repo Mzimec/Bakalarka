@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -283,6 +284,32 @@ void test_neural_action_chunk_reuse(const PooledModel* model) {
                 && results[0].mean_value == results[1].mean_value
                 && std::ranges::equal(std::span(plans[0]).first(lengths[0]), std::span(plans[1]).first(lengths[1])),
             "sharing the board projection must preserve the search trajectories and selected plan");
+
+    const auto actor = cards_priority_actor(position.get());
+    std::vector<PriorityAction> menu(cards_priority_actions(position.get(), nullptr, 0));
+    require(menu.size() > 32 && cards_priority_actions(position.get(), menu.data(), menu.size()) == menu.size(),
+            "projection fixture must span action chunks");
+    const auto numerically_equal = [](double a, double b) {
+        return std::abs(a - b) <= 1e-10 * std::max({1., std::abs(a), std::abs(b)});
+    };
+    std::vector<double> reference(menu.size()), projected(menu.size());
+    double reference_value{}, projected_value{}, opponent_reference{}, opponent_projected{};
+    const auto predict = [&](int flags, int viewer, std::span<const PriorityAction> moves, double* logits, double& value) {
+        return cards_predict_neural_menu(model, position.get(), viewer, nullptr, nullptr, moves.data(),
+                                         moves.size(), flags, logits, &value);
+    };
+    require(predict(0, actor, menu, reference.data(), reference_value)
+                && predict(0, 1 - actor, {}, nullptr, opponent_reference), "baseline neural predictions failed");
+    for (const int flags : {int(neural_relation_endpoints), neural_relation_endpoints | neural_argument_endpoints,
+                            int(neural_default_forward), neural_default_forward | neural_repeat_board}) {
+        require(predict(flags, actor, menu, projected.data(), projected_value)
+                    && predict(flags, 1 - actor, {}, nullptr, opponent_projected)
+                    && numerically_equal(reference_value, projected_value)
+                    && numerically_equal(opponent_reference, opponent_projected)
+                    && std::ranges::equal(reference, projected, numerically_equal),
+                "reusing endpoint projections changed the visible neural predictions");
+    }
+    check_undo(position.get(), 0, image, hash);
 }
 
 void test_target_symmetry() {

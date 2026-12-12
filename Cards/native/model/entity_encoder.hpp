@@ -29,5 +29,5 @@ bool predict_entities(const PooledModel& model, const PriorityPosition& position
                       const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
                       std::vector<double>& logits, double& value, const PublicHistorySummary* history,
                       std::unique_ptr<EntityWorkspace>& workspace, CandidateSearchWork* search_work = nullptr,
-                      NeuralForwardWork* forward_work = nullptr, bool repeat_chunk_state = false);
+                      NeuralForwardWork* forward_work = nullptr, int forward_options = neural_default_forward);
 }

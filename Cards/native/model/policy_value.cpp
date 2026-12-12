@@ -152,6 +152,54 @@ void multiply_add(WriteRow target, ReadRow input, const double* weights) {
     }
 }
 
+// Cache the linear contribution of each endpoint, without a bias or activation.
+// The ready flags are scoped to one board encoding, even when storage is reused.
+class EndpointProjections {
+    using Storage = std::array<cards::detail::EntityProjection, 2>;
+    Storage* cache;
+    Matrix& entities;
+    std::uint64_t* projections;
+    std::uint64_t* reuses;
+public:
+    EndpointProjections(Storage* cache, Matrix& entities, std::size_t count, bool reset,
+                        NeuralForwardWork* work, bool argument)
+        : cache(cache), entities(entities),
+          projections(work ? (argument ? &work->argument_endpoint_projections : &work->relation_endpoint_projections)
+                           : nullptr),
+          reuses(work ? (argument ? &work->argument_endpoint_reuses : &work->relation_endpoint_reuses) : nullptr) {
+        if (!cache || !reset) return;
+        for (auto& side : *cache) {
+            use_workspace(side.rows, work, [&] { side.rows.resize(Matrix::length(count, entities.width, side.rows)); });
+            use_workspace(side.ready, work, [&] { side.ready.assign(count, 0); });
+        }
+    }
+
+    void accumulate(WriteRow result, std::size_t entity, std::size_t side, const double* weights) {
+        if (!cache) {
+            multiply_add<true>(result, entities.row(entity), weights);
+            return;
+        }
+        auto& storage = (*cache)[side];
+        auto contribution = std::span(storage.rows).subspan(entity * result.size(), result.size());
+        if (!storage.ready[entity]) {
+            std::ranges::fill(contribution, 0.);
+            multiply_add<true>(contribution, entities.row(entity), weights);
+            storage.ready[entity] = 1;
+            if (projections) ++*projections;
+        } else if (reuses) {
+            ++*reuses;
+        }
+        add(result, contribution);
+    }
+
+    void accumulate(WriteRow result, const std::int64_t* column, std::size_t row, std::size_t count,
+                    std::size_t side, const double* weights) {
+        // Missing endpoints have an all-zero embedding and therefore no contribution.
+        if (column && column[row] == -1) return;
+        accumulate(result, index(column, row, count), side, weights);
+    }
+};
+
 void activate(WriteRow values) {
     for (double& value : values) value = std::tanh(value);
 }
@@ -180,18 +228,24 @@ void embed_relation(WriteRow result, const PolicyValueWeights& weights, const Ro
         endpoint(entities, rows.target, i, entity_count)});
 }
 
-void embed_requirement_relation(WriteRow result, const Layer& layer, std::size_t feature_width,
-                                const cards::detail::SparseRelationRow& row,
-                                std::span<const cards::detail::SparseRelationFeature> features, Matrix& entities) {
+void encode_sparse(WriteRow result, const Layer& layer, std::span<const cards::detail::SparseRelationFeature> features) {
     const auto hidden = result.size();
     std::copy_n(layer.bias, hidden, result.begin());
-    for (const auto& feature : features.subspan(row.offset, row.count)) {
+    for (const auto& feature : features) {
         const auto* weights = layer.weights + feature.column * hidden;
         for (std::size_t lane = 0; lane < hidden; ++lane) result[lane] += feature.value * weights[lane];
     }
+}
+
+void embed_requirement_relation(WriteRow result, const Layer& layer, std::size_t feature_width,
+                                const cards::detail::SparseRelationRow& row,
+                                std::span<const cards::detail::SparseRelationFeature> features,
+                                EndpointProjections& projections) {
+    const auto hidden = result.size();
+    encode_sparse(result, layer, features.subspan(row.offset, row.count));
     const auto* endpoints = layer.weights + feature_width * hidden;
-    multiply_add<true>(result, entities.row(row.source), endpoints);
-    multiply_add<true>(result, entities.row(row.target), endpoints + hidden * hidden);
+    projections.accumulate(result, row.source, 0, endpoints);
+    projections.accumulate(result, row.target, 1, endpoints + hidden * hidden);
     activate(result);
 }
 
@@ -205,7 +259,7 @@ ReadRow semantic_row(const Rows& rows, std::size_t i, std::size_t bundles, std::
 void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix& states,
                   Matrix& semantic_pool, Matrix& entities, ReadRow embedded, cards::detail::PredictionWorkspace& workspace,
                   std::array<const cards::detail::DeckFeatureEmbeddings*, 2> decks, std::size_t deck_relation_offset,
-                  cards::detail::SparseRelationView requirements, NeuralForwardWork* work) {
+                  cards::detail::SparseRelationView requirements, NeuralForwardWork* work, int forward_options) {
     const auto hidden = w.hidden;
     const auto state_count = b.states.count;
     const auto entity_count = b.entities.count;
@@ -239,11 +293,23 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         add(groups.row(group), encoded);
         ++group_counts[group];
     }
+    const bool reuse_endpoints = (forward_options & neural_relation_endpoints)
+        && (b.relations.count || !requirements.rows.empty());
+    EndpointProjections endpoints(reuse_endpoints ? &workspace.relation_endpoints : nullptr,
+                                  entities, entity_count, true, work, false);
     const auto add_relations = [&](std::size_t begin, std::size_t end) {
         for (auto i = begin; i < end; ++i) {
             {
                 ForwardTimer timing(work, &NeuralForwardWork::relation, 1);
-                embed_relation(scratch, w, b.relations, i, entities, entity_count);
+                if (reuse_endpoints) {
+                    encode<true>(scratch, w.relation, {row(b.relations, i)}, false);
+                    const auto* weights = w.relation.weights + b.relations.width * hidden;
+                    endpoints.accumulate(scratch, b.relations.source, i, entity_count, 0, weights);
+                    endpoints.accumulate(scratch, b.relations.target, i, entity_count, 1, weights + hidden * hidden);
+                    activate(scratch);
+                } else {
+                    embed_relation(scratch, w, b.relations, i, entities, entity_count);
+                }
             }
             ForwardTimer timing(work, &NeuralForwardWork::relation_pool, 1);
             const auto owner = index(b.relations.owner, i, state_count);
@@ -273,7 +339,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
     for (const auto& requirement : requirements.rows) {
         {
             ForwardTimer timing(work, &NeuralForwardWork::requirement, 1);
-            embed_requirement_relation(scratch, w.relation, b.relations.width, requirement, requirements.features, entities);
+            embed_requirement_relation(scratch, w.relation, b.relations.width, requirement, requirements.features, endpoints);
         }
         ForwardTimer timing(work, &NeuralForwardWork::relation_pool, 1);
         add(relations.row(0), scratch);
@@ -292,18 +358,48 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
 // Resolve each action's argument tree against the board embeddings already in the workspace.
 void encode_actions(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix& actions, Matrix& semantic_pool,
                     Matrix& entities, ReadRow embedded, cards::detail::PredictionWorkspace& workspace,
-                    NeuralForwardWork* work) {
+                    NeuralForwardWork* work, int forward_options, bool reuse_state, ReadRow argument_semantics,
+                    cards::detail::SparseArgumentView sparse_arguments) {
     if (!b.actions.count && !b.arguments.count) return;
     const auto hidden = w.hidden;
     const auto entity_count = b.entities.count;
     auto& scratch = workspace.row;
     Matrix argument_pool(workspace.arguments, b.actions.count, hidden, work);
     const auto& arguments = b.arguments;
+    const bool reuse_endpoints = (forward_options & neural_argument_endpoints) != 0;
+    // Reset on a new board even if the first chunk contains no arguments.
+    EndpointProjections endpoints(reuse_endpoints ? &workspace.argument_endpoints : nullptr,
+                                  entities, entity_count, !reuse_state, work, true);
     auto encode_argument = [&](std::size_t item, WriteRow result, bool tanh) {
         ForwardTimer timing(work, &NeuralForwardWork::argument, 1);
-        encode<true>(result, w.argument, {row(arguments, item), endpoint(entities, arguments.source, item, entity_count),
-            endpoint(entities, arguments.target, item, entity_count),
-            semantic_row(arguments, item, b.bundles, hidden, embedded, semantic_pool)}, tanh);
+        const bool sparse = !sparse_arguments.ends.empty();
+        const auto features = sparse ? ReadRow{} : row(arguments, item);
+        const auto nonzeros = sparse ? sparse_arguments.row(item) : std::span<const cards::detail::SparseRelationFeature>{};
+        if (work) {
+            work->argument_feature_cells += arguments.width;
+            work->argument_nonzeros += sparse ? nonzeros.size()
+                : std::ranges::count_if(features, [](double value) { return value != 0.; });
+        }
+        if (!sparse && !reuse_endpoints && argument_semantics.empty()) {
+            encode<true>(result, w.argument, {features, endpoint(entities, arguments.source, item, entity_count),
+                endpoint(entities, arguments.target, item, entity_count),
+                semantic_row(arguments, item, b.bundles, hidden, embedded, semantic_pool)}, tanh);
+            return;
+        }
+        if (sparse) encode_sparse(result, w.argument, nonzeros);
+        else encode<true>(result, w.argument, {features}, false);
+        const auto* weights = w.argument.weights + arguments.width * hidden;
+        endpoints.accumulate(result, arguments.source, item, entity_count, 0, weights);
+        endpoints.accumulate(result, arguments.target, item, entity_count, 1, weights + hidden * hidden);
+        if (argument_semantics.empty()) {
+            multiply_add<true>(result, semantic_row(arguments, item, b.bundles, hidden, embedded, semantic_pool),
+                               weights + 2 * hidden * hidden);
+        } else {
+            const auto bundle = index(arguments.bundle, item, b.bundles);
+            add(result, argument_semantics.subspan(bundle * hidden, hidden));
+            if (work) ++work->argument_semantic_reuses;
+        }
+        if (tanh) activate(result);
     };
     if (w.argument_tree) {
         Matrix children(workspace.children, arguments.count, hidden, work);
@@ -361,6 +457,16 @@ void cards::detail::semantic_embedding(const PolicyValueWeights& weights, std::s
     encode<true>(hidden, weights.semantic, {features});
 }
 
+void cards::detail::prepare_argument_semantics(const PolicyValueWeights& weights, std::size_t feature_width,
+        std::span<const double> semantics, std::vector<double>& projections) {
+    const auto hidden = weights.hidden;
+    const auto* matrix = weights.argument.weights + (feature_width + 2 * hidden) * hidden;
+    projections.assign(semantics.size(), 0.);
+    for (std::size_t offset = 0; offset < semantics.size(); offset += hidden) {
+        multiply_add<true>(std::span(projections).subspan(offset, hidden), semantics.subspan(offset, hidden), matrix);
+    }
+}
+
 void cards::detail::embed_deck_features(const PolicyValueWeights& weights, const PolicyValueRows& cards,
         const PolicyValueRows& links, std::span<const double> semantics, DeckFeatureEmbeddings& deck) {
     const auto hidden = weights.hidden;
@@ -388,7 +494,8 @@ bool cards::detail::predict_embedded(const PolicyValueWeights& w, const PolicyVa
                                      std::span<const double> semantics, double* logits, double* values,
                                      PredictionWorkspace& workspace, std::array<const DeckFeatureEmbeddings*, 2> decks,
                                      std::size_t deck_relation_offset, SparseRelationView requirements,
-                                     bool reuse_state, NeuralForwardWork* work) {
+                                     bool reuse_state, NeuralForwardWork* work, int forward_options,
+                                     std::span<const double> argument_semantics, SparseArgumentView sparse_arguments) {
     if (work) {
         ++work->batches;
         if (reuse_state) ++work->reused_state_batches;
@@ -399,13 +506,15 @@ bool cards::detail::predict_embedded(const PolicyValueWeights& w, const PolicyVa
         Matrix states(workspace.states, b.states.count, w.hidden, work);
         Matrix entities(workspace.entities, b.entities.count + 1, w.hidden, work);
         Matrix semantic_pool(workspace.semantics, semantics.empty() ? b.bundles : 0, w.hidden, work);
-        encode_board(w, b, states, semantic_pool, entities, semantics, workspace, decks, deck_relation_offset, requirements, work);
+        encode_board(w, b, states, semantic_pool, entities, semantics, workspace, decks, deck_relation_offset,
+                     requirements, work, forward_options);
     }
     Matrix states(std::span(workspace.states), w.hidden);
     Matrix entities(std::span(workspace.entities), w.hidden);
     Matrix semantic_pool(std::span(workspace.semantics), w.hidden);
     Matrix actions(workspace.actions, b.actions.count, w.hidden, work);
-    encode_actions(w, b, actions, semantic_pool, entities, semantics, workspace, work);
+    encode_actions(w, b, actions, semantic_pool, entities, semantics, workspace, work, forward_options, reuse_state,
+                   argument_semantics, sparse_arguments);
     const auto scale = std::sqrt(static_cast<double>(w.hidden));
     const ReadRow value_head(w.value_head, w.hidden), policy_head(w.policy_head, w.hidden);
     if (!reuse_state) {

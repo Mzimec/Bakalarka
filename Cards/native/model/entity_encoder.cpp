@@ -209,14 +209,17 @@ struct Rows {
     RequirementPredictionProfile* profile = nullptr;
 
     explicit Rows(std::size_t width) : width(width) {}
-    std::span<double> append(int who = 0, int from = -1, int to = -1, int semantics = 0, int ancestor = -1) {
-        const auto offset = values.size();
-        track_relation_growth(profile, values, [&] { values.resize(offset + width); });
+    void append_references(int who, int from, int to, int semantics, int ancestor) {
         owner.push_back(who);
         source.push_back(from);
         target.push_back(to);
         bundle.push_back(semantics);
         parent.push_back(ancestor);
+    }
+    std::span<double> append(int who = 0, int from = -1, int to = -1, int semantics = 0, int ancestor = -1) {
+        const auto offset = values.size();
+        track_relation_growth(profile, values, [&] { values.resize(offset + width); });
+        append_references(who, from, to, semantics, ancestor);
         return std::span(values).subspan(offset, width);
     }
     PolicyValueRows view() const {
@@ -445,6 +448,10 @@ void prepare_entity_model(PooledModel& model) {
     if (model.dynamic_decks) {
         append(ability_semantic_rows, ability_semantic_entries, ability_semantic_bundles, ability_semantic_members);
     }
+    if (model.schema == 4) {
+        prepare_argument_semantics(model.weights, entity_widths[model.schema - 1].argument,
+                                   model.semantic_embeddings, model.argument_semantic_projections);
+    }
 }
 
 /*!
@@ -458,6 +465,14 @@ struct EntityWorkspace {
     std::vector<LiveLink> links;
     std::vector<Check> checks;
     PredictionWorkspace prediction;
+    std::vector<std::size_t> argument_ends;
+    std::vector<SparseRelationFeature> argument_features;
+
+    void clear_arguments() {
+        arguments.clear();
+        argument_ends.clear();
+        argument_features.clear();
+    }
 
     void reset(const EntityWidths& widths) {
         state.clear();
@@ -468,7 +483,7 @@ struct EntityWorkspace {
         relations.width = widths.relation;
         actions.clear();
         actions.width = action_width;
-        arguments.clear();
+        clear_arguments();
         arguments.width = widths.argument;
         requirements.clear();
         visible.clear();
@@ -486,6 +501,7 @@ struct EntityEncoder {
     const PriorityPosition& p;
     const int viewer;
     PooledEncoder view;
+    EntityWorkspace& workspace;
     Rows &state, &entities, &relations, &actions, &arguments;
     RequirementRelations& relation_requirements;
     std::array<int, cards_capacity + 2> indices;
@@ -496,15 +512,16 @@ struct EntityEncoder {
     std::array<std::shared_ptr<const DeckFeatureEmbeddings>, 2> cached_decks;
     std::size_t deck_relation_offset = 0;
     std::size_t dense_requirement_count = 0;
-    bool dense_requirements;
+    bool dense_requirements, sparse_arguments;
 
     EntityEncoder(const PooledModel& model, const PriorityPosition& position, int actor,
                   const SearchKnowledge& knowledge, EntityWorkspace& workspace, bool dense = false,
-                  RequirementPredictionProfile* profile = nullptr)
+                  RequirementPredictionProfile* profile = nullptr, bool sparse = false)
         : model(model), p(position), viewer(actor), view(position, actor, knowledge, -1, false, model.extended_entities),
+          workspace(workspace),
           state(workspace.state), entities(workspace.entities), relations(workspace.relations), actions(workspace.actions),
           arguments(workspace.arguments), relation_requirements(workspace.requirements), visible(workspace.visible),
-          links(workspace.links), checks(workspace.checks), dense_requirements(dense) {
+          links(workspace.links), checks(workspace.checks), dense_requirements(dense), sparse_arguments(sparse) {
         workspace.reset(entity_widths[model.schema - 1]);
         relations.profile = profile;
         relation_requirements.profile = profile;
@@ -970,6 +987,20 @@ struct EntityEncoder {
         }
     }
 
+    static void ordered_requirement_features(const auto& write, const Check& check, int parent, int depth, int index) {
+        const auto& recipe = req_templates[check.recipe];
+        int i = recipe.features.begin;
+        const auto emit = [&](SparseFeature feature) { write(tactical_prefix + feature.index, feature.value); };
+        for (const auto feature : requirement_overrides(check, parent, depth, index)) {
+            if (feature.index < 0) continue;
+            while (i < recipe.features.end && req_features[i].index < feature.index) emit(req_features[i++]);
+            // Runtime assessment can replace a printed feature with zero.
+            if (i < recipe.features.end && req_features[i].index == feature.index) ++i;
+            emit(feature);
+        }
+        while (i < recipe.features.end) emit(req_features[i++]);
+    }
+
     void relation_tree(const LiveLink& link, int id, int parent = -1, int depth = 0, int index = 0) {
         const auto& check = checks[id];
         constexpr int prefix = 20;
@@ -986,17 +1017,7 @@ struct EntityEncoder {
                 relation_requirements.append_feature(static_cast<std::uint16_t>(prefix + column), value);
             };
             context_features(write, context_opportunity, link.event, link.status);
-            const auto& recipe = req_templates[check.recipe];
-            int i = recipe.features.begin;
-            const auto emit = [&](SparseFeature feature) { write(tactical_prefix + feature.index, feature.value); };
-            for (const auto feature : requirement_overrides(check, parent, depth, index)) {
-                if (feature.index < 0) continue;
-                while (i < recipe.features.end && req_features[i].index < feature.index) emit(req_features[i++]);
-                // The runtime value replaces the recipe value even when it is zero.
-                if (i < recipe.features.end && req_features[i].index == feature.index) ++i;
-                emit(feature);
-            }
-            while (i < recipe.features.end) emit(req_features[i++]);
+            ordered_requirement_features(write, check, parent, depth, index);
             relation_requirements.finish_row(offset, source, target);
         }
         int order = 0;
@@ -1042,11 +1063,35 @@ struct EntityEncoder {
         }
     }
 
+    // Both destinations receive the same column-ordered features. Dense rows
+    // remain the training export, sparse rows go directly to native inference.
+    void emit_argument(int owner, int from, int to, int bundle, int parent, const auto& fill) {
+        if (sparse_arguments) {
+            arguments.append_references(owner, from, to, bundle, parent);
+            fill([&](int column, double value) {
+                if (value != 0.) workspace.argument_features.push_back({static_cast<std::uint16_t>(column), value});
+            });
+            workspace.argument_ends.push_back(workspace.argument_features.size());
+        } else {
+            auto row = arguments.append(owner, from, to, bundle, parent);
+            fill([row](int column, double value) { row[column] = value; });
+        }
+    }
+
     void argument(int owner, int kind, int role, int group, int order, int to = -1, int bundle = 0) {
-        auto row = arguments.append(owner, -1, to, bundle);
-        row[kind] = row[4 + role] = row[9] = one;
-        row[7] = norm(group);
-        row[8] = norm(order);
+        emit_argument(owner, -1, to, bundle, -1, [&](const auto& write) {
+            write(kind, one);
+            write(4 + role, one);
+            write(7, norm(group));
+            write(8, norm(order));
+            write(9, one);
+        });
+    }
+
+    void argument_context(int owner, int from, int to, int kind, int event = -1, int status = -1) {
+        emit_argument(owner, from, to, 0, -1, [&](const auto& write) {
+            context_features([&](int column, double value) { write(11 + column, value); }, kind, event, status);
+        });
     }
 
     void argument_tree(int owner, int id, int ancestor, int source, int target,
@@ -1058,9 +1103,12 @@ struct EntityEncoder {
         }
         const int current = static_cast<int>(arguments.owner.size());
         const auto& recipe = req_templates[check.recipe];
-        auto row = arguments.append(owner, bound, entity(target), recipe.semantics, ancestor).subspan(11);
-        context(row, context_requirement);
-        requirement_features([row](int column, double value) { row[column] = value; }, check, parent, depth, index);
+        emit_argument(owner, bound, entity(target), recipe.semantics, ancestor, [&](const auto& write) {
+            const auto shifted = [&](int column, double value) { write(11 + column, value); };
+            context_features(shifted, context_requirement, -1, -1);
+            if (sparse_arguments) ordered_requirement_features(shifted, check, parent, depth, index);
+            else requirement_features(shifted, check, parent, depth, index);
+        });
         int order = 0;
         for (const int child : check.children) {
             argument_tree(owner, child, current, source, target, recipe.kind, depth + 1, order++);
@@ -1154,7 +1202,7 @@ struct EntityEncoder {
         const int costs_id = static_cast<int>(checks.size());
         checks.push_back(std::move(costs));
         const int root = static_cast<int>(arguments.owner.size());
-        context(arguments.append(owner, entity(source)).subspan(11), context_costs);
+        argument_context(owner, entity(source), -1, context_costs);
         argument_tree(owner, costs_id, root, source, -1);
 
         if (effects.empty() || links.empty()) return;
@@ -1187,7 +1235,7 @@ struct EntityEncoder {
                 if (std::find(emitted.begin(), emitted.end(), row) != emitted.end()) return;
                 emitted.push_back(row);
                 const int index = static_cast<int>(arguments.owner.size());
-                context(arguments.append(owner, entity(from), entity(to)).subspan(11), kind, link.event, status);
+                argument_context(owner, entity(from), entity(to), kind, link.event, status);
                 argument_tree(owner, link.check, index, from, to);
             };
             const auto zones = live_abilities[link.target_ability].zones;
@@ -1338,7 +1386,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         const SearchKnowledge& knowledge, std::span<const PriorityAction> menu, std::vector<double>& logits,
         double& value, const PublicHistorySummary* history, std::unique_ptr<EntityWorkspace>& workspace,
         bool dense, RequirementPredictionProfile* profile, bool track_growth, CandidateSearchWork* search_work = nullptr,
-        NeuralForwardWork* forward_work = nullptr, bool repeat_chunk_state = false) {
+        NeuralForwardWork* forward_work = nullptr, int forward_options = neural_default_forward) {
     using Clock = std::chrono::steady_clock;
     auto started = profile || search_work ? Clock::now() : Clock::time_point{};
     const auto finish = [&]() {
@@ -1349,7 +1397,10 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         return static_cast<std::uint64_t>(elapsed);
     };
     if (!workspace) workspace = std::make_unique<EntityWorkspace>();
-    EntityEncoder encoder(model, position, viewer, knowledge, *workspace, dense, track_growth ? profile : nullptr);
+    // Schema 4 uses the measured workspace path. Raw batches and older models keep their original arithmetic.
+    const int projection_options = model.schema == 4 ? forward_options : 0;
+    EntityEncoder encoder(model, position, viewer, knowledge, *workspace, dense, track_growth ? profile : nullptr,
+                          (projection_options & neural_sparse_arguments) != 0);
     if (!encoder.board(history, true)) return false;
     if (search_work) search_work->state_encoding_ns += finish();
     const std::array decks{encoder.cached_decks[0].get(), encoder.cached_decks[1].get()};
@@ -1360,13 +1411,16 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
             : requirements.rows.size_bytes() + requirements.features.size_bytes();
     }
     logits.resize(menu.size());
+    const auto argument_semantics = projection_options & neural_argument_semantics
+        ? std::span<const double>(model.argument_semantic_projections) : std::span<const double>{};
     const auto predict_chunk = [&](double* scores, bool reuse_state) {
         const auto encoding = finish();
         if (profile) profile->feature_ns += encoding;
         if (search_work) search_work->action_encoding_ns += encoding;
         const bool ok = predict_embedded(model.weights, encoder.batch(), model.semantic_embeddings, scores, &value,
                                         workspace->prediction, decks, encoder.deck_relation_offset, requirements,
-                                        reuse_state, forward_work);
+                                        reuse_state, forward_work, projection_options, argument_semantics,
+                                        {workspace->argument_ends, workspace->argument_features});
         const auto forward = finish();
         if (profile) profile->forward_ns += forward;
         if (search_work) search_work->forward_ns += forward;
@@ -1380,13 +1434,13 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
     const auto board_checks = encoder.checks.size();
     for (std::size_t start = 0; start < menu.size(); start += action_chunk) {
         encoder.actions.clear();
-        encoder.arguments.clear();
+        workspace->clear_arguments();
         encoder.checks.resize(board_checks);
         for (const auto move : menu.subspan(start, std::min(action_chunk, menu.size() - start))) {
             if (!encoder.action(move)) return false;
             if (search_work) ++search_work->encoded_actions;
         }
-        if (!predict_chunk(logits.data() + start, start != 0 && !repeat_chunk_state)) return false;
+        if (!predict_chunk(logits.data() + start, start != 0 && !(forward_options & neural_repeat_board))) return false;
     }
     return true;
 }
@@ -1395,10 +1449,30 @@ bool predict_entities(const PooledModel& model, const PriorityPosition& position
                       const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
                       std::vector<double>& logits, double& value, const PublicHistorySummary* history,
                       std::unique_ptr<EntityWorkspace>& workspace, CandidateSearchWork* search_work,
-                      NeuralForwardWork* forward_work, bool repeat_chunk_state) {
+                      NeuralForwardWork* forward_work, int forward_options) {
     return predict_entities_impl(model, position, viewer, knowledge, menu, logits, value, history, workspace,
-                                 false, nullptr, false, search_work, forward_work, repeat_chunk_state);
+                                 false, nullptr, false, search_work, forward_work, forward_options);
 }
+}
+
+int cards_predict_neural_menu(const PooledModel* model, const PriorityPosition* position, int viewer,
+        const SearchKnowledge* knowledge, const PublicHistorySummary* history, const PriorityAction* actions,
+        std::size_t count, int forward_options, double* logits, double* value) noexcept {
+    if (!model || model->schema != 4 || !position || viewer < 0 || viewer > 1 || !value
+            || (count && (!actions || !logits || viewer != position->actor()))
+            || (forward_options & ~(neural_repeat_board | neural_default_forward))) return 0;
+    try {
+        std::unique_ptr<cards::detail::EntityWorkspace> workspace;
+        const auto visible = knowledge ? *knowledge : SearchKnowledge{};
+        std::vector<double> scores;
+        for (std::size_t i = 0; i < count; ++i) if (!position->legal(actions[i])) return 0;
+        if (!cards::detail::predict_entities(*model, *position, viewer, visible, {actions, count}, scores,
+                                             *value, history, workspace, nullptr, nullptr, forward_options)) return 0;
+        if (count) std::copy(scores.begin(), scores.end(), logits);
+        return 1;
+    } catch (...) {
+        return 0;
+    }
 }
 
 int cards_profile_requirement_relations(const PooledModel* model, const PriorityPosition* position,

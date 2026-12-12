@@ -489,16 +489,30 @@ struct ForwardComponentWork {
     std::uint64_t calls, rows, wall_ns, thread_cpu_ns;
 };
 
+enum NeuralForwardOption : int {
+    neural_repeat_board = 1,
+    neural_relation_endpoints = 2,
+    neural_argument_endpoints = 4,
+    neural_argument_semantics = 8,
+    neural_sparse_arguments = 16,
+    neural_default_forward = neural_relation_endpoints | neural_argument_endpoints | neural_argument_semantics
+        | neural_sparse_arguments,
+};
+
 struct NeuralForwardWork {
     ForwardComponentWork semantic, entity, entity_pool, relation, requirement, relation_pool;
     ForwardComponentWork global_state, argument, argument_tree, action, policy, value;
     std::uint64_t batches, state_batches, reused_state_batches, workspace_allocations, workspace_bytes;
+    std::uint64_t relation_endpoint_projections, relation_endpoint_reuses;
+    std::uint64_t argument_endpoint_projections, argument_endpoint_reuses, argument_semantic_reuses;
+    std::uint64_t argument_feature_cells, argument_nonzeros;
 };
 
 struct NeuralSearchWork {
     CandidateSearchWork search;
     NeuralForwardWork forward;
     std::uint64_t leaf_predictions, unique_leaf_inputs, policy_leaf_overlap, leaf_calls_with_prior_value;
+    std::uint64_t trajectory_paths_fingerprint, root_visits_fingerprint;
 };
 
 /*!
@@ -833,10 +847,14 @@ CARDS_API int cards_priority_choose_plan(PriorityPosition* position, const Sampl
 CARDS_API int cards_priority_candidate_search(const PriorityPosition* position, const SampledSearchConfig* config,
     const CandidateSearchOptions* options, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
     std::size_t* count, CandidateSearchWork* work) noexcept;
-// Compare or profile bounded inference with state reuse disabled or enabled between action chunks.
+// Compare or profile bounded inference with explicit NeuralForwardOption flags.
 CARDS_API int cards_priority_neural_search(const PriorityPosition* position, const SampledSearchConfig* config,
-    const CandidateSearchOptions* options, int repeat_chunk_state, SampledSearchResult* output, PriorityAction* plan,
+    const CandidateSearchOptions* options, int forward_options, SampledSearchResult* output, PriorityAction* plan,
     std::size_t capacity, std::size_t* count, NeuralSearchWork* work) noexcept;
+// Evaluate the visible atomic menu for a viewer. With an empty menu only its state value is computed.
+CARDS_API int cards_predict_neural_menu(const PooledModel* model, const PriorityPosition* position, int viewer,
+    const SearchKnowledge* knowledge, const PublicHistorySummary* history, const PriorityAction* actions,
+    std::size_t count, int forward_options, double* logits, double* value) noexcept;
 /*! @brief Return a ranked-request plan with an explicit number of random candidates. */
 CARDS_API int cards_priority_choose_ranked_plan(PriorityPosition* position, const SampledSearchConfig* config,
     int random_candidates, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,

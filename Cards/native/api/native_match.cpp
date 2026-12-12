@@ -221,7 +221,7 @@ int cards_priority_choose_plan(PriorityPosition* position, const SampledSearchCo
 
 static int candidate_search(const PriorityPosition* position, const SampledSearchConfig* config,
         const CandidateSearchOptions* options, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
-        std::size_t* count, CandidateSearchWork* work, NeuralSearchWork* neural_work, bool repeat_chunk_state) noexcept {
+        std::size_t* count, CandidateSearchWork* work, NeuralSearchWork* neural_work, int forward_options) noexcept {
     if (!position || !config || !options || !output || !plan || !capacity || !count
             || !valid_sampled_search_config(*config) || !valid_candidate_options(*options)) return 0;
     try {
@@ -232,7 +232,7 @@ static int candidate_search(const PriorityPosition* position, const SampledSearc
                                 &sequence, nullptr, 0, nullptr, nullptr, nullptr, nullptr, true,
                                 nullptr, nullptr, nullptr, 0, 1, nullptr, nullptr, nullptr,
                                 default_ranked_random_candidates, nullptr, nullptr, *options, work,
-                                neural_work, repeat_chunk_state)
+                                neural_work, forward_options)
                 || sequence.size() > capacity) return 0;
         *output = result.summary;
         *count = sequence.size();
@@ -246,17 +246,17 @@ static int candidate_search(const PriorityPosition* position, const SampledSearc
 int cards_priority_candidate_search(const PriorityPosition* position, const SampledSearchConfig* config,
         const CandidateSearchOptions* options, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
         std::size_t* count, CandidateSearchWork* work) noexcept {
-    return candidate_search(position, config, options, output, plan, capacity, count, work, nullptr, false);
+    return candidate_search(position, config, options, output, plan, capacity, count, work, nullptr, neural_default_forward);
 }
 
 int cards_priority_neural_search(const PriorityPosition* position, const SampledSearchConfig* config,
-        const CandidateSearchOptions* options, int repeat_chunk_state, SampledSearchResult* output, PriorityAction* plan,
+        const CandidateSearchOptions* options, int forward_options, SampledSearchResult* output, PriorityAction* plan,
         std::size_t capacity, std::size_t* count, NeuralSearchWork* work) noexcept {
     if (!config || !config->model || config->model->schema != 4
-            || (repeat_chunk_state != 0 && repeat_chunk_state != 1)) return 0;
+            || (forward_options & ~(neural_repeat_board | neural_default_forward))) return 0;
     if (work) *work = {};
     return candidate_search(position, config, options, output, plan, capacity, count, work ? &work->search : nullptr,
-                            work, repeat_chunk_state != 0);
+                            work, forward_options);
 }
 
 int cards_priority_choose_ranked_plan(PriorityPosition* position, const SampledSearchConfig* config,
