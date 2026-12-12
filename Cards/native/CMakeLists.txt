@@ -18,6 +18,7 @@ add_library(cards_priority SHARED
     rules/mana.cpp
     rules/replacement.cpp
     ai/information_search.cpp
+    ai/combat_transitions.cpp
     ai/cast_scheduler.hpp
     ai/modular_policy.cpp
     ai/search_belief.cpp

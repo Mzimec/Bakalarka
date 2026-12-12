@@ -85,7 +85,7 @@ std::vector<PriorityPosition::SearchManaPayment> PriorityPosition::search_mana_p
     struct PaymentSource {
         std::vector<Option> options;
         double penalty;
-        bool land;
+        bool interchangeable_land;
     };
     std::vector<SearchManaPayment> results;
     ManaCost cost{};
@@ -101,6 +101,19 @@ std::vector<PriorityPosition::SearchManaPayment> PriorityPosition::search_mana_p
     auto scratch_pool = starting_pool;
     if (consume_mana(scratch_pool, cost)) return results;
 
+    // Keep source identity when attached or layered effects can name a slot.
+    bool distinguish_land_outcomes = fields[layer_change_count] || fields[type_layer_count] || fields[dynamic_type_count]
+        || std::any_of(fields.begin() + layout.attached, fields.begin() + layout.attached + fields[card_count],
+                       [](Word host) { return host != 0; });
+    const auto ordinary_land = [&](Word card) {
+        const auto kind = static_cast<CardKind>(definition_id(card));
+        const bool basic = kind == CardKind::plains || kind == CardKind::island || kind == CardKind::swamp
+            || kind == CardKind::mountain || kind == CardKind::forest;
+        return basic && !copied_kind(card) && controller_of(card) == owner_of(card)
+            && !fields[layout.counters + card] && !fields[layout.temporary + card]
+            && (!layout.untap_storage || !has_bit(layout.skip_untap, card)) && !mana_source_threatened(card);
+    };
+    const bool may_merge_lands = !distinguish_land_outcomes;
     std::vector<PaymentSource> sources;
     for (int b = 0; b < layout.blocks; ++b) {
         Mask candidates = mana_creatures[b] & mask(layout.zone(Zone::battlefield) + b)
@@ -110,8 +123,10 @@ std::vector<PriorityPosition::SearchManaPayment> PriorityPosition::search_mana_p
             const Word card = b * block_bits + std::countr_zero(candidates);
             if (card == reserved) continue;
             const auto& def = definition(card);
-            PaymentSource source{{}, score_sources && !def.land() ? permanent_value(card, true) : 0.0, def.land()};
+            const bool interchangeable = def.land() && may_merge_lands && ordinary_land(card);
+            PaymentSource source{{}, score_sources && !def.land() ? permanent_value(card, true) : 0.0, interchangeable};
             if (def.land()) {
+                distinguish_land_outcomes |= !interchangeable;
                 const PriorityAction tap{code(ActionKind::tap_mana), card, no_target};
                 if (legal(tap)) source.options.push_back({tap, static_cast<Word>(def.color), 1});
             } else {
@@ -131,7 +146,7 @@ std::vector<PriorityPosition::SearchManaPayment> PriorityPosition::search_mana_p
     }
     if (sources.empty() || (sources.size() == 1 && sources[0].options.size() == 1)) return results;
     if (std::ranges::all_of(sources, [&](const auto& source) {
-        return source.land && source.options.front().color == sources.front().options.front().color;
+        return source.interchangeable_land && source.options.front().color == sources.front().options.front().color;
     })) return results;
 
     // Same floating mana, remaining lands by color, and tapped mana creatures
@@ -145,7 +160,7 @@ std::vector<PriorityPosition::SearchManaPayment> PriorityPosition::search_mana_p
         for (int b = 0; b < layout.blocks; ++b) {
             outcome[2 * color_count + b] = std::bit_cast<Word>(mana_creatures[b] & mask(layout.tapped + b));
         }
-        return outcome;
+        return std::pair{outcome, distinguish_land_outcomes ? key : std::uint64_t{0}};
     };
     const auto mark = changes.size();
     const auto saved_key = key;
@@ -212,7 +227,7 @@ std::vector<PriorityPosition::SearchManaPayment> PriorityPosition::search_mana_p
             std::array<bool, color_count> used_lands{};
             for (std::size_t i = start; i < order.size() && remaining && results.size() < max_alternatives; ++i) {
                 const auto& source = sources[order[i]];
-                if (source.land && std::exchange(used_lands[source.options.front().color], true)) continue;
+                if (source.interchangeable_land && std::exchange(used_lands[source.options.front().color], true)) continue;
                 for (const auto& option : source.options) {
                     if (pool[option.color] >= cost.required(option.color) + cost.generic
                             || pool[option.color] + option.amount > pool_limit) continue;

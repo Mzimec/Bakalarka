@@ -12,6 +12,8 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <optional>
+#include <random>
 #include <string_view>
 
 using namespace cards::detail;
@@ -35,7 +37,7 @@ SampledSearchConfig pregame_config(SampledSearchConfig config) noexcept {
 bool uses_sampled_search(const PriorityPosition& position, const SampledSearchConfig& config, SearchBackend backend) noexcept {
     return backend == SearchBackend::pimc
         || (information_backend(backend) && position.fields[phase] == code(Phase::pregame)
-            && !uniform_rollout_uct(backend, config));
+            && !terminal_rollout_uct(backend, config));
 }
 
 /*!
@@ -51,6 +53,93 @@ bool supported_agent(const MatchAgent& agent) noexcept {
             || (agent.backend == SearchBackend::pimc && !agent.model))
         && valid_sampled_search_config(search_config(agent));
 }
+
+class BeliefTraining {
+    static constexpr auto definitions = static_cast<std::size_t>(CardKind::count);
+    using Counts = std::array<Word, definitions>;
+    std::array<Counts, 2> decks{};
+    std::vector<BeliefHistoryEvent> recent;
+    Word initial_slots;
+
+    static void available_mana(const PositionImage& image, Word actor, Word* available) {
+        for (int color = 0; color < color_count; ++color) available[color] = image.mana[color][actor];
+        for (const auto& card : std::span(image.cards).first(image.card_count)) {
+            if (card.zone != code(Zone::battlefield) || card.tapped
+                    || (card.owner ^ card.control_changed) != actor) continue;
+            const auto& definition = cards::definition(card.copied_kind ? card.copied_kind : card.kind);
+            if (definition.land()) ++available[static_cast<int>(definition.color)];
+        }
+    }
+
+    static Word public_definition(const PositionImage& image, Word slot) {
+        if (slot < 0 || slot >= image.card_count) return 0;
+        const auto& card = image.cards[slot];
+        return public_zone(static_cast<Zone>(card.zone)) ? card.kind : 0;
+    }
+
+public:
+    explicit BeliefTraining(const GameConfig& game) : initial_slots(game.deck_size[0] + game.deck_size[1]) {
+        int slot = 0;
+        for (int seat = 0; seat < 2; ++seat) {
+            for (int i = 0; i < game.deck_size[seat]; ++i) ++decks[seat][game.definitions[slot++]];
+        }
+        recent.reserve(belief_history_limit);
+    }
+
+    void record(const PositionImage& before, Word actor, PriorityAction action) {
+        BeliefHistoryEvent event{actor, before.turn, before.phase, action.kind, 0,
+                                public_definition(before, action.target), before.stack_size, {}};
+        switch (static_cast<ActionKind>(action.kind)) {
+        case ActionKind::cast: case ActionKind::play_land:
+            event.definition = before.cards[action.card].kind;
+            break;
+        case ActionKind::activate: case ActionKind::attack: case ActionKind::block:
+            event.definition = public_definition(before, action.card);
+            if (!event.definition) return;
+            break;
+        case ActionKind::keep: case ActionKind::mulligan: case ActionKind::pass:
+            break;
+        default: return;
+        }
+        available_mana(before, actor, event.available_mana);
+        if (action == pass_action && !before.stack_size
+                && std::ranges::all_of(event.available_mana, [](Word amount) { return amount == 0; })) return;
+        if (recent.size() == belief_history_limit) recent.erase(recent.begin());
+        recent.push_back(event);
+    }
+
+    bool observe(NativeBeliefObserver observer, void* context, const PositionImage& image,
+                 const SearchKnowledge& knowledge, const PublicHistorySummary* summary, Word actor) const {
+        Counts own{}, revealed{}, hidden{};
+        auto unseen = decks[1 - actor];
+        BeliefObservation observation{actor, image.turn, image.phase, image.active, image.stack_size, {},
+            summary, recent.data(), recent.size(), definitions, own.data(), revealed.data(), unseen.data()};
+        for (int seat = 0; seat < 2; ++seat) {
+            observation.players[seat][0] = image.life[seat];
+            available_mana(image, seat, observation.players[seat] + 3);
+        }
+        for (Word slot = 0; slot < image.card_count; ++slot) {
+            const auto& card = image.cards[slot];
+            if (!cards::valid_definition(card.kind)) continue;
+            const auto zone = static_cast<Zone>(card.zone);
+            observation.players[card.owner][1] += zone == Zone::hand;
+            observation.players[card.owner][2] += zone == Zone::library;
+            if (card.owner == actor) {
+                if (zone == Zone::hand) ++own[card.kind];
+                continue;
+            }
+            const bool known = zone == Zone::hand && (knowledge.public_hand[block(slot)] & bit(slot));
+            if (known) ++revealed[card.kind];
+            if (known || public_zone(zone)) {
+                // Tokens created after setup do not consume an original deck copy.
+                if (slot < initial_slots) --unseen[card.kind];
+            } else if (zone == Zone::hand) {
+                ++hidden[card.kind];
+            }
+        }
+        return observer(context, &observation, hidden.data()) != 0;
+    }
+};
 }
 
 int cards_definition_id(const char* name, std::size_t size) noexcept {
@@ -147,7 +236,8 @@ int cards_priority_choose_mana_plan(PriorityPosition* position, const SampledSea
  */
 static int search_report(const PriorityPosition* position, const SampledSearchConfig* config,
         SearchBackend backend, SampledSearchResult* output, RootActionStatistics* rows,
-        std::size_t capacity, std::size_t* count, int random_candidates) noexcept {
+        std::size_t capacity, std::size_t* count, int random_candidates,
+        const SelfPlayExploration* exploration = nullptr) noexcept {
     if (!position || !config || !output || !count || !valid_sampled_search_config(*config)
             || (config->model && !information_model_backend(backend))) return 0;
     try {
@@ -161,7 +251,7 @@ static int search_report(const PriorityPosition* position, const SampledSearchCo
             auto* plan = backend == SearchBackend::ismcts_uct_uniform_mana ? &sequence : nullptr;
             if (!information_search(*position, *config, search, &results, backend,
                                     plan, nullptr, 0, nullptr, nullptr, nullptr, nullptr, false,
-                                    nullptr, nullptr, nullptr, 0, 1, nullptr, nullptr, nullptr, random_candidates)) return 0;
+                                    nullptr, nullptr, nullptr, 0, 1, nullptr, nullptr, nullptr, random_candidates, exploration)) return 0;
             *output = search.summary;
             if (plan && !sequence.empty()) output->search.choice = sequence.back();
         } else {
@@ -189,6 +279,20 @@ int cards_priority_ranked_search_report(const PriorityPosition* position, const 
                          output, rows, capacity, count, random_candidates);
 }
 
+PriorityAction cards::detail::sample_root_visits(std::span<const RootActionStatistics> rows, PriorityAction fallback,
+        std::uint32_t seed, double temperature) {
+    const auto maximum = std::ranges::max_element(rows, {}, &RootActionStatistics::visits);
+    if (maximum == rows.end() || maximum->visits <= 0) return fallback;
+    std::vector<double> weights;
+    weights.reserve(rows.size());
+    for (const auto& row : rows) {
+        weights.push_back(row.visits > 0 ? std::pow(double(row.visits) / maximum->visits, 1.0 / temperature) : 0.0);
+    }
+    std::mt19937 move_rng(seed ^ 0x7be2711dU);
+    std::discrete_distribution<std::size_t> draw(weights.begin(), weights.end());
+    return rows[draw(move_rng)].action;
+}
+
 /*!
  * @brief Run a native match with configurable agents, recording timings and committing real moves.
  * When supplied, the callback receives each committed move.
@@ -204,7 +308,9 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                       UctReuseWork* reuse_work = nullptr, std::int64_t choice_budget = 0,
                       UctChoiceMatchWork* choice_match = nullptr, const UctMastBucket* mast_prior = nullptr,
                       UctMastBucket* mast_output = nullptr, int ranked_seat = no_target,
-                      int random_candidates = default_ranked_random_candidates) noexcept {
+                      int random_candidates = default_ranked_random_candidates,
+                      NativeBeliefObserver belief_observer = nullptr, const SelfPlayExploration* exploration = nullptr,
+                      std::uint32_t exploration_seats = 0, bool tiered_budget = false) noexcept {
     if (!game || !agents || !output || max_turns < 1 || max_decisions < 1
             || (report_roots != 0 && (report_roots != 1 || !(observer || training || history_training)))
             || (external_seat != 0 && !supported_agent(agents[0]))
@@ -223,7 +329,9 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
             if (external_seat == no_target && (agents[0].backend == SearchBackend::ismcts_uct_uniform_mana
                     || agents[1].backend == SearchBackend::ismcts_uct_uniform_mana
                     || agents[0].backend == SearchBackend::ismcts_uct_mana_requests
-                    || agents[1].backend == SearchBackend::ismcts_uct_mana_requests)) {
+                    || agents[1].backend == SearchBackend::ismcts_uct_mana_requests
+                    || agents[0].backend == SearchBackend::ismcts_final_neural_bounded
+                    || agents[1].backend == SearchBackend::ismcts_final_neural_bounded)) {
                 auto settings = *game;
                 settings.menu_flags |= MenuFlag::offer_mana;
                 return cards_start_game(&settings);
@@ -246,12 +354,15 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
             policies[i].reset(cards_modular_create());
             if (!policies[i]) throw std::bad_alloc{};
         }
-        const bool track_history = history_training || (external_seat != 0 && information_backend(agents[0].backend))
+        const bool track_history = history_training || belief_observer
+            || (external_seat != 0 && information_backend(agents[0].backend))
             || (external_seat != 1 && information_backend(agents[1].backend));
         std::unique_ptr<SearchHistory, decltype(&cards_priority_history_destroy)> history(
             track_history ? cards_priority_history_create() : nullptr, &cards_priority_history_destroy);
         if (track_history && !history) throw std::bad_alloc{};
-        if (history_training) cards_priority_history_enable_features(history.get());
+        if (history_training || belief_observer) cards_priority_history_enable_features(history.get());
+        std::optional<BeliefTraining> belief;
+        if (belief_observer) belief.emplace(*game);
         for (int seat = 0; seat < 2; ++seat) {
             if (seat != external_seat && agents[seat].model && agents[seat].model->encode_history) {
                 cards_priority_history_enable_features(history.get());
@@ -266,6 +377,8 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
         std::vector<PriorityAction> external_menu;
         std::array<CastScheduler, 2> schedulers;
         std::size_t next_action = 0;
+        int bounded_plan_actor = no_target;
+        std::uint32_t budget_cursor = 0;
         auto* image = &frames[0];
         auto* next = &frames[1];
         position->export_image(*image);
@@ -277,14 +390,25 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
             }
             const int actor = position->actor();
             const int decision_kind = code(position->current_decision());
+            if (bounded_plan_actor != no_target && next_action < plan.size()
+                    && (actor != bounded_plan_actor || !position->legal(plan[next_action]))) {
+                plan.clear();
+            }
             if (report.decisions[actor] >= max_decisions) {
                 report.status = MatchStatus::decision_limit;
+                break;
+            }
+            if (belief && decision_kind == code(Decision::priority) && image->phase != code(Phase::pregame)
+                    && !belief->observe(belief_observer, context, *image, knowledge,
+                                        cards_priority_public_history(history.get(), position.get()), actor)) {
+                report.status = MatchStatus::aborted;
                 break;
             }
             const auto started = observer || budget_ns ? Clock::now() : Clock::time_point{};
             int count = 0;
             PriorityAction action{};
             external_menu.clear();
+            bool mana_only = true, offers_mana = false;
             const bool full_menu = actor == external_seat || (!policies[actor]
                 && (agents[actor].backend == SearchBackend::ismcts_uct_legal
                     || agents[actor].backend == SearchBackend::ismcts_uct_solved
@@ -300,11 +424,21 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                 position->enumerate_sampled_search([&](PriorityAction candidate) {
                     if (!count) action = candidate;
                     ++count;
+                    if (tiered_budget) {
+                        const bool mana_action = candidate.kind == code(ActionKind::tap_mana)
+                            || (candidate.kind == code(ActionKind::activate)
+                                && cards::definition(position->catalog_id(candidate.card)).activations[
+                                    cards::activation_index(candidate.ability)].mana);
+                        offers_mana |= mana_action;
+                        mana_only &= mana_action || candidate.kind == code(ActionKind::pass);
+                    }
                 });
             }
             if (!count) break;
             SampledSearchResult search{};
+            PriorityAction policy_choice{};
             std::size_t root_count = 0;
+            std::uint32_t budget_flags = 0;
             // A singleton legal menu already gives the move. Ask an agent only when there is a choice.
             if (next_action < plan.size()) {
                 action = plan[next_action++];
@@ -325,28 +459,62 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
             } else if (count > 1) {
                 auto& config = configs[actor];
                 config.knowledge = knowledge;
+                if (tiered_budget && image->phase != code(Phase::pregame)) {
+                    int cheap = 24, expensive = 128;
+                    if (mana_only && offers_mana) {
+                        cheap = 8;
+                        expensive = 32;
+                        budget_flags = training_mana_budget;
+                    } else if (decision_kind == code(Decision::attackers)) {
+                        cheap = 48;
+                        expensive = 256;
+                        budget_flags = training_attacker_budget;
+                    } else if (decision_kind == code(Decision::blockers)) {
+                        budget_flags = training_blocker_budget;
+                    } else if (decision_kind == code(Decision::choose_move)) {
+                        // This request also covers effect-driven moves. Cleanup discard has its own request.
+                        cheap = 16;
+                        expensive = 64;
+                        budget_flags = training_move_cost_budget;
+                    } else if (decision_kind == code(Decision::priority) && actor == image->active && !image->stack_size
+                            && (image->phase == code(Phase::precombat_main) || image->phase == code(Phase::postcombat_main))) {
+                        cheap = 48;
+                        expensive = 256;
+                        budget_flags = training_main_budget;
+                    }
+                    // Use a stream separate from deck sampling and move exploration.
+                    const bool full = bounded_random(game->seed ^ 0x7d36fbd1U, budget_cursor, 4) == 0;
+                    config.iterations = full ? expensive : cheap;
+                    if (!full) budget_flags |= training_cheap_search;
+                }
                 const auto backend = agents[actor].backend;
+                const bool bounded = backend == SearchBackend::ismcts_final_neural_bounded;
+                const auto* root_exploration = image->phase != code(Phase::pregame)
+                    && (exploration_seats & (1u << actor)) && !(budget_flags & training_cheap_search)
+                    ? exploration : nullptr;
                 if (budget_ns && image->phase == code(Phase::pregame)) {
                     auto opening = config;
                     opening.model = nullptr;
                     opening.selection = SearchSelection::uct;
                     opening.iterations = std::max(32, config.worlds);
-                    const auto opening_backend = uniform_rollout_uct(backend, config) ? backend : SearchBackend::pimc;
+                    const auto opening_backend = terminal_rollout_uct(backend, config) ? backend : SearchBackend::pimc;
                     if (!cards_priority_choose_search(position.get(), &opening, opening_backend, &search)) break;
                 } else if ((!report_roots && information_backend(backend) && !uses_sampled_search(*position, config, backend))
                            || backend == SearchBackend::ismcts_uct_uniform_mana
-                           || (flat_backend(backend) && image->phase != code(Phase::pregame))) {
+                           || ((flat_backend(backend) || bounded) && image->phase != code(Phase::pregame))) {
                     InformationSearchResult result{};
                     root_rows.clear();
                     const auto deadline = started + std::chrono::nanoseconds(budget_ns);
                     SimulatorChoiceWork choices{};
                     if (!information_search(*position, config, result, report_roots ? &root_rows : nullptr,
                                             backend, &plan, nullptr, 0, nullptr, nullptr, nullptr,
-                                            budget_ns ? &deadline : nullptr, !report_roots,
+                                            budget_ns ? &deadline : nullptr, !report_roots || bounded,
                                             reuse_work ? &reuse_work[actor].experiment : experiment ? &experiment[actor] : nullptr,
                                             nullptr, choice_match ? &choices : nullptr, choice_budget, 1,
                                             reuse_work ? &reuse_work[actor] : nullptr, mast_prior, mast_output,
-                                            actor == ranked_seat ? random_candidates : default_ranked_random_candidates)) break;
+                                            actor == ranked_seat ? random_candidates : default_ranked_random_candidates,
+                                            bounded ? root_exploration : nullptr, bounded ? &policy_choice : nullptr)) break;
+                    bounded_plan_actor = bounded ? actor : no_target;
                     search = result.summary;
                     if (choice_match) {
                         auto& row = choice_match[actor];
@@ -360,14 +528,20 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                     next_action = 1;
                 } else if (report_roots && backend != SearchBackend::perfect_information) {
                     root_rows.resize(count);
-                    if (!cards_priority_search_report(position.get(), &config, backend, &search,
-                                                      root_rows.data(), root_rows.size(), &root_count)
+                    if (!search_report(position.get(), &config, backend, &search,
+                                       root_rows.data(), root_rows.size(), &root_count,
+                                       default_ranked_random_candidates, root_exploration)
                             || root_count > root_rows.size()) break;
                 } else if (!cards_priority_choose_search(position.get(), &config, backend, &search)) {
                     break;
                 }
-                ++config.seed;
                 action = search.search.choice;
+                if (!bounded && root_exploration && root_exploration->move_temperature > 0
+                        && image->turn <= root_exploration->temperature_turns && root_count > 1) {
+                    action = sample_root_visits(std::span(root_rows).first(root_count), action,
+                                                config.seed, root_exploration->move_temperature);
+                }
+                ++config.seed;
                 if (backend == SearchBackend::ismcts_scheduled) {
                     action = schedulers[actor].schedule(position.get(), *image, knowledge, action);
                 }
@@ -392,8 +566,9 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                     // activation. The simulator still commits the payment plan.
                     before_move.action = plan.back();
                 }
+                if (agents[actor].backend == SearchBackend::ismcts_final_neural_bounded) before_move.action = policy_choice;
                 const auto flags = (image->active == actor ? 0u : static_cast<unsigned>(training_opponent_turn))
-                    | (image->stack_size ? static_cast<unsigned>(training_stack) : 0u);
+                    | (image->stack_size ? static_cast<unsigned>(training_stack) : 0u) | budget_flags;
                 const int keep = history_training
                     ? history_training(context, position.get(), &knowledge, &before_move,
                                        cards_priority_public_history(history.get(), position.get()), flags)
@@ -403,7 +578,20 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                     break;
                 }
             }
+            std::optional<SearchKnowledge> before_evidence;
+            if (bounded_plan_actor != no_target && next_action < plan.size()) before_evidence = knowledge;
             if (!cards_priority_apply_with_history(position.get(), action, history.get(), &knowledge, image, next)) break;
+            if (before_evidence) {
+                bool new_evidence = next->random_cursor != image->random_cursor
+                    || !std::ranges::equal(next->library_top, image->library_top)
+                    || !std::ranges::equal(knowledge.library_top, before_evidence->library_top)
+                    || !std::ranges::equal(knowledge.library_bottom, before_evidence->library_bottom);
+                for (std::size_t block = 0; block < std::size(knowledge.public_hand); ++block) {
+                    new_evidence |= (knowledge.public_hand[block] & ~before_evidence->public_hand[block]) != 0;
+                }
+                if (new_evidence) plan.clear();
+            }
+            if (belief) belief->record(*image, actor, action);
             for (auto& scheduler : schedulers) scheduler.observe(action, *image, *next);
             cards_priority_clear_undo(position.get());
             ++report.decisions[actor];
@@ -520,7 +708,10 @@ int cards_play_uct_mast_match(const GameConfig* game, const MatchAgent* agents, 
 
 int cards_play_timed_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
         NativeMatchReport* output, NativeDecisionObserver observer, void* context, std::int64_t budget_ns) noexcept {
-    if (!agents || !final_leaf_backend(agents[0].backend) || !final_leaf_backend(agents[1].backend)
+    const auto supports_deadline = [](SearchBackend backend) {
+        return backend == SearchBackend::ismcts || backend == SearchBackend::ismcts_neural_prior || final_leaf_backend(backend);
+    };
+    if (!agents || !supports_deadline(agents[0].backend) || !supports_deadline(agents[1].backend)
             || budget_ns < 1 || budget_ns > 60'000'000'000LL) return 0;
     return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
                       no_target, nullptr, budget_ns);
@@ -535,6 +726,50 @@ int cards_play_training_match_with_history(const GameConfig* game, const MatchAg
         int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context) noexcept {
     return observer && play_match(game, agents, max_turns, max_decisions, output, nullptr, nullptr, context, 1,
                                  no_target, nullptr, 0, observer);
+}
+
+static int play_exploratory_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
+        const SelfPlayExploration* exploration, std::uint32_t seat_mask, bool tiered_budget) noexcept {
+    if (!observer || !agents || !exploration || seat_mask < 1 || seat_mask > 3
+            || !(exploration->noise_fraction >= 0 && exploration->noise_fraction <= 1)
+            || !(exploration->total_concentration > 0 && std::isfinite(exploration->total_concentration))
+            || !(exploration->move_temperature >= 0 && std::isfinite(exploration->move_temperature))
+            || exploration->temperature_turns < 0) return 0;
+    for (int seat = 0; seat < 2; ++seat) {
+        const auto& agent = agents[seat];
+        if ((seat_mask & (1u << seat)) && ((agent.backend != SearchBackend::ismcts
+                && agent.backend != SearchBackend::ismcts_final_neural_value
+                && agent.backend != SearchBackend::ismcts_final_neural_bounded)
+                || agent.selection != SearchSelection::neural_puct || !agent.model)) return 0;
+    }
+    return play_match(game, agents, max_turns, max_decisions, output, nullptr, nullptr, context, 1,
+                      no_target, nullptr, 0, observer, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                      no_target, default_ranked_random_candidates, nullptr, exploration, seat_mask, tiered_budget);
+}
+
+int cards_play_exploratory_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
+        const SelfPlayExploration* exploration, std::uint32_t seat_mask) noexcept {
+    return play_exploratory_training_match(game, agents, max_turns, max_decisions, output, observer, context,
+                                           exploration, seat_mask, false);
+}
+
+int cards_play_tiered_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
+        const SelfPlayExploration* exploration, std::uint32_t seat_mask) noexcept {
+    if (!agents || seat_mask != 3 || !std::ranges::all_of(std::span(agents, 2), [](const auto& agent) {
+            return agent.worlds >= 1 && agent.worlds <= 8 && agent.iterations == 256;
+        })) return 0;
+    return play_exploratory_training_match(game, agents, max_turns, max_decisions, output, observer, context,
+                                           exploration, seat_mask, true);
+}
+
+int cards_play_belief_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeBeliefObserver observer, void* context) noexcept {
+    return observer && play_match(game, agents, max_turns, max_decisions, output, nullptr, nullptr, context, 0,
+                                 no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                                 no_target, default_ranked_random_candidates, observer);
 }
 
 int cards_play_external_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,

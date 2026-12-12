@@ -27,15 +27,24 @@ using Layer = PolicyValueLayer;
  */
 struct Matrix {
     std::size_t width;
-    std::vector<double> values;
+    std::vector<double> local;
+    std::span<double> values;
 
-    Matrix(std::size_t rows, std::size_t columns) : width(columns) {
-        if (columns && rows > values.max_size() / columns) throw std::length_error("model matrix");
-        values.resize(rows * columns);
+    static std::size_t length(std::size_t rows, std::size_t columns, const std::vector<double>& storage) {
+        if (columns && rows > storage.max_size() / columns) throw std::length_error("model matrix");
+        return rows * columns;
     }
 
+    Matrix(std::size_t rows, std::size_t columns) : width(columns) {
+        local.resize(length(rows, columns, local));
+        values = local;
+    }
+    Matrix(std::vector<double>& storage, std::size_t rows, std::size_t columns) : width(columns) {
+        storage.assign(length(rows, columns, storage), 0.);
+        values = storage;
+    }
     WriteRow row(std::size_t index) {
-        return std::span(values).subspan(index * width, width);
+        return values.subspan(index * width, width);
     }
 };
 
@@ -64,6 +73,10 @@ ReadRow endpoint(Matrix& entities, const std::int64_t* column, std::size_t item,
 
 void add(WriteRow target, ReadRow source) {
     for (std::size_t i = 0; i < target.size(); ++i) target[i] += source[i];
+}
+
+void add_each(WriteRow target, ReadRow embeddings) {
+    for (std::size_t i = 0; i < embeddings.size(); i += target.size()) add(target, embeddings.subspan(i, target.size()));
 }
 
 template<bool SkipZeros = false>
@@ -101,6 +114,27 @@ double dot(ReadRow left, ReadRow right) {
     return result;
 }
 
+void embed_relation(WriteRow result, const PolicyValueWeights& weights, const Rows& rows,
+                    std::size_t i, Matrix& entities, std::size_t entity_count) {
+    encode<true>(result, weights.relation, {row(rows, i), endpoint(entities, rows.source, i, entity_count),
+        endpoint(entities, rows.target, i, entity_count)});
+}
+
+void embed_requirement_relation(WriteRow result, const Layer& layer, std::size_t feature_width,
+                                const cards::detail::SparseRelationRow& row,
+                                std::span<const cards::detail::SparseRelationFeature> features, Matrix& entities) {
+    const auto hidden = result.size();
+    std::copy_n(layer.bias, hidden, result.begin());
+    for (const auto& feature : features.subspan(row.offset, row.count)) {
+        const auto* weights = layer.weights + feature.column * hidden;
+        for (std::size_t lane = 0; lane < hidden; ++lane) result[lane] += feature.value * weights[lane];
+    }
+    const auto* endpoints = layer.weights + feature_width * hidden;
+    multiply_add<true>(result, entities.row(row.source), endpoints);
+    multiply_add<true>(result, entities.row(row.target), endpoints + hidden * hidden);
+    activate(result);
+}
+
 /*!
  * @brief Aggregate entity, relation and argument embeddings into state and action rows.
  *
@@ -108,18 +142,24 @@ double dot(ReadRow left, ReadRow right) {
  * each action using its argument pool and the shared entity embeddings.
  */
 void encode_entities(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix& states, Matrix& actions,
-                     std::span<const double> embedded = {}) {
+                     std::span<const double> embedded, cards::detail::PredictionWorkspace& workspace,
+                     std::array<const cards::detail::DeckFeatureEmbeddings*, 2> decks, std::size_t deck_relation_offset,
+                     cards::detail::SparseRelationView requirements) {
     const auto hidden = w.hidden;
     const auto state_count = b.states.count;
     const auto entity_count = b.entities.count;
     if (state_count > std::numeric_limits<std::size_t>::max() / b.groups
         || entity_count == std::numeric_limits<std::size_t>::max()) throw std::length_error("model batch");
-    Matrix semantic_pool(embedded.empty() ? b.bundles : 0, hidden);
-    Matrix entities(entity_count + 1, hidden);
-    Matrix groups(state_count * b.groups, hidden);
-    Matrix relations(state_count, hidden);
-    std::vector<double> group_counts(state_count * b.groups), relation_counts(state_count);
-    std::vector<double> scratch(hidden);
+    Matrix semantic_pool(workspace.semantics, embedded.empty() ? b.bundles : 0, hidden);
+    Matrix entities(workspace.entities, entity_count + 1, hidden);
+    Matrix groups(workspace.groups, state_count * b.groups, hidden);
+    Matrix relations(workspace.relations, state_count, hidden);
+    auto& group_counts = workspace.group_counts;
+    auto& relation_counts = workspace.relation_counts;
+    auto& scratch = workspace.row;
+    group_counts.assign(state_count * b.groups, 0.);
+    relation_counts.assign(state_count, 0.);
+    scratch.resize(hidden);
     for (std::size_t i = 0; i < b.semantics.count; ++i) {
         if (!embedded.empty()) throw std::invalid_argument("precomputed semantic bundles");
         encode(scratch, w.semantic, {row(b.semantics, i)});
@@ -136,12 +176,31 @@ void encode_entities(const PolicyValueWeights& w, const PolicyValueBatch& b, Mat
         add(groups.row(group), encoded);
         ++group_counts[group];
     }
-    for (std::size_t i = 0; i < b.relations.count; ++i) {
-        encode<true>(scratch, w.relation, {row(b.relations, i), endpoint(entities, b.relations.source, i, entity_count),
-            endpoint(entities, b.relations.target, i, entity_count)});
-        const auto owner = index(b.relations.owner, i, state_count);
-        add(relations.row(owner), scratch);
-        ++relation_counts[owner];
+    const auto add_relations = [&](std::size_t begin, std::size_t end) {
+        for (auto i = begin; i < end; ++i) {
+            embed_relation(scratch, w, b.relations, i, entities, entity_count);
+            const auto owner = index(b.relations.owner, i, state_count);
+            add(relations.row(owner), scratch);
+            ++relation_counts[owner];
+        }
+    };
+    add_relations(0, deck_relation_offset);
+    for (std::size_t seat = 0; seat < decks.size(); ++seat) {
+        if (const auto* deck = decks[seat]) {
+            // Replay the original row order. Summing each deck separately changes
+            // floating-point rounding and can change near ties in the search.
+            const auto group = b.groups - decks.size() + seat;
+            add_each(groups.row(group), deck->entities);
+            add_each(relations.row(0), deck->relations);
+            group_counts[group] += static_cast<double>(deck->entity_count);
+            relation_counts[0] += static_cast<double>(deck->relation_count);
+        }
+    }
+    add_relations(deck_relation_offset, b.relations.count);
+    for (const auto& requirement : requirements.rows) {
+        embed_requirement_relation(scratch, w.relation, b.relations.width, requirement, requirements.features, entities);
+        add(relations.row(0), scratch);
+        ++relation_counts[0];
     }
     for (double& count : group_counts) count = std::log1p(count);
     for (std::size_t i = 0; i < state_count; ++i) {
@@ -151,7 +210,7 @@ void encode_entities(const PolicyValueWeights& w, const PolicyValueBatch& b, Mat
             std::span(group_counts).subspan(i * b.groups, b.groups), relations.row(i), ReadRow(&count, 1)});
     }
 
-    Matrix argument_pool(b.actions.count, hidden);
+    Matrix argument_pool(workspace.arguments, b.actions.count, hidden);
     const auto& arguments = b.arguments;
     auto encode_argument = [&](std::size_t item, WriteRow result, bool tanh) {
         encode<true>(result, w.argument, {row(arguments, item), endpoint(entities, arguments.source, item, entity_count),
@@ -159,9 +218,12 @@ void encode_entities(const PolicyValueWeights& w, const PolicyValueBatch& b, Mat
             semantic(arguments, item)}, tanh);
     };
     if (w.argument_tree) {
-        Matrix children(arguments.count, hidden);
-        std::vector<std::size_t> depths(arguments.count);
-        std::vector<std::vector<std::size_t>> levels;
+        Matrix children(workspace.children, arguments.count, hidden);
+        auto& depths = workspace.depths;
+        auto& levels = workspace.levels;
+        depths.assign(arguments.count, 0);
+        for (auto& level : levels) level.clear();
+        std::size_t level_count = 0;
         for (std::size_t i = 0; i < arguments.count; ++i) {
             if (!arguments.parent) throw std::invalid_argument("argument forest");
             if (arguments.parent[i] != -1) {
@@ -171,10 +233,11 @@ void encode_entities(const PolicyValueWeights& w, const PolicyValueBatch& b, Mat
             }
             if (depths[i] == levels.size()) levels.emplace_back();
             levels[depths[i]].push_back(i);
+            level_count = std::max(level_count, depths[i] + 1);
         }
         // Visit children before their parent so the parent combines completed child embeddings.
-        for (auto level = levels.rbegin(); level != levels.rend(); ++level) {
-            for (const auto i : *level) {
+        while (level_count) {
+            for (const auto i : levels[--level_count]) {
                 encode_argument(i, scratch, false);
                 multiply_add(scratch, children.row(i), w.argument_tree);
                 activate(scratch);
@@ -207,16 +270,36 @@ void cards::detail::semantic_embedding(const PolicyValueWeights& weights, std::s
     encode<true>(hidden, weights.semantic, {features});
 }
 
+void cards::detail::embed_deck_features(const PolicyValueWeights& weights, const PolicyValueRows& cards,
+        const PolicyValueRows& links, std::span<const double> semantics, DeckFeatureEmbeddings& deck) {
+    const auto hidden = weights.hidden;
+    Matrix entities(cards.count + 1, hidden);
+    Matrix relations(deck.relations, links.count, hidden);
+    deck.entity_count = cards.count;
+    deck.relation_count = links.count;
+    for (std::size_t i = 0; i < cards.count; ++i) {
+        const auto bundle = index(cards.bundle, i, semantics.size() / hidden);
+        encode<true>(entities.row(i), weights.entity, {row(cards, i), semantics.subspan(bundle * hidden, hidden)});
+    }
+    for (std::size_t i = 0; i < links.count; ++i) {
+        embed_relation(relations.row(i), weights, links, i, entities, cards.count);
+    }
+    const auto used = entities.values.first(cards.count * hidden);
+    deck.entities.assign(used.begin(), used.end());
+}
+
 /*!
  * @brief Evaluate an entity batch using precomputed semantic embeddings.
  *
  * Runs inference with optional precomputed semantic embeddings for the entity schema.
  */
 bool cards::detail::predict_embedded(const PolicyValueWeights& w, const PolicyValueBatch& b,
-                                     std::span<const double> semantics, double* logits, double* values) {
-    Matrix states(b.states.count, w.hidden);
-    Matrix actions(b.actions.count, w.hidden);
-    encode_entities(w, b, states, actions, semantics);
+                                     std::span<const double> semantics, double* logits, double* values,
+                                     PredictionWorkspace& workspace, std::array<const DeckFeatureEmbeddings*, 2> decks,
+                                     std::size_t deck_relation_offset, SparseRelationView requirements) {
+    Matrix states(workspace.states, b.states.count, w.hidden);
+    Matrix actions(workspace.actions, b.actions.count, w.hidden);
+    encode_entities(w, b, states, actions, semantics, workspace, decks, deck_relation_offset, requirements);
     const auto scale = std::sqrt(static_cast<double>(w.hidden));
     const ReadRow value_head(w.value_head, w.hidden), policy_head(w.policy_head, w.hidden);
     for (std::size_t i = 0; i < b.states.count; ++i) {
@@ -254,7 +337,10 @@ bool cards_policy_value_predict(const PolicyValueWeights* weights, const PolicyV
         || !valid_rows(b.entities) || !valid_rows(b.relations) || !valid_rows(b.arguments)
         || (b.arguments.count && !b.arguments.owner)) return false;
     try {
-        if (b.groups) return cards::detail::predict_embedded(w, b, {}, logits, values);
+        if (b.groups) {
+            cards::detail::PredictionWorkspace workspace;
+            return cards::detail::predict_embedded(w, b, {}, logits, values, workspace);
+        }
         Matrix states(b.states.count, w.hidden);
         const auto scale = std::sqrt(static_cast<double>(w.hidden));
         std::vector<double> hidden(w.hidden);

@@ -33,7 +33,9 @@ CHOICE_UCT = {**UNIFORM_UCT_BACKENDS, **UCT_EXPERIMENTS,
               "uct-pool": UNIFORM_UCT_BACKENDS["uct-uniform"], "uct-mast-frozen": 45,
               "uct-ranked-requests-custom": UNIFORM_UCT_BACKENDS["uct-ranked-requests"],
               "uct-mana-requests-custom": UNIFORM_UCT_BACKENDS["uct-mana-requests"]}
-UCT_BACKENDS = {**CHOICE_UCT, "uct-softmax": 23, "uct-greedy-32": 21}
+UCT_TERMINAL_GREEDY = 53  # SearchBackend::ismcts_uct_terminal_greedy
+UCT_BACKENDS = {**CHOICE_UCT, "uct-softmax": 23, "uct-greedy-32": 21,
+                "uct-terminal-greedy": UCT_TERMINAL_GREEDY, "uct-terminal-greedy-pool": UCT_TERMINAL_GREEDY}
 BACKENDS.update(UCT_BACKENDS)
 RANKED_CUSTOM = {"uct-ranked-requests-custom", "uct-mana-requests-custom"}
 MANA_REQUEST_MODES = {"uct-mana-requests", "uct-mana-requests-custom", "uct-uniform-mana"}
@@ -128,8 +130,8 @@ def initialize_matches(library, model, budget, custom_paths, clock_ns, uct_exper
 
 
 def play_pair(task):
-    (matchup, repeat, seed_base, variant, baseline, candidate_iterations, candidate_worlds, clock_ns,
-     choice_budget, collect_mast, custom_paths, random_candidates) = task
+    (matchup, repeat, seed_base, variant, baseline, candidate_iterations, candidate_worlds, candidate_depth,
+     clock_ns, choice_budget, collect_mast, custom_paths, random_candidates, open_lists, training_search) = task
     colors = tuple(Path(path).stem for path in custom_paths) if custom_paths else native.PAIRINGS[matchup]
     seed = seed_base + matchup * 10_000 + repeat
     starter = repeat % 2
@@ -141,7 +143,9 @@ def play_pair(task):
         game.deck_size[:] = (len(first), len(second))
         game.definitions[:len(first) + len(second)] = first + second
     else:
-        game = native.create_game(colors, seed, starter)
+        game = native.create_game(colors, seed, starter, open_lists)
+    if custom_paths and open_lists:
+        game.menu_flags |= 4  # MenuFlag::open_decklists
     if MANA_REQUEST_MODES.intersection((variant, baseline)):
         game.menu_flags |= 1  # Both agents can execute native mana actions.
     rows = []
@@ -151,7 +155,8 @@ def play_pair(task):
         worlds, iterations, depth, settlement = native._budget
         agents = (native._Agent * 2)(*(native._Agent(BACKENDS[name], 0 if name in UCT_BACKENDS else 3,
                      candidate_worlds if index == seat else worlds,
-                     candidate_iterations if index == seat else iterations, depth, settlement,
+                     candidate_iterations if index == seat else iterations,
+                     candidate_depth if index == seat else depth, settlement,
                      None if name in UCT_BACKENDS else native._encoder)
                      for index, name in enumerate(names)))
         report = native._Report()
@@ -206,9 +211,12 @@ def play_pair(task):
             ok = native._library.cards_play_uct_reuse_match(*match_args, reuse_work)
         elif uct_experiment:
             ok = native._library.cards_play_uct_experiment_match(*match_args, experiment)
+        elif clock_ns:
+            ok = native._library.cards_play_timed_match(*match_args)
         else:
-            match = native._library.cards_play_timed_match if clock_ns else native._library.cards_play_match
-            ok = match(*match_args)
+            # The collector requests root statistics, which also changes how
+            # the native match executes compound combat decisions.
+            ok = native._library.cards_play_match(*match_args[:-1], int(training_search))
         seconds = perf_counter() - start
         if not ok or not 0 <= report.status < len(OUTCOMES) or any(
                 values[actor] and names[actor] not in NEURAL_VALUE for actor in range(2)):
@@ -296,8 +304,9 @@ def write_json(path, data):
 def matches(args):
     candidate_iterations = args.candidate_iterations or args.iterations
     candidate_worlds = args.candidate_worlds or args.worlds
+    candidate_depth = args.candidate_depth or args.depth
     if (not 1 <= args.worlds <= min(args.iterations, 64) or not 1 <= candidate_worlds <= min(candidate_iterations, 64)
-            or max(args.iterations, candidate_iterations) > 1_000_000 or args.depth > 128):
+            or max(args.iterations, candidate_iterations) > 1_000_000 or max(args.depth, candidate_depth) > 128):
         raise ValueError("Invalid search budget")
     if args.jobs > 61 or args.seeds > 10_000:
         raise ValueError("Maximums are 61 workers and 10000 seeds per matchup")
@@ -320,6 +329,8 @@ def matches(args):
             or not choice_budget or choice_reuse or args.collect_mast or args.mast_table):
         raise ValueError("--random-candidates requires a choice-budgeted arena and a quota from 0 to 62")
     uct_experiment = UCT_REUSE_STATS if names & UCT_STATE_REUSE else bool(names & UCT_EXPERIMENTS.keys())
+    if args.training_search and (args.clock_ms or choice_budget or uct_experiment):
+        raise ValueError("Training search uses the fixed-iteration root-statistics match API")
     if uct_experiment and not names <= CHOICE_UCT.keys():
         raise ValueError("Measured reuse and terminal backends require uniform UCT on both sides")
     if bool(args.mast_table) != ("uct-mast-frozen" in names):
@@ -340,8 +351,9 @@ def matches(args):
     custom_paths = sorted({Path(path) for pair in deck_pairs if pair for path in pair})
     if args.seed + (len(deck_pairs) - 1) * 10_000 + args.seeds > 2**32:
         raise ValueError("The chosen seeds do not fit the native 32-bit seed")
-    tasks = [(matchup, repeat, args.seed, name, args.baseline, candidate_iterations, candidate_worlds, clock_ns,
-              choice_budget, args.collect_mast, paths, args.random_candidates)
+    tasks = [(matchup, repeat, args.seed, name, args.baseline, candidate_iterations, candidate_worlds,
+              candidate_depth, clock_ns, choice_budget, args.collect_mast, paths, args.random_candidates,
+              args.open_lists, args.training_search)
              for repeat in range(args.seeds) for matchup, paths in enumerate(deck_pairs) for name in variants]
     budget = (args.worlds, args.iterations, args.depth, 8)
     pairs = defaultdict(list)
@@ -381,7 +393,8 @@ def matches(args):
         worlds=args.worlds, candidate_worlds=candidate_worlds, iterations=args.iterations,
         candidate_iterations=candidate_iterations, choice_budget=choice_budget,
         random_candidates=args.random_candidates,
-        baseline=args.baseline, depth=args.depth, settlement=8, jobs=args.jobs, clock_ms=args.clock_ms,
+        baseline=args.baseline, depth=args.depth, candidate_depth=candidate_depth, settlement=8,
+        open_lists=args.open_lists, training_search=args.training_search, jobs=args.jobs, clock_ms=args.clock_ms,
         deck_pairs=deck_pairs if args.decks else native.PAIRINGS,
         seed=args.seed, seeds_per_matchup=args.seeds, model_sha256=native.digest(model) if model else None,
         library_sha256=native.digest(library), elapsed_seconds=perf_counter() - start,
@@ -566,7 +579,7 @@ def calibration(args):
                         phase, "combat" if 5 <= phase <= 12 else "other")
                     turn = round(float(native.np.expm1(state[0])))
                     prediction = (float(value) + 1) / 2
-                    observed = (int(shard.data["outcome"][index]) + 1) / 2
+                    observed = (float(shard.data["outcome"][index]) + 1) / 2
                     bins[group].append((prediction, observed))
                     writer.writerow((matchup, int(shard.data["seeds"][index]), int(shard.data["seats"][index]),
                                      group, turn, prediction, observed))
@@ -601,6 +614,9 @@ def main():
     match.add_argument("--iterations", type=native.count_arg, default=128)
     match.add_argument("--candidate-iterations", type=native.count_arg, help="override the variant budget only")
     match.add_argument("--candidate-worlds", type=native.count_arg, help="override the variant's world pool size only")
+    match.add_argument("--candidate-depth", type=native.count_arg, help="override the variant's depth only")
+    match.add_argument("--open-lists", action="store_true", help="use public decklists for both players")
+    match.add_argument("--training-search", action="store_true", help="request root statistics like the training collector")
     match.add_argument("--choice-budget", type=native.count_arg, help="common simulated choices per search")
     match.add_argument("--random-candidates", type=int, help="override the quota for the custom ranked-request or mana-request variant")
     match.add_argument("--sprt", action="store_true", help="report the first sweep SPRT boundary")

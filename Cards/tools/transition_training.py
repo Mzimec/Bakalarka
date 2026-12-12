@@ -1,0 +1,178 @@
+"""Train an action-conditioned combat transition head on the schema-4 encoder."""
+
+from io import BytesIO
+from math import sqrt
+
+import numpy as np
+
+from game.ai.training.tactical_model import TacticalPolicyValueModel
+
+
+TRANSITION_FIELDS = ("own_life", "opponent_life", "own_hand", "opponent_hand",
+                     "own_creatures", "opponent_creatures", "own_ready_creatures", "opponent_ready_creatures")
+TRANSITION_SCALE = np.asarray((20, 20, 8, 8, 8, 8, 8, 8), dtype=np.float64)
+HEAD_PARAMETERS = ("wtransition", "btransition")
+
+
+class TransitionPolicyValueModel(TacticalPolicyValueModel):
+    def __init__(self, *, transition_weight, hidden, seed):
+        super().__init__(hidden=hidden, seed=seed)
+        self.transition_weight = transition_weight
+        rng = np.random.default_rng(seed ^ 0x434F4D42)
+        self.weights["wtransition"] = rng.normal(0, 0.01 / sqrt(3 * hidden), (3 * hidden, len(TRANSITION_FIELDS)))
+        self.weights["btransition"] = np.zeros(len(TRANSITION_FIELDS))
+        for key in HEAD_PARAMETERS:
+            self.first[key] = np.zeros_like(self.weights[key])
+            self.second[key] = np.zeros_like(self.weights[key])
+
+    def resume(self, base, path):
+        self.step, self.training_games_seen = base.step, base.training_games_seen
+        with np.load(path, allow_pickle=False) as archive:
+            version = int(archive["transition_version"]) if "transition_version" in archive else 0
+            if version not in (0, 1):
+                raise ValueError("Unsupported transition checkpoint version")
+            for prefix, rows, existing in (("w", self.weights, base.weights), ("m", self.first, base.first),
+                                            ("v", self.second, base.second)):
+                rows.update(existing)
+                if version:
+                    for key in HEAD_PARAMETERS:
+                        value = archive[f"{prefix}_{key}"]
+                        if value.shape != rows[key].shape or not np.isfinite(value).all():
+                            raise ValueError("Invalid transition checkpoint parameters")
+                        rows[key] = np.asarray(value, dtype=np.float64).copy()
+        return bool(version)
+
+    def to_bytes(self):
+        # Keep the standard policy/value revision readable by the legacy loader.
+        base = TacticalPolicyValueModel(hidden=self.hidden)
+        base.step, base.training_games_seen = self.step, self.training_games_seen
+        extra = {"transition_version": np.asarray(1)}
+        for prefix, rows, regular in (("w", self.weights, base.weights), ("m", self.first, base.first),
+                                      ("v", self.second, base.second)):
+            for key in regular:
+                regular[key] = rows[key]
+            for key in HEAD_PARAMETERS:
+                extra[f"{prefix}_{key}"] = rows[key]
+        with np.load(BytesIO(base.to_bytes()), allow_pickle=False) as archive, BytesIO() as stream:
+            np.savez(stream, **archive, **extra)
+            return stream.getvalue()
+
+    def _transition_input(self, data):
+        state = data["hs"][data["aowners"]]
+        action = data["ha"]
+        return np.concatenate((state, action, state * action), axis=1)
+
+    def predict_transitions(self, items):
+        encoded = self._transition_input(self._forward(items))
+        return (encoded @ self.weights["wtransition"] + self.weights["btransition"]) * TRANSITION_SCALE
+
+    def _transition_gradients(self, data, batch):
+        inputs = self._transition_input(data)
+        prediction = inputs @ self.weights["wtransition"] + self.weights["btransition"]
+        gradient = np.zeros_like(prediction)
+        offset, pairs = 0, 0
+        absolute_error, contrast_error = 0.0, 0.0
+        for item, actions in zip(batch, data["counts"]):
+            if item.transition is not None:
+                scope = slice(offset, offset + actions)
+                error = prediction[scope] - item.transition / TRANSITION_SCALE
+                difference = error[1] - error[0]
+                absolute_error += float(np.sum(error ** 2))
+                contrast_error += float(np.sum(difference ** 2))
+                # The contrast term teaches the shared trunk which changes differ between actions.
+                gradient[scope] = error + np.stack((-2 * difference, 2 * difference))
+                pairs += 1
+            offset += actions
+        normalizer = max(1, 2 * pairs * len(TRANSITION_FIELDS))
+        loss = (absolute_error + 2 * contrast_error) / normalizer
+        gradient *= 2 * self.transition_weight / normalizer
+        upstream = gradient @ self.weights["wtransition"].T
+        state_grad, action_grad, joint_grad = np.split(upstream, 3, axis=1)
+        state_grad = state_grad + joint_grad * data["ha"]
+        action_grad = action_grad + joint_grad * data["hs"][data["aowners"]]
+        return loss, state_grad, action_grad, dict(wtransition=inputs.T @ gradient, btransition=gradient.sum(axis=0))
+
+    def loss_gradients(self, batch, *, weight_decay=0.0001, value_weight=1.0):
+        """Backpropagate the three losses through one shared Deep Sets forward pass."""
+        if not batch or any(not np.isfinite(v) or v < 0 for v in (weight_decay, value_weight)):
+            raise ValueError("Invalid training batch or loss weights")
+        data = self._forward([(item.state, item.actions) for item in batch])
+        hidden, weights = self.hidden, self.weights
+        targets = np.asarray([item.outcome for item in batch])
+        policy_weights = np.asarray([getattr(item, "policy_weight", 1.0) for item in batch], dtype=np.float64)
+        value_weights = np.asarray([getattr(item, "value_weight", 1.0) for item in batch], dtype=np.float64)
+        policy_weights = policy_weights / max(1.0, float(policy_weights.sum()))
+        value_weights = value_weights / max(1.0, float(value_weights.sum()))
+        if not np.isfinite(targets).all() or np.any(np.abs(targets) > 1):
+            raise ValueError("Invalid value targets")
+        delta = np.zeros_like(data["logits"])
+        policy_loss, offset = 0.0, 0
+        for item, count, weight in zip(batch, data["counts"], policy_weights):
+            target = np.asarray(item.policy)
+            if target.shape != (count,) or not count or np.any(target < 0) or not np.isclose(target.sum(), 1):
+                raise ValueError("Invalid policy target")
+            scope = slice(offset, offset + count)
+            scores = data["logits"][scope]
+            stable = scores - scores.max()
+            logp = stable - np.log(np.exp(stable).sum())
+            policy_loss -= float((target @ logp) * weight)
+            delta[scope] = (np.exp(logp) - target) * weight
+            offset += count
+
+        state, action, value = data["hs"], data["ha"], data["values"]
+        value_delta = 2 * value_weight * value_weights * (value - targets) * (1 - value ** 2)
+        state_grad = value_delta[:, None] * weights["wv"]
+        np.add.at(state_grad, data["aowners"], delta[:, None] * action / sqrt(hidden))
+        action_grad = delta[:, None] * (weights["wp"] + state[data["aowners"]] / sqrt(hidden))
+        grads = dict(wp=action.T @ delta, wv=state.T @ value_delta, bv=np.array([value_delta.sum()]))
+        transition_loss, state_aux, action_aux, aux_grads = self._transition_gradients(data, batch)
+        np.add.at(state_grad, data["aowners"], state_aux)
+        action_grad += action_aux
+        grads.update(aux_grads)
+
+        def layer(name, inputs, outputs, gradient):
+            dz = gradient * (1 - outputs ** 2)
+            grads["w" + name] = inputs.T @ dz
+            grads["b" + name] = dz.sum(axis=0)
+            return dz @ weights["w" + name].T
+
+        action_input = layer("a", data["Xa"], action, action_grad)
+        state_input = layer("s", data["Xs"], state, state_grad)
+        entity_grad = np.zeros_like(data["he"])
+        semantics_grad = np.zeros_like(data["pooled_sem"])
+
+        def endpoint(indexes, gradient):
+            present = indexes >= 0
+            np.add.at(entity_grad, indexes[present], gradient[present])
+
+        action_base = self.action_size
+        endpoint(data["asource"], action_input[:, action_base:action_base + hidden])
+        np.add.at(semantics_grad, data["abundles"], action_input[:, action_base + hidden:action_base + 2 * hidden])
+        argument_grad = np.zeros_like(data["hg"])
+        roots = data["argument_roots"]
+        argument_grad[roots] = action_input[:, action_base + 2 * hidden:][data["gowners"][roots]]
+        argument_input, argument_weights = self._argument_backward(data, argument_grad)
+        grads.update(argument_weights)
+        argument_base = self.argument_size
+        endpoint(data["gsource"], argument_input[:, argument_base:argument_base + hidden])
+        endpoint(data["gtarget"], argument_input[:, argument_base + hidden:argument_base + 2 * hidden])
+        np.add.at(semantics_grad, data["gbundles"], argument_input[:, argument_base + 2 * hidden:])
+        relation_offset = self.global_size + self.groups * (hidden + 1)
+        groups = state_input[:, self.global_size:relation_offset - self.groups].reshape((-1, hidden))
+        entity_grad += groups[data["egroups"]]
+        relation_grad = state_input[:, relation_offset:relation_offset + hidden][data["rowners"]]
+        relation_input = layer("relation", data["Xr"], data["hr"], relation_grad)
+        endpoint(data["rsource"], relation_input[:, self.relation_size:self.relation_size + hidden])
+        endpoint(data["rtarget"], relation_input[:, self.relation_size + hidden:])
+        entity_input = layer("entity", data["Xe"], data["he"], entity_grad)
+        np.add.at(semantics_grad, data["ebundles"], entity_input[:, self.entity_size:])
+        layer("sem", data["Xsem"], data["hsem"], semantics_grad[data["semowners"]])
+        regularization = 0.0
+        for name, weight in weights.items():
+            if name.startswith("w"):
+                grads[name] += weight_decay * weight
+                regularization += weight_decay * float(np.sum(weight ** 2)) / 2
+        value_loss = float(value_weights @ ((value - targets) ** 2))
+        loss = policy_loss + value_weight * value_loss + self.transition_weight * transition_loss + regularization
+        return dict(policy_loss=policy_loss, value_loss=value_loss, transition_loss=transition_loss,
+                    regularization=regularization, loss=loss), grads

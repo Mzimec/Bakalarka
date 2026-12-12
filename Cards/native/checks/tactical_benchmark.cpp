@@ -1076,6 +1076,28 @@ void request_study(const Suite& suite, int iterations, int worlds, int depth, in
     }
 }
 
+void teacher_budgets(const Suite& suite) {
+    // Keep the high-budget comparison fixed across trials that change a single axis.
+    constexpr std::array<int, 3> budgets[]{{128, 4, 16}, {512, 4, 16}, {512, 8, 16}, {512, 8, 32}};
+    constexpr std::uint32_t seeds[]{7, 31, 101, 2026};
+    std::cout << "checkpoint,seed,iterations,worlds,depth,worlds_admitted,hit,reference_hit,reference_expected,"
+                 "covered_actions,advances,ms\n" << std::setprecision(9);
+    for (const auto& point : suite) {
+        for (const auto seed : seeds) {
+            const auto reference = search(point, uniform_rollout, seed, 2048, 16, 32);
+            for (std::size_t offset = 0; offset < std::size(budgets); ++offset) {
+                const auto [iterations, worlds, depth] = budgets[(seed + offset) % std::size(budgets)];
+                const auto trial = search(point, uniform_rollout, seed, iterations, worlds, depth);
+                std::cout << point.name << ',' << seed << ',' << iterations << ',' << worlds << ',' << depth << ','
+                          << trial.result.worlds << ',' << (trial.result.search.choice == point.expected) << ','
+                          << (trial.result.search.choice == reference.result.search.choice) << ','
+                          << (reference.result.search.choice == point.expected) << ',' << trial.result.covered_actions
+                          << ',' << trial.result.search.advances << ',' << trial.milliseconds << '\n';
+            }
+        }
+    }
+}
+
 void t1_study(const Suite& suite, const PooledModel* model, int iterations, int worlds, int depth, int reference_budget) {
     constexpr Mode t3{"greedy-32", SearchBackend::ismcts_final_greedy_32, SearchSelection::neural_puct};
     constexpr Mode variants[]{uniform_rollout,
@@ -1974,6 +1996,7 @@ int main(int argc, char* argv[]) {
         const bool murder_trace = mode == "--murder-trace";
         const bool compare_rollouts = mode == "--rollout-study";
         const bool compare_t1 = mode == "--t1-study";
+        const bool compare_teacher_budgets = mode == "--teacher-budgets";
         if (mode == "--head-to-head" || mode == "--oracle" || mode == "--oracle-vs-history"
                 || mode == "--shuffle-worlds" || mode == "--larger-pool" || mode == "--root-value-matches") {
             require(argc == 2 || (argc == 4 && std::string_view(argv[2]) == "--seeds"),
@@ -2001,10 +2024,11 @@ int main(int argc, char* argv[]) {
         const bool model_study = compare_leaf_value || murder_trace || compare_rollouts || compare_t1;
         int iterations = 128, worlds = 4, depth = model_study ? 16 : 8, reference_iterations = 12800, trace_seed = 7;
         if (model_study) require(argc >= 3, "the leaf benchmark requires a model path");
-        if (!verify && !belief && !compare_glint) {
+        if (compare_teacher_budgets) require(argc == 2, "--teacher-budgets takes no arguments");
+        if (!verify && !belief && !compare_glint && !compare_teacher_budgets) {
             constexpr auto usage = "usage: cards_tactical_benchmark [--verify | --belief | --paired-glint | --matches | "
                                    "[--head-to-head | --oracle | --oracle-vs-history | --shuffle-worlds | --larger-pool | --root-value-matches] [--seeds N] | "
-                                   "[--summary | --root-value-study | --leaf-value-study MODEL | --murder-trace MODEL | --rollout-study MODEL | --t1-study MODEL] "
+                                   "[--summary | --root-value-study | --leaf-value-study MODEL | --murder-trace MODEL | --rollout-study MODEL | --t1-study MODEL | --teacher-budgets] "
                                    "[--iterations N] [--worlds N] [--depth N] [--reference-iterations N] [--seed N]]";
             for (int i = model_study ? 3 : compare_root_value ? 2 : 1; i < argc; ++i) {
                 const std::string_view option(argv[i]);
@@ -2047,6 +2071,10 @@ int main(int argc, char* argv[]) {
         scry_to_find_lethal(suite);
         pay_mana_to_play_around_shock(suite);
         verify_hidden_pair(suite);
+        if (compare_teacher_budgets) {
+            teacher_budgets(suite);
+            return 0;
+        }
         if (model_study) {
             const std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> model(
                 cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);

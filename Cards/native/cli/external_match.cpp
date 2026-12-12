@@ -108,7 +108,7 @@ int choose(void* context, const PriorityPosition* position, const PositionImage*
 
 int external_match(GameConfig game, MatchAgent agent, int seat, int max_turns, int max_decisions) {
     // This is the benchmark menu used by simulated games, without interactive concessions or manual land taps.
-    game.menu_flags = 0;
+    game.menu_flags &= MenuFlag::open_decklists;
     std::array agents{agent, agent};
     std::size_t requests = 0;
     NativeMatchReport report{};

@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -148,7 +149,9 @@ constexpr Word scry_choices(Word count) noexcept {
     return choices;
 }
 constexpr Word stack_slots_for(Word cards) { return std::max(cards, Word{32}); }
-constexpr bool valid_menu(Word flags) { return (flags & ~(MenuFlag::offer_mana | MenuFlag::offer_concede)) == 0; }
+constexpr bool valid_menu(Word flags) {
+    return (flags & ~(MenuFlag::offer_mana | MenuFlag::offer_concede | MenuFlag::open_decklists)) == 0;
+}
 
 constexpr Word code(Zone zone) { return static_cast<Word>(zone); }
 constexpr bool public_zone(Zone zone) noexcept {
@@ -285,11 +288,17 @@ constexpr bool experimental_uct_backend(SearchBackend backend) noexcept {
 }
 constexpr bool final_leaf_backend(SearchBackend backend) noexcept {
     return (backend >= SearchBackend::ismcts_final_material && backend <= SearchBackend::ismcts_terminal_uniform)
-        || experimental_uct_backend(backend);
+        || experimental_uct_backend(backend) || backend == SearchBackend::ismcts_uct_terminal_greedy
+        || backend == SearchBackend::ismcts_final_neural_value
+        || backend == SearchBackend::ismcts_final_neural_bounded;
 }
 constexpr bool uniform_rollout_uct(SearchBackend backend, const SampledSearchConfig& config) noexcept {
     return (backend == SearchBackend::ismcts_terminal_uniform || experimental_uct_backend(backend))
         && config.selection == SearchSelection::uct && !config.model;
+}
+constexpr bool terminal_rollout_uct(SearchBackend backend, const SampledSearchConfig& config) noexcept {
+    return uniform_rollout_uct(backend, config)
+        || (backend == SearchBackend::ismcts_uct_terminal_greedy && config.selection == SearchSelection::uct && !config.model);
 }
 constexpr bool information_backend(SearchBackend backend) noexcept {
     return backend == SearchBackend::ismcts || backend == SearchBackend::ismcts_flat
@@ -307,8 +316,12 @@ constexpr bool information_model_backend(SearchBackend backend) noexcept {
     return information_backend(backend) && !flat_backend(backend) && !symmetric_target_backend(backend)
         && !delay_backend(backend) && backend != SearchBackend::ismcts_scheduled
         && !current_belief_backend(backend) && backend != SearchBackend::ismcts_shuffled_worlds
-        && backend != SearchBackend::ismcts_root_value && !experimental_uct_backend(backend);
+        && backend != SearchBackend::ismcts_root_value && !experimental_uct_backend(backend)
+        && backend != SearchBackend::ismcts_uct_terminal_greedy;
 }
+PriorityAction sample_root_visits(std::span<const RootActionStatistics> rows, PriorityAction fallback,
+                                  std::uint32_t seed, double temperature);
+
 struct PairedRootProbe {
     std::span<const PriorityAction, 2> actions;
     PairedRootResult& report;
@@ -327,7 +340,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         SimulatorChoiceWork* choice_work = nullptr, std::int64_t choice_budget = 0, int frontier_expansions = 1,
                         UctReuseWork* reuse_work = nullptr, const UctMastBucket* mast_prior = nullptr,
                         UctMastBucket* mast_output = nullptr,
-                        int random_candidates = default_ranked_random_candidates);
+                        int random_candidates = default_ranked_random_candidates,
+                        const SelfPlayExploration* exploration = nullptr, PriorityAction* policy_choice = nullptr);
 struct InformationView;
 class CombatOrdering;
 struct PooledEncoder;
@@ -522,7 +536,9 @@ static_assert(sizeof(Change) == 8);
  * Public methods operate at decision boundaries. The rule helpers share one
  * journal so a failed action can reverse changes made across several modules.
  */
+struct GameDeckProfiles;
 struct PriorityPosition {
+    std::shared_ptr<const GameDeckProfiles> deck_profiles;
     cards::detail::Word catalog_id(cards::detail::Word card) const noexcept {
         return valid_card(card) ? definition_id(card) : 0;
     }

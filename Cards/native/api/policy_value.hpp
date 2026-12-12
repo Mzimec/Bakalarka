@@ -8,7 +8,9 @@
 #pragma once
 
 #include "priority.hpp"
+#include <array>
 #include <span>
+#include <vector>
 
 /*!
  * @brief Describe a row-major feature matrix and its reference columns.
@@ -72,9 +74,43 @@ extern "C" CARDS_API bool cards_policy_value_predict(const PolicyValueWeights* w
     const PolicyValueBatch* batch, double* logits, double* values);
 
 namespace cards::detail {
+struct DeckFeatureEmbeddings {
+    std::array<double, 15> globals{};
+    std::vector<double> entities, relations;
+    std::size_t entity_count = 0, relation_count = 0;
+};
+
+struct SparseRelationFeature {
+    std::uint16_t column;
+    double value;
+};
+
+struct SparseRelationRow {
+    std::size_t offset;
+    std::int32_t source, target;
+    std::uint16_t count;
+};
+
+// Requirement relations follow the dense relations in a single position's graph.
+struct SparseRelationView {
+    std::span<const SparseRelationRow> rows;
+    std::span<const SparseRelationFeature> features;
+};
+
+struct PredictionWorkspace {
+    std::vector<double> states, actions, semantics, entities, groups, relations, arguments, children;
+    std::vector<double> group_counts, relation_counts, row;
+    std::vector<std::size_t> depths;
+    std::vector<std::vector<std::size_t>> levels;
+};
+
 void semantic_embedding(const PolicyValueWeights& weights, std::span<const double> features, std::span<double> hidden);
+void embed_deck_features(const PolicyValueWeights& weights, const PolicyValueRows& entities,
+                         const PolicyValueRows& relations, std::span<const double> semantics, DeckFeatureEmbeddings& deck);
 bool predict_embedded(const PolicyValueWeights& weights, const PolicyValueBatch& batch,
-                      std::span<const double> semantics, double* logits, double* values);
+                      std::span<const double> semantics, double* logits, double* values,
+                      PredictionWorkspace& workspace, std::array<const DeckFeatureEmbeddings*, 2> decks = {},
+                      std::size_t deck_relation_offset = 0, SparseRelationView requirements = {});
 double pooled_value(const PolicyValueWeights& weights, std::span<const double> features, std::span<double> hidden);
 double pooled_logit(const PolicyValueWeights& weights, std::span<const double> features,
                     std::span<const double> state_hidden, std::span<double> hidden, double scale);

@@ -6,6 +6,7 @@
  * mulligan rounds and cards put on the bottom use the same position as later turns.
  */
 #include "../engine/priority_state.hpp"
+#include "model/encoder.hpp"
 
 #include <memory>
 
@@ -84,6 +85,7 @@ PriorityPosition* PriorityPosition::start_game(const GameConfig& config) {
         }
     }
     auto position = std::make_unique<PriorityPosition>(image);
+    position->deck_profiles = build_game_deck_profiles(config);
     if (config.starting_player == no_target) {
         position->write(decision, code(Decision::starter));
         position->write(setup_actor, position->next_random(2));

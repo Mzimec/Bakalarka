@@ -6,6 +6,7 @@
  * Small constructed positions isolate rule interactions and make the expected result reproducible.
  */
 #include "priority.hpp"
+#include "../model/encoder.hpp"
 
 #include <algorithm>
 #include <array>
@@ -558,6 +559,45 @@ void test_removed_trigger_source() {
     check_undo(guardian.get(), 0, triggered, guardian_hash);
 }
 
+void test_combat_transition_labels() {
+    constexpr auto battlefield = static_cast<std::int32_t>(Zone::battlefield);
+    constexpr auto library = static_cast<std::int32_t>(Zone::library);
+    constexpr auto forest = static_cast<std::int32_t>(CardKind::forest);
+    const SampledSearchConfig settings{19, 4, 16, 8, {}};
+    for (const auto kind : {CardKind::serra_angel, CardKind::nest_robber}) {
+        ProjectedDuel duel{};
+        duel.life[0] = duel.life[1] = 20;
+        duel.turn = 5;
+        duel.phase = static_cast<std::int32_t>(Phase::declare_attackers);
+        duel.decision = static_cast<std::int32_t>(Decision::attackers);
+        const ProjectedDuelCard cards[]{
+            {static_cast<std::int32_t>(kind), 0, battlefield, 0, 0, 0},
+            {forest, 0, library, 0, 0, 0},
+            {forest, 1, library, 0, 0, 0},
+        };
+        Position position(cards_project_duel(&duel, cards, std::size(cards)), &cards_priority_destroy);
+        require(static_cast<bool>(position), "combat transition fixture rejected");
+        const auto key = cards_priority_hash(position.get());
+        const auto mark = cards_priority_mark(position.get());
+        const auto skip = PriorityAction{static_cast<std::int32_t>(ActionKind::skip_combat_card), 0, no_target};
+        const auto attack = PriorityAction{static_cast<std::int32_t>(ActionKind::attack), 0, first_player_target + 1};
+        const PriorityAction actions[]{attack, skip};
+        CombatTransitionResult result{};
+        require(cards_priority_combat_transitions(position.get(), &settings, actions, &result)
+                && result.matched_worlds == 4, "matched attack and skip labels missing");
+        const bool vigilant = kind == CardKind::serra_angel;
+        require(result.mean[0][1] == (vigilant ? -4 : -2) && result.mean[0][6] == (vigilant ? 0 : -1),
+                "attacking must deal damage and preserve only a vigilant creature's readiness");
+        require(std::ranges::all_of(result.mean[1], [](double delta) { return delta == 0; }),
+                "skipping an empty combat must preserve the board");
+        require(cards_priority_hash(position.get()) == key && cards_priority_mark(position.get()) == mark,
+                "combat transition labels modified the live position");
+        const PriorityAction duplicate[]{attack, attack};
+        require(!cards_priority_combat_transitions(position.get(), &settings, duplicate, &result),
+                "duplicate attacks cannot produce paired transition labels");
+    }
+}
+
 void test_complete_combat_plans() {
     constexpr auto backend = SearchBackend::ismcts_terminal_uniform;
     constexpr auto battlefield = static_cast<std::int32_t>(Zone::battlefield);
@@ -609,6 +649,15 @@ void test_complete_combat_plans() {
             require(view(position.get()).decision != duel.decision, "ranked combat did not complete the declaration");
             check_undo(position.get(), 0, original, before);
         }
+        constexpr auto bounded = SearchBackend::ismcts_final_neural_bounded;
+        require(cards_priority_choose_plan(position.get(), &config, bounded,
+                                           &result, plan.data(), plan.size(), &count)
+                && count == participants && result.root_actions == (attack ? 64 : 9)
+                && result.search.trajectories == 64,
+                "bounded final-leaf search must use the ranked complete combat menu");
+        for (const auto action : std::span(plan).first(count)) apply(position.get(), action);
+        require(view(position.get()).decision != duel.decision, "bounded search did not complete the declaration");
+        check_undo(position.get(), 0, original, before);
         for (const auto staged : {SearchBackend::ismcts_uct_staged, SearchBackend::ismcts_uct_staged_amaf,
                                   SearchBackend::ismcts_uct_staged_amaf_legal}) {
             require(cards_priority_choose_plan(position.get(), &config, staged, &result, plan.data(), plan.size(), &count)
@@ -788,6 +837,13 @@ void test_complete_mana_requests() {
         && result.root_actions == 3 && result.search.trajectories == settings.iterations,
         "search should add the distinct two-source blue payment");
     check_undo(position.get(), 0, original, key);
+    for (const auto& action : std::span(plan).first(count)) apply(position.get(), action);
+    check_undo(position.get(), 0, original, key);
+
+    constexpr auto bounded = SearchBackend::ismcts_final_neural_bounded;
+    require(cards_priority_choose_plan(position.get(), &settings, bounded, &result, plan.data(), plan.size(), &count)
+        && result.root_actions == 3 && result.search.trajectories == settings.iterations,
+        "bounded final-leaf search must reuse the distinct complete mana plans");
     for (const auto& action : std::span(plan).first(count)) apply(position.get(), action);
     check_undo(position.get(), 0, original, key);
 
@@ -1308,6 +1364,125 @@ bool same_search(const SampledSearchResult& a, const SampledSearchResult& b) {
         && a.search.advances == b.search.advances && a.search.nodes == b.search.nodes;
 }
 
+void test_bounded_search_hides_opponent_assignment(const PooledModel* model = nullptr) {
+    auto image = position_image(true);
+    image.life[1] = 20;
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 5;
+    image.menu_flags = MenuFlag::offer_mana | MenuFlag::open_decklists;
+    image.card_count = 11;
+    image.cards[5] = {static_cast<int>(CardKind::island), 1, static_cast<int>(Zone::library),
+                     0, 0, 0, no_target, no_target};
+    image.cards[6] = {static_cast<int>(CardKind::mountain), 0, static_cast<int>(Zone::library),
+                     0, 0, 0, no_target, no_target};
+    image.cards[7] = {static_cast<int>(CardKind::forest), 0, static_cast<int>(Zone::hand),
+                     0, 1, 0, no_target, no_target};
+    image.cards[8] = {static_cast<int>(CardKind::forest), 0, static_cast<int>(Zone::battlefield),
+                     0, 1, 0, no_target, no_target};
+    image.cards[9] = {static_cast<int>(CardKind::plains), 0, static_cast<int>(Zone::battlefield),
+                     0, 1, 0, no_target, no_target};
+    image.cards[10] = {static_cast<int>(CardKind::woodland_mystic), 0, static_cast<int>(Zone::hand),
+                      0, 1, 0, no_target, no_target};
+    image.library_top[0] = 6;
+    image.library_top[1] = 5;
+    RecordedGame counterspell(image);
+    std::swap(image.cards[4].kind, image.cards[5].kind);
+    RecordedGame island(image);
+    for (auto* game : {&counterspell, &island}) cards_priority_history_enable_features(game->history.get());
+
+    constexpr int trajectories = 64;
+    struct EncodedFeatures {
+        std::vector<double> values;
+        std::vector<std::int64_t> indices;
+        bool operator==(const EncodedFeatures&) const = default;
+    };
+    for (const auto stage : {0, 1}) {
+        std::array<SampledSearchResult, 2> results{};
+        std::array<std::array<PriorityAction, cards_capacity>, 2> plans{};
+        std::array<std::size_t, 2> counts{};
+        std::array<std::vector<PriorityAction>, 2> menus;
+        std::array<EncodedFeatures, 2> features;
+        std::array<std::vector<double>, 2> logits;
+        std::array<double, 2> values{}, leaf_values{};
+        const std::array games{&counterspell, &island};
+        for (std::size_t i = 0; i < games.size(); ++i) {
+            auto& game = *games[i];
+            if (stage == 1) game.play({static_cast<int>(ActionKind::play_land), 7, no_target});
+            const auto key = cards_priority_hash(game.position.get());
+            SampledSearchConfig config{19, 4, trajectories, 8, game.knowledge};
+            config.history = game.history.get();
+            config.selection = model ? SearchSelection::neural_puct : SearchSelection::heuristic_puct;
+            config.model = model;
+            SampledSearchResult atomic{};
+            std::size_t atomic_actions = 0;
+            require(cards_priority_search_report(game.position.get(), &config,
+                        SearchBackend::ismcts_final_neural_value, &atomic, nullptr, 0, &atomic_actions),
+                    "the ordinary neural backend must search the fixture");
+            require(cards_priority_actor(game.position.get()) == 0
+                    && cards_priority_choose_plan(game.position.get(), &config,
+                        SearchBackend::ismcts_final_neural_bounded, &results[i],
+                        plans[i].data(), plans[i].size(), &counts[i])
+                    && results[i].search.trajectories == trajectories && results[i].worlds == 4
+                    && results[i].root_actions > atomic_actions && results[i].search.nodes > 1,
+                    "bounded search must visit multiple decisions and retain distinct payments");
+            check_undo(game.position.get(), 0, game.image, key);
+            if (!model) continue;
+            require(results[i].neural_priors > 0 && results[i].neural_values > 0,
+                    "the search must exercise the native policy and value heads");
+            auto& menu = menus[i];
+            menu.resize(cards_priority_actions(game.position.get(), nullptr, 0));
+            require(cards_priority_actions(game.position.get(), menu.data(), menu.size()) == menu.size(),
+                    "the visible menu changed during enumeration");
+            const auto* public_history = cards_priority_public_history(game.history.get(), game.position.get());
+            const auto record_features = [](void* context, const PolicyValueBatch* batch, const double*, std::size_t) {
+                auto& output = *static_cast<EncodedFeatures*>(context);
+                for (const auto& rows : {batch->states, batch->entities, batch->relations,
+                                         batch->actions, batch->arguments}) {
+                    output.indices.push_back(static_cast<std::int64_t>(rows.count));
+                    output.indices.push_back(static_cast<std::int64_t>(rows.width));
+                    if (!rows.count) continue;
+                    output.values.insert(output.values.end(), rows.values, rows.values + rows.count * rows.width);
+                    for (const auto* column : {rows.owner, rows.source, rows.target, rows.bundle, rows.parent}) {
+                        output.indices.push_back(column != nullptr);
+                        if (column) output.indices.insert(output.indices.end(), column, column + rows.count);
+                    }
+                }
+            };
+            require(cards_visit_entity_features_with_history(model, game.position.get(), &game.knowledge,
+                        public_history, menu.data(), menu.size(), record_features, &features[i]),
+                    "the fixture's visible menu must encode");
+            logits[i].resize(menu.size());
+            require(cards_native_predict_with_history(model, game.position.get(), &game.knowledge, public_history,
+                        menu.data(), menu.size(), logits[i].data(), &values[i])
+                    && cards_native_predict_with_history(model, game.position.get(), &game.knowledge, public_history,
+                        nullptr, 0, nullptr, &leaf_values[i]),
+                    "the fixture's policy and value must be predictable");
+        }
+        require(same_search(results[0], results[1]) && results[0].root_actions == results[1].root_actions
+                && results[0].covered_actions == results[1].covered_actions
+                && std::ranges::equal(std::span(plans[0]).first(counts[0]), std::span(plans[1]).first(counts[1])),
+                "changing only the hidden hand and library must not change the selected complete plan");
+        const auto* first = cards_priority_public_history(counterspell.history.get(), counterspell.position.get());
+        const auto* second = cards_priority_public_history(island.history.get(), island.position.get());
+        require(stage == 0 ? !first && !second : first && second && std::memcmp(first, second, sizeof(*first)) == 0,
+                "the public prefix must be identical across the hidden assignments");
+        if (model) require(menus[0] == menus[1] && features[0] == features[1]
+                && logits[0] == logits[1] && values[0] == values[1] && leaf_values[0] == leaf_values[1],
+                "changing only the hidden hand and library must not change encoding, policy, or value");
+    }
+
+    // The hidden cards matter during execution despite being interchangeable at the observing root.
+    for (auto* game : {&counterspell, &island}) {
+        game->play(shock);
+        game->play(pass);
+    }
+    require(cards_priority_actor(counterspell.position.get()) == 1
+            && cards_priority_actor(island.position.get()) == 1
+            && cards_priority_apply(counterspell.position.get(), counter)
+            && !cards_priority_apply(island.position.get(), counter),
+            "only the opponent holding Counterspell can respond with it");
+}
+
 void test_uct_reuse_statistics() {
     auto image = position_image(false);
     image.life[1] = 20;
@@ -1377,6 +1552,69 @@ void test_public_history_features() {
     counterspell.play(pass);
     const auto* continued = cards_priority_public_history(counterspell.history.get(), counterspell.position.get());
     require(continued && continued->player[1][6] == 1, "public history lost the previous player's evidence");
+}
+
+void test_belief_training_observation() {
+    constexpr int deck_size = 8;
+    constexpr int definitions = static_cast<int>(CardKind::count);
+    struct Opening {
+        std::vector<std::int32_t> visible;
+        std::array<std::int32_t, definitions> hidden{};
+        std::vector<BeliefHistoryEvent> events;
+    };
+    GameConfig game{1, 0, 20, 3, deck_size, 0, {deck_size, deck_size}, {}, 0};
+    std::fill_n(game.definitions, deck_size, static_cast<int>(CardKind::mountain));
+    std::fill_n(game.definitions + deck_size, deck_size / 2, static_cast<int>(CardKind::plains));
+    std::fill_n(game.definitions + deck_size + deck_size / 2, deck_size / 2, static_cast<int>(CardKind::island));
+    const MatchAgent modular{SearchBackend::modular, SearchSelection::uct, 1, 1, 1, 1};
+    const std::array agents{modular, modular};
+    const auto observe = [](void* context, const BeliefObservation* row, const std::int32_t* truth) {
+        require(row->viewer == 0 && row->turn == 1 && row->summary && row->definitions == definitions,
+                "the first belief observation must describe the starting player's priority");
+        auto& opening = *static_cast<Opening*>(context);
+        opening.visible = {row->viewer, row->turn, row->phase, row->active, row->stack_size};
+        for (const auto& player : row->players) opening.visible.insert(opening.visible.end(), std::begin(player),
+                                                                      std::end(player));
+        for (const auto& player : row->summary->player) {
+            opening.visible.insert(opening.visible.end(), std::begin(player), std::end(player));
+        }
+        int known = 0;
+        int hidden = 0;
+        for (int id = 0; id < definitions; ++id) {
+            opening.visible.insert(opening.visible.end(), {row->own_hand[id], row->opponent_revealed[id],
+                                                           row->opponent_unseen[id]});
+            known += row->opponent_revealed[id];
+            hidden += truth[id];
+            require(truth[id] >= 0 && truth[id] <= row->opponent_unseen[id], "invalid hidden belief label");
+        }
+        require(!known && hidden == row->players[1][1] && hidden > 0, "opening hand was exposed or mislabeled");
+        require(row->event_count > 0 && row->event_count <= belief_history_limit, "missing opening history");
+        opening.events.assign(row->events, row->events + row->event_count);
+        for (const auto& event : opening.events) {
+            require(event.definition == 0 && event.target_definition == 0,
+                    "pregame history exposed a private card");
+        }
+        std::copy_n(truth, definitions, opening.hidden.begin());
+        return 0;
+    };
+    const auto opening = [&] {
+        Opening captured{};
+        NativeMatchReport report{};
+        require(cards_play_belief_training_match(&game, agents.data(), 3, 100, &report, observe, &captured)
+                && report.status == MatchStatus::aborted, "belief collector did not stop at the callback");
+        return captured;
+    };
+    const auto first = opening();
+    for (game.seed = 2; game.seed <= 32; ++game.seed) {
+        const auto candidate = opening();
+        if (candidate.hidden == first.hidden || candidate.visible != first.visible
+                || candidate.events.size() != first.events.size()) continue;
+        require(std::memcmp(candidate.events.data(), first.events.data(),
+                           first.events.size() * sizeof(BeliefHistoryEvent)) == 0,
+                "public history depends on an opponent's hidden hand");
+        return;
+    }
+    require(false, "changing the opening hand changed the public belief observation");
 }
 
 /*!
@@ -1869,7 +2107,16 @@ void test_bound_provider_in_information_search() {
  *
  * Run the native checks and report the first failed invariant to the test runner.
  */
-int main() {
+int main(int argc, char** argv) {
+    if (argc != 1) {
+        require(argc == 3 && std::strcmp(argv[1], "--check-hidden-model") == 0,
+                "usage: cards_priority_test [--check-hidden-model MODEL]");
+        std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> model(
+            cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);
+        require(model && cards_native_model_schema(model.get()) == 4, "expected a schema-4 model file");
+        test_bounded_search_hides_opponent_assignment(model.get());
+        return EXIT_SUCCESS;
+    }
     test_priority();
     test_cleanup_import();
     test_tactical_mana_in_search();
@@ -1881,6 +2128,7 @@ int main() {
     test_token_slots();
     test_two_abilities_on_one_source();
     test_setup();
+    test_combat_transition_labels();
     test_complete_combat_plans();
     test_ranked_wide_blocks();
     test_ranked_requests();
@@ -1891,10 +2139,12 @@ int main() {
     test_bounded_public_solver();
     test_projected_tree_update_work();
     test_sampled_search();
+    test_bounded_search_hides_opponent_assignment();
     test_sampled_scry();
     test_history_replays_public_actions();
     test_uct_reuse_statistics();
     test_public_history_features();
+    test_belief_training_observation();
     test_history_conditions_own_draw();
     test_history_hides_opponent_scry();
     test_exile_knowledge();

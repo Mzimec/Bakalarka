@@ -1,7 +1,7 @@
-"""Collect native IS-MCTS self-play and train a shared Deep Sets v2 checkpoint."""
+"""Collect native IS-MCTS self-play and train a policy/value checkpoint."""
 
 import argparse
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import ctypes as c
 from hashlib import sha256
@@ -12,10 +12,11 @@ import os
 from pathlib import Path
 import random
 from shutil import copyfileobj
-from statistics import mean
+from statistics import mean, median
 from struct import pack
 import sys
 from tempfile import TemporaryDirectory
+from time import perf_counter_ns, process_time_ns
 
 ROOT = Path(__file__).resolve().parents[2]
 LIBRARY = ROOT / "Cards/artifacts/cpp-priority-build/Release/cards_priority.dll"
@@ -33,19 +34,51 @@ from game.ai.training.entity_features import (
 )
 from game.ai.training.export_native_checkpoint import export_checkpoint
 from game.ai.training.native_inference import _Batch
+from game.ai.training.tactical_features import TacticalEntityAction, TacticalEntityState, TACTICAL_ARGUMENT_SIZE
+from game.ai.training.tactical_model import TacticalPolicyValueModel
+from game.ai.training.training_model import PolicyValueModel
 from game.cards.decks import load_arena_starter
 from game.simulation.native_match import _Action, _Agent, _Event, _GameConfig, _Report
-from native.tools.compare.search_comparison import Knowledge
+from native.tools.compare.search_comparison import Config, Knowledge
+from transition_training import TRANSITION_FIELDS, TRANSITION_SCALE, TransitionPolicyValueModel
 
 COLORS = ("white", "blue", "black", "red", "green")
 PAIRINGS = tuple(combinations(COLORS, 2))
+LEARNED_TEACHERS = {"puct-neural": 0, "puct-greedy-32": 21, "puct-final-neural": 54, "puct-final-bounded": 55}
+BUILTIN_TEACHERS = {"heuristic": (0, 2, None), "uct-uniform": (27, 0, None),
+                    "uct-uniform-mana": (52, 0, None), "uct-greedy-32": (21, 0, None)}
+OPPONENTS = {"modular": (3, 0, None), "puct-heuristic": BUILTIN_TEACHERS["heuristic"],
+             "uct-uniform": BUILTIN_TEACHERS["uct-uniform"], "uct-uniform-mana": BUILTIN_TEACHERS["uct-uniform-mana"]}
 DOUBLE = c.POINTER(c.c_double)
 TRAINING_OBSERVER = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.POINTER(Knowledge), c.POINTER(_Event))
 HISTORY_WIDTH, HISTORY_COLUMN = 16, 68
+OPPONENT_WIDTH = 12
 PUBLIC_HISTORY = (c.c_int32 * HISTORY_WIDTH) * 2
+
+
+class SelfPlayExploration(c.Structure):
+    _fields_ = [("root_noise", c.c_double), ("root_concentration", c.c_double),
+                ("move_temperature", c.c_double), ("temperature_turns", c.c_int32)]
+
+
+EXPLORATION_DEFAULTS = dict(root_noise=0.0, root_concentration=10.0, move_temperature=0.0, temperature_turns=0)
+TRAINING_CHEAP_SEARCH = 4
+TIERED_BUDGET = dict(version=2, full_probability=0.25, main=[48, 256], attackers=[48, 256],
+                     blockers=[24, 128], priority_and_other=[24, 128], move_choice=[16, 64], mana=[8, 32])
+COLLECTION_LIMITS = (100, 8000)
+COLLECTION_SHARD_SIZE = 25
+ATTEMPT_FIELDS = ("seed", "status", "turns", "searches", "trajectories", "advances", "observed_roots",
+                  "neural_values", "material_fallbacks", "cpu_ns")
+MATCH_OUTCOMES = ("win", "draw", "turn_limit", "decision_limit", "aborted", "unsupported", "error")
 HISTORY_OBSERVER = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.POINTER(Knowledge), c.POINTER(_Event),
                               c.POINTER(PUBLIC_HISTORY), c.c_uint32)
 FEATURE_VISITOR = c.CFUNCTYPE(None, c.c_void_p, c.POINTER(_Batch), DOUBLE, c.c_size_t)
+
+
+class CombatTransitions(c.Structure):
+    _fields_ = [("matched_worlds", c.c_int32), ("mean", (c.c_double * len(TRANSITION_FIELDS)) * 2)]
+
+
 ROW_INDEXES = {
     "entities": ("owner", "bundle"),
     "relations": ("source", "target"),
@@ -55,6 +88,32 @@ ROW_INDEXES = {
 ROW_WIDTHS = dict(entities=ENTITY_SIZE, relations=RELATION_SIZE, actions=ACTION_SIZE, arguments=ARGUMENT_SIZE)
 _library = _encoder = _rosters = _budget = None
 _teacher = (0, 2, None)
+_opponents = {}
+
+
+def opponent_spec(text):
+    name, separator, weight = text.partition(":")
+    if not separator or name not in ("teacher", "puct-checkpoint", *OPPONENTS):
+        raise argparse.ArgumentTypeError("opponents use NAME:WEIGHT with teacher, modular, puct-heuristic, "
+                                         "uct-uniform, uct-uniform-mana or puct-checkpoint")
+    return [name, count_arg(weight)]
+
+
+def opponent_schedule(specs):
+    """Interleave a weighted cycle and record each opponent's index within its own rotation."""
+    credits = [0] * len(specs)
+    weights = [weight for _, weight in specs]
+    seen = [0] * len(specs)
+    total = sum(weights)
+    schedule = []
+    for _ in range(total):
+        for i, weight in enumerate(weights):
+            credits[i] += weight
+        chosen = max(range(len(specs)), key=credits.__getitem__)
+        credits[chosen] -= total
+        schedule.append((chosen, seen[chosen]))
+        seen[chosen] += 1
+    return schedule
 
 
 def bind(path):
@@ -72,37 +131,85 @@ def bind(path):
     ):
         function = getattr(dll, name)
         function.argtypes, function.restype = arguments, result
+    transitions = getattr(dll, "cards_priority_combat_transitions", None)
+    if transitions:
+        transitions.argtypes = (c.c_void_p, c.POINTER(Config), c.POINTER(_Action), c.POINTER(CombatTransitions))
+        transitions.restype = c.c_int
     return dll
 
 
-def initialize(library, scaffold, budget, extended=False, teacher="heuristic", teacher_model=None):
-    global _library, _encoder, _rosters, _budget, _teacher
+def load_model(dll, path, schemas=(2, 4)):
+    model = dll.cards_pooled_model_load(str(path).encode("utf-8"))
+    if not model or dll.cards_native_model_schema(model) not in schemas:
+        if model:
+            dll.cards_pooled_model_destroy(model)
+        raise RuntimeError(f"Unsupported native model {path}")
+    return model
+
+
+def add_collection_limit_args(parser):
+    parser.add_argument("--turn-limit", type=count_arg, default=COLLECTION_LIMITS[0],
+                        help="stop games that exceed this turn limit")
+    parser.add_argument("--decision-limit", type=count_arg, default=COLLECTION_LIMITS[1],
+                        help="stop games that exceed this decision limit for either seat")
+    parser.add_argument("--cutoff-value", type=float,
+                        help="retain capped games with this value for both seats (-1 < value < 0); otherwise retry")
+
+
+def add_exploration_args(parser):
+    parser.add_argument("--root-noise", type=float, default=EXPLORATION_DEFAULTS["root_noise"],
+                        help="fraction of Dirichlet noise mixed into neural root priors during training")
+    parser.add_argument("--root-concentration", type=float, default=EXPLORATION_DEFAULTS["root_concentration"],
+                        help="total Dirichlet concentration shared across the legal root actions")
+    parser.add_argument("--move-temperature", type=float, default=EXPLORATION_DEFAULTS["move_temperature"],
+                        help="sample the real move from temperature-adjusted training search visits")
+    parser.add_argument("--temperature-turns", type=int, default=EXPLORATION_DEFAULTS["temperature_turns"],
+                        help="last turn on which to use move temperature")
+
+
+def exploration_options(args, parser):
+    options = {key: getattr(args, key) for key in EXPLORATION_DEFAULTS}
+    fraction, concentration, temperature, turns = options.values()
+    if (not 0 <= fraction <= 1 or not isfinite(concentration) or concentration <= 0
+            or not isfinite(temperature) or temperature < 0 or not 0 <= turns <= 100
+            or bool(temperature) != bool(turns)):
+        parser.error("check root noise, concentration, move temperature and its turn limit")
+    if fraction or temperature:
+        if args.teacher not in ("puct-neural", "puct-final-neural", "puct-final-bounded") or getattr(args, "legacy", False):
+            parser.error("self-play exploration requires a rollout-free neural PUCT teacher and extended collection")
+        return options
+    return {}
+
+
+def initialize(library, scaffold, budget, extended=False, teacher="heuristic", teacher_model=None, schema=2,
+               opponent_model=None):
+    global _library, _encoder, _rosters, _budget, _teacher, _opponents
     _library = bind(library)
     _encoder = None
     if scaffold is not None:
-        _encoder = _library.cards_pooled_model_load(str(scaffold).encode("utf-8"))
-        if not _encoder or _library.cards_native_model_schema(_encoder) != 2:
-            raise RuntimeError("The schema-2 native encoder scaffold could not be loaded.")
+        _encoder = load_model(_library, scaffold, (schema,) if extended else (2, 4))
     _budget = budget
-    _teacher = (0, 2, None)
+    _teacher = BUILTIN_TEACHERS.get(teacher, BUILTIN_TEACHERS["heuristic"])
+    _opponents = OPPONENTS.copy()
     if extended:
         _library.cards_play_training_match_with_history.argtypes = (c.POINTER(_GameConfig), c.POINTER(_Agent),
             c.c_int, c.c_int, c.POINTER(_Report), HISTORY_OBSERVER, c.c_void_p)
         _library.cards_play_training_match_with_history.restype = c.c_int
+        for name in ("cards_play_exploratory_training_match", "cards_play_tiered_training_match"):
+            exploratory = getattr(_library, name, None)
+            if exploratory:
+                exploratory.argtypes = (*_library.cards_play_training_match_with_history.argtypes,
+                                        c.POINTER(SelfPlayExploration), c.c_uint32)
+                exploratory.restype = c.c_int
         _library.cards_visit_entity_features_with_history.argtypes = (c.c_void_p, c.c_void_p, c.POINTER(Knowledge),
             c.POINTER(PUBLIC_HISTORY), c.POINTER(_Action), c.c_size_t, FEATURE_VISITOR, c.c_void_p)
         _library.cards_visit_entity_features_with_history.restype = c.c_int
-        if teacher == "uct-uniform":
-            _teacher = (27, 0, None)
-        elif teacher == "uct-uniform-mana":
-            _teacher = (52, 0, None)
-        elif teacher == "uct-greedy-32":
-            _teacher = (21, 0, None)
-        elif teacher == "puct-greedy-32":
-            handle = _library.cards_pooled_model_load(str(teacher_model).encode("utf-8"))
-            if not handle or _library.cards_native_model_schema(handle) != 2:
-                raise RuntimeError("The teacher must use an ANB-compatible schema-2 model")
-            _teacher = (21, 3, handle)
+        if teacher in LEARNED_TEACHERS:
+            handle = load_model(_library, teacher_model)
+            _teacher = (LEARNED_TEACHERS[teacher], 3, handle)
+        if opponent_model:
+            handle = _teacher[2] if teacher_model == opponent_model else load_model(_library, opponent_model)
+            _opponents["puct-checkpoint"] = (LEARNED_TEACHERS["puct-neural"], 3, handle)
     _rosters = {}
     for color in COLORS:
         roster = []
@@ -119,7 +226,7 @@ def matrix(rows):
     return np.ctypeslib.as_array(rows.values, (rows.count * rows.width,)).reshape(rows.count, rows.width)
 
 
-def encode_root(position, knowledge, actions, *, history=None, extended=False):
+def encode_root(position, knowledge, actions, *, history=None, extended=False, dtype=np.float32):
     encoded = {}
     errors = []
 
@@ -127,13 +234,16 @@ def encode_root(position, knowledge, actions, *, history=None, extended=False):
     def receive(_, pointer, _embeddings, _hidden):
         try:
             batch = pointer.contents
-            encoded["state"] = matrix(batch.states)[0].astype(np.float32)
+            encoded["state"] = matrix(batch.states)[0].astype(dtype)
+            tactical = batch.states.width == TacticalEntityState.global_width
             for name, columns in ROW_INDEXES.items():
                 rows = getattr(batch, name)
+                if tactical and name == "arguments":
+                    columns += ("parent",)
                 encoded[name] = (
-                    matrix(rows).astype(np.float32) if rows.count else np.empty((0, rows.width), dtype=np.float32),
+                    matrix(rows).astype(dtype) if rows.count else np.empty((0, rows.width), dtype=dtype),
                     np.column_stack([np.ctypeslib.as_array(getattr(rows, key), (rows.count,)) for key in columns]
-                    ).astype(np.int16) if rows.count else np.empty((0, len(columns)), dtype=np.int16),
+                    ).astype(np.int32) if rows.count else np.empty((0, len(columns)), dtype=np.int32),
                 )
         except Exception as error:
             errors.append(error)
@@ -148,15 +258,57 @@ def encode_root(position, knowledge, actions, *, history=None, extended=False):
     return encoded if ok else None
 
 
-def create_game(colors, seed, starter):
+def unpack_features(position, rows, semantics, tactical):
+    entities, entity_meta = rows["entities"]
+    relations, relation_meta = rows["relations"]
+    actions, action_meta = rows["actions"]
+    arguments, argument_meta = rows["arguments"]
+    state_type = TacticalEntityState if tactical else EntityState
+    state = state_type(tuple(position), entities, tuple(semantics[bundle] for _, bundle in entity_meta),
+                       tuple(group for group, _ in entity_meta),
+                       tuple((source, target, row) for row, (source, target) in zip(relations, relation_meta)))
+    attached = [[] for _ in actions]
+    local_ids = []
+    parents = [[] for _ in actions]
+    for row, (owner, source, target, bundle, *parent) in zip(arguments, argument_meta):
+        if tactical:
+            local_ids.append(len(attached[owner]))
+            parents[owner].append(-1 if parent[0] < 0 else local_ids[parent[0]])
+        attached[owner].append(EntityArgument(row, source, target, semantics[bundle]))
+    if tactical:
+        features = tuple(TacticalEntityAction(row, source, semantics[bundle], tuple(attached[j]), tuple(parents[j]))
+                         for j, (row, (source, bundle)) in enumerate(zip(actions, action_meta)))
+    else:
+        features = tuple(EntityAction(row, source, semantics[bundle], tuple(attached[j]))
+                         for j, (row, (source, bundle)) in enumerate(zip(actions, action_meta)))
+    return state, features
+
+
+def create_game(colors, seed, starter, open_lists=False):
     first, second = (_rosters[color] for color in colors)
     game = _GameConfig(seed, starter, 20, 7, 60, 4)
     game.deck_size[:] = (len(first), len(second))
     game.definitions[:len(first) + len(second)] = first + second
+    if open_lists:
+        game.menu_flags |= 4  # MenuFlag::open_decklists
     return game
 
 
-def play(colors, seed, starter, examples_per_seat):
+def matchup_splits(holdout_deck=None, holdout_card=None):
+    if not (holdout_deck or holdout_card):
+        return PAIRINGS, PAIRINGS
+    held = {holdout_deck} if holdout_deck else {
+        color for color in COLORS if any(name.casefold() == holdout_card.casefold()
+                                        for name, _ in load_arena_starter(color).cards)
+    }
+    training = tuple(pair for pair in PAIRINGS if not held.intersection(pair))
+    validation = tuple(pair for pair in PAIRINGS if held.intersection(pair))
+    if not training or not validation:
+        raise ValueError("The holdout must leave both training and validation matchups")
+    return training, validation
+
+
+def play(colors, seed, starter, examples_per_seat, limits=COLLECTION_LIMITS):
     game = create_game(colors, seed, starter)
     agents = (_Agent * 2)(*(_Agent(0, 2, *_budget) for _ in range(2)))
     report = _Report()
@@ -192,7 +344,7 @@ def play(colors, seed, starter, examples_per_seat):
             return 0
         return 1
 
-    ok = _library.cards_play_training_match(c.byref(game), agents, 100, 8000, c.byref(report), observe, None)
+    ok = _library.cards_play_training_match(c.byref(game), agents, *limits, c.byref(report), observe, None)
     if errors:
         raise RuntimeError(f"Native training observer failed on {colors}, seed {seed}") from errors[0]
     if not ok or report.status in (4, 5, 6):
@@ -207,11 +359,31 @@ def play(colors, seed, starter, examples_per_seat):
     return items
 
 
-def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat):
+def match_agents(opponent, teacher_seat):
+    definitions = [_teacher, _teacher]
+    if opponent != "teacher":
+        definitions[1 - teacher_seat] = _opponents[opponent]
+    return (_Agent * 2)(*(_Agent(backend, selection, *_budget, model)
+                          for backend, selection, model in definitions))
+
+
+def play_training_match(game, agents, report, observer, exploration=None, seat_mask=3, limits=COLLECTION_LIMITS,
+                        tiered=False):
+    args = (c.byref(game), agents, *limits, c.byref(report), observer, None)
+    if exploration or tiered:
+        options = SelfPlayExploration(**(exploration or EXPLORATION_DEFAULTS))
+        if tiered:
+            return _library.cards_play_tiered_training_match(*args, c.byref(options), seat_mask)
+        return _library.cards_play_exploratory_training_match(*args, c.byref(options), seat_mask)
+    return _library.cards_play_training_match_with_history(*args)
+
+
+def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat, open_lists=False,
+                    opponent="teacher", teacher_seat=0, exploration=None, limits=COLLECTION_LIMITS, attempts=None,
+                    transition_worlds=0, cutoff_value=None, tiered=False, game_timings=False):
     """Keep the best random keys per seat and stratum, then deduplicate overlapping samples."""
-    game = create_game(colors, seed, starter)
-    backend, selection, model = _teacher
-    agents = (_Agent * 2)(*(_Agent(backend, selection, *_budget, model) for _ in range(2)))
+    game = create_game(colors, seed, starter, open_lists)
+    agents = match_agents(opponent, teacher_seat)
     report = _Report()
     rng = random.Random(seed ^ 0xC1011EC7)
     slots = (tuple([] for _ in range(7)), tuple([] for _ in range(7)))
@@ -219,13 +391,19 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat)
     timing_pairs = ([], [])
     paired_turns = (set(), set())
     errors = []
-    serial = 0
+    serial = observed = neural_values = material_fallbacks = 0
 
     @HISTORY_OBSERVER
     def observe(_, position, knowledge, pointer, history, flags):
-        nonlocal serial
+        nonlocal serial, observed, neural_values, material_fallbacks
         try:
             event = pointer.contents
+            if attempts is not None:
+                observed += 1
+                neural_values += event.neural_values
+                material_fallbacks += event.heuristic_values
+            if opponent != "teacher" and event.actor != teacher_seat:
+                return 1
             count = event.root_statistics_count
             if not 2 <= count <= 64 or event.covered_actions < 2:
                 return 1
@@ -263,6 +441,18 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat)
             public = np.ctypeslib.as_array(history.contents).copy() if history else np.zeros((2, HISTORY_WIDTH), dtype=np.int32)
             item.update(visits=visits, q=q, root_value=float(q @ (visits / visits.sum())), history=public,
                         turn=event.turn, phase=event.phase, decision=event.decision, decision_id=serial, context_flags=flags)
+            if tiered:
+                item.update(policy_weight=float(not flags & TRAINING_CHEAP_SEARCH), value_weight=1.0,
+                            search_trajectories=event.trajectories)
+            if transition_worlds and event.decision == 1 and count == 2 and {action.kind for action in actions} == {3, 4}:
+                # The label sampler is independent of the teacher's play and sampling RNGs.
+                config = Config(seed ^ ((serial * 0x9E3779B9) & 0xFFFFFFFF), transition_worlds, 0, 0, knowledge.contents)
+                labels = CombatTransitions()
+                if not _library.cards_priority_combat_transitions(position, c.byref(config), actions, c.byref(labels)):
+                    raise RuntimeError(f"Failed to label attack/skip on turn {event.turn}")
+                if labels.matched_worlds:
+                    item["transition"] = np.ctypeslib.as_array(labels.mean).astype(np.float32)
+                    item["transition_worlds"] = labels.matched_worlds
             for reservoir, index, priority in updates:
                 entry = (priority, serial, item)
                 if index == len(reservoir):
@@ -282,16 +472,24 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat)
             return 0
         return 1
 
-    ok = _library.cards_play_training_match_with_history(c.byref(game), agents, 100, 8000, c.byref(report), observe, None)
+    started = process_time_ns() if attempts is not None else 0
+    wall_started = perf_counter_ns() if game_timings else 0
+    ok = play_training_match(game, agents, report, observe, exploration,
+                             3 if opponent == "teacher" else 1 << teacher_seat, limits, tiered)
+    if attempts is not None:
+        row = (seed, report.status if ok else 6, report.turn, sum(report.searches), sum(report.trajectories),
+               sum(report.advances), observed, neural_values, material_fallbacks, process_time_ns() - started)
+        attempts.append((*row, perf_counter_ns() - wall_started) if game_timings else row)
     if errors:
         raise RuntimeError(f"Native history observer failed on {colors}, seed {seed}") from errors[0]
     if not ok or report.status in (4, 5, 6):
         raise RuntimeError(f"Native match failed on {colors}, seed {seed}, status {report.status}.")
-    if report.status in (2, 3):
+    capped = report.status in (2, 3)
+    if capped and cutoff_value is None:
         return None
     items = []
     for seat in range(2):
-        outcome = 0 if report.status == 1 else (-1 if report.lost_players & (1 << seat) else 1)
+        outcome = cutoff_value if capped else (0 if report.status == 1 else (-1 if report.lost_players & (1 << seat) else 1))
         selected = {}
         masks = {}
         for bucket, reservoir in enumerate(slots[seat]):
@@ -312,21 +510,41 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat)
     return items
 
 
-def save_shard(path, rows, games, skipped_limits, extended=False):
+def save_shard(path, rows, games, skipped_limits, extended=False, matchups=None, attempts=None, transitions=False,
+               cutoff_value=None, tiered=False, attempt_fields=ATTEMPT_FIELDS):
     arrays = {
         "state": np.asarray([item["state"] for _, _, _, item in rows], dtype=np.float32),
         "seeds": np.asarray([seed for seed, _, _, _ in rows], dtype=np.uint32),
         "seats": np.asarray([seat for _, seat, _, _ in rows], dtype=np.int8),
-        "outcome": np.asarray([outcome for _, _, outcome, _ in rows], dtype=np.int8),
+        "outcome": np.asarray([outcome for _, _, outcome, _ in rows],
+                              dtype=np.int8 if cutoff_value is None else np.float64),
         "completed_games": np.int32(games),
         "skipped_limits": np.int32(skipped_limits),
     }
+    if cutoff_value is not None:
+        arrays["cutoff_value"] = np.float64(cutoff_value)
+    if tiered:
+        for field in ("policy_weight", "value_weight", "search_trajectories"):
+            arrays[field] = np.asarray([item[field] for _, _, _, item in rows],
+                                       dtype=np.int32 if field == "search_trajectories" else np.float32)
     if extended:
         arrays["root_value"] = np.asarray([item["root_value"] for _, _, _, item in rows], dtype=np.float32)
         arrays["history"] = np.asarray([item["history"] for _, _, _, item in rows], dtype=np.int32).reshape(-1, 2, HISTORY_WIDTH)
         for field in ("turn", "phase", "decision", "decision_id", "context_flags", "sample_buckets", "timing_pair"):
             arrays[field] = np.asarray([item[field] for _, _, _, item in rows], dtype=np.int32)
         arrays["q"] = np.concatenate([item["q"] for _, _, _, item in rows]) if rows else np.empty(0, dtype=np.float32)
+    if matchups is not None:
+        # Seed, opponent index, teacher seat, starting seat. Keep tags out of model features.
+        arrays["game_matchups"] = np.asarray(matchups, dtype=np.uint32).reshape(-1, 4)
+    if attempts is not None:
+        arrays["collection_attempts"] = np.asarray(attempts, dtype=np.int64).reshape(-1, len(attempt_fields))
+    if transitions:
+        items = [item for _, _, _, item in rows]
+        arrays["transition_worlds"] = np.asarray([item.get("transition_worlds", 0) for item in items], dtype=np.int32)
+        parts = [item["transition"] if "transition" in item else np.zeros((len(item["visits"]), len(TRANSITION_FIELDS)))
+                 for item in items]
+        arrays["transitions"] = (np.concatenate(parts).astype(np.float32) if parts
+                                 else np.empty((0, len(TRANSITION_FIELDS)), dtype=np.float32))
     if rows:
         arrays["visits"] = np.concatenate([item["visits"] for _, _, _, item in rows])
         for name in ROW_INDEXES:
@@ -341,24 +559,53 @@ def save_shard(path, rows, games, skipped_limits, extended=False):
 
 
 def collect_shard(task):
-    path, pair, split, start, stop, examples_per_seat, tactical_per_seat, extended = task
+    (path, pair, split, start, stop, examples_per_seat, tactical_per_seat, extended,
+     seed, open_lists, specs, exploration, limits, diagnostics, transition_worlds, cutoff_value, tiered, game_timings) = task
+    attempt_fields = (*ATTEMPT_FIELDS, "wall_ns") if game_timings else ATTEMPT_FIELDS
     rows = []
+    attempts = [] if diagnostics else None
     skipped = 0
+    schedule = opponent_schedule(specs)
+    matchups = [] if specs else None
     for index in range(start, stop):
-        base = 62_000_000 + pair * 2_000_000 + split * 1_000_000 + index
+        base = seed + pair * 2_000_000 + split * 1_000_000 + index
+        opponent, teacher_seat, starter = "teacher", 0, index % 2
+        if schedule:
+            cycle, slot = divmod(index + pair + split, len(schedule))
+            opponent_index, occurrence = schedule[slot]
+            opponent, weight = specs[opponent_index]
+            occurrence += cycle * weight
+            teacher_seat = (occurrence + pair + split) % 2
+            if opponent != "teacher":
+                starter = (occurrence // 2 + pair + split) % 2
         for retry in range(20):
+            game_seed = base + retry * 10000
             if extended:
-                items = play_stratified(PAIRINGS[pair], base + retry * 10000, index % 2, examples_per_seat, tactical_per_seat)
+                items = play_stratified(PAIRINGS[pair], game_seed, starter, examples_per_seat,
+                                        tactical_per_seat, open_lists, opponent, teacher_seat, exploration, limits,
+                                        attempts, transition_worlds, cutoff_value, tiered, game_timings)
             else:
-                items = play(PAIRINGS[pair], base + retry * 10000, index % 2, examples_per_seat)
+                items = play(PAIRINGS[pair], game_seed, starter, examples_per_seat, limits)
             if items is not None:
                 rows.extend(items)
+                if matchups is not None:
+                    matchups.append((game_seed, opponent_index, teacher_seat, starter))
                 break
             skipped += 1
         else:
+            if attempts is not None:
+                failed = path.with_suffix(f".failed-{os.getpid()}.json")
+                failed.write_text(json.dumps([dict(zip(attempt_fields, row)) for row in attempts], indent=2) + "\n",
+                                  encoding="utf-8")
             raise RuntimeError(f"Unable to finish {PAIRINGS[pair]} game {index}.")
-    save_shard(path, rows, stop - start, skipped, extended)
-    return path.name, stop - start, len(rows), skipped
+    save_shard(path, rows, stop - start, skipped, extended, matchups, attempts, bool(transition_worlds), cutoff_value, tiered,
+               attempt_fields)
+    timing = ""
+    if game_timings:
+        slowest = max(attempts, key=lambda row: row[-1])
+        timing = (f" | attempt wall mean {mean(row[-1] for row in attempts) / 1e9:.2f} s"
+                  f" | max {slowest[-1] / 1e9:.2f} s (seed {slowest[0]}, turn {slowest[2]})")
+    return path.name, stop - start, len(rows), skipped, timing
 
 
 def digest(path):
@@ -377,35 +624,130 @@ def export_extended(checkpoint, output, history):
             copyfileobj(source, stream)
 
 
+def export_tactical(model, output, flags):
+    layers = ("ws", "bs", "wa", "ba", "wsem", "bsem", "wentity", "bentity", "wrelation", "brelation",
+              "wargument", "bargument", "wp", "wv", "bv", "wtree")
+    with output.open("xb") as stream:
+        stream.write(pack("<8sII", b"CARDPV06", model.hidden, flags))
+        for layer in layers:
+            stream.write(model.weights[layer].astype("<f8", copy=False).tobytes(order="C"))
+
+
+def collection_report(directory, completed, total, diagnostics, cutoff_value=None, attempt_fields=ATTEMPT_FIELDS):
+    summary = dict(completed_games=completed, scheduled_games=total, complete=completed == total)
+    if diagnostics:
+        groups = defaultdict(list)
+        for path in sorted(directory.glob("*.npz")):
+            prefix = path.stem.rsplit("-", 1)[0]
+            if prefix.startswith(("train-", "validation-")):
+                with np.load(path, allow_pickle=False) as data:
+                    groups[prefix].extend(data["collection_attempts"].tolist())
+
+        def describe(rows):
+            fields = dict(zip(attempt_fields, zip(*rows)))
+            counts = {name: fields["status"].count(i) for i, name in enumerate(MATCH_OUTCOMES)}
+            games = counts["win"] + counts["draw"]
+            elapsed = sum(fields["cpu_ns"]) / 1e9
+            values = sum(fields["neural_values"])
+            fallbacks = sum(fields["material_fallbacks"])
+            result = dict(attempts=len(rows), outcomes=counts, completed_ratio=games / len(rows),
+                          completed_turns_mean=mean(turn for turn, status in zip(fields["turns"], fields["status"])
+                                                    if status < 2) if games else None,
+                          cpu_seconds=elapsed, trajectories=sum(fields["trajectories"]),
+                          trajectories_per_cpu_second=sum(fields["trajectories"]) / elapsed if elapsed else None,
+                          searches=sum(fields["searches"]), observed_roots=sum(fields["observed_roots"]),
+                          neural_values=values, material_fallbacks=fallbacks,
+                          observed_material_fallback_fraction=fallbacks / (values + fallbacks) if values + fallbacks else None)
+            for clock in ("cpu_ns", "wall_ns"):
+                if clock not in fields:
+                    continue
+                times = fields[clock]
+                longest = max(range(len(times)), key=times.__getitem__)
+                result[clock.replace("_ns", "_per_game")] = dict(
+                    mean_seconds=mean(times) / 1e9, median_seconds=median(times) / 1e9,
+                    p90_seconds=float(np.percentile(times, 90)) / 1e9,
+                    p99_seconds=float(np.percentile(times, 99)) / 1e9, max_seconds=times[longest] / 1e9,
+                    max_seed=fields["seed"][longest], max_turn=fields["turns"][longest],
+                    max_status=MATCH_OUTCOMES[fields["status"][longest]])
+            if cutoff_value is not None:
+                result["retained_cutoffs"] = counts["turn_limit"] + counts["decision_limit"]
+            return result
+
+        summary["matchups"] = {key: describe(rows) for key, rows in groups.items()}
+        for split in ("train", "validation"):
+            rows = [row for key, attempt_rows in groups.items() if key.startswith(f"{split}-") for row in attempt_rows]
+            if rows:
+                summary[split] = describe(rows)
+                for clock in ("cpu_per_game", "wall_per_game"):
+                    if clock in summary[split]:
+                        metric = summary[split][clock]
+                        print(f"{split} {clock}: mean {metric['mean_seconds']:.2f} s, "
+                              f"median {metric['median_seconds']:.2f} s, p90 {metric['p90_seconds']:.2f} s, "
+                              f"max {metric['max_seconds']:.2f} s at seed {metric['max_seed']} "
+                              f"(turn {metric['max_turn']}, {metric['max_status']})", flush=True)
+    temporary = directory / "collection.tmp"
+    temporary.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(directory / "collection.json")
+
+
 def collect(args):
     directory = args.output.resolve()
     directory.mkdir(parents=True, exist_ok=True)
     budget = (args.worlds, args.iterations, args.depth, 8)
     config = dict(games=args.games_per_matchup, validation_games=args.validation_games, examples=args.examples_per_seat,
-                  budget=list(budget), native=digest(args.library), schema=2, games_per_shard=25)
+                  budget=list(budget), native=digest(args.library), schema=args.schema, games_per_shard=args.shard_size)
+    diagnostics = args.collection_diagnostics or args.game_timings or args.cutoff_value is not None
+    attempt_fields = (*ATTEMPT_FIELDS, "wall_ns") if args.game_timings else ATTEMPT_FIELDS
+    if diagnostics:
+        config["collection_attempt_fields"] = list(attempt_fields)
+    if args.cutoff_value is not None:
+        config["cutoff_value"] = args.cutoff_value
+    if args.tiered_budgets:
+        if not hasattr(bind(args.library.resolve()), "cards_play_tiered_training_match"):
+            raise ValueError("Rebuild the DLL to collect with tiered budgets.")
+        config["tiered_budgets"] = TIERED_BUDGET
+    if args.transition_worlds:
+        if not hasattr(bind(args.library.resolve()), "cards_priority_combat_transitions"):
+            raise ValueError("Rebuild the native library to collect combat transitions.")
+        config["transitions"] = dict(version=1, worlds=args.transition_worlds, fields=list(TRANSITION_FIELDS))
+    if args.seed != 62_000_000:
+        config["seed"] = args.seed
     extended = not args.legacy
-    partitions = (PAIRINGS, PAIRINGS)
-    if args.holdout_deck:
-        partitions = (tuple(pair for pair in PAIRINGS if args.holdout_deck not in pair),
-                      tuple(pair for pair in PAIRINGS if args.holdout_deck in pair))
+    partitions = matchup_splits(args.holdout_deck, args.holdout_card)
     if extended:
         config.update(format=3, tactical_per_seat=args.tactical_per_seat, holdout_deck=args.holdout_deck,
                       teacher=args.teacher, teacher_sha256=digest(args.teacher_model) if args.teacher_model else None,
                       train_matchups=["/".join(pair) for pair in partitions[0]],
                       validation_matchups=["/".join(pair) for pair in partitions[1]])
+    if args.schema == 4:
+        config.update(format=4, open_lists=args.open_lists, feature_flags=args.feature_flags)
+    if args.holdout_card:
+        config["holdout_card"] = args.holdout_card
+    if args.opponent:
+        config.update(opponents=args.opponent, opponent_sha256=digest(args.opponent_model) if args.opponent_model else None)
+    limits = (args.turn_limit, args.decision_limit)
+    if limits != COLLECTION_LIMITS:
+        config["match_limits"] = list(limits)
+    if args.exploration:
+        config["self_play_exploration"] = args.exploration
+        if not hasattr(bind(args.library.resolve()), "cards_play_exploratory_training_match"):
+            raise ValueError("Rebuild the native library to collect with self-play exploration.")
     manifest = directory / "dataset.json"
     if manifest.exists():
         if json.loads(manifest.read_text(encoding="utf-8")) != config:
             raise ValueError("This output directory already has a different dataset configuration.")
     else:
         manifest.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-    scaffold = directory / ("encoder-history.pv" if extended else "encoder-v2.pv")
+    scaffold = directory / ("encoder-v4.pv" if args.schema == 4 else "encoder-history.pv" if extended else "encoder-v2.pv")
     if not scaffold.exists():
         source = directory / "encoder-seed.npz"
-        source.write_bytes(DeepSetsPolicyValueModel(hidden=4, seed=13).to_bytes())
-        if extended:
+        if args.schema == 4:
+            export_tactical(TacticalPolicyValueModel(hidden=4, seed=13), scaffold, args.feature_flags | 1)
+        elif extended:
+            source.write_bytes(DeepSetsPolicyValueModel(hidden=4, seed=13).to_bytes())
             export_extended(source, scaffold, history=True)
         else:
+            source.write_bytes(DeepSetsPolicyValueModel(hidden=4, seed=13).to_bytes())
             export_checkpoint(source, scaffold)
     tasks = []
     completed = 0
@@ -419,21 +761,31 @@ def collect(args):
                 if path.exists():
                     completed += stop - start
                 else:
-                    tasks.append((path, pair, split, start, stop, args.examples_per_seat, args.tactical_per_seat, extended))
+                    tasks.append((path, pair, split, start, stop, args.examples_per_seat, args.tactical_per_seat,
+                                  extended, args.seed, args.open_lists, args.opponent,
+                                  args.exploration if split == 0 else None, limits, diagnostics,
+                                  args.transition_worlds, args.cutoff_value, args.tiered_budgets and split == 0,
+                                  args.game_timings))
     total = args.games_per_matchup * len(partitions[0]) + args.validation_games * len(partitions[1])
     print(f"Native collection: {completed}/{total} completed games, budget {budget}, {args.jobs} workers.", flush=True)
     with ProcessPoolExecutor(max_workers=args.jobs, initializer=initialize,
                              initargs=(args.library.resolve(), scaffold, budget, extended, args.teacher,
-                                       args.teacher_model.resolve() if args.teacher_model else None)) as pool:
-        futures = [pool.submit(collect_shard, task) for task in tasks]
+                                       args.teacher_model.resolve() if args.teacher_model else None, args.schema,
+                                       args.opponent_model.resolve() if args.opponent_model else None)) as pool:
+        pending = tasks[:args.max_shards] if args.max_shards else tasks
+        futures = [pool.submit(collect_shard, task) for task in pending]
         try:
             for future in as_completed(futures):
-                name, games, examples, limits = future.result()
+                name, games, examples, limits, timing = future.result()
                 completed += games
-                print(f"{completed}/{total} games | {name} | {examples} examples | {limits} limit retries", flush=True)
+                print(f"{completed}/{total} games | {name} | {examples} examples | {limits} limit retries{timing}", flush=True)
         except BaseException:
             pool.shutdown(wait=False, cancel_futures=True)
             raise
+    if args.max_shards or diagnostics:
+        collection_report(directory, completed, total, diagnostics, args.cutoff_value, attempt_fields)
+    if completed != total:
+        print(f"Collection paused with {completed}/{total} games archived.", flush=True)
 
 
 def semantic_bundles(dll):
@@ -451,8 +803,9 @@ def semantic_bundles(dll):
 
 class Shard:
     def __init__(self, path, semantics, *, history=True, value_teacher_weight=0, policy_q_weight=0,
-                 q_temperature=0.25, min_q_visits=2):
+                 q_temperature=0.25, min_q_visits=2, schema=2):
         self.semantics = semantics
+        self.tactical = schema == 4
         self.value_teacher_weight = value_teacher_weight
         self.policy_q_weight = policy_q_weight
         self.q_temperature = q_temperature
@@ -462,7 +815,7 @@ class Shard:
         self.validate(path)
         if not history and "history" in self.data and len(self):
             player_rows = np.isin(self.data["entities_index"][:, 0], (10, 11))
-            self.data["entities"][player_rows, HISTORY_COLUMN:HISTORY_COLUMN + HISTORY_WIDTH] = 0
+            self.data["entities"][player_rows, HISTORY_COLUMN:HISTORY_COLUMN + HISTORY_WIDTH + OPPONENT_WIDTH] = 0
 
     def validate(self, path):
         """Validate packed features once, including local references, before unpacking rows."""
@@ -472,16 +825,32 @@ class Shard:
             if not ok:
                 raise ValueError(f"Invalid native feature shard {path}.")
 
-        check(np.isin(data["outcome"], (-1, 0, 1)).all())
+        scores = (-1, 0, 1)
+        if "cutoff_value" in data:
+            cutoff = data["cutoff_value"]
+            check(cutoff.shape == () and -1 < cutoff < 0)
+            scores = (*scores, cutoff.item())
+        check(np.isin(data["outcome"], scores).all())
+        masks = ("policy_weight", "value_weight", "search_trajectories")
+        if any(field in data for field in masks):
+            check(all(field in data and data[field].shape == (len(self),) for field in masks))
+            for field in masks[:2]:
+                check(np.isin(data[field], (0, 1)).all())
+            check(np.all((data["search_trajectories"] > 0) & (data["search_trajectories"] <= 256)))
         if not len(self):
             return
         state = data["state"]
-        check(state.shape == (len(self), GLOBAL_SIZE) and np.isfinite(state).all())
+        state_width = TacticalEntityState.global_width if self.tactical else GLOBAL_SIZE
+        check(state.shape == (len(self), state_width) and np.isfinite(state).all())
         counts = {}
-        for name, width in ROW_WIDTHS.items():
+        widths = (dict(ROW_WIDTHS, entities=TacticalEntityState.entity_width,
+                       relations=TacticalEntityState.relation_width, arguments=TACTICAL_ARGUMENT_SIZE)
+                  if self.tactical else ROW_WIDTHS)
+        for name, width in widths.items():
             rows, indexes, offsets = (data[key] for key in (name, name + "_index", name + "_offsets"))
             check(rows.shape == (len(rows), width) and np.isfinite(rows).all())
-            check(indexes.shape == (len(rows), len(ROW_INDEXES[name])) and indexes.dtype.kind in "iu")
+            columns = len(ROW_INDEXES[name]) + (self.tactical and name == "arguments")
+            check(indexes.shape == (len(rows), columns) and indexes.dtype.kind in "iu")
             check(offsets.shape == (len(self) + 1,) and offsets.dtype.kind in "iu"
                   and offsets[0] == 0 and offsets[-1] == len(rows) and (offsets[1:] >= offsets[:-1]).all())
             counts[name] = np.diff(offsets)
@@ -500,12 +869,21 @@ class Shard:
         action_source, action_bundles = data["actions_index"].T
         references(action_source, -1, np.repeat(counts["entities"], counts["actions"]))
         references(action_bundles, 0, len(self.semantics))
-        owner, source, target, bundles = data["arguments_index"].T
+        owner, source, target, bundles, *parents = data["arguments_index"].T
         arg_limit = np.repeat(counts["entities"], counts["arguments"])
         references(owner, 0, np.repeat(counts["actions"], counts["arguments"]))
         references(source, -1, arg_limit)
         references(target, -1, arg_limit)
         references(bundles, 0, len(self.semantics))
+        if parents:
+            parent = parents[0]
+            offsets = data["arguments_offsets"]
+            child = np.arange(len(parent))
+            start = np.repeat(offsets[:-1], counts["arguments"])
+            links = parent >= 0
+            previous = start[links] + parent[links]
+            check((parent >= -1).all() and (previous < child[links]).all()
+                  and (owner[previous] == owner[links]).all())
         visits = data["visits"]
         check(visits.shape == (len(data["actions"]),) and visits.dtype.kind in "iu" and (visits >= 0).all())
         check((np.add.reduceat(visits, data["actions_offsets"][:-1]) > 0).all())
@@ -518,6 +896,13 @@ class Shard:
                 "turn", "phase", "decision", "decision_id", "context_flags", "sample_buckets", "timing_pair")))
         elif self.value_teacher_weight or self.policy_q_weight:
             raise ValueError(f"Teacher targets are absent from legacy shard {path}")
+        if "transitions" in data or "transition_worlds" in data:
+            check("transitions" in data and "transition_worlds" in data)
+            labels, worlds = data["transitions"], data["transition_worlds"]
+            check(labels.shape == (len(data["actions"]), len(TRANSITION_FIELDS)) and np.isfinite(labels).all())
+            check(worlds.shape == (len(self),) and worlds.dtype.kind in "iu" and np.all((0 <= worlds) & (worlds <= 64)))
+            labeled = worlds > 0
+            check("decision" in data and np.all(data["decision"][labeled] == 1) and np.all(counts["actions"][labeled] == 2))
 
     def __len__(self):
         return len(self.data["outcome"])
@@ -527,19 +912,8 @@ class Shard:
             low, high = self.data[name + "_offsets"][i:i + 2]
             return (tuple(map(tuple, self.data[name][low:high].tolist())), self.data[name + "_index"][low:high].tolist())
 
-        entities, entity_meta = part("entities")
-        relations, relation_meta = part("relations")
-        actions, action_meta = part("actions")
-        arguments, argument_meta = part("arguments")
-        state = EntityState(tuple(self.data["state"][i].tolist()), entities,
-                            tuple(self.semantics[bundle] for _, bundle in entity_meta),
-                            tuple(group for group, _ in entity_meta),
-                            tuple((source, target, row) for row, (source, target) in zip(relations, relation_meta)))
-        attached = [[] for _ in actions]
-        for row, (owner, source, target, bundle) in zip(arguments, argument_meta):
-            attached[owner].append(EntityArgument(row, source, target, self.semantics[bundle]))
-        features = tuple(EntityAction(row, source, self.semantics[bundle], tuple(attached[j]))
-                         for j, (row, (source, bundle)) in enumerate(zip(actions, action_meta)))
+        state, features = unpack_features(self.data["state"][i].tolist(), {name: part(name) for name in ROW_INDEXES},
+                                          self.semantics, self.tactical)
         # The reference model caches structural validation for these exact immutable
         # records. Packed validation above applies the same checks to complete arrays.
         state.__dict__["_validated_record"] = True
@@ -559,15 +933,21 @@ class Shard:
                 policy = (1 - self.policy_q_weight) * visit_policy + self.policy_q_weight * q_policy
         terminal = float(self.data["outcome"][i])
         value = terminal
-        if self.value_teacher_weight:
+        if self.value_teacher_weight and terminal in (-1, 0, 1):
             value = (1 - self.value_teacher_weight) * terminal + self.value_teacher_weight * float(self.data["root_value"][i])
-        return Example(state, features, policy, value, visit_policy, terminal)
+        worlds = self.data.get("transition_worlds")
+        transition = self.data["transitions"][low:high] if worlds is not None and worlds[i] else None
+        weights = (self.data["policy_weight"][i], self.data["value_weight"][i]) if "policy_weight" in self.data else (1.0, 1.0)
+        return Example(state, features, policy, value, visit_policy, terminal, transition, *weights)
 
 
 class Example:
-    def __init__(self, state, actions, policy, outcome, visit_policy, terminal):
+    def __init__(self, state, actions, policy, outcome, visit_policy, terminal, transition=None,
+                 policy_weight=1.0, value_weight=1.0):
         self.state, self.actions, self.policy, self.outcome = state, actions, policy, outcome
         self.visit_policy, self.terminal = visit_policy, terminal
+        self.transition = transition
+        self.policy_weight, self.value_weight = policy_weight, value_weight
 
 
 def evaluate(model, batch):
@@ -577,17 +957,67 @@ def evaluate(model, batch):
         stable = scores - scores.max()
         log_probabilities = stable - np.log(np.exp(stable).sum())
         hit = row.visit_policy[scores.argmax()] == row.visit_policy.max()
-        decisive_hit = np.sign(value) == row.terminal if row.terminal else None
+        decisive_hit = np.sign(value) == row.terminal if abs(row.terminal) == 1 else None
+        positive = row.visit_policy[row.visit_policy > 0]
+        visit_entropy = -float(positive @ np.log(positive))
+        policy_entropy = -float(np.exp(log_probabilities) @ log_probabilities)
         rows.append((-float(row.visit_policy @ log_probabilities), (value - row.terminal) ** 2, bool(hit), decisive_hit,
-                     -float(row.policy @ log_probabilities), (value - row.outcome) ** 2))
+                     -float(row.policy @ log_probabilities), (value - row.outcome) ** 2, policy_entropy, visit_entropy,
+                     (1 + float(value)) / 2, (1 + row.terminal) / 2))
     return rows
+
+
+def fair_replay_rows(paths, capacity, seed):
+    """Choose one fixed set of examples across matchups and across their recorded game contexts."""
+    matchups = defaultdict(lambda: defaultdict(list))
+    opponent_names = {}
+    for shard, path in enumerate(paths):
+        if path.parent not in opponent_names:
+            manifest = json.loads((path.parent / "dataset.json").read_text(encoding="utf-8"))
+            opponent_names[path.parent] = [row[0] for row in manifest.get("opponents", ())]
+        names = opponent_names[path.parent]
+        matchup = path.stem.rsplit("-", 1)[0]
+        with np.load(path, allow_pickle=False) as data:
+            opponents = {int(row[0]): names[int(row[1])] for row in data["game_matchups"]} if "game_matchups" in data else {}
+            turns = data["turn"] if "turn" in data else np.zeros(len(data["outcome"]), dtype=np.int32)
+            for index, (turn, game_seed) in enumerate(zip(turns, data["seeds"])):
+                stage = 0 if turn <= 8 else 1 if turn <= 16 else 2
+                matchups[matchup][(stage, opponents.get(int(game_seed), "teacher"))].append((shard, index))
+
+    def interleave(groups):
+        pending = deque(map(iter, groups))
+        while pending:
+            stream = pending.popleft()
+            row = next(stream, None)
+            if row is not None:
+                yield row
+                pending.append(stream)
+
+    rng = np.random.default_rng(seed)
+    decks = []
+    for contexts in matchups.values():
+        for rows in contexts.values():
+            rng.shuffle(rows)
+        decks.append(interleave(contexts.values()))
+    rng.shuffle(decks)
+    selected = defaultdict(list)
+    for count, (shard, index) in enumerate(interleave(decks)):
+        if count == capacity:
+            break
+        selected[shard].append(index)
+    return selected
 
 
 def fit(args):
     directory = args.data.resolve()
     manifest = json.loads((directory / "dataset.json").read_text(encoding="utf-8"))
-    extended = manifest.get("format") == 3
+    extended = manifest.get("format", 0) >= 3
+    schema = manifest.get("schema", 2)
     enable_history = extended and args.history
+    metadata = manifest.get("transitions", {})
+    if args.transition_weight and (schema != 4 or metadata.get("version") != 1
+                                   or metadata.get("fields") != list(TRANSITION_FIELDS)):
+        raise ValueError("Transition training requires schema-4 data collected with --transition-worlds.")
     if digest(args.library) != manifest["native"]:
         raise ValueError("The native library differs from the build that generated this dataset.")
     training = sorted(directory.glob("train-*.npz"))
@@ -611,21 +1041,70 @@ def fit(args):
         raise ValueError("Choose new output paths for the checkpoint and native model.")
     for output in (args.checkpoint, args.model):
         output.parent.mkdir(parents=True, exist_ok=True)
-    semantics = semantic_bundles(bind(args.library))
-    model = DeepSetsPolicyValueModel(hidden=args.hidden, seed=args.seed)
+    weighted = "tiered_budgets" in manifest
+    for previous in args.replay_data:
+        replay = json.loads((previous / "dataset.json").read_text(encoding="utf-8"))
+        weighted |= "tiered_budgets" in replay
+        matching = ("native", "schema", "format", "holdout_deck", "holdout_card", "feature_flags", "open_lists")
+        if any(replay.get(field) != manifest.get(field) for field in matching):
+            raise ValueError(f"Replay dataset uses different rules, features or holdout split: {previous}")
+        previous_shards = sorted(previous.glob("train-*.npz"))
+        previous_games, previous_examples = count(previous_shards)
+        if previous_games != replay["games"] * len(replay.get("train_matchups", PAIRINGS)):
+            raise ValueError(f"Incomplete replay dataset: {previous}")
+        training.extend(previous_shards)
+        games += previous_games
+        examples += previous_examples
+    selected = fair_replay_rows(training, args.replay_capacity, args.seed) if 0 < args.replay_capacity < examples else None
+    if selected is not None:
+        print(f"Replay retained {sum(map(len, selected.values()))}/{examples} positions for this fit.", flush=True)
+    if args.transition_weight:
+        def have_labels(paths, selection=None):
+            for index in range(len(paths)) if selection is None else selection:
+                with np.load(paths[index]) as data:
+                    if "transition_worlds" in data:
+                        worlds = data["transition_worlds"]
+                        if np.any(worlds if selection is None else worlds[selection[index]]):
+                            return True
+            return False
+
+        if not have_labels(training, selected) or not have_labels(validation):
+            raise ValueError("Transition training requires labeled positions in both the active training data and validation.")
+    dll = bind(args.library)
+    semantics = semantic_bundles(dll)
+    model_type = TacticalPolicyValueModel if schema == 4 else DeepSetsPolicyValueModel
+    warm = PolicyValueModel.load(args.warm_start) if args.warm_start else None
+    if warm and (warm.feature_version != schema or warm.hidden != args.hidden):
+        raise ValueError("Warm-start checkpoint must match training schema and hidden width")
+    if args.transition_weight or weighted:
+        model = TransitionPolicyValueModel(transition_weight=args.transition_weight, hidden=args.hidden, seed=args.seed)
+        if warm:
+            model.resume(warm, args.warm_start)
+    else:
+        model = warm if warm else model_type(hidden=args.hidden, seed=args.seed)
     rng = np.random.default_rng(args.seed)
-    options = dict(history=enable_history, value_teacher_weight=args.value_teacher_weight, policy_q_weight=args.policy_q_weight,
+    options = dict(schema=schema, history=enable_history, value_teacher_weight=args.value_teacher_weight, policy_q_weight=args.policy_q_weight,
                    q_temperature=args.q_temperature, min_q_visits=args.min_q_visits)
 
-    def validate(epoch):
+    def validate(epoch, training_metrics=None):
         metrics = []
         slices = defaultdict(list)
+        transition_errors, transition_targets = [], []
         for path in validation:
             shard = Shard(path, semantics, **options)
             for start in range(0, len(shard), args.batch_size):
                 stop = min(start + args.batch_size, len(shard))
-                scored = evaluate(model, [shard.item(i) for i in range(start, stop)])
+                batch = [shard.item(i) for i in range(start, stop)]
+                scored = evaluate(model, batch)
                 metrics.extend(scored)
+                if args.transition_weight:
+                    labeled = [item for item in batch if item.transition is not None]
+                    if labeled:
+                        truth = np.stack([item.transition for item in labeled])
+                        predictions = model.predict_transitions([(item.state, item.actions) for item in labeled])
+                        errors = predictions.reshape(truth.shape) - truth
+                        transition_errors.append(errors)
+                        transition_targets.append(truth)
                 if extended:
                     for i, score in enumerate(scored, start):
                         flags = shard.data["context_flags"][i]
@@ -639,11 +1118,34 @@ def fit(args):
                         ):
                             if present:
                                 slices[label].append(score)
-        ce, mse, hit, correct, target_ce, target_mse = zip(*metrics)
+        (ce, mse, hit, correct, target_ce, target_mse, policy_entropy,
+         visit_entropy, predicted_scores, actual_scores) = zip(*metrics)
         decisive = [value for value in correct if value is not None]
         result = dict(epoch=epoch, policy_cross_entropy=mean(ce), value_mse=mean(mse), policy_top1=mean(hit),
                       value_accuracy=mean(map(bool, decisive)) if decisive else None,
-                      policy_target_cross_entropy=mean(target_ce), value_target_mse=mean(target_mse))
+                      policy_target_cross_entropy=mean(target_ce), value_target_mse=mean(target_mse),
+                      policy_entropy=mean(policy_entropy), root_visit_entropy=mean(visit_entropy),
+                      root_visit_policy_kl=mean(ce) - mean(visit_entropy))
+        calibration = defaultdict(list)
+        for prediction, actual in zip(predicted_scores, actual_scores):
+            calibration[min(9, max(0, int(prediction * 10)))].append((prediction, actual))
+        result["expected_score_calibration"] = [
+            dict(bin=index, positions=len(rows), predicted=mean(row[0] for row in rows), observed=mean(row[1] for row in rows))
+            for index, rows in sorted(calibration.items())
+        ]
+        if training_metrics:
+            result["training"] = training_metrics
+        if transition_errors:
+            raw = np.concatenate(transition_errors)
+            targets = np.concatenate(transition_targets)
+            contrast = raw[:, 1] - raw[:, 0]
+            target_contrast = targets[:, 1] - targets[:, 0]
+            result["transition"] = dict(positions=len(raw), mse=float(np.mean((raw / TRANSITION_SCALE) ** 2)),
+                                        mae=dict(zip(TRANSITION_FIELDS, np.abs(raw).mean(axis=(0, 1)).tolist())),
+                                        contrast_mae=dict(zip(TRANSITION_FIELDS, np.abs(contrast).mean(axis=0).tolist())),
+                                        no_change_mse=float(np.mean((targets / TRANSITION_SCALE) ** 2)),
+                                        no_change_contrast_mae=dict(zip(TRANSITION_FIELDS,
+                                                                        np.abs(target_contrast).mean(axis=0).tolist())))
         if extended:
             result["slices"] = {key: dict(positions=len(rows), policy_top1=mean(row[2] for row in rows),
                                           value_mse=mean(row[1] for row in rows))
@@ -651,19 +1153,34 @@ def fit(args):
         print(json.dumps(result), flush=True)
         return result
 
-    print(f"Deep Sets v2: {games} train games ({examples} examples), "
+    print(f"Deep Sets schema {schema}: {games} train games ({examples} examples), "
           f"{validation_games} held-out games ({validation_examples} examples).", flush=True)
     metrics = [validate(0)]
     best_loss = float("inf")
     best_epoch = 0
+    significant_loss = float("inf")
+    stalled = 0
     for epoch in range(1, args.epochs + 1):
-        for index in rng.permutation(len(training)):
+        losses = dict(policy_loss=0.0, value_loss=0.0)
+        fitted = 0
+        labeled_positions, transition_loss = 0, 0.0
+        for index in rng.permutation(len(training) if selected is None else list(selected)):
             shard = Shard(training[index], semantics, **options)
-            order = rng.permutation(len(shard))
-            for start in range(0, len(shard), args.batch_size):
+            order = rng.permutation(len(shard) if selected is None else selected[index])
+            for start in range(0, len(order), args.batch_size):
                 batch = [shard.item(i) for i in order[start:start + args.batch_size]]
-                model.train_batch(batch, learning_rate=args.learning_rate)
-        result = validate(epoch)
+                metrics_batch = model.train_batch(batch, learning_rate=args.learning_rate)
+                fitted += len(batch)
+                for key in losses:
+                    losses[key] += len(batch) * metrics_batch[key]
+                if args.transition_weight:
+                    labeled = sum(item.transition is not None for item in batch)
+                    labeled_positions += labeled
+                    transition_loss += labeled * metrics_batch["transition_loss"]
+        training_metrics = {key: total / fitted for key, total in losses.items()}
+        if args.transition_weight:
+            training_metrics.update(transition_loss=transition_loss / labeled_positions, transition_positions=labeled_positions)
+        result = validate(epoch, training_metrics)
         metrics.append(result)
         loss = result["policy_cross_entropy"] + result["value_mse"]
         if loss < best_loss:
@@ -672,19 +1189,36 @@ def fit(args):
             temporary = args.checkpoint.with_suffix(".tmp")
             temporary.write_bytes(model.to_bytes())
             temporary.replace(args.checkpoint)
-    if extended:
+        if loss < significant_loss - args.min_delta:
+            significant_loss, stalled = loss, 0
+        else:
+            stalled += 1
+        if args.patience and stalled >= args.patience:
+            break
+    if schema == 4:
+        export_tactical(PolicyValueModel.load(args.checkpoint), args.model,
+                        (manifest["feature_flags"] | 1) if enable_history else (manifest["feature_flags"] & ~8))
+    elif extended:
         export_extended(args.checkpoint, args.model, history=enable_history)
     else:
         export_checkpoint(args.checkpoint, args.model)
-    dll = bind(args.library)
-    handle = dll.cards_pooled_model_load(str(args.model.resolve()).encode("utf-8"))
-    if not handle:
-        raise RuntimeError("The exported checkpoint failed to load into the native engine.")
+    handle = load_model(dll, args.model.resolve(), (schema,))
     dll.cards_pooled_model_destroy(handle)
+    trained = PolicyValueModel.load(args.checkpoint)
+    trained._native_library = str(args.library.resolve())
+    shard = next(Shard(path, semantics, **options) for path in validation if count([path])[1])
+    batch = [shard.item(i) for i in range(min(len(shard), 16))]
+    items = [(example.state, example.actions) for example in batch]
+    reference = trained._forward(items)
+    native = trained._forward(items, use_native=True)
+    for key in ("logits", "values"):
+        np.testing.assert_allclose(reference[key], native[key], atol=1e-10, rtol=1e-10)
     args.checkpoint.with_suffix(".metrics.json").write_text(json.dumps(dict(
         train_games=games, train_examples=examples, validation_games=validation_games,
-        validation_examples=validation_examples, encoder="extended-v2" if extended else "v2",
-        dataset_sha256=digest(directory / "dataset.json"), targets=options,
+        replay_capacity=args.replay_capacity, fit_examples=sum(map(len, selected.values())) if selected is not None else examples,
+        validation_examples=validation_examples, encoder=f"schema-{schema}", stopped_early=len(metrics) - 1 < args.epochs,
+        dataset_sha256=digest(directory / "dataset.json"),
+        targets=(dict(options, transition_weight=args.transition_weight) if args.transition_weight else options),
         best_epoch=best_epoch, epochs=metrics), indent=2) + "\n", encoding="utf-8")
 
 
@@ -700,24 +1234,52 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     collect_args = commands.add_parser("collect", help="generate native self-play with teacher labels and public history")
     collect_args.add_argument("--output", type=Path, required=True)
-    collect_args.add_argument("--games-per-matchup", type=count_arg, default=500)
-    collect_args.add_argument("--validation-games", type=count_arg, default=50, help="additional games per matchup")
+    collect_args.add_argument("--games-per-matchup", type=int, default=500,
+                              help="training games per matchup (zero collects validation only)")
+    collect_args.add_argument("--validation-games", type=int, default=50,
+                              help="validation games per matchup (zero collects training only)")
     collect_args.add_argument("--examples-per-seat", type=count_arg, default=3)
     collect_args.add_argument("--tactical-per-seat", type=int, default=2, help="extra candidates per tactical bucket and seat")
-    collect_args.add_argument("--holdout-deck", choices=COLORS, help="reserve every matchup with this ANB deck for validation")
-    collect_args.add_argument("--teacher", choices=("heuristic", "uct-uniform", "uct-uniform-mana", "uct-greedy-32", "puct-greedy-32"),
+    holdout = collect_args.add_mutually_exclusive_group()
+    holdout.add_argument("--holdout-deck", choices=COLORS, help="reserve every matchup with this ANB deck for validation")
+    holdout.add_argument("--holdout-card", help="reserve every matchup containing this card for validation")
+    collect_args.add_argument("--teacher", choices=(*BUILTIN_TEACHERS, *LEARNED_TEACHERS),
                               default="heuristic")
     collect_args.add_argument("--teacher-model", type=Path, help="native model for the PUCT teacher")
+    collect_args.add_argument("--opponent", action="append", type=opponent_spec, default=[], metavar="NAME:WEIGHT")
+    collect_args.add_argument("--opponent-model", type=Path, help="native model for the puct-checkpoint opponent")
+    collect_args.add_argument("--opponent-features", action="store_true", help="encode a public behavior profile")
+    collect_args.add_argument("--schema", type=int, choices=(2, 4), default=2)
+    collect_args.add_argument("--seed", type=int, default=62_000_000, help="base seed for a dataset")
+    collect_args.add_argument("--open-lists", action="store_true", help="expose both deck profiles to the schema-4 encoder")
+    collect_args.add_argument("--deck-features", action=argparse.BooleanOptionalAction, default=True)
+    collect_args.add_argument("--live-features", action=argparse.BooleanOptionalAction, default=True)
     collect_args.add_argument("--legacy", action="store_true", help="keep the previous dataset format and collection policy")
     collect_args.add_argument("--iterations", type=count_arg, default=32)
     collect_args.add_argument("--worlds", type=count_arg, default=4)
     collect_args.add_argument("--depth", type=count_arg, default=8)
+    add_exploration_args(collect_args)
+    add_collection_limit_args(collect_args)
     collect_args.add_argument("--jobs", type=count_arg, default=8)
+    collect_args.add_argument("--shard-size", type=count_arg, default=COLLECTION_SHARD_SIZE)
+    collect_args.add_argument("--max-shards", type=count_arg, help="collect this many new shards in this invocation")
+    collect_args.add_argument("--collection-diagnostics", action="store_true", help="archive per-attempt work and termination status")
+    collect_args.add_argument("--game-timings", action="store_true",
+                              help="log wall-clock game timings by shard and report whole-run percentiles")
+    collect_args.add_argument("--tiered-budgets", action="store_true",
+                              help="randomize training search budgets by decision type and mask cheap policy targets")
+    collect_args.add_argument("--transition-worlds", type=int, default=0,
+                              help="sample this many matched worlds per attack/skip training target")
     fit_args = commands.add_parser("train", help="fit one Deep Sets v2 model across all matchups")
     fit_args.add_argument("--data", type=Path, required=True)
     fit_args.add_argument("--checkpoint", type=Path, required=True)
     fit_args.add_argument("--model", type=Path, required=True)
     fit_args.add_argument("--epochs", type=count_arg, default=3)
+    fit_args.add_argument("--patience", type=int, default=0, help="stop after this many stale validation epochs (0 disables)")
+    fit_args.add_argument("--min-delta", type=float, default=0.0)
+    fit_args.add_argument("--replay-data", type=Path, action="append", default=[])
+    fit_args.add_argument("--replay-capacity", type=int, default=0, help="maximum active training positions (0 uses all data)")
+    fit_args.add_argument("--warm-start", type=Path)
     fit_args.add_argument("--batch-size", type=count_arg, default=64)
     fit_args.add_argument("--hidden", type=count_arg, default=24)
     fit_args.add_argument("--seed", type=int, default=71)
@@ -729,27 +1291,59 @@ def main():
     fit_args.add_argument("--policy-q-weight", type=float, default=0, help="mix this share of the softmax of action Q into policy")
     fit_args.add_argument("--q-temperature", type=float, default=0.25)
     fit_args.add_argument("--min-q-visits", type=count_arg, default=2)
+    fit_args.add_argument("--transition-weight", type=float, default=0, help="weight for the auxiliary combat transition loss")
     for command in (collect_args, fit_args):
         command.add_argument("--library", type=Path, default=LIBRARY)
     args = parser.parse_args()
     if args.command == "collect":
+        args.exploration = exploration_options(args, parser)
+        if args.games_per_matchup < 0:
+            parser.error("--games-per-matchup must be nonnegative")
+        if args.validation_games < 0:
+            parser.error("--validation-games must be nonnegative")
+        if args.games_per_matchup == args.validation_games == 0:
+            parser.error("collect at least one training or validation game per matchup")
+        if args.tiered_budgets and (args.schema != 4 or args.legacy or args.teacher not in ("puct-neural", "puct-final-neural", "puct-final-bounded")
+                                   or args.opponent or args.iterations != 256 or args.worlds > 8):
+            parser.error("tiered budgets require schema-4 neural self-play, a 256-trajectory ceiling and up to eight worlds")
+        if max(args.turn_limit, args.decision_limit) > 2**31 - 1:
+            parser.error("match limits must fit in a signed 32-bit integer")
+        if args.cutoff_value is not None and (args.legacy or not -1 < args.cutoff_value < 0):
+            parser.error("--cutoff-value requires non-legacy collection and a value strictly between -1 and 0")
+        args.feature_flags = 2 * (not args.deck_features) + 4 * (not args.live_features) + 8 * args.opponent_features
+        if not 0 <= args.seed <= 0xFFFFFFFF - 20_000_000:
+            parser.error("dataset seed is out of range")
+        if (args.schema == 4 and args.legacy) or (args.schema == 2 and (args.feature_flags or args.open_lists)):
+            parser.error("feature switches and --open-lists require non-legacy schema 4")
         if not 1 <= args.worlds <= min(args.iterations, 64) or args.depth > 128 or args.iterations > 1_000_000:
             parser.error("invalid native search budget")
         if max(args.games_per_matchup, args.validation_games) > 10000 or args.jobs > 61:
             parser.error("maximums are 10000 games per matchup and 61 workers")
         if not 0 <= args.tactical_per_seat <= 64 or args.examples_per_seat > 64:
             parser.error("use at most 64 examples per seat and bucket")
-        if (args.teacher == "puct-greedy-32") != bool(args.teacher_model):
-            parser.error("only the PUCT teacher requires --teacher-model")
-        if args.legacy and (args.holdout_deck or args.teacher != "heuristic"):
+        if (args.teacher in LEARNED_TEACHERS) != bool(args.teacher_model):
+            parser.error("only the learned PUCT teachers require --teacher-model")
+        opponents = {name for name, _ in args.opponent}
+        if (len(opponents) != len(args.opponent) or sum(weight for _, weight in args.opponent) > 1000
+                or ("puct-checkpoint" in opponents) != bool(args.opponent_model)):
+            parser.error("use unique opponents, at most 1000 total weight, and --opponent-model for puct-checkpoint")
+        if (args.collection_diagnostics or args.game_timings) and args.legacy:
+            parser.error("collection diagnostics require extended games")
+        if not 0 <= args.transition_worlds <= 64 or (args.transition_worlds and args.schema != 4):
+            parser.error("combat transition collection requires schema 4 and 1–64 transition worlds")
+        if args.legacy and (args.holdout_deck or args.holdout_card or args.teacher != "heuristic" or args.opponent):
             parser.error("legacy collection uses the original teacher and all ANB deck pairs")
         collect(args)
     else:
+        if args.patience < 0 or not isfinite(args.min_delta) or args.min_delta < 0 or args.replay_capacity < 0:
+            parser.error("patience, minimum delta and replay capacity must be nonnegative")
         if args.hidden > 1024 or not isfinite(args.learning_rate) or args.learning_rate <= 0:
             parser.error("use 1–1024 hidden units and a positive finite learning rate")
         if not (0 <= args.value_teacher_weight <= 1 and 0 <= args.policy_q_weight <= 1
                 and isfinite(args.q_temperature) and args.q_temperature > 0):
             parser.error("use target weights between 0 and 1 and a positive finite Q temperature")
+        if not 0 <= args.transition_weight <= 1:
+            parser.error("transition weight must be between 0 and 1")
         fit(args)
 
 

@@ -10,6 +10,9 @@
 #include "policy_value.hpp"
 
 #include <array>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -35,6 +38,13 @@ struct DeckModelProfile {
     std::vector<Link> links;
 };
 
+struct GameDeckProfiles {
+    std::array<std::shared_ptr<const DeckModelProfile>, 2> decks;
+    bool public_lists = false;
+};
+
+std::shared_ptr<const GameDeckProfiles> build_game_deck_profiles(const GameConfig& game);
+
 /*!
  * @brief Own model weights, cached semantic embeddings and deck profiles.
  * The weights view points into storage owned by this model.
@@ -46,9 +56,13 @@ struct PooledModel {
     std::vector<double> storage;
     PolicyValueWeights weights{};
     int schema = 1;
-    bool extended_entities = false, encode_history = false;
+    bool extended_entities = false, encode_history = false, dynamic_decks = false;
+    bool deck_features = true, live_features = true, opponent_features = false;
     std::vector<double> semantic_embeddings;
     std::array<DeckModelProfile, 2> decks;
+    mutable std::mutex deck_cache_mutex;
+    mutable std::map<std::shared_ptr<const DeckModelProfile>, std::shared_ptr<const cards::detail::DeckFeatureEmbeddings>,
+                     std::owner_less<>> deck_cache;
 };
 
 extern "C" {
@@ -79,6 +93,19 @@ CARDS_API int cards_native_model_matches_game(const PooledModel* model, const Ga
  */
 CARDS_API int cards_native_predict(const PooledModel* model, const PriorityPosition* position,
     const SearchKnowledge* knowledge, const PriorityAction* actions, std::size_t count, double* logits, double* value) noexcept;
+CARDS_API int cards_native_predict_with_history(const PooledModel* model, const PriorityPosition* position,
+    const SearchKnowledge* knowledge, const PublicHistorySummary* history, const PriorityAction* actions,
+    std::size_t count, double* logits, double* value) noexcept;
+struct RequirementPredictionProfile {
+    std::uint64_t feature_ns, forward_ns;
+    std::uint64_t relation_allocations, relation_allocated_bytes;
+    std::uint64_t requirement_rows, requirement_bytes;
+};
+// Diagnostic timing with a fresh workspace reused across predictions. Allocation counters cover
+// growth of relation values and sparse feature and row buffers. Payload is for one prediction.
+CARDS_API int cards_profile_requirement_relations(const PooledModel* model, const PriorityPosition* position,
+    const SearchKnowledge* knowledge, const PublicHistorySummary* history, const PriorityAction* actions,
+    std::size_t count, std::size_t repeats, int dense, RequirementPredictionProfile* profile) noexcept;
 using EntityFeatureVisitor = void (*)(void*, const PolicyValueBatch*, const double*, std::size_t);
 // Columns and the model's semantic embedding matrix are borrowed until the visitor returns.
 /*!
@@ -125,7 +152,10 @@ private:
  *
  * The output is one value for the viewer and logits in the order of the supplied menu.
  */
+struct EntityWorkspace;
 struct PooledInference {
+    PooledInference();
+    ~PooledInference();
     bool predict(const PooledModel& model, const PriorityPosition& position, int viewer,
                  const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
                  const PublicHistorySummary* history = nullptr);
@@ -135,6 +165,7 @@ struct PooledInference {
 private:
     std::array<double, pooled_action_width> action_row;
     std::vector<double> hidden;
+    std::unique_ptr<EntityWorkspace> entity_workspace;
 };
 
 }

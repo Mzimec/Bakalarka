@@ -74,6 +74,8 @@ int main(int argc, char** argv) {
                 external_seat = read_count(argv[++i], "External seat", 1, 2) - 1;
             } else if (arg == "--no-autopass") {
                 autopass = false;
+            } else if (arg == "--open-lists") {
+                config.menu_flags |= MenuFlag::open_decklists;
             } else if (arg == "--decks" && argc - i > 2) {
                 cards::load_deck(argv[++i], config, 0);
                 cards::load_deck(argv[++i], config, 1);
@@ -169,7 +171,7 @@ int main(int argc, char** argv) {
         }
     } catch (const std::runtime_error& error) {
         std::cerr << error.what() << '\n'
-            << "Usage: cards_native [--auto] [--external-seat 1|2] [--no-autopass] [--seed N] [--starting-player 1|2] [--max-turns N] [--max-decisions N]"
+            << "Usage: cards_native [--auto] [--external-seat 1|2] [--no-autopass] [--open-lists] [--seed N] [--starting-player 1|2] [--max-turns N] [--max-decisions N]"
                " [--worlds N] [--iterations N] [--depth N] [--settlement-steps N] [--random-candidates 0..62]"
                " [--selection uct|puct|heuristic_puct|neural_puct] [--model FILE]"
                " [--search ismcts|ismcts-neural-prior|pimc|modular|ismcts-flat|ismcts-widening|ismcts-flat-widening"

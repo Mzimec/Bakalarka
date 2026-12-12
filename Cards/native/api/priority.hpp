@@ -77,7 +77,7 @@ enum class Decision : std::int32_t {
     trigger_target, choose_move, replacement, replacement_order, replacement_acceptance, damage_order, spell_target, entry_copy, entry_attachment
 };
 enum CombatFlag : std::int32_t { attacking = 1, blocked = 2, declared_attacker = 4 };
-enum MenuFlag : std::int32_t { offer_mana = 1, offer_concede = 2 };
+enum MenuFlag : std::int32_t { offer_mana = 1, offer_concede = 2, open_decklists = 4 };
 
 /*!
  * @brief Snapshot of one physical card or reusable token slot.
@@ -511,7 +511,8 @@ enum class SearchBackend : std::int32_t {
     ismcts_uct_adaptive, ismcts_uct_staged, ismcts_uct_paired, ismcts_uct_legal,
     ismcts_uct_anchor_pool, ismcts_uct_anchor_reuse, ismcts_uct_staged_amaf, ismcts_uct_mast_frozen,
     ismcts_uct_solved, ismcts_uct_staged_amaf_legal, ismcts_uct_ranked_combat, ismcts_uct_ranked_combat_80,
-    ismcts_uct_ranked_requests, ismcts_uct_mana_requests, ismcts_uct_uniform_mana
+    ismcts_uct_ranked_requests, ismcts_uct_mana_requests, ismcts_uct_uniform_mana,
+    ismcts_uct_terminal_greedy, ismcts_final_neural_value, ismcts_final_neural_bounded
 };
 
 // Two slots in a wide 64-action menu are reserved for anchors.
@@ -598,9 +599,37 @@ struct PriorityPosition;
 using GreedyTraceObserver = void (*)(void*, const PriorityPosition*, const GreedyTraceEvent*);
 struct ModularPolicy;
 using NativeTrainingObserver = int (*)(void*, const PriorityPosition*, const SearchKnowledge*, const NativeDecisionEvent*);
-enum TrainingContextFlag : std::uint32_t { training_opponent_turn = 1, training_stack = 2 };
+enum TrainingContextFlag : std::uint32_t {
+    training_opponent_turn = 1, training_stack = 2, training_cheap_search = 4,
+    training_main_budget = 8, training_mana_budget = 16, training_attacker_budget = 32,
+    training_move_cost_budget = 64, training_blocker_budget = 128
+};
 using NativeHistoryTrainingObserver = int (*)(void*, const PriorityPosition*, const SearchKnowledge*,
     const NativeDecisionEvent*, const PublicHistorySummary*, std::uint32_t context_flags);
+
+struct SelfPlayExploration {
+    double noise_fraction, total_concentration, move_temperature;
+    std::int32_t temperature_turns;
+};
+inline constexpr std::size_t belief_history_limit = 24;
+inline constexpr std::size_t belief_player_width = 8; // Life, hand size, library size and mana by color.
+struct BeliefHistoryEvent {
+    std::int32_t actor, turn, phase, kind, definition, target_definition, stack_size;
+    std::int32_t available_mana[color_count];
+};
+struct BeliefObservation {
+    std::int32_t viewer, turn, phase, active, stack_size;
+    std::int32_t players[2][belief_player_width];
+    const PublicHistorySummary* summary;
+    const BeliefHistoryEvent* events;
+    std::size_t event_count, definitions;
+    const std::int32_t* own_hand;
+    const std::int32_t* opponent_revealed;
+    const std::int32_t* opponent_unseen;
+};
+// All pointers are borrowed for this call. Hidden opponent counts are a
+// supervised label and are deliberately outside the observation.
+using NativeBeliefObserver = int (*)(void*, const BeliefObservation*, const std::int32_t* hidden_hand);
 // Trusted in-process renderer. The callback sees the live position during one decision.
 // Return the zero-based menu index, or a negative number to abort the game.
 using NativeExternalChooser = int (*)(void*, const PriorityPosition*, const PositionImage*,
@@ -799,6 +828,20 @@ CARDS_API int cards_priority_belief_report(const PriorityPosition* position, con
 /*! @brief Compare two legal, distinct root actions with a matched world for each pair of trajectories. */
 CARDS_API int cards_priority_compare_root_pair(const PriorityPosition* position, const SampledSearchConfig* config,
     SearchBackend backend, const PriorityAction* actions, std::int32_t tracked_definition, PairedRootResult* output) noexcept;
+inline constexpr std::size_t combat_transition_width = 8;
+struct CombatTransitionResult {
+    std::int32_t matched_worlds;
+    // Per offered action: own/opponent deltas in life, hand size, battlefield creatures
+    // and untapped creatures without a general cannot-block restriction.
+    double mean[2][combat_transition_width];
+};
+/*! @brief Label two legal options for the same attacker using matched current-belief worlds.
+ * The continuation samples rule-legal search actions through combat. Both results for a
+ * world are discarded if either continuation fails to reach the boundary within the cap.
+ */
+CARDS_API int cards_priority_combat_transitions(const PriorityPosition* position,
+    const SampledSearchConfig* config, const PriorityAction* actions,
+    CombatTransitionResult* output) noexcept;
 /*!
  * @brief Look up a definition ID by exact name, returning zero if it is absent.
  */
@@ -822,7 +865,7 @@ CARDS_API int cards_play_uct_experiment_match(const GameConfig* game, const Matc
 CARDS_API int cards_play_uct_reuse_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
     int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
     std::int64_t budget_ns, UctReuseWork* work) noexcept;
-/*! @brief Match two final-leaf agents under the same cooperative decision deadline. */
+/*! @brief Match supported search agents under the same cooperative decision deadline. */
 CARDS_API int cards_play_timed_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, NativeDecisionObserver observer, void* context, std::int64_t budget_ns) noexcept;
 /*! @brief Lend the live root, actor knowledge and canonical action visits before committing a searched move. */
@@ -830,6 +873,16 @@ CARDS_API int cards_play_training_match(const GameConfig* game, const MatchAgent
     NativeMatchReport* output, NativeTrainingObserver observer, void* context) noexcept;
 CARDS_API int cards_play_training_match_with_history(const GameConfig* game, const MatchAgent* agents, int max_turns,
     int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context) noexcept;
+/*! @brief Collect neural self-play with optional root noise and visit sampling for the selected seats. */
+CARDS_API int cards_play_exploratory_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
+    const SelfPlayExploration* exploration, std::uint32_t seat_mask) noexcept;
+/*! @brief Collect neural PUCT self-play with randomized per-decision trajectory budgets. */
+CARDS_API int cards_play_tiered_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+    NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
+    const SelfPlayExploration* exploration, std::uint32_t seat_mask) noexcept;
+CARDS_API int cards_play_belief_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeBeliefObserver observer, void* context) noexcept;
 /*! @brief Substitute a chooser for one seat while retaining native rules and search history. */
 CARDS_API int cards_play_external_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, std::int32_t external_seat, NativeExternalChooser chooser, void* context) noexcept;

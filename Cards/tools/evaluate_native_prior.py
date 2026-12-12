@@ -15,44 +15,56 @@ from game.simulation.native_match import _Observer
 
 NEURAL_PRIOR = 16  # SearchBackend::ismcts_neural_prior
 ISMCTS = 0       # SearchBackend::ismcts
+FINAL_NEURAL_VALUE = 54  # SearchBackend::ismcts_final_neural_value
+BOUNDED_FINAL_NEURAL_VALUE = 55  # SearchBackend::ismcts_final_neural_bounded
 OUTCOMES = ("win", "draw", "turn_limit", "decision_limit")
 _learner_backend = NEURAL_PRIOR
+_baseline_backend = NEURAL_PRIOR
 _baseline_model = None
+_clock_ns = 0
 
 
-def initialize(library, model, budget, neural_value, baseline_model=None):
-    global _learner_backend, _baseline_model
-    _learner_backend = ISMCTS if neural_value else NEURAL_PRIOR
+def initialize(library, model, budget, neural_value, baseline_model=None, clock_ms=0, final_neural_value=False,
+               bounded_candidate=False):
+    global _learner_backend, _baseline_backend, _baseline_model, _clock_ns
+    _baseline_backend = (FINAL_NEURAL_VALUE if final_neural_value else ISMCTS) if neural_value else NEURAL_PRIOR
+    _learner_backend = BOUNDED_FINAL_NEURAL_VALUE if bounded_candidate else _baseline_backend
     native.initialize(library, model, budget)
     _baseline_model = None
     if baseline_model:
-        _baseline_model = native._library.cards_pooled_model_load(str(baseline_model).encode("utf-8"))
-        if not _baseline_model or native._library.cards_native_model_schema(_baseline_model) != 2:
-            raise RuntimeError("The baseline must be a native v2-compatible model")
+        _baseline_model = native.load_model(native._library, baseline_model)
     function = native._library.cards_play_match
     function.argtypes = (c.POINTER(native._GameConfig), c.POINTER(native._Agent), c.c_int, c.c_int,
                          c.POINTER(native._Report), _Observer, c.c_void_p, c.c_int)
     function.restype = c.c_int
+    _clock_ns = int(clock_ms * 1_000_000)
+    if _clock_ns:
+        timed = native._library.cards_play_timed_match
+        timed.argtypes = (*function.argtypes[:-1], c.c_int64)
+        timed.restype = c.c_int
 
 
 def play_pair(task):
-    matchup, repeat = task
+    matchup, repeat, base_seed, open_lists, limits = task
     colors = native.PAIRINGS[matchup]
-    seed = 101_000_003 + matchup * 10_000 + repeat
-    game = native.create_game(colors, seed, repeat % 2)
+    seed = base_seed + matchup * 10_000 + repeat
+    game = native.create_game(colors, seed, repeat % 2, open_lists)
     results = []
     for seat in (repeat % 2, 1 - repeat % 2):
-        baseline = (native._Agent(_learner_backend, 3, *native._budget, _baseline_model) if _baseline_model
+        baseline = (native._Agent(_baseline_backend, 3, *native._budget, _baseline_model) if _baseline_model
                     else native._Agent(ISMCTS, 2, *native._budget))
         learner = native._Agent(_learner_backend, 3, *native._budget, native._encoder)
         agents = (native._Agent * 2)(*[learner if index == seat else baseline for index in range(2)])
         report = native._Report()
         neural_priors = prior_fallbacks = neural_values = value_fallbacks = baseline_priors = baseline_values = 0
+        search_wall_ns = [0, 0]
 
         @_Observer
         def observe(_, pointer):
             nonlocal neural_priors, prior_fallbacks, neural_values, value_fallbacks, baseline_priors, baseline_values
             event = pointer.contents
+            if event.trajectories:
+                search_wall_ns[event.actor] += event.elapsed_ns
             if event.actor == seat:
                 neural_priors += event.neural_priors
                 prior_fallbacks += event.heuristic_priors
@@ -64,17 +76,23 @@ def play_pair(task):
             return 1
 
         start = perf_counter()
-        ok = native._library.cards_play_match(c.byref(game), agents, 100, 8000, c.byref(report), observe, None, 0)
+        arguments = (c.byref(game), agents, *limits, c.byref(report), observe, None)
+        ok = (native._library.cards_play_timed_match(*arguments, _clock_ns) if _clock_ns
+              else native._library.cards_play_match(*arguments, 0))
         seconds = perf_counter() - start
         if (not ok or not 0 <= report.status < len(OUTCOMES) or (not _baseline_model and (baseline_priors or baseline_values))
                 or (_learner_backend == NEURAL_PRIOR and (neural_values or baseline_values))):
-            raise RuntimeError(f"Unexpected match status or neural value use for {colors}, seed {seed}, seat {seat}.")
+            raise RuntimeError(f"Match {colors}, seed {seed}, seat {seat} returned {ok}, status {report.status}, "
+                               f"neural values {neural_values}/{baseline_values}.")
         opponent = "baseline" if _baseline_model else "heuristic"
         winner = (opponent if report.lost_players & (1 << seat) else "neural") if report.status == 0 else OUTCOMES[report.status]
+        work = {role: dict({name: getattr(report, name)[index] for name in ("searches", "trajectories", "advances")},
+                           search_wall_ns=search_wall_ns[index])
+                for role, index in (("candidate", seat), ("opponent", 1 - seat))}
         results.append(dict(matchup="/".join(colors), seed=seed, starting_seat=repeat % 2, neural_seat=seat,
                             winner=winner, turns=report.turn, seconds=seconds, neural_priors=neural_priors,
                             prior_fallbacks=prior_fallbacks, neural_values=neural_values, value_fallbacks=value_fallbacks,
-                            baseline_priors=baseline_priors, baseline_values=baseline_values))
+                            baseline_priors=baseline_priors, baseline_values=baseline_values, work=work))
     return results
 
 
@@ -93,15 +111,23 @@ def summarize(games, pairs_by_matchup, start, args):
     scores = [score for group in groups.values() for score in group]
     bootstrap = sorted(mean(score for group in groups.values() for score in rng.choices(group, k=len(group)))
                        for _ in range(6000)) if scores else []
-    return dict(budget=dict(worlds=args.worlds, iterations=args.iterations, depth=args.depth, settlement=8),
-                neural_leaf_evaluation=args.neural_value,
+    work = {role: {field: sum(game["work"][role][field] for game in games)
+                   for field in ("searches", "trajectories", "advances", "search_wall_ns")}
+            for role in ("candidate", "opponent")}
+    return dict(budget=dict(worlds=args.worlds, iterations=args.iterations, depth=args.depth, settlement=8,
+                            clock_ms=args.clock_ms, turn_limit=args.turn_limit, decision_limit=args.decision_limit),
+                neural_leaf_evaluation=args.neural_value, final_neural_value=args.final_neural_value,
+                bounded_candidate=args.bounded_candidate,
                 model_sha256=native.digest(args.model), library_sha256=native.digest(args.library),
                 baseline_sha256=native.digest(args.baseline_model) if args.baseline_model else None,
-                holdout_deck=args.holdout_deck,
+                holdout_deck=args.holdout_deck, holdout_card=args.holdout_card,
+                seed=args.seed, open_lists=args.open_lists, scheduled_pairs=len(games) // 2,
                 winners=dict(winners), paired_outcomes=dict(paired), completed_pairs=len(scores),
                 matchups={name: dict(Counter(game["winner"] for pair in pairs for game in pair))
                           for name, pairs in sorted(pairs_by_matchup.items())},
                 paired_score=mean(scores) if scores else None,
+                paired_wins=sum(score > 0.5 for score in scores),
+                paired_losses=sum(score < 0.5 for score in scores),
                 paired_bootstrap_95=[bootstrap[150], bootstrap[5849]] if bootstrap else None,
                 neural_priors=sum(game["neural_priors"] for game in games),
                 heuristic_fallbacks=sum(game["prior_fallbacks"] for game in games),
@@ -109,39 +135,62 @@ def summarize(games, pairs_by_matchup, start, args):
                 baseline_priors=sum(game["baseline_priors"] for game in games),
                 baseline_values=sum(game["baseline_values"] for game in games),
                 heuristic_value_fallbacks=sum(game["value_fallbacks"] for game in games),
-                elapsed_seconds=perf_counter() - start)
+                work=work, elapsed_seconds=perf_counter() - start)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--baseline-model", type=Path, help="compare directly with a second checkpoint")
-    parser.add_argument("--holdout-deck", choices=native.COLORS, help="restrict matches to the named ANB deck")
+    holdout = parser.add_mutually_exclusive_group()
+    holdout.add_argument("--holdout-deck", choices=native.COLORS, help="restrict matches to the named ANB deck")
+    holdout.add_argument("--holdout-card", help="restrict matches to deck pairings containing this card")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--library", type=Path, default=native.LIBRARY)
     parser.add_argument("--pairs-per-matchup", type=native.count_arg, default=20)
     parser.add_argument("--iterations", type=native.count_arg, default=32)
     parser.add_argument("--worlds", type=native.count_arg, default=4)
     parser.add_argument("--depth", type=native.count_arg, default=8)
+    parser.add_argument("--turn-limit", type=native.count_arg, default=native.COLLECTION_LIMITS[0])
+    parser.add_argument("--decision-limit", type=native.count_arg, default=native.COLLECTION_LIMITS[1])
+    parser.add_argument("--clock-ms", type=float, default=0, help="equal cooperative deadline per search, with iterations as a cap")
+    parser.add_argument("--seed", type=int, default=101_000_003)
+    parser.add_argument("--open-lists", action="store_true", help="expose both deck profiles to schema 4")
     parser.add_argument("--jobs", type=native.count_arg, default=8)
     parser.add_argument("--neural-value", action="store_true", help="use the neural value head at leaves as well")
+    parser.add_argument("--final-neural-value", action="store_true", help="evaluate only the final nonterminal leaf")
+    parser.add_argument("--bounded-candidate", action="store_true",
+                        help="use bounded complete-plan search for the candidate, ordinary for the baseline")
     args = parser.parse_args()
+    if args.final_neural_value and not args.neural_value:
+        parser.error("--final-neural-value requires --neural-value")
+    if args.bounded_candidate and not args.final_neural_value:
+        parser.error("--bounded-candidate requires --final-neural-value")
     if not 1 <= args.worlds <= min(args.iterations, 64) or args.iterations > 1_000_000 or args.depth > 128:
         parser.error("invalid native search budget")
     if args.jobs > 61 or args.pairs_per_matchup > 10000:
         parser.error("maximums are 61 workers and 10000 pairs per matchup")
+    if max(args.turn_limit, args.decision_limit) > 2**31 - 1:
+        parser.error("match limits must fit in a signed 32-bit integer")
+    if not 0 <= args.seed <= 0xFFFFFFFF - 100_000:
+        parser.error("arena seed is out of range")
+    if not 0 <= args.clock_ms <= 60000 or 0 < args.clock_ms < 0.001:
+        parser.error("clock must be zero or between 0.001 and 60000 ms")
     args.model, args.library = args.model.resolve(strict=True), args.library.resolve(strict=True)
     if args.baseline_model:
         args.baseline_model = args.baseline_model.resolve(strict=True)
     args.output.mkdir(parents=True, exist_ok=True)
-    tasks = [(matchup, repeat) for repeat in range(args.pairs_per_matchup)
-             for matchup, colors in enumerate(native.PAIRINGS) if not args.holdout_deck or args.holdout_deck in colors]
+    _, matchups = native.matchup_splits(args.holdout_deck, args.holdout_card)
+    limits = (args.turn_limit, args.decision_limit)
+    tasks = [(native.PAIRINGS.index(colors), repeat, args.seed, args.open_lists, limits)
+             for repeat in range(args.pairs_per_matchup) for colors in matchups]
     results = []
     pairings = defaultdict(list)
     start = perf_counter()
     with (args.output / "games.jsonl").open("x", encoding="utf-8") as log, ProcessPoolExecutor(
         max_workers=args.jobs, initializer=initialize,
-        initargs=(args.library, args.model, (args.worlds, args.iterations, args.depth, 8), args.neural_value, args.baseline_model)
+        initargs=(args.library, args.model, (args.worlds, args.iterations, args.depth, 8), args.neural_value,
+                  args.baseline_model, args.clock_ms, args.final_neural_value, args.bounded_candidate)
     ) as pool:
         futures = [pool.submit(play_pair, task) for task in tasks]
         try:

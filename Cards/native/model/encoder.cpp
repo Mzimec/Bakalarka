@@ -362,7 +362,8 @@ bool PooledEncoder::encode_action(PriorityAction action, std::span<double, poole
 bool PooledInference::predict(const PooledModel& model, const PriorityPosition& position, int viewer,
                               const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
                               const PublicHistorySummary* history) {
-    if (model.schema != 1) return predict_entities(model, position, viewer, knowledge, menu, logits, value, history);
+    if (model.schema != 1) return predict_entities(model, position, viewer, knowledge, menu, logits, value, history,
+                                                   entity_workspace);
     const PooledEncoder encoder(position, viewer, knowledge);
     if (!encoder.supported) return false;
     const auto& weights = model.weights;
@@ -408,16 +409,21 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
         std::uint32_t hidden = 0;
         char magic[8]{};
         if (!file.read(magic, sizeof(magic)) || std::string_view(magic, 7) != "CARDPV0"
-                || magic[7] < '1' || magic[7] > '5'
+                || magic[7] < '1' || magic[7] > '6'
                 || !file.read(reinterpret_cast<char*>(&hidden), sizeof(hidden)) || !hidden || hidden > 1024) return nullptr;
         auto model = std::make_unique<PooledModel>();
         model->schema = magic[7] - '0';
-        if (model->schema == 5) {
+        if (model->schema >= 5) {
             std::uint32_t flags = 0;
-            if (!file.read(reinterpret_cast<char*>(&flags), sizeof(flags)) || flags > 1) return nullptr;
-            model->schema = 2;
+            model->dynamic_decks = model->schema == 6;
+            if (!file.read(reinterpret_cast<char*>(&flags), sizeof(flags)) || flags > (model->dynamic_decks ? 15u : 1u)
+                    || ((flags & 8u) && !(flags & 1u))) return nullptr;
+            model->schema = model->dynamic_decks ? 4 : 2;
             model->extended_entities = true;
-            model->encode_history = flags != 0;
+            model->encode_history = (flags & 1u) != 0;
+            model->deck_features = (flags & 2u) == 0;
+            model->live_features = (flags & 4u) == 0;
+            model->opponent_features = (flags & 8u) != 0;
         }
         const auto widths = cards::detail::model_layer_widths(model->schema, hidden);
         auto& data = model->storage;
@@ -427,7 +433,7 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
         data.resize(count);
         if (!file.read(reinterpret_cast<char*>(data.data()), data.size() * sizeof(double))
                 || !std::all_of(data.begin(), data.end(), [](double value) { return std::isfinite(value); })) return nullptr;
-        if (model->schema >= 3) {
+        if (model->schema >= 3 && !model->dynamic_decks) {
             const auto integer = [&]() {
                 std::int32_t word = 0;
                 if (!file.read(reinterpret_cast<char*>(&word), sizeof(word))) throw std::runtime_error("deck features");
@@ -517,7 +523,7 @@ int cards_native_model_schema(const PooledModel* model) noexcept { return model 
  */
 int cards_native_model_matches_game(const PooledModel* model, const GameConfig* config) noexcept {
     if (!model || !config) return 0;
-    if (model->schema < 3) return 1;
+    if (model->schema < 3 || model->dynamic_decks) return 1;
     const auto total = static_cast<std::int64_t>(config->deck_size[0]) + config->deck_size[1];
     if (config->deck_size[0] < 1 || config->deck_size[1] < 1 || total > cards_capacity) return 0;
     constexpr int definitions = static_cast<int>(CardKind::count);
@@ -540,6 +546,12 @@ int cards_native_model_matches_game(const PooledModel* model, const GameConfig* 
  */
 int cards_native_predict(const PooledModel* model, const PriorityPosition* position, const SearchKnowledge* knowledge,
                          const PriorityAction* actions, std::size_t count, double* logits, double* value) noexcept {
+    return cards_native_predict_with_history(model, position, knowledge, nullptr, actions, count, logits, value);
+}
+
+int cards_native_predict_with_history(const PooledModel* model, const PriorityPosition* position,
+        const SearchKnowledge* knowledge, const PublicHistorySummary* history, const PriorityAction* actions,
+        std::size_t count, double* logits, double* value) noexcept {
     if (!model || !position || !value || (count && (!actions || !logits))) return 0;
     try {
         for (std::size_t i = 0; i < count; ++i) {
@@ -547,7 +559,7 @@ int cards_native_predict(const PooledModel* model, const PriorityPosition* posit
         }
         cards::detail::PooledInference inference;
         if (!inference.predict(*model, *position, position->actor(), knowledge ? *knowledge : SearchKnowledge{},
-                               {actions, count})) return 0;
+                               {actions, count}, history)) return 0;
         if (count) std::copy(inference.logits.begin(), inference.logits.end(), logits);
         *value = inference.value;
         return 1;
