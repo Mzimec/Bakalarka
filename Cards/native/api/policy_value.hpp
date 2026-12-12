@@ -9,7 +9,9 @@
 
 #include "priority.hpp"
 #include <array>
+#include <map>
 #include <span>
+#include <tuple>
 #include <vector>
 
 /*!
@@ -83,6 +85,8 @@ struct DeckFeatureEmbeddings {
 struct SparseRelationFeature {
     std::uint16_t column;
     double value;
+    auto key() const { return std::pair{column, value}; }
+    bool operator<(const SparseRelationFeature& other) const { return key() < other.key(); }
 };
 
 struct SparseRelationRow {
@@ -118,6 +122,13 @@ struct PredictionWorkspace {
     std::vector<std::size_t> depths;
     std::vector<std::vector<std::size_t>> levels;
     std::array<EntityProjection, 2> relation_endpoints, argument_endpoints;
+    using SubtreeKey = std::tuple<std::int64_t, std::int64_t, std::int64_t,
+                                  std::vector<SparseRelationFeature>, std::vector<std::size_t>>;
+    struct SubtreeEntry {
+        std::size_t identity;
+        std::vector<double> embedding;
+    };
+    std::map<SubtreeKey, SubtreeEntry> argument_subtrees;
 };
 
 void semantic_embedding(const PolicyValueWeights& weights, std::span<const double> features, std::span<double> hidden);

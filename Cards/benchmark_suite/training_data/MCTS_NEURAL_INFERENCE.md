@@ -271,6 +271,95 @@ the DLL recorded at its launch. The
 [training commands](TRAINING_COMMANDS.md) cover starting a run with
 the optimized DLL and an existing checkpoint.
 
+## Detailed kernel and subtree profiling
+
+Build the evaluation DLL from the [evaluation commands](TRAINING_COMMANDS.md),
+then run the same archived positions with `--profile-inference
+--detailed-profile --modes ranked64 ranked64-cache`. The timing rounds
+still run without instrumentation. The final profiled round samples
+sparse requirement projection, endpoint accumulation, requirement
+activation, and the argument tree matrix projection once every 67 rows.
+It also runs an empty timing scope to help interpret short wall intervals.
+Per-operator CPU samples are coarse on Windows. The direct Float32
+activation comparison uses the sampled pre-activation inputs and records
+absolute error relative to Double. Search continues to use Double.
+
+The same profiled round interns complete argument subtree inputs during
+the actual policy forward passes. It counts duplicate identities
+within a chunk and across chunks of one board, with request and turn
+breakdowns. Duplicates are measured for nodes that reached inference.
+The menu-cache arm can skip whole policy calls before this profiling
+point. Requirement feature identity counts exclude the endpoints.
+The graph counters retain the existing producer–consumer model and
+measure visible cards, scanned ability instances, links, matched entity
+pairs, assessment reuse, and inactive or unsatisfied rows by mechanic.
+
+On the nine cached searches, the audited policy calls processed
+241,494 argument nodes with 43,208 distinct board-local identities.
+About 75% of all occurrences already repeated within their own
+32-action chunk. The same searches projected 2,923,944 requirement
+rows representing 221,485 distinct feature vectors summed per board.
+Feature-only reuse therefore has more potential hits than reusing
+complete endpoint-and-feature rows, but owns a smaller part of the
+cost left after endpoint reuse.
+
+| Cached root | Argument nodes / distinct subtrees | Requirement rows / distinct feature vectors | Mean visible cards / links per board |
+| --- | ---: | ---: | ---: |
+| White–red T8 | 6,509 / 3,024 | 46,999 / 16,398 | 19.4 / 18.1 |
+| White–red T20 | 83,577 / 16,916 | 246,971 / 30,024 | 36.0 / 62.0 |
+| White–red T38 combat | 21,729 / 741 | 874,352 / 49,432 | 59.7 / 142.3 |
+| White–red T44 | 67,504 / 15,282 | 863,316 / 42,216 | 67.9 / 160.7 |
+| White–black T27 | 36,781 / 2,193 | 93,301 / 18,281 | 39.9 / 33.7 |
+
+Card-moved links accounted for 665,056 of the 874,352 requirement
+rows on the wide combat root, and 646,680 of 863,316 at T44. The
+encoder still emits trees for inactive links, giving the model their
+status and requirement features. The measurements alone don't establish
+which of those rows the model needs for strength.
+
+The average sampled wall interval was 1,089 ns for sparse feature
+projection, 972 ns for endpoint addition, 1,253 ns for Double
+activation, and 1,457 ns for the argument tree matrix. The empty
+scope averaged 910 ns. These short sampled intervals are directional.
+The same real activation inputs averaged 1,264 ns for Float32
+`tanh`, excluding conversion. All sampled absolute inputs were below
+1, the largest observed Float32 activation error was about
+`6.1e-8`, and the tested Float32 activation offered no consistent
+timing gain. The comparison covers the activation kernel only.
+
+### Argument subtree cache experiment
+
+`--modes ranked64-cache ranked64-subtree-cache` compares the same
+ranked and menu-cached search with and without a board-local subtree
+cache. It stores completed embeddings for identities that include the
+sparse features, endpoints, bundle, and ordered child identities.
+It adds the cached embedding once for each occurrence in the original
+order. The experiment retains at most 4,096 completed embeddings per
+board and keeps the mode opt-in.
+
+| Root | Baseline CPU ms | With subtree cache CPU ms | Hits |
+| --- | ---: | ---: | ---: |
+| White–red T8 | 94 | 94 | 3,485 |
+| White–red T20 | 422 | 391 | 66,661 |
+| White–red T38 priority | 984 | 922 | 16,764 |
+| White–red T38 combat | 1,172 | 1,281 | 20,988 |
+| White–red T44 | 1,172 | 1,141 | 52,222 |
+| Blue–green T8 | 47 | 31 | 299 |
+| Blue–green T15 | 94 | 94 | 2,245 |
+| White–black T10 | 47 | 31 | 1,034 |
+| White–black T27 | 234 | 234 | 34,588 |
+
+Across three timed rounds and all nine roots, the CPU-median sum was
+4.27 s versus 4.22 s. Search and value fingerprints matched in every
+pair. The 198,286 hits saved the same number of feature projections,
+tree matrix projections, and activation rows. They also added cache-key
+construction, lookup, and embedding storage. The total stored embedding
+payload over the nine profiled searches was 10.55 MiB, summed across
+boards. This excludes metadata and is separate from peak residency.
+The small aggregate gain and the slower wide combat root favor keeping
+the current default. Detailed results are under
+`Cards/artifacts/learning-evaluation-build/subtree-*.jsonl`.
+
 ## Collection verification
 
 The paired canary ran six tiered training games and four fixed-budget

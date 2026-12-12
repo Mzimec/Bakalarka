@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <random>
@@ -51,6 +52,7 @@ bool uses_sampled_search(const PriorityPosition& position, const SampledSearchCo
  */
 bool supported_agent(const MatchAgent& agent) noexcept {
     if (agent.backend == SearchBackend::modular) return !agent.model && agent.selection == SearchSelection::uct;
+    if (agent.backend == SearchBackend::neural_policy) return agent.model && agent.model->schema >= 2;
     if (agent.backend == SearchBackend::perfect_information) {
         return !agent.model && agent.selection == SearchSelection::uct && agent.iterations >= 1 && agent.iterations <= 1000000
             && agent.depth >= 1 && agent.depth <= search_depth_limit;
@@ -249,14 +251,33 @@ int cards_priority_candidate_search(const PriorityPosition* position, const Samp
     return candidate_search(position, config, options, output, plan, capacity, count, work, nullptr, neural_default_forward);
 }
 
-int cards_priority_neural_search(const PriorityPosition* position, const SampledSearchConfig* config,
+int cards_priority_neural_search_v2(const PriorityPosition* position, const SampledSearchConfig* config,
         const CandidateSearchOptions* options, int forward_options, SampledSearchResult* output, PriorityAction* plan,
         std::size_t capacity, std::size_t* count, NeuralSearchWork* work) noexcept {
     if (!config || !config->model || config->model->schema != 4
-            || (forward_options & ~(neural_repeat_board | neural_default_forward))) return 0;
+            || (forward_options & ~(neural_repeat_board | neural_default_forward | neural_detailed_profile
+                                    | neural_cache_argument_subtrees))) return 0;
     if (work) *work = {};
     return candidate_search(position, config, options, output, plan, capacity, count, work ? &work->search : nullptr,
                             work, forward_options);
+}
+
+int cards_priority_neural_search(const PriorityPosition* position, const SampledSearchConfig* config,
+        const CandidateSearchOptions* options, int forward_options, SampledSearchResult* output, PriorityAction* plan,
+        std::size_t capacity, std::size_t* count, NeuralSearchWorkV1* work) noexcept {
+    if (!work) return cards_priority_neural_search_v2(position, config, options, forward_options, output, plan, capacity, count, nullptr);
+    NeuralSearchWork detail{};
+    const auto status = cards_priority_neural_search_v2(position, config, options, forward_options, output, plan, capacity, count, &detail);
+    static_assert(sizeof(work->forward) == offsetof(NeuralForwardWork, requirement_features));
+    work->search = detail.search;
+    std::memcpy(&work->forward, &detail.forward, sizeof(work->forward));
+    work->leaf_predictions = detail.leaf_predictions;
+    work->unique_leaf_inputs = detail.unique_leaf_inputs;
+    work->policy_leaf_overlap = detail.policy_leaf_overlap;
+    work->leaf_calls_with_prior_value = detail.leaf_calls_with_prior_value;
+    work->trajectory_paths_fingerprint = detail.trajectory_paths_fingerprint;
+    work->root_visits_fingerprint = detail.root_visits_fingerprint;
+    return status;
 }
 
 int cards_priority_choose_ranked_plan(PriorityPosition* position, const SampledSearchConfig* config,
@@ -401,9 +422,11 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
             policies[i].reset(cards_modular_create());
             if (!policies[i]) throw std::bad_alloc{};
         }
-        const bool track_history = history_training || belief_observer
-            || (external_seat != 0 && information_backend(agents[0].backend))
-            || (external_seat != 1 && information_backend(agents[1].backend));
+        const auto observes_history = [&](int seat) {
+            return external_seat != seat && (information_backend(agents[seat].backend)
+                || agents[seat].backend == SearchBackend::neural_policy);
+        };
+        const bool track_history = history_training || belief_observer || observes_history(0) || observes_history(1);
         std::unique_ptr<SearchHistory, decltype(&cards_priority_history_destroy)> history(
             track_history ? cards_priority_history_create() : nullptr, &cards_priority_history_destroy);
         if (track_history && !history) throw std::bad_alloc{};
@@ -422,6 +445,7 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
         std::vector<RootActionStatistics> root_rows;
         std::vector<PriorityAction> plan;
         std::vector<PriorityAction> external_menu;
+        std::unique_ptr<PooledInference> direct_policy;
         std::array<CastScheduler, 2> schedulers;
         std::size_t next_action = 0;
         int bounded_plan_actor = no_target;
@@ -452,6 +476,7 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                 break;
             }
             const auto started = observer || budget_ns ? Clock::now() : Clock::time_point{};
+            const bool policy_only = actor != external_seat && agents[actor].backend == SearchBackend::neural_policy;
             int count = 0;
             PriorityAction action{};
             external_menu.clear();
@@ -471,6 +496,7 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                 position->enumerate_sampled_search([&](PriorityAction candidate) {
                     if (!count) action = candidate;
                     ++count;
+                    if (policy_only) external_menu.push_back(candidate);
                     if (tiered_budget) {
                         const bool mana_action = candidate.kind == code(ActionKind::tap_mana)
                             || (candidate.kind == code(ActionKind::activate)
@@ -503,6 +529,24 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                 action = *scheduled;
             } else if (count > 1 && policies[actor]) {
                 if (!cards_modular_choose(policies[actor].get(), position.get(), &action)) break;
+            } else if (count > 1 && policy_only) {
+                if (image->phase == code(Phase::pregame)) {
+                    if (auto keep = std::ranges::find(external_menu, code(ActionKind::keep), &PriorityAction::kind);
+                            keep != external_menu.end()) action = *keep;
+                } else {
+                    if (!direct_policy) direct_policy = std::make_unique<PooledInference>();
+                    if (direct_policy->predict(*agents[actor].model, *position, actor, knowledge, external_menu,
+                                               cards_priority_public_history(history.get(), position.get()))
+                            && std::ranges::all_of(direct_policy->logits, [](double score) { return std::isfinite(score); })) {
+                        action = external_menu[std::ranges::max_element(direct_policy->logits) - direct_policy->logits.begin()];
+                        search.neural_priors = 1;
+                    } else {
+                        action = *std::ranges::max_element(external_menu, {}, [&](const auto& candidate) {
+                            return position->prior_score(candidate);
+                        });
+                        search.heuristic_priors = 1;
+                    }
+                }
             } else if (count > 1) {
                 auto& config = configs[actor];
                 config.knowledge = knowledge;

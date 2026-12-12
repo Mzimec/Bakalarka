@@ -11,6 +11,7 @@
 #include <cmath>
 #include <map>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 
 namespace cards::detail {
@@ -513,15 +514,17 @@ struct EntityEncoder {
     std::size_t deck_relation_offset = 0;
     std::size_t dense_requirement_count = 0;
     bool dense_requirements, sparse_arguments;
+    NeuralForwardWork* detailed_work;
 
     EntityEncoder(const PooledModel& model, const PriorityPosition& position, int actor,
                   const SearchKnowledge& knowledge, EntityWorkspace& workspace, bool dense = false,
-                  RequirementPredictionProfile* profile = nullptr, bool sparse = false)
+                  RequirementPredictionProfile* profile = nullptr, bool sparse = false, NeuralForwardWork* detail = nullptr)
         : model(model), p(position), viewer(actor), view(position, actor, knowledge, -1, false, model.extended_entities),
           workspace(workspace),
           state(workspace.state), entities(workspace.entities), relations(workspace.relations), actions(workspace.actions),
           arguments(workspace.arguments), relation_requirements(workspace.requirements), visible(workspace.visible),
-          links(workspace.links), checks(workspace.checks), dense_requirements(dense), sparse_arguments(sparse) {
+          links(workspace.links), checks(workspace.checks), dense_requirements(dense), sparse_arguments(sparse),
+          detailed_work(detail) {
         workspace.reset(entity_widths[model.schema - 1]);
         relations.profile = profile;
         relation_requirements.profile = profile;
@@ -734,6 +737,7 @@ struct EntityEncoder {
         std::array<std::vector<Producer>, live_event_count> producers;
         for (int card = 0; card < static_cast<int>(visible.size()); ++card) {
             const auto range = visible[card].profile->abilities;
+            if (detailed_work) detailed_work->graph_abilities += range.end - range.begin;
             for (int ability = range.begin; ability < range.end; ++ability) {
                 const auto signals = live_abilities[ability].produces;
                 for (int signal = signals.begin; signal < signals.end; ++signal) {
@@ -1003,6 +1007,12 @@ struct EntityEncoder {
 
     void relation_tree(const LiveLink& link, int id, int parent = -1, int depth = 0, int index = 0) {
         const auto& check = checks[id];
+        if (detailed_work) {
+            static_assert(live_event_count <= 32);
+            ++detailed_work->requirement_rows_by_mechanic[link.event];
+            detailed_work->graph_unsatisfied_rows += check.status == unsatisfied;
+            detailed_work->graph_inactive_rows += link.status == 2;
+        }
         constexpr int prefix = 20;
         static_assert(prefix + tactical_prefix + requirement_width <= std::numeric_limits<std::uint16_t>::max());
         const int source = visible[link.source].entity, target = visible[link.target].entity;
@@ -1058,6 +1068,17 @@ struct EntityEncoder {
             row_count += 1 + requirement_tree_sizes[recipe] + requirement_tree_sizes[payoff];
         }
         if (!dense_requirements) relation_requirements.reserve(row_count);
+        if (detailed_work) {
+            std::set<std::pair<int, int>> pairs;
+            for (const auto& link : links) {
+                pairs.emplace(link.source, link.target);
+                detailed_work->graph_inactive_links += link.status == 2;
+            }
+            detailed_work->graph_visible_cards += visible.size();
+            detailed_work->graph_links += links.size();
+            detailed_work->graph_entity_pairs += pairs.size();
+            detailed_work->graph_unique_assessments += assessments.size();
+        }
         for (const auto& link : links) {
             relation_tree(link, link.check);
         }
@@ -1400,7 +1421,8 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
     // Schema 4 uses the measured workspace path. Raw batches and older models keep their original arithmetic.
     const int projection_options = model.schema == 4 ? forward_options : 0;
     EntityEncoder encoder(model, position, viewer, knowledge, *workspace, dense, track_growth ? profile : nullptr,
-                          (projection_options & neural_sparse_arguments) != 0);
+                          (projection_options & neural_sparse_arguments) != 0,
+                          (forward_options & neural_detailed_profile) ? forward_work : nullptr);
     if (!encoder.board(history, true)) return false;
     if (search_work) search_work->state_encoding_ns += finish();
     const std::array decks{encoder.cached_decks[0].get(), encoder.cached_decks[1].get()};
@@ -1460,7 +1482,7 @@ int cards_predict_neural_menu(const PooledModel* model, const PriorityPosition* 
         std::size_t count, int forward_options, double* logits, double* value) noexcept {
     if (!model || model->schema != 4 || !position || viewer < 0 || viewer > 1 || !value
             || (count && (!actions || !logits || viewer != position->actor()))
-            || (forward_options & ~(neural_repeat_board | neural_default_forward))) return 0;
+            || (forward_options & ~(neural_repeat_board | neural_default_forward | neural_cache_argument_subtrees))) return 0;
     try {
         std::unique_ptr<cards::detail::EntityWorkspace> workspace;
         const auto visible = knowledge ? *knowledge : SearchKnowledge{};

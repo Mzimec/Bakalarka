@@ -270,7 +270,7 @@ void test_neural_action_chunk_reuse(const PooledModel* model) {
     std::array<NeuralSearchWork, 2> work{};
     std::array<SampledSearchResult, 2> results{};
     for (int repeat = 0; repeat < 2; ++repeat) {
-        require(cards_priority_neural_search(position.get(), &settings, &options, repeat, &results[repeat],
+        require(cards_priority_neural_search_v2(position.get(), &settings, &options, repeat, &results[repeat],
                     plans[repeat].data(), plans[repeat].size(), &lengths[repeat], &work[repeat])
                 && results[repeat].neural_priors > 0,
                 "neural action chunk fixture must exercise the policy head");
@@ -301,7 +301,8 @@ void test_neural_action_chunk_reuse(const PooledModel* model) {
     require(predict(0, actor, menu, reference.data(), reference_value)
                 && predict(0, 1 - actor, {}, nullptr, opponent_reference), "baseline neural predictions failed");
     for (const int flags : {int(neural_relation_endpoints), neural_relation_endpoints | neural_argument_endpoints,
-                            int(neural_default_forward), neural_default_forward | neural_repeat_board}) {
+                            int(neural_default_forward), neural_default_forward | neural_repeat_board,
+                            neural_default_forward | neural_cache_argument_subtrees}) {
         require(predict(flags, actor, menu, projected.data(), projected_value)
                     && predict(flags, 1 - actor, {}, nullptr, opponent_projected)
                     && numerically_equal(reference_value, projected_value)

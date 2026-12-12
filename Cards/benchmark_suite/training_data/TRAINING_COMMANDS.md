@@ -186,3 +186,43 @@ the ten matchups. To warm-start from a later generation, point
 `--initial-model` and `--initial-checkpoint` at that generation's model
 and optimizer checkpoint. Keep the original `--arena-reference-model`
 when comparing generations against the same starting reference.
+
+## Measure playing strength across generations
+
+The learning-curve tool reads completed generations from their run
+manifests. Pass multiple runs in teacher-chain order when a run started
+from the final candidate of a previous run. It records selected-epoch
+metrics and collection CPU hours, and evaluates the checkpoint that
+first crosses each specified training-game milestone. It uses the same
+seed stream and swaps seats in every pair. The fixed reference and the
+previous-generation candidate have separate result curves.
+Pass only the earlier run until the next run has created its manifest.
+The evaluation uses the latest named run's deck visibility by default.
+
+```powershell
+$arenaBuild = 'Cards/artifacts/learning-evaluation-build'
+cmake -S . -B $arenaBuild -G 'Visual Studio 17 2022' -A x64 -DBUILD_TESTING=ON
+cmake --build $arenaBuild --config Release --target cards_priority --parallel 3 -- /nodeReuse:false
+& $python -B Cards/benchmark_suite/training_data/learning_curve.py `
+    --run "$runs/cached-neural-cycle-20261212" --run "$runs/sparse-neural-cycle-20261212" `
+    --library "$arenaBuild/Release/cards_priority.dll" `
+    --output "$arenaBuild/learning-curve" --jobs 2 --pairs-per-matchup 10 `
+    --milestones 1000 5000 10000 25000 50000 100000 `
+    --budgets policy 24 128 256 12ms 50ms 100ms
+```
+
+Use `--summary-only` for archived fit metrics and collection cost
+without running more games. For a deck-specific slice, add
+`--deck red` with a distinct output directory. The report indicates
+whether that deck appeared in the current training split. A true
+held-out evaluation requires excluding it throughout the teacher chain.
+
+Policy-only play scores the visible atomic menu without search or a
+learned value decision. It keeps the opening hand and records a
+heuristic fallback when the native model cannot encode a menu. Search
+arms use identical settings on both seats. Timed runs report actual
+trajectories, search wall time, and deadline overshoot per agent. Opening
+searches are counted separately for overshoot because they use their
+own fixed opening budget. The deadline is cooperative, so move generation,
+sampling, or a full trajectory can finish after it. Use the paired
+interval and completion count when interpreting each point.

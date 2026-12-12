@@ -1025,6 +1025,7 @@ def fair_replay_rows(paths, capacity, seed):
 
 
 def fit(args):
+    wall_started, cpu_started = perf_counter_ns(), process_time_ns()
     directory = args.data.resolve()
     manifest = json.loads((directory / "dataset.json").read_text(encoding="utf-8"))
     extended = manifest.get("format", 0) >= 3
@@ -1230,6 +1231,7 @@ def fit(args):
     for key in ("logits", "values"):
         np.testing.assert_allclose(reference[key], native[key], atol=1e-10, rtol=1e-10)
     args.checkpoint.with_suffix(".metrics.json").write_text(json.dumps(dict(
+        wall_seconds=(perf_counter_ns() - wall_started) / 1e9, cpu_seconds=(process_time_ns() - cpu_started) / 1e9,
         train_games=games, train_examples=examples, validation_games=validation_games,
         replay_capacity=args.replay_capacity, fit_examples=sum(map(len, selected.values())) if selected is not None else examples,
         validation_examples=validation_examples, encoder=f"schema-{schema}", stopped_early=len(metrics) - 1 < args.epochs,

@@ -25,15 +25,22 @@ MODES = {
     "random32x16": (32, 16, 0),
 }
 FORWARD_OPTIONS = {"ranked64-repeat": 1, "ranked64-original": 0, "ranked64-relation": 2, "ranked64-endpoints": 6,
-                   "ranked64-semantics": 14}
+                   "ranked64-semantics": 14, "ranked64-subtree": 94}
 NEURAL_MODES = ("ranked64-original", "ranked64-relation", "ranked64-endpoints", "ranked64-semantics", "ranked64",
                 "ranked64-original-cache", "ranked64-cache")
 FORWARD_STAGES = ("semantic", "entity", "entity_pool", "relation", "requirement", "relation_pool",
                   "global_state", "argument", "argument_tree", "action", "policy", "value")
+DETAIL_STAGES = ("requirement_features", "requirement_endpoints", "requirement_activation", "argument_tree_matrix",
+                 "requirement_float_activation", "sampled_timer_overhead", "argument_subtree_lookup")
 FORWARD_COUNTS = ("batches", "state_batches", "reused_state_batches", "workspace_allocations", "workspace_bytes",
                   "relation_endpoint_projections", "relation_endpoint_reuses",
                   "argument_endpoint_projections", "argument_endpoint_reuses", "argument_semantic_reuses",
                   "argument_feature_cells", "argument_nonzeros")
+DETAIL_COUNTS = ("requirement_nonzeros", "requirement_activation_lanes", "argument_tree_products",
+                 "requirement_feature_rows", "unique_requirement_features", "argument_subtrees",
+                 "unique_argument_subtrees", "duplicate_subtrees_in_chunk")
+GRAPH_COUNTS = ("graph_visible_cards", "graph_abilities", "graph_links", "graph_inactive_links",
+                "graph_entity_pairs", "graph_unique_assessments", "graph_unsatisfied_rows", "graph_inactive_rows")
 LEAF_COUNTS = ("leaf_predictions", "unique_leaf_inputs", "policy_leaf_overlap", "leaf_calls_with_prior_value")
 STAGES = ("atomic", "combat", "ranking", "requests", "mana", "filtering",
           "policy", "value", "apply", "rollback", "sampling", "tree")
@@ -72,18 +79,37 @@ class ForwardStage(c.Structure):
 class ForwardWork(c.Structure):
     _fields_ = [(name, ForwardStage) for name in FORWARD_STAGES]
     _fields_ += [(name, c.c_uint64) for name in FORWARD_COUNTS]
+    _fields_ += [(name, ForwardStage) for name in DETAIL_STAGES] + [(name, c.c_uint64) for name in DETAIL_COUNTS]
+    _fields_ += [("activation_ranges", c.c_uint64 * 5)]
+    _fields_ += [("float_activation_abs_error", c.c_double), ("float_activation_max_error", c.c_double)]
+    _fields_ += [(name, c.c_uint64) for name in GRAPH_COUNTS] + [("requirement_rows_by_mechanic", c.c_uint64 * 32)]
+    _fields_ += [(name, c.c_uint64) for name in ("subtree_cache_hits", "subtree_cache_bytes", "subtree_cached_embeddings")]
+
+
+class SubtreeWork(c.Structure):
+    _fields_ = [(name, c.c_uint64) for name in ("nodes", "unique", "within_chunk_duplicates")]
 
 
 class NeuralWork(c.Structure):
     search_counts = (*LEAF_COUNTS, "trajectory_paths_fingerprint", "root_visits_fingerprint")
     _fields_ = [("search", Work), ("forward", ForwardWork)] + [(name, c.c_uint64) for name in search_counts]
+    _fields_ += [("subtrees_by_request", SubtreeWork * 20), ("subtrees_by_turn", SubtreeWork * 3)]
 
     def report(self):
         return {
             **{name: {field: getattr(getattr(self.forward, name), field) for field, _ in ForwardStage._fields_}
-               for name in FORWARD_STAGES},
-            **{name: getattr(self.forward, name) for name in FORWARD_COUNTS},
+               for name in (*FORWARD_STAGES, *DETAIL_STAGES)},
+            **{name: getattr(self.forward, name) for name in (*FORWARD_COUNTS, *DETAIL_COUNTS, *GRAPH_COUNTS)},
             **{name: getattr(self, name) for name in self.search_counts},
+            "activation_ranges": list(self.forward.activation_ranges),
+            "float_activation_mean_error": self.forward.float_activation_abs_error / max(1, sum(self.forward.activation_ranges)),
+            "float_activation_max_error": self.forward.float_activation_max_error,
+            "requirement_rows_by_mechanic": {i: count for i, count in enumerate(self.forward.requirement_rows_by_mechanic) if count},
+            **{name: getattr(self.forward, name) for name in ("subtree_cache_hits", "subtree_cache_bytes",
+                                                              "subtree_cached_embeddings")},
+            **{name: {i: {field: getattr(row, field) for field, _ in SubtreeWork._fields_}
+                      for i, row in enumerate(getattr(self, name)) if row.nodes}
+               for name in ("subtrees_by_request", "subtrees_by_turn")},
         }
 
 
@@ -97,8 +123,8 @@ def candidate_options(mode):
     return MODES[mode]
 
 
-def compare(dll, position, config, modes, repeats, profile_inference):
-    function = dll.cards_priority_neural_search if profile_inference else dll.cards_priority_candidate_search
+def compare(dll, position, config, modes, repeats, profile_inference, detailed_profile=False):
+    function = dll.cards_priority_neural_search_v2 if profile_inference else dll.cards_priority_candidate_search
     before = dll.cards_priority_hash(position)
     output, count = Result(), c.c_size_t()
     plan = (native._Action * 4096)()
@@ -113,7 +139,8 @@ def compare(dll, position, config, modes, repeats, profile_inference):
             name = modes[i]
             row = scores[name]
             cpu, wall = process_time_ns(), perf_counter_ns()
-            extra = (option_flags(name),) if profile_inference else ()
+            flags = option_flags(name) | (32 if detailed_profile and profiling else 0)
+            extra = (flags,) if profile_inference else ()
             ok = function(position, c.byref(config), c.byref(settings[name]), *extra, c.byref(output), plan,
                           len(plan), c.byref(count), c.byref(work) if profiling else None)
             wall, cpu = perf_counter_ns() - wall, process_time_ns() - cpu
@@ -140,7 +167,7 @@ def compare(dll, position, config, modes, repeats, profile_inference):
                 row["cpu_ns"].append(cpu)
                 row["wall_ns"].append(wall)
     for name in modes:
-        reference = name.removesuffix("-cache")
+        reference = name.replace("-subtree", "") if "-subtree" in name else name.removesuffix("-cache")
         if name != reference and reference in scores:
             cached, baseline = scores[name], scores[reference]
             if (cached["result"] != baseline["result"]
@@ -260,12 +287,16 @@ def main():
     parser.add_argument("--combat", action="store_true", help="capture the first searched attack or block in each turn")
     parser.add_argument("--iterations", type=native.count_arg, default=128)
     parser.add_argument("--repeats", type=native.count_arg, default=2)
-    parser.add_argument("--modes", choices=tuple(dict.fromkeys((*MODES, *NEURAL_MODES, *FORWARD_OPTIONS))), nargs="+")
+    parser.add_argument("--modes", choices=tuple(dict.fromkeys((*MODES, *NEURAL_MODES, *FORWARD_OPTIONS,
+                                                               "ranked64-subtree-cache"))), nargs="+")
     parser.add_argument("--profile-inference", action="store_true", help="profile the Schema 4 forward pass and leaf reuse")
+    parser.add_argument("--detailed-profile", action="store_true", help="also sample kernel timings and audit subtree identities")
     parser.add_argument("--width-model", action="append", type=Path, default=[],
                         help="profile this additional model on the same visible atomic root menu")
     args = parser.parse_args()
     modes = args.modes or (NEURAL_MODES if args.profile_inference else list(MODES))
+    if args.detailed_profile and not args.profile_inference:
+        parser.error("--detailed-profile requires --profile-inference")
     if any(name not in MODES for name in modes) and not args.profile_inference:
         parser.error("forward ablations require --profile-inference")
     with args.actions.open(encoding="utf-8") as stream:
@@ -281,7 +312,7 @@ def main():
     library = args.library.resolve()
     native.initialize(library, None, tuple(archive["budget"]))
     dll = bind_replay(library)
-    function = dll.cards_priority_neural_search if args.profile_inference else dll.cards_priority_candidate_search
+    function = dll.cards_priority_neural_search_v2 if args.profile_inference else dll.cards_priority_candidate_search
     extra = (c.c_int,) if args.profile_inference else ()
     function.argtypes = (c.c_void_p, c.POINTER(native.Config), c.POINTER(native.CandidateSearchOptions), *extra,
                          c.POINTER(Result), c.POINTER(native._Action), c.c_size_t, c.POINTER(c.c_size_t),
@@ -313,7 +344,8 @@ def main():
         worlds, _, depth, settlement = archive["budget"]
         with args.output.open("x", encoding="utf-8", buffering=1) as output:
             output.write(json.dumps(dict(archive=archive, library=native.digest(args.library), modes=modes,
-                                         turns=args.turn, iterations=args.iterations, repeats=args.repeats)) + "\n")
+                                         turns=args.turn, iterations=args.iterations, repeats=args.repeats,
+                                         detailed_profile=args.detailed_profile)) + "\n")
             for event in events:
                 actor, turn, phase, decision = (event[name] for name in ("actor", "turn", "phase", "decision"))
                 if (before.turn, before.phase, dll.cards_priority_actor(position)) != (turn, phase, actor):
@@ -321,7 +353,7 @@ def main():
                 if turn in wanted and event["trajectories"] and decision in decisions:
                     config = native.Config(seeds[actor], worlds, args.iterations, depth, knowledge,
                                            3, settlement, model, history, 3)
-                    scores = compare(dll, position, config, modes, args.repeats, args.profile_inference)
+                    scores = compare(dll, position, config, modes, args.repeats, args.profile_inference, args.detailed_profile)
                     battlefield = sum(card.zone == 3 for card in before.cards[:before.card_count])
                     row = dict(turn=turn, phase=phase, decision=decision, actor=actor,
                                battlefield=battlefield, seed=seeds[actor], modes=scores)

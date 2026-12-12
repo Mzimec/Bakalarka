@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import random
 from statistics import mean
-from time import perf_counter
+from time import perf_counter, process_time
 
 import train_native as native
 from game.simulation.native_match import _Observer
@@ -17,7 +17,12 @@ NEURAL_PRIOR = 16  # SearchBackend::ismcts_neural_prior
 ISMCTS = 0       # SearchBackend::ismcts
 FINAL_NEURAL_VALUE = 54  # SearchBackend::ismcts_final_neural_value
 BOUNDED_FINAL_NEURAL_VALUE = 55  # SearchBackend::ismcts_final_neural_bounded
+DIRECT_POLICY = 56  # SearchBackend::neural_policy
+PREGAME = 16
 OUTCOMES = ("win", "draw", "turn_limit", "decision_limit")
+WORK_SUMS = ("searches", "trajectories", "advances", "search_wall_ns", "opening_searches", "opening_trajectories",
+             "timed_searches", "deadline_overshoots", "deadline_overshoot_ns", "policy_calls", "policy_wall_ns")
+WORK_MAXIMA = ("max_search_wall_ns", "max_deadline_overshoot_ns")
 _learner_backend = NEURAL_PRIOR
 _baseline_backend = NEURAL_PRIOR
 _baseline_model = None
@@ -26,12 +31,14 @@ _candidate_settings = None
 
 
 def initialize(library, model, budget, neural_value, baseline_model=None, clock_ms=0, final_neural_value=False,
-               bounded_candidate=False, candidate_settings=None, baseline_candidate_settings=None):
+               bounded_candidate=False, candidate_settings=None, baseline_candidate_settings=None, policy_only=False):
     global _learner_backend, _baseline_backend, _baseline_model, _clock_ns, _candidate_settings
     _baseline_backend = (FINAL_NEURAL_VALUE if final_neural_value else ISMCTS) if neural_value else NEURAL_PRIOR
     if candidate_settings is not None:
         _baseline_backend = BOUNDED_FINAL_NEURAL_VALUE
     _learner_backend = BOUNDED_FINAL_NEURAL_VALUE if bounded_candidate else _baseline_backend
+    if policy_only:
+        _learner_backend = _baseline_backend = DIRECT_POLICY
     native.initialize(library, model, budget)
     _baseline_model = None
     if baseline_model:
@@ -65,14 +72,28 @@ def play_pair(task):
         agents = (native._Agent * 2)(*[learner if index == seat else baseline for index in range(2)])
         report = native._Report()
         neural_priors = prior_fallbacks = neural_values = value_fallbacks = baseline_priors = baseline_values = 0
-        search_wall_ns = [0, 0]
+        telemetry = [{name: 0 for name in (*WORK_SUMS[3:], *WORK_MAXIMA)} for _ in range(2)]
 
         @_Observer
         def observe(_, pointer):
             nonlocal neural_priors, prior_fallbacks, neural_values, value_fallbacks, baseline_priors, baseline_values
             event = pointer.contents
+            work = telemetry[event.actor]
             if event.trajectories:
-                search_wall_ns[event.actor] += event.elapsed_ns
+                work["search_wall_ns"] += event.elapsed_ns
+                work["max_search_wall_ns"] = max(work["max_search_wall_ns"], event.elapsed_ns)
+                if event.phase == PREGAME:
+                    work["opening_searches"] += 1
+                    work["opening_trajectories"] += event.trajectories
+                elif _clock_ns:
+                    overshoot = max(0, event.elapsed_ns - _clock_ns)
+                    work["timed_searches"] += 1
+                    work["deadline_overshoots"] += int(overshoot > 0)
+                    work["deadline_overshoot_ns"] += overshoot
+                    work["max_deadline_overshoot_ns"] = max(work["max_deadline_overshoot_ns"], overshoot)
+            elif event.neural_priors or event.heuristic_priors:
+                work["policy_calls"] += 1
+                work["policy_wall_ns"] += event.elapsed_ns
             if event.actor == seat:
                 neural_priors += event.neural_priors
                 prior_fallbacks += event.heuristic_priors
@@ -83,7 +104,7 @@ def play_pair(task):
                 baseline_values += event.neural_values
             return 1
 
-        start = perf_counter()
+        start, started_cpu = perf_counter(), process_time()
         arguments = (c.byref(game), agents, *limits, c.byref(report), observe, None)
         if _candidate_settings is not None:
             seat_options = (native.CandidateSearchOptions * 2)()
@@ -93,18 +114,17 @@ def play_pair(task):
         else:
             ok = (native._library.cards_play_timed_match(*arguments, _clock_ns) if _clock_ns
                   else native._library.cards_play_match(*arguments, 0))
-        seconds = perf_counter() - start
+        seconds, cpu_seconds = perf_counter() - start, process_time() - started_cpu
         if (not ok or not 0 <= report.status < len(OUTCOMES) or (not _baseline_model and (baseline_priors or baseline_values))
                 or (_learner_backend == NEURAL_PRIOR and (neural_values or baseline_values))):
             raise RuntimeError(f"Match {colors}, seed {seed}, seat {seat} returned {ok}, status {report.status}, "
                                f"neural values {neural_values}/{baseline_values}.")
         opponent = "baseline" if _baseline_model else "heuristic"
         winner = (opponent if report.lost_players & (1 << seat) else "neural") if report.status == 0 else OUTCOMES[report.status]
-        work = {role: dict({name: getattr(report, name)[index] for name in ("searches", "trajectories", "advances")},
-                           search_wall_ns=search_wall_ns[index])
+        work = {role: {**{name: getattr(report, name)[index] for name in WORK_SUMS[:3]}, **telemetry[index]}
                 for role, index in (("candidate", seat), ("opponent", 1 - seat))}
         results.append(dict(matchup="/".join(colors), seed=seed, starting_seat=repeat % 2, neural_seat=seat,
-                            winner=winner, turns=report.turn, seconds=seconds, neural_priors=neural_priors,
+                            winner=winner, turns=report.turn, seconds=seconds, cpu_seconds=cpu_seconds, neural_priors=neural_priors,
                             prior_fallbacks=prior_fallbacks, neural_values=neural_values, value_fallbacks=value_fallbacks,
                             baseline_priors=baseline_priors, baseline_values=baseline_values, work=work))
     return results
@@ -125,12 +145,13 @@ def summarize(games, pairs_by_matchup, start, args):
     scores = [score for group in groups.values() for score in group]
     bootstrap = sorted(mean(score for group in groups.values() for score in rng.choices(group, k=len(group)))
                        for _ in range(6000)) if scores else []
-    work = {role: {field: sum(game["work"][role][field] for game in games)
-                   for field in ("searches", "trajectories", "advances", "search_wall_ns")}
+    work = {role: {**{field: sum(game["work"][role][field] for game in games) for field in WORK_SUMS},
+                   **{field: max(game["work"][role][field] for game in games) for field in WORK_MAXIMA}}
             for role in ("candidate", "opponent")}
     return dict(budget=dict(worlds=args.worlds, iterations=args.iterations, depth=args.depth, settlement=8,
                             clock_ms=args.clock_ms, turn_limit=args.turn_limit, decision_limit=args.decision_limit),
                 neural_leaf_evaluation=args.neural_value, final_neural_value=args.final_neural_value,
+                policy_only=args.policy_only,
                 bounded_candidate=args.bounded_candidate,
                 candidate_settings=args.candidate_settings,
                 baseline_candidate_settings=args.baseline_candidate_settings,
@@ -151,7 +172,7 @@ def summarize(games, pairs_by_matchup, start, args):
                 baseline_priors=sum(game["baseline_priors"] for game in games),
                 baseline_values=sum(game["baseline_values"] for game in games),
                 heuristic_value_fallbacks=sum(game["value_fallbacks"] for game in games),
-                work=work, elapsed_seconds=perf_counter() - start)
+                work=work, cpu_seconds=sum(game["cpu_seconds"] for game in games), elapsed_seconds=perf_counter() - start)
 
 
 def main():
@@ -173,6 +194,7 @@ def main():
     parser.add_argument("--seed", type=int, default=101_000_003)
     parser.add_argument("--open-lists", action="store_true", help="expose both deck profiles to schema 4")
     parser.add_argument("--jobs", type=native.count_arg, default=8)
+    parser.add_argument("--policy-only", action="store_true", help="score the current menu with both models without search")
     parser.add_argument("--neural-value", action="store_true", help="use the neural value head at leaves as well")
     parser.add_argument("--final-neural-value", action="store_true", help="evaluate only the final nonterminal leaf")
     parser.add_argument("--bounded-candidate", action="store_true",
@@ -183,6 +205,8 @@ def main():
                         metavar=("ROOT_WIDTH", "INTERNAL_WIDTH", "CACHE"),
                         help="override ranked, uncached baseline settings in a candidate experiment")
     args = parser.parse_args()
+    if args.policy_only and (not args.baseline_model or args.neural_value or args.clock_ms or args.candidate_settings):
+        parser.error("--policy-only requires two models and an untimed match without search options")
     if args.final_neural_value and not args.neural_value:
         parser.error("--final-neural-value requires --neural-value")
     if args.bounded_candidate and not args.final_neural_value:
@@ -223,7 +247,7 @@ def main():
         max_workers=args.jobs, initializer=initialize,
         initargs=(args.library, args.model, (args.worlds, args.iterations, args.depth, 8), args.neural_value,
                   args.baseline_model, args.clock_ms, args.final_neural_value, args.bounded_candidate,
-                  args.candidate_settings, args.baseline_candidate_settings)
+                  args.candidate_settings, args.baseline_candidate_settings, args.policy_only)
     ) as pool:
         futures = [pool.submit(play_pair, task) for task in tasks]
         try:

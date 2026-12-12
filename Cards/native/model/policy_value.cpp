@@ -12,6 +12,7 @@
 #include <cmath>
 #include <ctime>
 #include <limits>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -240,13 +241,44 @@ void encode_sparse(WriteRow result, const Layer& layer, std::span<const cards::d
 void embed_requirement_relation(WriteRow result, const Layer& layer, std::size_t feature_width,
                                 const cards::detail::SparseRelationRow& row,
                                 std::span<const cards::detail::SparseRelationFeature> features,
-                                EndpointProjections& projections) {
+                                EndpointProjections& projections, NeuralForwardWork* sampled = nullptr) {
     const auto hidden = result.size();
-    encode_sparse(result, layer, features.subspan(row.offset, row.count));
+    {
+        ForwardTimer timing(sampled, &NeuralForwardWork::requirement_features, 1);
+        encode_sparse(result, layer, features.subspan(row.offset, row.count));
+    }
     const auto* endpoints = layer.weights + feature_width * hidden;
-    projections.accumulate(result, row.source, 0, endpoints);
-    projections.accumulate(result, row.target, 1, endpoints + hidden * hidden);
-    activate(result);
+    {
+        ForwardTimer timing(sampled, &NeuralForwardWork::requirement_endpoints, 1);
+        projections.accumulate(result, row.source, 0, endpoints);
+        projections.accumulate(result, row.target, 1, endpoints + hidden * hidden);
+    }
+    if (sampled) {
+        {
+            ForwardTimer overhead(sampled, &NeuralForwardWork::sampled_timer_overhead, 1);
+        }
+        for (const double value : result) {
+            const auto magnitude = std::abs(value);
+            ++sampled->activation_ranges[(magnitude >= .25) + (magnitude >= 1.) + (magnitude >= 2.) + (magnitude >= 4.)];
+        }
+        std::vector<float> approximate(hidden);
+        std::ranges::transform(result, approximate.begin(), [](double value) { return static_cast<float>(value); });
+        {
+            ForwardTimer timing(sampled, &NeuralForwardWork::requirement_float_activation, 1);
+            for (float& value : approximate) value = std::tanh(value);
+        }
+        {
+            ForwardTimer timing(sampled, &NeuralForwardWork::requirement_activation, 1);
+            activate(result);
+        }
+        for (std::size_t i = 0; i < hidden; ++i) {
+            const auto error = std::abs(result[i] - approximate[i]);
+            sampled->float_activation_abs_error += error;
+            sampled->float_activation_max_error = std::max(sampled->float_activation_max_error, error);
+        }
+    } else {
+        activate(result);
+    }
 }
 
 ReadRow semantic_row(const Rows& rows, std::size_t i, std::size_t bundles, std::size_t hidden,
@@ -336,10 +368,26 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         }
     }
     add_relations(deck_relation_offset, b.relations.count);
+    auto* detail = (forward_options & neural_detailed_profile) ? work : nullptr;
+    constexpr std::size_t sample_stride = 67;
+    if (detail) {
+        using Features = std::span<const cards::detail::SparseRelationFeature>;
+        const auto less = [](Features a, Features b) {
+            return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end());
+        };
+        std::set<Features, decltype(less)> unique;
+        for (const auto& requirement : requirements.rows) {
+            unique.insert(requirements.features.subspan(requirement.offset, requirement.count));
+            detail->requirement_nonzeros += requirement.count;
+        }
+        detail->unique_requirement_features += unique.size();
+        detail->requirement_activation_lanes += requirements.rows.size() * hidden;
+    }
     for (const auto& requirement : requirements.rows) {
         {
             ForwardTimer timing(work, &NeuralForwardWork::requirement, 1);
-            embed_requirement_relation(scratch, w.relation, b.relations.width, requirement, requirements.features, endpoints);
+            auto* sampled = detail && detail->requirement_feature_rows++ % sample_stride == 0 ? detail : nullptr;
+            embed_requirement_relation(scratch, w.relation, b.relations.width, requirement, requirements.features, endpoints, sampled);
         }
         ForwardTimer timing(work, &NeuralForwardWork::relation_pool, 1);
         add(relations.row(0), scratch);
@@ -360,6 +408,9 @@ void encode_actions(const PolicyValueWeights& w, const PolicyValueBatch& b, Matr
                     Matrix& entities, ReadRow embedded, cards::detail::PredictionWorkspace& workspace,
                     NeuralForwardWork* work, int forward_options, bool reuse_state, ReadRow argument_semantics,
                     cards::detail::SparseArgumentView sparse_arguments) {
+    auto* detail = (forward_options & neural_detailed_profile) ? work : nullptr;
+    const bool memoize = (forward_options & neural_cache_argument_subtrees) != 0;
+    if ((detail || memoize) && !reuse_state) workspace.argument_subtrees.clear();
     if (!b.actions.count && !b.arguments.count) return;
     const auto hidden = w.hidden;
     const auto entity_count = b.entities.count;
@@ -408,6 +459,9 @@ void encode_actions(const PolicyValueWeights& w, const PolicyValueBatch& b, Matr
         use_workspace(depths, work, [&] { depths.assign(arguments.count, 0); });
         for (auto& level : levels) level.clear();
         std::size_t level_count = 0;
+        const bool identify_subtrees = (detail || memoize) && !sparse_arguments.ends.empty();
+        std::vector<std::vector<std::size_t>> child_identities(identify_subtrees ? arguments.count : 0);
+        std::set<std::size_t> chunk_identities;
         for (std::size_t i = 0; i < arguments.count; ++i) {
             if (!arguments.parent) throw std::invalid_argument("argument forest");
             if (arguments.parent[i] != -1) {
@@ -423,14 +477,51 @@ void encode_actions(const PolicyValueWeights& w, const PolicyValueBatch& b, Matr
         // Visit children before their parent so the parent combines completed child embeddings.
         while (level_count) {
             for (const auto i : levels[--level_count]) {
-                encode_argument(i, scratch, false);
-                ForwardTimer timing(work, &NeuralForwardWork::argument_tree, 1);
-                multiply_add(scratch, children.row(i), w.argument_tree);
-                activate(scratch);
-                if (arguments.parent[i] == -1) {
-                    add(argument_pool.row(index(arguments.owner, i, b.actions.count)), scratch);
+                cards::detail::PredictionWorkspace::SubtreeEntry* subtree = nullptr;
+                if (identify_subtrees) {
+                    ForwardTimer timing(work, &NeuralForwardWork::argument_subtree_lookup, 1);
+                    const auto features = sparse_arguments.row(i);
+                    auto key = cards::detail::PredictionWorkspace::SubtreeKey{
+                        arguments.source[i], arguments.target[i], arguments.bundle[i],
+                        {features.begin(), features.end()}, std::move(child_identities[i])};
+                    auto& directory = workspace.argument_subtrees;
+                    const auto [it, inserted] = directory.try_emplace(
+                        std::move(key), cards::detail::PredictionWorkspace::SubtreeEntry{directory.size(), {}});
+                    subtree = &it->second;
+                    if (detail) {
+                        ++detail->argument_subtrees;
+                        detail->unique_argument_subtrees += inserted;
+                        detail->duplicate_subtrees_in_chunk += !chunk_identities.insert(subtree->identity).second;
+                    }
+                    if (arguments.parent[i] >= 0) child_identities[arguments.parent[i]].push_back(subtree->identity);
+                }
+                ReadRow embedding = scratch;
+                if (memoize && subtree && !subtree->embedding.empty()) {
+                    embedding = subtree->embedding;
+                    if (work) ++work->subtree_cache_hits;
                 } else {
-                    add(children.row(static_cast<std::size_t>(arguments.parent[i])), scratch);
+                    encode_argument(i, scratch, false);
+                    ForwardTimer timing(work, &NeuralForwardWork::argument_tree, 1);
+                    {
+                        const auto width = hidden * hidden;
+                        const bool sample = detail && detail->argument_tree_products / width % 67 == 0;
+                        ForwardTimer projection(sample ? detail : nullptr, &NeuralForwardWork::argument_tree_matrix, 1);
+                        multiply_add(scratch, children.row(i), w.argument_tree);
+                        if (detail) detail->argument_tree_products += width;
+                    }
+                    activate(scratch);
+                    if (memoize && subtree && subtree->identity < 4096) {
+                        subtree->embedding.assign(scratch.begin(), scratch.end());
+                        if (work) {
+                            work->subtree_cache_bytes += hidden * sizeof(double);
+                            ++work->subtree_cached_embeddings;
+                        }
+                    }
+                }
+                if (arguments.parent[i] == -1) {
+                    add(argument_pool.row(index(arguments.owner, i, b.actions.count)), embedding);
+                } else {
+                    add(children.row(static_cast<std::size_t>(arguments.parent[i])), embedding);
                 }
             }
         }

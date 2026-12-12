@@ -2920,8 +2920,24 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             } else {
                 for (const auto& row : candidates) inference_menu.push_back(bounded ? row.policy_action() : row.move);
             }
-            if (inference->predict(*config.model, world, world.actor(), view.encoder_knowledge(), inference_menu,
-                                   &view.public_features, candidate_work, forward_work, forward_options)) {
+            std::array<std::uint64_t, 3> subtree_before{};
+            const bool audit = neural_work && (forward_options & neural_detailed_profile);
+            if (audit) subtree_before = {forward_work->argument_subtrees, forward_work->unique_argument_subtrees,
+                                         forward_work->duplicate_subtrees_in_chunk};
+            const bool predicted = inference->predict(*config.model, world, world.actor(), view.encoder_knowledge(),
+                                                       inference_menu, &view.public_features, candidate_work,
+                                                       forward_work, forward_options);
+            if (audit) {
+                const auto add_subtrees = [&](auto& slice) {
+                    slice.nodes += forward_work->argument_subtrees - subtree_before[0];
+                    slice.unique += forward_work->unique_argument_subtrees - subtree_before[1];
+                    slice.within_chunk_duplicates += forward_work->duplicate_subtrees_in_chunk - subtree_before[2];
+                };
+                const auto turn_number = world.fields[turn];
+                add_subtrees(neural_work->subtrees_by_request[code(world.current_decision())]);
+                add_subtrees(neural_work->subtrees_by_turn[turn_number <= 8 ? 0 : turn_number < 30 ? 1 : 2]);
+            }
+            if (predicted) {
                 if (grouped) {
                     std::vector<double> logits;
                     logits.reserve(candidates.size());

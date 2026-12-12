@@ -495,6 +495,8 @@ enum NeuralForwardOption : int {
     neural_argument_endpoints = 4,
     neural_argument_semantics = 8,
     neural_sparse_arguments = 16,
+    neural_detailed_profile = 32,
+    neural_cache_argument_subtrees = 64,
     neural_default_forward = neural_relation_endpoints | neural_argument_endpoints | neural_argument_semantics
         | neural_sparse_arguments,
 };
@@ -506,11 +508,39 @@ struct NeuralForwardWork {
     std::uint64_t relation_endpoint_projections, relation_endpoint_reuses;
     std::uint64_t argument_endpoint_projections, argument_endpoint_reuses, argument_semantic_reuses;
     std::uint64_t argument_feature_cells, argument_nonzeros;
+    ForwardComponentWork requirement_features, requirement_endpoints, requirement_activation, argument_tree_matrix;
+    ForwardComponentWork requirement_float_activation, sampled_timer_overhead, argument_subtree_lookup;
+    std::uint64_t requirement_nonzeros, requirement_activation_lanes, argument_tree_products;
+    std::uint64_t requirement_feature_rows, unique_requirement_features;
+    std::uint64_t argument_subtrees, unique_argument_subtrees, duplicate_subtrees_in_chunk;
+    std::uint64_t activation_ranges[5]; // Absolute input below 0.25, 1, 2, 4, or higher.
+    double float_activation_abs_error, float_activation_max_error;
+    std::uint64_t graph_visible_cards, graph_abilities, graph_links, graph_inactive_links, graph_entity_pairs;
+    std::uint64_t graph_unique_assessments, graph_unsatisfied_rows, graph_inactive_rows;
+    std::uint64_t requirement_rows_by_mechanic[32];
+    std::uint64_t subtree_cache_hits, subtree_cache_bytes, subtree_cached_embeddings;
 };
 
 struct NeuralSearchWork {
     CandidateSearchWork search;
     NeuralForwardWork forward;
+    std::uint64_t leaf_predictions, unique_leaf_inputs, policy_leaf_overlap, leaf_calls_with_prior_value;
+    std::uint64_t trajectory_paths_fingerprint, root_visits_fingerprint;
+    struct SubtreeWork { std::uint64_t nodes, unique, within_chunk_duplicates; };
+    SubtreeWork subtrees_by_request[20], subtrees_by_turn[3];
+};
+
+// Original diagnostics layout, retained for consumers of the earlier C entry point.
+struct NeuralSearchWorkV1 {
+    CandidateSearchWork search;
+    struct {
+        ForwardComponentWork semantic, entity, entity_pool, relation, requirement, relation_pool;
+        ForwardComponentWork global_state, argument, argument_tree, action, policy, value;
+        std::uint64_t batches, state_batches, reused_state_batches, workspace_allocations, workspace_bytes;
+        std::uint64_t relation_endpoint_projections, relation_endpoint_reuses;
+        std::uint64_t argument_endpoint_projections, argument_endpoint_reuses, argument_semantic_reuses;
+        std::uint64_t argument_feature_cells, argument_nonzeros;
+    } forward;
     std::uint64_t leaf_predictions, unique_leaf_inputs, policy_leaf_overlap, leaf_calls_with_prior_value;
     std::uint64_t trajectory_paths_fingerprint, root_visits_fingerprint;
 };
@@ -564,7 +594,8 @@ enum class SearchBackend : std::int32_t {
     ismcts_uct_anchor_pool, ismcts_uct_anchor_reuse, ismcts_uct_staged_amaf, ismcts_uct_mast_frozen,
     ismcts_uct_solved, ismcts_uct_staged_amaf_legal, ismcts_uct_ranked_combat, ismcts_uct_ranked_combat_80,
     ismcts_uct_ranked_requests, ismcts_uct_mana_requests, ismcts_uct_uniform_mana,
-    ismcts_uct_terminal_greedy, ismcts_final_neural_value, ismcts_final_neural_bounded
+    ismcts_uct_terminal_greedy, ismcts_final_neural_value, ismcts_final_neural_bounded,
+    neural_policy // Match-only agent that scores the current atomic menu without search.
 };
 
 // Two slots in a wide 64-action menu are reserved for anchors.
@@ -849,6 +880,9 @@ CARDS_API int cards_priority_candidate_search(const PriorityPosition* position, 
     std::size_t* count, CandidateSearchWork* work) noexcept;
 // Compare or profile bounded inference with explicit NeuralForwardOption flags.
 CARDS_API int cards_priority_neural_search(const PriorityPosition* position, const SampledSearchConfig* config,
+    const CandidateSearchOptions* options, int forward_options, SampledSearchResult* output, PriorityAction* plan,
+    std::size_t capacity, std::size_t* count, NeuralSearchWorkV1* work) noexcept;
+CARDS_API int cards_priority_neural_search_v2(const PriorityPosition* position, const SampledSearchConfig* config,
     const CandidateSearchOptions* options, int forward_options, SampledSearchResult* output, PriorityAction* plan,
     std::size_t capacity, std::size_t* count, NeuralSearchWork* work) noexcept;
 // Evaluate the visible atomic menu for a viewer. With an empty menu only its state value is computed.
