@@ -158,6 +158,8 @@ def generation(args, root, number, incumbent, best, teacher, previous, reference
         collect_progress.append("--game-timings")
     if args.tiered_budgets:
         collect_progress.append("--tiered-budgets")
+    if args.cache_menus:
+        collect_progress.append("--cache-menus")
     if args.collection_shards_per_pass:
         collect_progress.extend(("--max-shards", args.collection_shards_per_pass))
     transition_data = ["--transition-worlds", args.transition_worlds] if args.transition_worlds else []
@@ -193,6 +195,9 @@ def generation(args, root, number, incumbent, best, teacher, previous, reference
         flags.extend(("--turn-limit", args.turn_limit, "--decision-limit", args.decision_limit))
     if args.teacher in ("puct-final-neural", "puct-final-bounded"):
         flags.append("--final-neural-value")
+    if args.cache_menus:
+        flags.extend(("--bounded-candidate", "--candidate-settings", "0", "0", "1",
+                      "--baseline-candidate-settings", "0", "0", "1"))
     seed = 3_000_000_000 + args.seed % 100_000_000 + number * 100_000
     arena, summary = run_arena(args, work, "arena", candidate, best, flags, seed)
     p_value = paired_p_value(summary["paired_wins"], summary["paired_losses"])
@@ -241,7 +246,7 @@ def run(args):
     for key in native.EXPLORATION_DEFAULTS:
         options.pop(key)
     for key in ("opponent", "opponent_features", "latest_self_play", "exploration", "replay_capacity", "random_start",
-                "initial_games", "collection_diagnostics", "game_timings", "tiered_budgets",
+                "initial_games", "collection_diagnostics", "game_timings", "tiered_budgets", "cache_menus",
                 "transition_worlds", "transition_weight", "cutoff_value"):
         if not options[key]:
             options.pop(key)
@@ -327,6 +332,7 @@ def main():
     parser.add_argument("--collection-diagnostics", action="store_true")
     parser.add_argument("--game-timings", action="store_true", help="log game wall time during collection")
     parser.add_argument("--tiered-budgets", action="store_true", help="sample search budgets by training request")
+    parser.add_argument("--cache-menus", action="store_true", help="reuse exact-path menus in bounded collection searches")
     parser.add_argument("--transition-worlds", type=int, default=0, help="sample matched worlds for combat transition labels")
     parser.add_argument("--transition-weight", type=float, default=0, help="auxiliary combat transition loss weight")
     parser.add_argument("--min-delta", type=float, default=0.001)
@@ -341,6 +347,8 @@ def main():
     native.add_collection_limit_args(parser)
     args = parser.parse_args()
     args.exploration = native.exploration_options(args, parser)
+    if args.cache_menus and (args.schema != 4 or args.teacher != "puct-final-bounded"):
+        parser.error("--cache-menus requires the schema-4 puct-final-bounded teacher")
     if args.tiered_budgets and (args.schema != 4 or args.opponent or args.teacher_iterations != 256 or args.worlds > 8
                                or args.teacher not in ("puct-neural", "puct-final-neural", "puct-final-bounded")):
         parser.error("tiered budgets require schema-4 neural self-play, a 256-trajectory ceiling and up to eight worlds")

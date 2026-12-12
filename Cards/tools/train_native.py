@@ -205,6 +205,11 @@ def initialize(library, scaffold, budget, extended=False, teacher="heuristic", t
                 exploratory.argtypes = (*_library.cards_play_training_match_with_history.argtypes,
                                         c.POINTER(SelfPlayExploration), c.c_uint32)
                 exploratory.restype = c.c_int
+        cached = getattr(_library, "cards_play_cached_training_match", None)
+        if cached:
+            cached.argtypes = (*_library.cards_play_training_match_with_history.argtypes,
+                               c.POINTER(SelfPlayExploration), c.c_uint32, c.c_int)
+            cached.restype = c.c_int
         _library.cards_visit_entity_features_with_history.argtypes = (c.c_void_p, c.c_void_p, c.POINTER(Knowledge),
             c.POINTER(PUBLIC_HISTORY), c.POINTER(_Action), c.c_size_t, FEATURE_VISITOR, c.c_void_p)
         _library.cards_visit_entity_features_with_history.restype = c.c_int
@@ -372,10 +377,12 @@ def match_agents(opponent, teacher_seat):
 
 
 def play_training_match(game, agents, report, observer, exploration=None, seat_mask=3, limits=COLLECTION_LIMITS,
-                        tiered=False):
+                        tiered=False, cache_menus=False):
     args = (c.byref(game), agents, *limits, c.byref(report), observer, None)
-    if exploration or tiered:
+    if exploration or tiered or cache_menus:
         options = SelfPlayExploration(**(exploration or EXPLORATION_DEFAULTS))
+        if cache_menus:
+            return _library.cards_play_cached_training_match(*args, c.byref(options), seat_mask, tiered)
         if tiered:
             return _library.cards_play_tiered_training_match(*args, c.byref(options), seat_mask)
         return _library.cards_play_exploratory_training_match(*args, c.byref(options), seat_mask)
@@ -384,7 +391,7 @@ def play_training_match(game, agents, report, observer, exploration=None, seat_m
 
 def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat, open_lists=False,
                     opponent="teacher", teacher_seat=0, exploration=None, limits=COLLECTION_LIMITS, attempts=None,
-                    transition_worlds=0, cutoff_value=None, tiered=False, game_timings=False):
+                    transition_worlds=0, cutoff_value=None, tiered=False, game_timings=False, cache_menus=False):
     """Keep the best random keys per seat and stratum, then deduplicate overlapping samples."""
     game = create_game(colors, seed, starter, open_lists)
     agents = match_agents(opponent, teacher_seat)
@@ -479,7 +486,7 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat,
     started = process_time_ns() if attempts is not None else 0
     wall_started = perf_counter_ns() if game_timings else 0
     ok = play_training_match(game, agents, report, observe, exploration,
-                             3 if opponent == "teacher" else 1 << teacher_seat, limits, tiered)
+                             3 if opponent == "teacher" else 1 << teacher_seat, limits, tiered, cache_menus)
     if attempts is not None:
         row = (seed, report.status if ok else 6, report.turn, sum(report.searches), sum(report.trajectories),
                sum(report.advances), observed, neural_values, material_fallbacks, process_time_ns() - started)
@@ -564,7 +571,8 @@ def save_shard(path, rows, games, skipped_limits, extended=False, matchups=None,
 
 def collect_shard(task):
     (path, pair, split, start, stop, examples_per_seat, tactical_per_seat, extended,
-     seed, open_lists, specs, exploration, limits, diagnostics, transition_worlds, cutoff_value, tiered, game_timings) = task
+     seed, open_lists, specs, exploration, limits, diagnostics, transition_worlds, cutoff_value, tiered,
+     game_timings, cache_menus) = task
     attempt_fields = (*ATTEMPT_FIELDS, "wall_ns") if game_timings else ATTEMPT_FIELDS
     rows = []
     attempts = [] if diagnostics else None
@@ -587,7 +595,7 @@ def collect_shard(task):
             if extended:
                 items = play_stratified(PAIRINGS[pair], game_seed, starter, examples_per_seat,
                                         tactical_per_seat, open_lists, opponent, teacher_seat, exploration, limits,
-                                        attempts, transition_worlds, cutoff_value, tiered, game_timings)
+                                        attempts, transition_worlds, cutoff_value, tiered, game_timings, cache_menus)
             else:
                 items = play(PAIRINGS[pair], game_seed, starter, examples_per_seat, limits)
             if items is not None:
@@ -710,6 +718,10 @@ def collect(args):
         if not hasattr(bind(args.library.resolve()), "cards_play_tiered_training_match"):
             raise ValueError("Rebuild the DLL to collect with tiered budgets.")
         config["tiered_budgets"] = TIERED_BUDGET
+    if args.cache_menus:
+        if not hasattr(bind(args.library.resolve()), "cards_play_cached_training_match"):
+            raise ValueError("Rebuild the DLL to collect with menu caching.")
+        config["cache_menus"] = True
     if args.transition_worlds:
         if not hasattr(bind(args.library.resolve()), "cards_priority_combat_transitions"):
             raise ValueError("Rebuild the native library to collect combat transitions.")
@@ -769,7 +781,7 @@ def collect(args):
                                   extended, args.seed, args.open_lists, args.opponent,
                                   args.exploration if split == 0 else None, limits, diagnostics,
                                   args.transition_worlds, args.cutoff_value, args.tiered_budgets and split == 0,
-                                  args.game_timings))
+                                  args.game_timings, args.cache_menus))
     total = args.games_per_matchup * len(partitions[0]) + args.validation_games * len(partitions[1])
     print(f"Native collection: {completed}/{total} completed games, budget {budget}, {args.jobs} workers.", flush=True)
     with ProcessPoolExecutor(max_workers=args.jobs, initializer=initialize,
@@ -1270,6 +1282,7 @@ def main():
     collect_args.add_argument("--collection-diagnostics", action="store_true", help="archive per-attempt work and termination status")
     collect_args.add_argument("--game-timings", action="store_true",
                               help="log wall-clock game timings by shard and report whole-run percentiles")
+    collect_args.add_argument("--cache-menus", action="store_true", help="reuse exact-path menus in bounded neural search")
     collect_args.add_argument("--tiered-budgets", action="store_true",
                               help="randomize training search budgets by decision type and mask cheap policy targets")
     collect_args.add_argument("--transition-worlds", type=int, default=0,
@@ -1301,6 +1314,8 @@ def main():
     args = parser.parse_args()
     if args.command == "collect":
         args.exploration = exploration_options(args, parser)
+        if args.cache_menus and (args.schema != 4 or args.legacy or args.teacher != "puct-final-bounded"):
+            parser.error("--cache-menus requires the schema-4 puct-final-bounded teacher")
         if args.games_per_matchup < 0:
             parser.error("--games-per-matchup must be nonnegative")
         if args.validation_games < 0:

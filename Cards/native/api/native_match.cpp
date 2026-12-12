@@ -219,9 +219,9 @@ int cards_priority_choose_plan(PriorityPosition* position, const SampledSearchCo
     return choose_plan(position, config, backend, output, plan, capacity, count, default_ranked_random_candidates);
 }
 
-int cards_priority_candidate_search(const PriorityPosition* position, const SampledSearchConfig* config,
+static int candidate_search(const PriorityPosition* position, const SampledSearchConfig* config,
         const CandidateSearchOptions* options, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
-        std::size_t* count, CandidateSearchWork* work) noexcept {
+        std::size_t* count, CandidateSearchWork* work, NeuralSearchWork* neural_work, bool repeat_chunk_state) noexcept {
     if (!position || !config || !options || !output || !plan || !capacity || !count
             || !valid_sampled_search_config(*config) || !valid_candidate_options(*options)) return 0;
     try {
@@ -231,7 +231,8 @@ int cards_priority_candidate_search(const PriorityPosition* position, const Samp
         if (!information_search(*position, *config, result, nullptr, SearchBackend::ismcts_final_neural_bounded,
                                 &sequence, nullptr, 0, nullptr, nullptr, nullptr, nullptr, true,
                                 nullptr, nullptr, nullptr, 0, 1, nullptr, nullptr, nullptr,
-                                default_ranked_random_candidates, nullptr, nullptr, *options, work)
+                                default_ranked_random_candidates, nullptr, nullptr, *options, work,
+                                neural_work, repeat_chunk_state)
                 || sequence.size() > capacity) return 0;
         *output = result.summary;
         *count = sequence.size();
@@ -240,6 +241,22 @@ int cards_priority_candidate_search(const PriorityPosition* position, const Samp
     } catch (...) {
         return 0;
     }
+}
+
+int cards_priority_candidate_search(const PriorityPosition* position, const SampledSearchConfig* config,
+        const CandidateSearchOptions* options, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
+        std::size_t* count, CandidateSearchWork* work) noexcept {
+    return candidate_search(position, config, options, output, plan, capacity, count, work, nullptr, false);
+}
+
+int cards_priority_neural_search(const PriorityPosition* position, const SampledSearchConfig* config,
+        const CandidateSearchOptions* options, int repeat_chunk_state, SampledSearchResult* output, PriorityAction* plan,
+        std::size_t capacity, std::size_t* count, NeuralSearchWork* work) noexcept {
+    if (!config || !config->model || config->model->schema != 4
+            || (repeat_chunk_state != 0 && repeat_chunk_state != 1)) return 0;
+    if (work) *work = {};
+    return candidate_search(position, config, options, output, plan, capacity, count, work ? &work->search : nullptr,
+                            work, repeat_chunk_state != 0);
 }
 
 int cards_priority_choose_ranked_plan(PriorityPosition* position, const SampledSearchConfig* config,
@@ -773,7 +790,8 @@ int cards_play_training_match_with_history(const GameConfig* game, const MatchAg
 
 static int play_exploratory_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
         int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
-        const SelfPlayExploration* exploration, std::uint32_t seat_mask, bool tiered_budget) noexcept {
+        const SelfPlayExploration* exploration, std::uint32_t seat_mask, bool tiered_budget,
+        const CandidateSearchOptions* candidate_options = nullptr) noexcept {
     if (!observer || !agents || !exploration || seat_mask < 1 || seat_mask > 3
             || !(exploration->noise_fraction >= 0 && exploration->noise_fraction <= 1)
             || !(exploration->total_concentration > 0 && std::isfinite(exploration->total_concentration))
@@ -788,7 +806,8 @@ static int play_exploratory_training_match(const GameConfig* game, const MatchAg
     }
     return play_match(game, agents, max_turns, max_decisions, output, nullptr, nullptr, context, 1,
                       no_target, nullptr, 0, observer, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
-                      no_target, default_ranked_random_candidates, nullptr, exploration, seat_mask, tiered_budget);
+                      no_target, default_ranked_random_candidates, nullptr, exploration, seat_mask, tiered_budget,
+                      candidate_options);
 }
 
 int cards_play_exploratory_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
@@ -798,14 +817,34 @@ int cards_play_exploratory_training_match(const GameConfig* game, const MatchAge
                                            exploration, seat_mask, false);
 }
 
+static bool valid_tiered_agents(const MatchAgent* agents, std::uint32_t seat_mask) noexcept {
+    return agents && seat_mask == 3 && std::ranges::all_of(std::span(agents, 2), [](const auto& agent) {
+        return agent.worlds >= 1 && agent.worlds <= 8 && agent.iterations == 256;
+    });
+}
+
 int cards_play_tiered_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
         int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
         const SelfPlayExploration* exploration, std::uint32_t seat_mask) noexcept {
-    if (!agents || seat_mask != 3 || !std::ranges::all_of(std::span(agents, 2), [](const auto& agent) {
-            return agent.worlds >= 1 && agent.worlds <= 8 && agent.iterations == 256;
-        })) return 0;
+    if (!valid_tiered_agents(agents, seat_mask)) return 0;
     return play_exploratory_training_match(game, agents, max_turns, max_decisions, output, observer, context,
                                            exploration, seat_mask, true);
+}
+
+int cards_play_cached_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
+        const SelfPlayExploration* exploration, std::uint32_t seat_mask, int tiered_budget) noexcept {
+    if (!agents || (tiered_budget != 0 && tiered_budget != 1)
+            || (tiered_budget && !valid_tiered_agents(agents, seat_mask))) return 0;
+    std::array<CandidateSearchOptions, 2> options{};
+    for (int seat = 0; seat < 2; ++seat) {
+        if (!(seat_mask & (1u << seat))) continue;
+        const auto& agent = agents[seat];
+        if (agent.backend != SearchBackend::ismcts_final_neural_bounded || !agent.model || agent.model->schema != 4) return 0;
+        options[seat].cache_menus = 1;
+    }
+    return play_exploratory_training_match(game, agents, max_turns, max_decisions, output, observer, context,
+                                           exploration, seat_mask, tiered_budget != 0, options.data());
 }
 
 int cards_play_belief_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,

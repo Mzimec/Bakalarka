@@ -8,17 +8,75 @@
 #include "policy_value.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <ctime>
 #include <limits>
 #include <span>
 #include <stdexcept>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 using ReadRow = std::span<const double>;
 using WriteRow = std::span<double>;
 using Rows = PolicyValueRows;
 using Layer = PolicyValueLayer;
+
+std::uint64_t thread_cpu_ns() noexcept {
+#ifdef _WIN32
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (!GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user)) return 0;
+    const auto ticks = [](FILETIME time) {
+        return (std::uint64_t{time.dwHighDateTime} << 32) | time.dwLowDateTime;
+    };
+    return (ticks(kernel) + ticks(user)) * 100;
+#elif defined(CLOCK_THREAD_CPUTIME_ID)
+    timespec time{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)) return 0;
+    return static_cast<std::uint64_t>(time.tv_sec) * 1'000'000'000 + time.tv_nsec;
+#else
+    return 0;
+#endif
+}
+
+class ForwardTimer {
+    using Clock = std::chrono::steady_clock;
+    ForwardComponentWork* work;
+    Clock::time_point started;
+    std::uint64_t cpu;
+public:
+    ForwardTimer(NeuralForwardWork* profile, ForwardComponentWork NeuralForwardWork::* stage, std::size_t rows)
+        : work(profile && rows ? &(profile->*stage) : nullptr),
+          started(work ? Clock::now() : Clock::time_point{}), cpu(work ? thread_cpu_ns() : 0) {
+        if (work) {
+            ++work->calls;
+            work->rows += rows;
+        }
+    }
+    ~ForwardTimer() {
+        if (!work) return;
+        const auto end_cpu = thread_cpu_ns();
+        work->thread_cpu_ns += end_cpu >= cpu ? end_cpu - cpu : 0;
+        work->wall_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count();
+    }
+};
+
+template<class T, class Modify>
+void use_workspace(std::vector<T>& buffer, NeuralForwardWork* work, Modify modify) {
+    const auto previous = buffer.capacity();
+    modify();
+    if (work && buffer.capacity() > previous) {
+        ++work->workspace_allocations;
+        work->workspace_bytes += buffer.capacity() * sizeof(T);
+    }
+}
 
 /*!
  * @brief Own a contiguous scratch matrix and expose its rows to the inference routines.
@@ -39,10 +97,12 @@ struct Matrix {
         local.resize(length(rows, columns, local));
         values = local;
     }
-    Matrix(std::vector<double>& storage, std::size_t rows, std::size_t columns) : width(columns) {
-        storage.assign(length(rows, columns, storage), 0.);
+    Matrix(std::vector<double>& storage, std::size_t rows, std::size_t columns, NeuralForwardWork* work = nullptr)
+        : width(columns) {
+        use_workspace(storage, work, [&] { storage.assign(length(rows, columns, storage), 0.); });
         values = storage;
     }
+    Matrix(std::span<double> storage, std::size_t columns) : width(columns), values(storage) {}
     WriteRow row(std::size_t index) {
         return values.subspan(index * width, width);
     }
@@ -135,50 +195,57 @@ void embed_requirement_relation(WriteRow result, const Layer& layer, std::size_t
     activate(result);
 }
 
-/*!
- * @brief Aggregate entity, relation and argument embeddings into state and action rows.
- *
- * Pools embedded entities by state group and relations by state. It then encodes
- * each action using its argument pool and the shared entity embeddings.
- */
-void encode_entities(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix& states, Matrix& actions,
-                     std::span<const double> embedded, cards::detail::PredictionWorkspace& workspace,
-                     std::array<const cards::detail::DeckFeatureEmbeddings*, 2> decks, std::size_t deck_relation_offset,
-                     cards::detail::SparseRelationView requirements) {
+ReadRow semantic_row(const Rows& rows, std::size_t i, std::size_t bundles, std::size_t hidden,
+                     ReadRow embedded, Matrix& semantic_pool) {
+    const auto bundle = index(rows.bundle, i, bundles);
+    return embedded.empty() ? semantic_pool.row(bundle) : embedded.subspan(bundle * hidden, hidden);
+}
+
+// Project entities and pool relations into the state representation used by every action chunk.
+void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix& states,
+                  Matrix& semantic_pool, Matrix& entities, ReadRow embedded, cards::detail::PredictionWorkspace& workspace,
+                  std::array<const cards::detail::DeckFeatureEmbeddings*, 2> decks, std::size_t deck_relation_offset,
+                  cards::detail::SparseRelationView requirements, NeuralForwardWork* work) {
     const auto hidden = w.hidden;
     const auto state_count = b.states.count;
     const auto entity_count = b.entities.count;
     if (state_count > std::numeric_limits<std::size_t>::max() / b.groups
         || entity_count == std::numeric_limits<std::size_t>::max()) throw std::length_error("model batch");
-    Matrix semantic_pool(workspace.semantics, embedded.empty() ? b.bundles : 0, hidden);
-    Matrix entities(workspace.entities, entity_count + 1, hidden);
-    Matrix groups(workspace.groups, state_count * b.groups, hidden);
-    Matrix relations(workspace.relations, state_count, hidden);
+    Matrix groups(workspace.groups, state_count * b.groups, hidden, work);
+    Matrix relations(workspace.relations, state_count, hidden, work);
     auto& group_counts = workspace.group_counts;
     auto& relation_counts = workspace.relation_counts;
     auto& scratch = workspace.row;
-    group_counts.assign(state_count * b.groups, 0.);
-    relation_counts.assign(state_count, 0.);
-    scratch.resize(hidden);
-    for (std::size_t i = 0; i < b.semantics.count; ++i) {
-        if (!embedded.empty()) throw std::invalid_argument("precomputed semantic bundles");
-        encode(scratch, w.semantic, {row(b.semantics, i)});
-        add(semantic_pool.row(index(b.semantics.owner, i, b.bundles)), scratch);
+    use_workspace(group_counts, work, [&] { group_counts.assign(state_count * b.groups, 0.); });
+    use_workspace(relation_counts, work, [&] { relation_counts.assign(state_count, 0.); });
+    use_workspace(scratch, work, [&] { scratch.resize(hidden); });
+    {
+        ForwardTimer timing(work, &NeuralForwardWork::semantic, b.semantics.count);
+        for (std::size_t i = 0; i < b.semantics.count; ++i) {
+            if (!embedded.empty()) throw std::invalid_argument("precomputed semantic bundles");
+            encode(scratch, w.semantic, {row(b.semantics, i)});
+            add(semantic_pool.row(index(b.semantics.owner, i, b.bundles)), scratch);
+        }
     }
-    const auto semantic = [&](const Rows& column, std::size_t i) -> ReadRow {
-        const auto bundle = index(column.bundle, i, b.bundles);
-        return embedded.empty() ? semantic_pool.row(bundle) : embedded.subspan(bundle * hidden, hidden);
-    };
     for (std::size_t i = 0; i < entity_count; ++i) {
         auto encoded = entities.row(i);
-        encode<true>(encoded, w.entity, {row(b.entities, i), semantic(b.entities, i)});
+        {
+            ForwardTimer timing(work, &NeuralForwardWork::entity, 1);
+            encode<true>(encoded, w.entity, {row(b.entities, i),
+                semantic_row(b.entities, i, b.bundles, hidden, embedded, semantic_pool)});
+        }
+        ForwardTimer timing(work, &NeuralForwardWork::entity_pool, 1);
         const auto group = index(b.entities.owner, i, group_counts.size());
         add(groups.row(group), encoded);
         ++group_counts[group];
     }
     const auto add_relations = [&](std::size_t begin, std::size_t end) {
         for (auto i = begin; i < end; ++i) {
-            embed_relation(scratch, w, b.relations, i, entities, entity_count);
+            {
+                ForwardTimer timing(work, &NeuralForwardWork::relation, 1);
+                embed_relation(scratch, w, b.relations, i, entities, entity_count);
+            }
+            ForwardTimer timing(work, &NeuralForwardWork::relation_pool, 1);
             const auto owner = index(b.relations.owner, i, state_count);
             add(relations.row(owner), scratch);
             ++relation_counts[owner];
@@ -190,18 +257,29 @@ void encode_entities(const PolicyValueWeights& w, const PolicyValueBatch& b, Mat
             // Replay the original row order. Summing each deck separately changes
             // floating-point rounding and can change near ties in the search.
             const auto group = b.groups - decks.size() + seat;
-            add_each(groups.row(group), deck->entities);
-            add_each(relations.row(0), deck->relations);
-            group_counts[group] += static_cast<double>(deck->entity_count);
-            relation_counts[0] += static_cast<double>(deck->relation_count);
+            {
+                ForwardTimer timing(work, &NeuralForwardWork::entity_pool, deck->entity_count);
+                add_each(groups.row(group), deck->entities);
+                group_counts[group] += static_cast<double>(deck->entity_count);
+            }
+            {
+                ForwardTimer timing(work, &NeuralForwardWork::relation_pool, deck->relation_count);
+                add_each(relations.row(0), deck->relations);
+                relation_counts[0] += static_cast<double>(deck->relation_count);
+            }
         }
     }
     add_relations(deck_relation_offset, b.relations.count);
     for (const auto& requirement : requirements.rows) {
-        embed_requirement_relation(scratch, w.relation, b.relations.width, requirement, requirements.features, entities);
+        {
+            ForwardTimer timing(work, &NeuralForwardWork::requirement, 1);
+            embed_requirement_relation(scratch, w.relation, b.relations.width, requirement, requirements.features, entities);
+        }
+        ForwardTimer timing(work, &NeuralForwardWork::relation_pool, 1);
         add(relations.row(0), scratch);
         ++relation_counts[0];
     }
+    ForwardTimer timing(work, &NeuralForwardWork::global_state, state_count);
     for (double& count : group_counts) count = std::log1p(count);
     for (std::size_t i = 0; i < state_count; ++i) {
         const double count = std::log1p(relation_counts[i]);
@@ -209,19 +287,29 @@ void encode_entities(const PolicyValueWeights& w, const PolicyValueBatch& b, Mat
             std::span(groups.values).subspan(i * b.groups * hidden, b.groups * hidden),
             std::span(group_counts).subspan(i * b.groups, b.groups), relations.row(i), ReadRow(&count, 1)});
     }
+}
 
-    Matrix argument_pool(workspace.arguments, b.actions.count, hidden);
+// Resolve each action's argument tree against the board embeddings already in the workspace.
+void encode_actions(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix& actions, Matrix& semantic_pool,
+                    Matrix& entities, ReadRow embedded, cards::detail::PredictionWorkspace& workspace,
+                    NeuralForwardWork* work) {
+    if (!b.actions.count && !b.arguments.count) return;
+    const auto hidden = w.hidden;
+    const auto entity_count = b.entities.count;
+    auto& scratch = workspace.row;
+    Matrix argument_pool(workspace.arguments, b.actions.count, hidden, work);
     const auto& arguments = b.arguments;
     auto encode_argument = [&](std::size_t item, WriteRow result, bool tanh) {
+        ForwardTimer timing(work, &NeuralForwardWork::argument, 1);
         encode<true>(result, w.argument, {row(arguments, item), endpoint(entities, arguments.source, item, entity_count),
             endpoint(entities, arguments.target, item, entity_count),
-            semantic(arguments, item)}, tanh);
+            semantic_row(arguments, item, b.bundles, hidden, embedded, semantic_pool)}, tanh);
     };
     if (w.argument_tree) {
-        Matrix children(workspace.children, arguments.count, hidden);
+        Matrix children(workspace.children, arguments.count, hidden, work);
         auto& depths = workspace.depths;
         auto& levels = workspace.levels;
-        depths.assign(arguments.count, 0);
+        use_workspace(depths, work, [&] { depths.assign(arguments.count, 0); });
         for (auto& level : levels) level.clear();
         std::size_t level_count = 0;
         for (std::size_t i = 0; i < arguments.count; ++i) {
@@ -231,14 +319,16 @@ void encode_entities(const PolicyValueWeights& w, const PolicyValueBatch& b, Mat
                 if (arguments.owner[i] != arguments.owner[parent]) throw std::invalid_argument("argument owner");
                 depths[i] = depths[parent] + 1;
             }
-            if (depths[i] == levels.size()) levels.emplace_back();
-            levels[depths[i]].push_back(i);
+            if (depths[i] == levels.size()) use_workspace(levels, work, [&] { levels.emplace_back(); });
+            auto& level = levels[depths[i]];
+            use_workspace(level, work, [&] { level.push_back(i); });
             level_count = std::max(level_count, depths[i] + 1);
         }
         // Visit children before their parent so the parent combines completed child embeddings.
         while (level_count) {
             for (const auto i : levels[--level_count]) {
                 encode_argument(i, scratch, false);
+                ForwardTimer timing(work, &NeuralForwardWork::argument_tree, 1);
                 multiply_add(scratch, children.row(i), w.argument_tree);
                 activate(scratch);
                 if (arguments.parent[i] == -1) {
@@ -254,9 +344,10 @@ void encode_entities(const PolicyValueWeights& w, const PolicyValueBatch& b, Mat
             add(argument_pool.row(index(arguments.owner, i, b.actions.count)), scratch);
         }
     }
+    ForwardTimer timing(work, &NeuralForwardWork::action, b.actions.count);
     for (std::size_t i = 0; i < b.actions.count; ++i) {
         encode<true>(actions.row(i), w.action, {row(b.actions, i), endpoint(entities, b.actions.source, i, entity_count),
-            semantic(b.actions, i), argument_pool.row(i)});
+            semantic_row(b.actions, i, b.bundles, hidden, embedded, semantic_pool), argument_pool.row(i)});
     }
 }
 
@@ -296,15 +387,34 @@ void cards::detail::embed_deck_features(const PolicyValueWeights& weights, const
 bool cards::detail::predict_embedded(const PolicyValueWeights& w, const PolicyValueBatch& b,
                                      std::span<const double> semantics, double* logits, double* values,
                                      PredictionWorkspace& workspace, std::array<const DeckFeatureEmbeddings*, 2> decks,
-                                     std::size_t deck_relation_offset, SparseRelationView requirements) {
-    Matrix states(workspace.states, b.states.count, w.hidden);
-    Matrix actions(workspace.actions, b.actions.count, w.hidden);
-    encode_entities(w, b, states, actions, semantics, workspace, decks, deck_relation_offset, requirements);
+                                     std::size_t deck_relation_offset, SparseRelationView requirements,
+                                     bool reuse_state, NeuralForwardWork* work) {
+    if (work) {
+        ++work->batches;
+        if (reuse_state) ++work->reused_state_batches;
+        else ++work->state_batches;
+    }
+    if (!reuse_state) {
+        if (b.entities.count == std::numeric_limits<std::size_t>::max()) throw std::length_error("model batch");
+        Matrix states(workspace.states, b.states.count, w.hidden, work);
+        Matrix entities(workspace.entities, b.entities.count + 1, w.hidden, work);
+        Matrix semantic_pool(workspace.semantics, semantics.empty() ? b.bundles : 0, w.hidden, work);
+        encode_board(w, b, states, semantic_pool, entities, semantics, workspace, decks, deck_relation_offset, requirements, work);
+    }
+    Matrix states(std::span(workspace.states), w.hidden);
+    Matrix entities(std::span(workspace.entities), w.hidden);
+    Matrix semantic_pool(std::span(workspace.semantics), w.hidden);
+    Matrix actions(workspace.actions, b.actions.count, w.hidden, work);
+    encode_actions(w, b, actions, semantic_pool, entities, semantics, workspace, work);
     const auto scale = std::sqrt(static_cast<double>(w.hidden));
     const ReadRow value_head(w.value_head, w.hidden), policy_head(w.policy_head, w.hidden);
-    for (std::size_t i = 0; i < b.states.count; ++i) {
-        values[i] = std::tanh(dot(states.row(i), value_head) + w.value_bias);
+    if (!reuse_state) {
+        ForwardTimer timing(work, &NeuralForwardWork::value, b.states.count);
+        for (std::size_t i = 0; i < b.states.count; ++i) {
+            values[i] = std::tanh(dot(states.row(i), value_head) + w.value_bias);
+        }
     }
+    ForwardTimer timing(work, &NeuralForwardWork::policy, b.actions.count);
     for (std::size_t i = 0; i < b.actions.count; ++i) {
         const auto state = states.row(index(b.actions.owner, i, b.states.count));
         logits[i] = dot(actions.row(i), policy_head) + dot(actions.row(i), state) / scale;

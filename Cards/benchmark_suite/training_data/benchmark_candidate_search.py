@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import median
 from time import perf_counter_ns, process_time_ns
 
-from compare_bounded_positions import OFFER_MANA, PositionImage, Result, actions_key, bind_replay, native
+from compare_bounded_positions import OFFER_MANA, PositionImage, Result, actions_key, bind_replay, native, profile_root
 
 
 MODES = {
@@ -21,6 +21,11 @@ MODES = {
     "random32x16-cache": (32, 16, 1),
     "random32x16": (32, 16, 0),
 }
+NEURAL_MODES = ("ranked64-repeat", "ranked64", "ranked64-cache")
+FORWARD_STAGES = ("semantic", "entity", "entity_pool", "relation", "requirement", "relation_pool",
+                  "global_state", "argument", "argument_tree", "action", "policy", "value")
+FORWARD_COUNTS = ("batches", "state_batches", "reused_state_batches", "workspace_allocations", "workspace_bytes")
+LEAF_COUNTS = ("leaf_predictions", "unique_leaf_inputs", "policy_leaf_overlap", "leaf_calls_with_prior_value")
 STAGES = ("atomic", "combat", "ranking", "requests", "mana", "filtering",
           "policy", "value", "apply", "rollback", "sampling", "tree")
 COUNTERS = ("state_encoding_ns", "action_encoding_ns", "forward_ns", "encoded_actions",
@@ -51,14 +56,36 @@ class Work(c.Structure):
         }
 
 
-def compare(dll, position, config, modes, repeats):
-    function = dll.cards_priority_candidate_search
+class ForwardStage(c.Structure):
+    _fields_ = [(name, c.c_uint64) for name in ("calls", "rows", "wall_ns", "thread_cpu_ns")]
+
+
+class ForwardWork(c.Structure):
+    _fields_ = [(name, ForwardStage) for name in FORWARD_STAGES]
+    _fields_ += [(name, c.c_uint64) for name in FORWARD_COUNTS]
+
+
+class NeuralWork(c.Structure):
+    _fields_ = [("search", Work), ("forward", ForwardWork)] + [(name, c.c_uint64) for name in LEAF_COUNTS]
+
+    def report(self):
+        return {
+            **{name: {field: getattr(getattr(self.forward, name), field) for field, _ in ForwardStage._fields_}
+               for name in FORWARD_STAGES},
+            **{name: getattr(self.forward, name) for name in FORWARD_COUNTS},
+            **{name: getattr(self, name) for name in LEAF_COUNTS},
+        }
+
+
+def compare(dll, position, config, modes, repeats, profile_inference):
+    function = dll.cards_priority_neural_search if profile_inference else dll.cards_priority_candidate_search
     before = dll.cards_priority_hash(position)
     output, count = Result(), c.c_size_t()
     plan = (native._Action * 4096)()
-    work = Work()
-    settings = {name: native.CandidateSearchOptions(*MODES[name]) for name in modes}
-    scores = {name: {"options": MODES[name], "cpu_ns": [], "wall_ns": []} for name in modes}
+    work = NeuralWork() if profile_inference else Work()
+    options = {name: MODES[name.removesuffix("-repeat")] for name in modes}
+    settings = {name: native.CandidateSearchOptions(*options[name]) for name in modes}
+    scores = {name: {"options": options[name], "cpu_ns": [], "wall_ns": []} for name in modes}
     for repeat in range(repeats + 1):
         profiling = repeat == repeats
         indices = range(len(modes)) if repeat % 2 == 0 else reversed(range(len(modes)))
@@ -66,7 +93,8 @@ def compare(dll, position, config, modes, repeats):
             name = modes[i]
             row = scores[name]
             cpu, wall = process_time_ns(), perf_counter_ns()
-            ok = function(position, c.byref(config), c.byref(settings[name]), c.byref(output), plan,
+            extra = (name.endswith("-repeat"),) if profile_inference else ()
+            ok = function(position, c.byref(config), c.byref(settings[name]), *extra, c.byref(output), plan,
                           len(plan), c.byref(count), c.byref(work) if profiling else None)
             wall, cpu = perf_counter_ns() - wall, process_time_ns() - cpu
             if not ok or not count.value or output.search.trajectories != config.iterations:
@@ -81,17 +109,20 @@ def compare(dll, position, config, modes, repeats):
             if row.setdefault("result", signature) != signature:
                 raise RuntimeError(f"Search result changed across repetitions for {name}")
             if profiling:
-                row.update(work=work.report(), neural_priors=output.neural_priors, profile_wall_ns=wall)
+                search = work.search if profile_inference else work
+                row.update(work=search.report(), neural_priors=output.neural_priors, profile_wall_ns=wall)
+                if profile_inference:
+                    row["inference"] = work.report()
             else:
                 row["cpu_ns"].append(cpu)
                 row["wall_ns"].append(wall)
     for name in modes:
-        reference = name.removesuffix("-cache")
+        reference = name.removesuffix("-cache").removesuffix("-repeat")
         if name != reference and reference in scores:
             cached, baseline = scores[name], scores[reference]
             if (cached["result"] != baseline["result"]
                     or cached["work"]["trajectory_fingerprint"] != baseline["work"]["trajectory_fingerprint"]):
-                raise RuntimeError(f"Exact-path caching changed the search trajectories for {reference}")
+                raise RuntimeError(f"{name} changed the search trajectories for {reference}")
     return scores
 
 
@@ -105,8 +136,14 @@ def main():
     parser.add_argument("--combat", action="store_true", help="capture the first searched attack or block in each turn")
     parser.add_argument("--iterations", type=native.count_arg, default=128)
     parser.add_argument("--repeats", type=native.count_arg, default=2)
-    parser.add_argument("--modes", choices=MODES, nargs="+", default=list(MODES))
+    parser.add_argument("--modes", choices=(*MODES, "ranked64-repeat"), nargs="+")
+    parser.add_argument("--profile-inference", action="store_true", help="profile the Schema 4 forward pass and leaf reuse")
+    parser.add_argument("--width-model", action="append", type=Path, default=[],
+                        help="profile this additional model on the same visible atomic root menu")
     args = parser.parse_args()
+    modes = args.modes or (NEURAL_MODES if args.profile_inference else list(MODES))
+    if "ranked64-repeat" in modes and not args.profile_inference:
+        parser.error("ranked64-repeat requires --profile-inference")
     with args.actions.open(encoding="utf-8") as stream:
         archive = json.loads(next(stream))
         events = [json.loads(line) for line in stream]
@@ -120,26 +157,33 @@ def main():
     library = args.library.resolve()
     native.initialize(library, None, tuple(archive["budget"]))
     dll = bind_replay(library)
-    function = dll.cards_priority_candidate_search
-    function.argtypes = (c.c_void_p, c.POINTER(native.Config), c.POINTER(native.CandidateSearchOptions), c.POINTER(Result),
-                         c.POINTER(native._Action), c.c_size_t, c.POINTER(c.c_size_t), c.POINTER(Work))
+    function = dll.cards_priority_neural_search if args.profile_inference else dll.cards_priority_candidate_search
+    extra = (c.c_int,) if args.profile_inference else ()
+    function.argtypes = (c.c_void_p, c.POINTER(native.Config), c.POINTER(native.CandidateSearchOptions), *extra,
+                         c.POINTER(Result), c.POINTER(native._Action), c.c_size_t, c.POINTER(c.c_size_t),
+                         c.POINTER(NeuralWork if args.profile_inference else Work))
     function.restype = c.c_int
     model = native.load_model(dll, args.model.resolve(), (4,))
-    game = native.create_game(("white", "red"), archive["seed"], archive["starter"], archive["open_lists"])
+    game = native.create_game(archive.get("matchup", ("white", "red")), archive["seed"], archive["starter"], archive["open_lists"])
     game.menu_flags |= OFFER_MANA
     position = dll.cards_start_game(c.byref(game))
     history = dll.cards_priority_history_create()
+    width_models = {}
     try:
         if not position or not history:
             raise RuntimeError("Could not initialise the benchmark position")
         dll.cards_priority_history_enable_features(history)
+        for path in args.width_model:
+            if path.name in width_models:
+                raise ValueError(f"Duplicate width model name {path.name}")
+            width_models[path.name] = native.load_model(dll, path.resolve(), (4,))
         knowledge = native.Knowledge()
         before, after = PositionImage(), PositionImage()
         dll.cards_priority_image(position, c.byref(before))
         seeds = [archive["seed"] ^ 0x243f6a88, archive["seed"] ^ 0x85a308d3]
         worlds, _, depth, settlement = archive["budget"]
         with args.output.open("x", encoding="utf-8", buffering=1) as output:
-            output.write(json.dumps(dict(archive=archive, library=native.digest(args.library), modes=args.modes,
+            output.write(json.dumps(dict(archive=archive, library=native.digest(args.library), modes=modes,
                                          turns=args.turn, iterations=args.iterations, repeats=args.repeats)) + "\n")
             for event in events:
                 actor, turn, phase, decision = (event[name] for name in ("actor", "turn", "phase", "decision"))
@@ -148,10 +192,16 @@ def main():
                 if turn in wanted and event["trajectories"] and decision in decisions:
                     config = native.Config(seeds[actor], worlds, args.iterations, depth, knowledge,
                                            3, settlement, model, history, 3)
-                    scores = compare(dll, position, config, args.modes, args.repeats)
+                    scores = compare(dll, position, config, modes, args.repeats, args.profile_inference)
                     battlefield = sum(card.zone == 3 for card in before.cards[:before.card_count])
-                    output.write(json.dumps(dict(turn=turn, phase=phase, decision=decision, actor=actor,
-                                                 battlefield=battlefield, seed=seeds[actor], modes=scores)) + "\n")
+                    row = dict(turn=turn, phase=phase, decision=decision, actor=actor,
+                               battlefield=battlefield, seed=seeds[actor], modes=scores)
+                    if width_models:
+                        row["root_width_profiles"] = {
+                            name: profile_root(dll, position, handle, knowledge, history)
+                            for name, handle in width_models.items()
+                        }
+                    output.write(json.dumps(row) + "\n")
                     print(f"Turn {turn}, {battlefield} permanents: " + ", ".join(
                         f"{mode} {median(row['cpu_ns']) / 1e6:.1f} CPU ms" for mode, row in scores.items()), flush=True)
                     wanted.remove(turn)
@@ -167,6 +217,8 @@ def main():
             if wanted:
                 raise ValueError(f"No matching decision captured for turns {sorted(wanted)}")
     finally:
+        for handle in width_models.values():
+            dll.cards_pooled_model_destroy(handle)
         if history:
             dll.cards_priority_history_destroy(history)
         if position:

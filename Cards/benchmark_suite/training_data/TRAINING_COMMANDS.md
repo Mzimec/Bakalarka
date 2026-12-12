@@ -47,6 +47,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Fitting failed.' }
 | Candidate-generation experiment | Switch between `--teacher puct-final-bounded` and `--teacher puct-final-neural` while keeping the budget fixed. |
 | Fixed search baseline | Omit `--tiered-budgets` and set `--iterations 24`, `64`, `128`, or `256`. Keep depth and worlds constant when comparing iterations. |
 | Tiered search | Use `--tiered-budgets --iterations 256` with 1–8 worlds. The 256 ceiling also sets the fixed validation budget. |
+| Ranked menu cache | Add `--cache-menus` with the schema-4 `puct-final-bounded` teacher. It applies to collection and fixed-budget validation. The dataset manifest records the option for replay and resume. |
 | Number of games | With all ten deck pairings, 90/10 games per matchup yields 900 training and 100 validation games. Use 180/20 for 2,000 total or 270/30 for 3,000 total. |
 | Validation only | Set `--games-per-matchup 0` and keep `--validation-games` positive. Use the same seed and matchups to replay a previous validation split. |
 | Collection benchmark only | Set `--validation-games 0` to collect only the training split, including randomized budgets when enabled. Fitting still needs held-out validation examples. |
@@ -122,3 +123,44 @@ fresh output folder:
 The generation log includes collection timings and epoch metrics.
 The arena compares candidate and incumbent under the common final-leaf
 search budget. Its games and paired score are saved under the generation.
+
+## Cached iterative collection
+
+The following configuration starts from the fitted 900-game checkpoint.
+It collects 1,000 training games and 20 fixed-budget validation games
+per generation. The first generation pauses after archiving its model
+and arena results. The latest candidate supplies the next generation's
+self-play data. Promotion uses the paired arena and the fixed starting
+reference. Both arena seats use ranked bounded search with the cache.
+Validation holds out game seeds within the same ten deck pairings.
+
+```powershell
+$library = 'Cards/artifacts/inference-search-build/Release/cards_priority.dll'
+$run = "$runs/cached-neural-cycle-20261212"
+New-Item -ItemType Directory -Force $run | Out-Null
+& $python -B Cards/tools/learn_native.py --library $library --output $run `
+    --initial-model "$base/agent.pv" --initial-checkpoint "$base/checkpoint.npz" `
+    --arena-reference-model "$base/agent.pv" --latest-self-play `
+    --schema 4 --opponent-features --open-lists --teacher puct-final-bounded `
+    --teacher-iterations 256 --depth 12 --worlds 4 --tiered-budgets --cache-menus --game-timings `
+    --games 100 --validation-games 2 --shard-size 2 --jobs 6 --generations 5 --pause-after-generation 1 `
+    --seed 192030000 --turn-limit 50 --decision-limit 1200 --cutoff-value -0.05 `
+    --root-noise 0.2 --root-concentration 6 --move-temperature 1 --temperature-turns 6 `
+    --transition-worlds 4 --transition-weight 0.25 --hidden 32 --epochs 20 --patience 2 --min-delta 0.001 `
+    --replay-generations 2 --replay-capacity 200000 --arena-iterations 128 --arena-clock-ms 12 --pairs 10 --min-pairs 40 `
+    2>&1 | Tee-Object -FilePath "$run/learning.log" -Append
+```
+
+Follow `learning.log` during collection and read `generation-001/data/collection.json`
+for final split timings. Resume by retaining the model, library, and
+run settings and moving the pause to the next generation.
+The [neural inference audit](MCTS_NEURAL_INFERENCE.md) documents the
+fixed-position performance and correctness checks.
+
+```powershell
+& $python -B Cards/benchmark_suite/training_data/audit.py `
+    --data "$run/generation-001/data" --output "$run/generation-001/data-audit"
+```
+
+Run the audit after both splits have finished to inspect late-game
+coverage, training masks, and graph size in the retained examples.

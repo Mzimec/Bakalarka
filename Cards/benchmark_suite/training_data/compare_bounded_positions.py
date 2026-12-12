@@ -122,6 +122,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=133030006)
+    parser.add_argument("--matchup", nargs=2, choices=native.COLORS, default=("white", "red"))
     parser.add_argument("--turn", type=int, nargs="+", required=True, help="first eligible search in each listed turn")
     parser.add_argument("--budget", type=native.count_arg, nargs="+", default=[24, 64, 128, 256])
     parser.add_argument("--repeats", type=native.count_arg, default=2)
@@ -140,7 +141,7 @@ def main():
     model = native.load_model(dll, args.model.resolve(), (manifest["schema"],))
 
     starter = (args.seed - manifest["seed"]) % 2
-    game = native.create_game(("white", "red"), args.seed, starter, manifest["open_lists"])
+    game = native.create_game(args.matchup, args.seed, starter, manifest["open_lists"])
     replay_game = native._GameConfig.from_buffer_copy(game)
     if args.offer_mana:
         replay_game.menu_flags |= OFFER_MANA
@@ -168,7 +169,7 @@ def main():
         if action_log:
             action_log.write(json.dumps(dict(seed=args.seed, starter=starter, model=manifest["teacher_sha256"],
                                              archive_library=manifest["native"], budget=budget,
-                                             open_lists=manifest["open_lists"])) + "\n")
+                                             open_lists=manifest["open_lists"], matchup=args.matchup)) + "\n")
 
         @_Observer
         def replay(_, pointer):

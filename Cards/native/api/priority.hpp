@@ -485,6 +485,22 @@ struct CandidateSearchWork {
     MenuWork by_request[20], by_depth[192];
 };
 
+struct ForwardComponentWork {
+    std::uint64_t calls, rows, wall_ns, thread_cpu_ns;
+};
+
+struct NeuralForwardWork {
+    ForwardComponentWork semantic, entity, entity_pool, relation, requirement, relation_pool;
+    ForwardComponentWork global_state, argument, argument_tree, action, policy, value;
+    std::uint64_t batches, state_batches, reused_state_batches, workspace_allocations, workspace_bytes;
+};
+
+struct NeuralSearchWork {
+    CandidateSearchWork search;
+    NeuralForwardWork forward;
+    std::uint64_t leaf_predictions, unique_leaf_inputs, policy_leaf_overlap, leaf_calls_with_prior_value;
+};
+
 /*!
  * @brief Sampled result with statistics for nodes shared across worlds.
  */
@@ -817,6 +833,10 @@ CARDS_API int cards_priority_choose_plan(PriorityPosition* position, const Sampl
 CARDS_API int cards_priority_candidate_search(const PriorityPosition* position, const SampledSearchConfig* config,
     const CandidateSearchOptions* options, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
     std::size_t* count, CandidateSearchWork* work) noexcept;
+// Compare or profile bounded inference with state reuse disabled or enabled between action chunks.
+CARDS_API int cards_priority_neural_search(const PriorityPosition* position, const SampledSearchConfig* config,
+    const CandidateSearchOptions* options, int repeat_chunk_state, SampledSearchResult* output, PriorityAction* plan,
+    std::size_t capacity, std::size_t* count, NeuralSearchWork* work) noexcept;
 /*! @brief Return a ranked-request plan with an explicit number of random candidates. */
 CARDS_API int cards_priority_choose_ranked_plan(PriorityPosition* position, const SampledSearchConfig* config,
     int random_candidates, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
@@ -913,6 +933,10 @@ CARDS_API int cards_play_tiered_training_match(const GameConfig* game, const Mat
     const SelfPlayExploration* exploration, std::uint32_t seat_mask) noexcept;
 CARDS_API int cards_play_belief_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
     int max_decisions, NativeMatchReport* output, NativeBeliefObserver observer, void* context) noexcept;
+// Collect with ranked bounded search and an exact-path menu cache on the selected seats.
+CARDS_API int cards_play_cached_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
+    const SelfPlayExploration* exploration, std::uint32_t seat_mask, int tiered_budget) noexcept;
 /*! @brief Substitute a chooser for one seat while retaining native rules and search history. */
 CARDS_API int cards_play_external_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, std::int32_t external_seat, NativeExternalChooser chooser, void* context) noexcept;

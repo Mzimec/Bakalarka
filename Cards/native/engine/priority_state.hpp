@@ -342,7 +342,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         UctMastBucket* mast_output = nullptr,
                         int random_candidates = default_ranked_random_candidates,
                         const SelfPlayExploration* exploration = nullptr, PriorityAction* policy_choice = nullptr,
-                        CandidateSearchOptions candidate_options = {}, CandidateSearchWork* candidate_work = nullptr);
+                        CandidateSearchOptions candidate_options = {}, CandidateSearchWork* candidate_work = nullptr,
+                        NeuralSearchWork* neural_work = nullptr, bool repeat_chunk_state = false);
 struct InformationView;
 class CombatOrdering;
 struct PooledEncoder;

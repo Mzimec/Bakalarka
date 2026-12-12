@@ -361,9 +361,10 @@ bool PooledEncoder::encode_action(PriorityAction action, std::span<double, poole
  */
 bool PooledInference::predict(const PooledModel& model, const PriorityPosition& position, int viewer,
                               const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
-                              const PublicHistorySummary* history, CandidateSearchWork* search_work) {
+                              const PublicHistorySummary* history, CandidateSearchWork* search_work,
+                              NeuralForwardWork* forward_work, bool repeat_chunk_state) {
     if (model.schema != 1) return predict_entities(model, position, viewer, knowledge, menu, logits, value, history,
-                                                   entity_workspace, search_work);
+                                                   entity_workspace, search_work, forward_work, repeat_chunk_state);
     const PooledEncoder encoder(position, viewer, knowledge);
     if (!encoder.supported) return false;
     const auto& weights = model.weights;

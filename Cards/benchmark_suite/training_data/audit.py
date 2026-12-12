@@ -71,6 +71,10 @@ def audit_split(paths, opponents=()):
             action_index, offsets = data["actions_index"], data["actions_offsets"]
             arguments, argument_index = data["arguments"], data["arguments_index"]
             argument_offsets = data["arguments_offsets"]
+            complexity = {name: np.diff(data[f"{name}_offsets"])
+                          for name in ("entities", "relations", "arguments")}
+            policy_targets = data["policy_weight"] > 0 if "policy_weight" in data else np.ones(len(state), dtype=bool)
+            value_targets = data["value_weight"] > 0 if "value_weight" in data else np.ones(len(state), dtype=bool)
             if "history" in data:
                 counts["positions_with_public_history"] += int(np.any(data["history"] != 0, axis=(1, 2)).sum())
                 counts["timing_pair_positions"] += int(np.count_nonzero(data["timing_pair"]))
@@ -92,14 +96,23 @@ def audit_split(paths, opponents=()):
                 peak = max(votes)
                 top = [j for j, v in enumerate(votes) if v == peak]
                 action_kinds = kinds[low:high]
+                turn = int(turns[i])
+                stage = "early" if turn <= 8 else "late" if turn >= 30 else "middle"
 
                 counts["positions"] += 1
                 hist["phase"][phase] += 1
                 hist["request"][request] += 1
-                hist["turn"][int(turns[i])] += 1
+                hist["turn"][turn] += 1
                 hist["outcome"][int(outcome) if outcome in (-1, 0, 1) else "cutoff"] += 1
                 hist["matchup"][matchup] += 1
                 hist["phase_request"][f"{phase}/{request}"] += 1
+                hist["positions_by_game_stage"][stage] += 1
+                hist["policy_targets_by_game_stage"][stage] += int(policy_targets[i])
+                hist["value_targets_by_game_stage"][stage] += int(value_targets[i])
+                hist["policy_targets_by_request"][request] += int(policy_targets[i])
+                hist["policy_targets_by_matchup"][matchup] += int(policy_targets[i])
+                for name, sizes in complexity.items():
+                    metrics[f"{name}_per_position"].append(int(sizes[i]))
                 if request == "priority" and "pass" in action_kinds:
                     hist["pass_offered_by_phase"][phase] += 1
                     if any(action_kinds[j] == "pass" for j in top):
@@ -119,7 +132,7 @@ def audit_split(paths, opponents=()):
                 counts["pass_among_top"] += any(action_kinds[j] == "pass" for j in top)
                 counts["land_offered"] += "land" in action_kinds
                 counts["land_among_top"] += any(action_kinds[j] == "land" for j in top)
-                metrics["turn"].append(int(turns[i]))
+                metrics["turn"].append(turn)
                 metrics["menu"].append(n)
                 metrics["top_share"].append(peak / total)
                 metrics["uniform_top1"].append(len(top) / n)
@@ -178,8 +191,9 @@ def audit_split(paths, opponents=()):
     counts["represented_games"] = len(seats)
     if not counts["positions"]:
         raise ValueError("Cannot summarize a split with no positions")
+    distributions = ("turn", "menu", "top_share", "entities_per_position", "relations_per_position", "arguments_per_position")
     return dict(counts=counts, distributions=hist, game_outcomes=game_outcomes,
-                quantiles={key: quantiles(metrics[key]) for key in ("turn", "menu", "top_share")},
+                quantiles={key: quantiles(metrics[key]) for key in distributions},
                 means={key: mean(values) for key, values in metrics.items()}), matchup_seeds
 
 
@@ -281,7 +295,8 @@ def replay(data, teacher, manifest, seeds_by_matchup, games_per_matchup, teacher
                 ok = native.play_training_match(game, agents, report, observe_extended,
                                                 manifest.get("self_play_exploration"),
                                                 3 if opponent == "teacher" else 1 << teacher_seat, limits,
-                                                tiered=bool(manifest.get("tiered_budgets")))
+                                                tiered=bool(manifest.get("tiered_budgets")),
+                                                cache_menus=bool(manifest.get("cache_menus")))
             else:
                 ok = native._library.cards_play_training_match(c.byref(game), agents, *limits, c.byref(report), observe, None)
             if failures:

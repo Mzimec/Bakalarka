@@ -110,7 +110,8 @@ void embed_deck_features(const PolicyValueWeights& weights, const PolicyValueRow
 bool predict_embedded(const PolicyValueWeights& weights, const PolicyValueBatch& batch,
                       std::span<const double> semantics, double* logits, double* values,
                       PredictionWorkspace& workspace, std::array<const DeckFeatureEmbeddings*, 2> decks = {},
-                      std::size_t deck_relation_offset = 0, SparseRelationView requirements = {});
+                      std::size_t deck_relation_offset = 0, SparseRelationView requirements = {},
+                      bool reuse_state = false, NeuralForwardWork* work = nullptr);
 double pooled_value(const PolicyValueWeights& weights, std::span<const double> features, std::span<double> hidden);
 double pooled_logit(const PolicyValueWeights& weights, std::span<const double> features,
                     std::span<const double> state_hidden, std::span<double> hidden, double scale);

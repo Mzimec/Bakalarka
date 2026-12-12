@@ -1337,7 +1337,8 @@ struct EntityEncoder {
 static bool predict_entities_impl(const PooledModel& model, const PriorityPosition& position, int viewer,
         const SearchKnowledge& knowledge, std::span<const PriorityAction> menu, std::vector<double>& logits,
         double& value, const PublicHistorySummary* history, std::unique_ptr<EntityWorkspace>& workspace,
-        bool dense, RequirementPredictionProfile* profile, bool track_growth, CandidateSearchWork* search_work = nullptr) {
+        bool dense, RequirementPredictionProfile* profile, bool track_growth, CandidateSearchWork* search_work = nullptr,
+        NeuralForwardWork* forward_work = nullptr, bool repeat_chunk_state = false) {
     using Clock = std::chrono::steady_clock;
     auto started = profile || search_work ? Clock::now() : Clock::time_point{};
     const auto finish = [&]() {
@@ -1359,22 +1360,22 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
             : requirements.rows.size_bytes() + requirements.features.size_bytes();
     }
     logits.resize(menu.size());
-    const auto predict_chunk = [&](double* scores) {
+    const auto predict_chunk = [&](double* scores, bool reuse_state) {
         const auto encoding = finish();
         if (profile) profile->feature_ns += encoding;
         if (search_work) search_work->action_encoding_ns += encoding;
         const bool ok = predict_embedded(model.weights, encoder.batch(), model.semantic_embeddings, scores, &value,
-                                        workspace->prediction, decks, encoder.deck_relation_offset, requirements);
+                                        workspace->prediction, decks, encoder.deck_relation_offset, requirements,
+                                        reuse_state, forward_work);
         const auto forward = finish();
         if (profile) profile->forward_ns += forward;
         if (search_work) search_work->forward_ns += forward;
         return ok;
     };
     if (menu.empty()) {
-        return predict_chunk(nullptr);
+        return predict_chunk(nullptr, false);
     }
-    // Bound the temporary argument rows even for menus containing every pair
-    // of targets. The visible board and its tactical assessments are shared.
+    // Bound argument rows while sharing the board projection and value across action chunks.
     constexpr std::size_t action_chunk = 32;
     const auto board_checks = encoder.checks.size();
     for (std::size_t start = 0; start < menu.size(); start += action_chunk) {
@@ -1385,7 +1386,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
             if (!encoder.action(move)) return false;
             if (search_work) ++search_work->encoded_actions;
         }
-        if (!predict_chunk(logits.data() + start)) return false;
+        if (!predict_chunk(logits.data() + start, start != 0 && !repeat_chunk_state)) return false;
     }
     return true;
 }
@@ -1393,9 +1394,10 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
 bool predict_entities(const PooledModel& model, const PriorityPosition& position, int viewer,
                       const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
                       std::vector<double>& logits, double& value, const PublicHistorySummary* history,
-                      std::unique_ptr<EntityWorkspace>& workspace, CandidateSearchWork* search_work) {
+                      std::unique_ptr<EntityWorkspace>& workspace, CandidateSearchWork* search_work,
+                      NeuralForwardWork* forward_work, bool repeat_chunk_state) {
     return predict_entities_impl(model, position, viewer, knowledge, menu, logits, value, history, workspace,
-                                 false, nullptr, false, search_work);
+                                 false, nullptr, false, search_work, forward_work, repeat_chunk_state);
 }
 }
 

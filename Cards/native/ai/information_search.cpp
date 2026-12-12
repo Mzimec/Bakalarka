@@ -2705,7 +2705,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         TreeUpdateWork* tree_work, SimulatorChoiceWork* choice_work, std::int64_t choice_budget, int frontier_expansions,
                         UctReuseWork* reuse_work, const UctMastBucket* mast_prior, UctMastBucket* mast_output,
                         int random_candidates, const SelfPlayExploration* exploration, PriorityAction* policy_choice,
-                        CandidateSearchOptions candidate_options, CandidateSearchWork* candidate_work) {
+                        CandidateSearchOptions candidate_options, CandidateSearchWork* candidate_work,
+                        NeuralSearchWork* neural_work, bool repeat_chunk_state) {
     const bool terminal_uct = terminal_rollout_uct(backend, config);
     if ((experimental_uct_backend(backend) || backend == SearchBackend::ismcts_uct_terminal_greedy)
             && !terminal_uct) return false;
@@ -2893,6 +2894,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     std::vector<float> scores;
     std::vector<PriorityAction> inference_menu;
     const auto inference = config.model ? std::make_unique<PooledInference>() : nullptr;
+    auto* forward_work = neural_work ? &neural_work->forward : nullptr;
     InformationSearchResult result{};
     auto& summary = result.summary;
     const auto priors = [&](std::vector<Candidate>& candidates, const PriorityPosition& world, const InformationView& view) {
@@ -2919,7 +2921,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 for (const auto& row : candidates) inference_menu.push_back(bounded ? row.policy_action() : row.move);
             }
             if (inference->predict(*config.model, world, world.actor(), view.encoder_knowledge(), inference_menu,
-                                   &view.public_features, candidate_work)) {
+                                   &view.public_features, candidate_work, forward_work, repeat_chunk_state)) {
                 if (grouped) {
                     std::vector<double> logits;
                     logits.reserve(candidates.size());
@@ -2986,7 +2988,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             SearchStageTimer timing(candidate_work, &CandidateSearchWork::value);
             if ((config.model->schema >= 2 || world.current_decision() == Decision::priority)
                     && inference->predict(*config.model, world, observer, view.encoder_knowledge(), {}, &view.public_features,
-                                          candidate_work)
+                                          candidate_work, forward_work, repeat_chunk_state)
                     && std::isfinite(inference->value)) {
                 ++summary.neural_values;
                 score = inference->value;
@@ -3240,7 +3242,13 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             cached_bytes += candidates.size() * sizeof(Index);
         }
     }
-    std::unordered_set<Digest, DigestHash> profiled_states;
+    std::optional<std::unordered_set<Digest, DigestHash>> profiled_states;
+    if (candidate_work) profiled_states.emplace();
+    struct NeuralInputs {
+        std::unordered_set<Digest, DigestHash> policy, leaves;
+    };
+    std::optional<NeuralInputs> neural_inputs;
+    if (neural_work) neural_inputs.emplace();
     Digest profiled_trajectory;
     for (; iteration < config.iterations; ++iteration) {
         if (choice_budget && iteration && total_choices() - initial_choices >= choice_budget) break;
@@ -3279,6 +3287,13 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         auto view = initial_views[sample];
         auto simulated_path = reuse_path;
         bool reusable_path = reuse;
+        Digest neural_prefix;
+        if (neural_inputs) neural_prefix.add(sample);
+        const auto neural_input = [&] {
+            auto input = neural_prefix;
+            input.add(Digest{world.key, 0});
+            return input;
+        };
         std::optional<double> terminal_score;
         Word previous_choice = no_target;
         int path_size = 0;
@@ -3338,14 +3353,19 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                     prepare_search_request(menu, world, view, plans, config.seed, true, random_count, candidate_work);
                     if (mana_requests) add_mana_plans(menu, world, view, plans, config.seed, random_count, true, candidate_work);
                 } else if (flat) flatten_menu(menu, world, view, plans, weighted || widening);
+                const auto prior_predictions = summary.neural_priors;
                 priors(menu, world, view);
+                if (neural_inputs && world.actor() == observer
+                        && summary.neural_priors > prior_predictions && std::isfinite(inference->value)) {
+                    neural_inputs->policy.insert(neural_input());
+                }
                 active_menu = menu;
                 if (candidate_work) {
                     ++candidate_work->internal_menus;
                     candidate_work->cache_misses += candidate_options.cache_menus != 0;
                     auto identity = view.identity(world.actor());
                     identity.add(Digest{world.key, static_cast<std::uint64_t>(sample)});
-                    candidate_work->repeated_internal_menus += !profiled_states.insert(identity).second;
+                    candidate_work->repeated_internal_menus += !profiled_states->insert(identity).second;
                 }
                 if (next_menu && !cached) {
                     std::size_t bytes = sizeof(CachedMenu) + menu.size() * (sizeof(Candidate) + sizeof(Index));
@@ -3414,6 +3434,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             }
             const Candidate& move = *selected;
             next_menu = children.empty() ? nullptr : &children[selected - active_menu.data()];
+            if (neural_inputs) for (const auto word : move.key) neural_prefix.add(word);
             if (candidate_work) {
                 for (const auto word : move.key) profiled_trajectory.add(word);
                 profiled_trajectory.add(Digest{world.key, static_cast<std::uint64_t>(step)});
@@ -3498,7 +3519,14 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             break;
         }
         if (trace) trace->leaf = GreedyTraceStage::leaf_start;
+        const auto leaf_predictions = summary.neural_values;
         double score = terminal_score ? *terminal_score : evaluate(world, view, previous_choice);
+        if (neural_inputs && summary.neural_values > leaf_predictions) {
+            const auto key = neural_input();
+            ++neural_work->leaf_predictions;
+            neural_inputs->leaves.insert(key);
+            neural_work->leaf_calls_with_prior_value += neural_inputs->policy.contains(key);
+        }
         if (evaluated_early && !world.fields[lost_players]) score = 0.75 * score + 0.25 * early;
         if (candidate_work) profiled_trajectory.add(Digest{std::bit_cast<std::uint64_t>(score), 0});
         if (trace) trace->record(world, GreedyTraceStage::backup, 0, {-1, no_target, no_target}, score);
@@ -3546,6 +3574,12 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         candidate_work->cache_entries = cached_menus.size();
         candidate_work->cache_payload_bytes = cached_bytes;
         candidate_work->trajectory_fingerprint = DigestHash{}(profiled_trajectory);
+    }
+    if (neural_inputs) {
+        neural_work->unique_leaf_inputs = neural_inputs->leaves.size();
+        neural_work->policy_leaf_overlap = std::ranges::count_if(neural_inputs->leaves, [&](const auto& key) {
+            return neural_inputs->policy.contains(key);
+        });
     }
 
     if (ranked_menu) {

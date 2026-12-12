@@ -158,7 +158,8 @@ struct PooledInference {
     ~PooledInference();
     bool predict(const PooledModel& model, const PriorityPosition& position, int viewer,
                  const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
-                 const PublicHistorySummary* history = nullptr, CandidateSearchWork* search_work = nullptr);
+                 const PublicHistorySummary* history = nullptr, CandidateSearchWork* search_work = nullptr,
+                 NeuralForwardWork* forward_work = nullptr, bool repeat_chunk_state = false);
     std::vector<double> logits;
     double value = 0;
 

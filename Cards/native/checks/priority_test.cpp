@@ -178,7 +178,7 @@ void test_flat_and_widening_search() {
     check_undo(position.get(), 0, image, hash);
 }
 
-void test_widening_target_prefix() {
+PositionImage wide_target_image() {
     PositionImage image{};
     image.life[0] = image.life[1] = 20;
     image.library_top[0] = image.library_top[1] = no_target;
@@ -192,6 +192,11 @@ void test_widening_target_prefix() {
         image.cards[i] = {static_cast<int>(CardKind::baloth_packhunter), 0, 3, 0, 1, 0, no_target, no_target};
         image.cards[i + 12] = {static_cast<int>(CardKind::sengir_vampire), 1, 3, 0, 1, 0, no_target, no_target};
     }
+    return image;
+}
+
+void test_widening_target_prefix() {
+    const auto image = wide_target_image();
     Position position(cards_priority_create(&image), &cards_priority_destroy);
     require(static_cast<bool>(position), "target prefix fixture rejected");
     const auto hash = cards_priority_hash(position.get());
@@ -248,6 +253,36 @@ void test_widening_target_prefix() {
     }), "the increased quota must admit different candidates");
     require(!cards_priority_ranked_search_report(position.get(), &settings, max_ranked_random_candidates + 1, &result,
                                                  repeat.data(), repeat.size(), &count), "accepted an excessive random quota");
+}
+
+void test_neural_action_chunk_reuse(const PooledModel* model) {
+    const auto image = wide_target_image();
+    Position position(cards_priority_create(&image), &cards_priority_destroy);
+    require(static_cast<bool>(position), "neural action chunk fixture rejected");
+    const auto hash = cards_priority_hash(position.get());
+    SampledSearchConfig settings{31, 4, 64, 8, {}};
+    settings.selection = SearchSelection::neural_puct;
+    settings.model = model;
+    const CandidateSearchOptions options{};
+    std::array<std::array<PriorityAction, cards_capacity>, 2> plans{};
+    std::array<std::size_t, 2> lengths{};
+    std::array<NeuralSearchWork, 2> work{};
+    std::array<SampledSearchResult, 2> results{};
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        require(cards_priority_neural_search(position.get(), &settings, &options, repeat, &results[repeat],
+                    plans[repeat].data(), plans[repeat].size(), &lengths[repeat], &work[repeat])
+                && results[repeat].neural_priors > 0,
+                "neural action chunk fixture must exercise the policy head");
+        check_undo(position.get(), 0, image, hash);
+    }
+    require(work[0].forward.reused_state_batches > 0 && work[1].forward.reused_state_batches == 0
+                && work[0].forward.batches == work[1].forward.batches
+                && work[0].forward.state_batches + work[0].forward.reused_state_batches == work[1].forward.state_batches,
+            "wide neural menus must reuse their board projection between action chunks");
+    require(work[0].search.trajectory_fingerprint == work[1].search.trajectory_fingerprint
+                && results[0].mean_value == results[1].mean_value
+                && std::ranges::equal(std::span(plans[0]).first(lengths[0]), std::span(plans[1]).first(lengths[1])),
+            "sharing the board projection must preserve the search trajectories and selected plan");
 }
 
 void test_target_symmetry() {
@@ -2156,6 +2191,7 @@ int main(int argc, char** argv) {
             cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);
         require(model && cards_native_model_schema(model.get()) == 4, "expected a schema-4 model file");
         test_bounded_search_hides_opponent_assignment(model.get());
+        test_neural_action_chunk_reuse(model.get());
         return EXIT_SUCCESS;
     }
     test_priority();
