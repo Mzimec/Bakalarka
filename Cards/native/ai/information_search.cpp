@@ -1355,6 +1355,8 @@ constexpr CombatMenuBudget random_combat_budget(int width, CombatMenuBudget fall
 constexpr CombatMenuBudget combat_menu_budget(SearchBackend backend, std::size_t random_candidates) noexcept {
     switch (backend) {
     case SearchBackend::ismcts_final_neural_bounded:
+    case SearchBackend::ismcts_bounded_prior:
+    case SearchBackend::ismcts_bounded_value:
     case SearchBackend::ismcts_uct_mana_requests:
     case SearchBackend::ismcts_uct_ranked_requests: return {64, random_candidates + 2, true};
     case SearchBackend::ismcts_uct_ranked_combat: return {64, 16, true};
@@ -2738,7 +2740,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     const auto root_combat_budget = random_combat_budget(candidate_options.root_random_width, combat_budget);
     const auto internal_combat_budget = random_combat_budget(candidate_options.internal_random_width, combat_budget);
     const bool uniform_mana = backend == SearchBackend::ismcts_uct_uniform_mana;
-    const bool bounded = backend == SearchBackend::ismcts_final_neural_bounded;
+    const bool bounded = bounded_backend(backend);
+    const bool value_only = backend == SearchBackend::ismcts_bounded_value;
     const bool mana_requests = bounded || backend == SearchBackend::ismcts_uct_mana_requests;
     const bool ranked_requests = mana_requests || backend == SearchBackend::ismcts_uct_ranked_requests;
     const bool compound_root = ranked_requests && plan && (!rows || bounded);
@@ -2898,6 +2901,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     InformationSearchResult result{};
     auto& summary = result.summary;
     const auto priors = [&](std::vector<Candidate>& candidates, const PriorityPosition& world, const InformationView& view) {
+        if (value_only) return;
         if ((!weighted && !widening) || candidates.size() <= 1) return;
         SearchStageTimer timing(candidate_work, &CandidateSearchWork::policy);
         if (config.model) {
@@ -2995,6 +2999,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         return result;
     };
     const bool neural_value = config.model && backend != SearchBackend::ismcts_neural_prior
+        && backend != SearchBackend::ismcts_bounded_prior
         && backend != SearchBackend::ismcts_greedy_playout
         && (!final_only || backend == SearchBackend::ismcts_final_neural_value || bounded);
     const auto evaluate = [&](PriorityPosition& world, const InformationView& view, Word previous_choice) {
@@ -3441,7 +3446,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                     if (forced == visible.end()) return false;
                     visible = visible.subspan(forced - visible.begin(), 1);
                 }
-                selected = &pick(entry->second, node, edges, edge_directory, visible, config.selection, observer,
+                const auto selection = value_only ? SearchSelection::uct : config.selection;
+                selected = &pick(entry->second, node, edges, edge_directory, visible, selection, observer,
                                  widening && !choices, selection_options, backups, world, combat_work);
                 if (choices && entry->second == 0 && !edges[selected->edge].visits) selected_root_keys.push_back(selected->key);
                 if (!edges[selected->edge].visits) ++expanded_edges;

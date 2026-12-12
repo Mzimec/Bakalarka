@@ -2078,7 +2078,9 @@ int main(int argc, char* argv[]) {
         if (model_study) {
             const std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> model(
                 cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);
-            require(model && cards_native_model_schema(model.get()) == 2, "expected a schema-2 native model");
+            const auto schema = cards_native_model_schema(model.get());
+            require(model && (schema == 2 || (compare_leaf_value && (schema == 4 || schema == 5))),
+                    "expected a schema-2 model or a tactical model for --leaf-value-study");
             if (murder_trace) {
                 trace_murder(suite, model.get(), trace_seed, iterations, worlds, depth);
             } else if (compare_rollouts) {

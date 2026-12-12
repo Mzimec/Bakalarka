@@ -319,6 +319,14 @@ def matchup_splits(holdout_deck=None, holdout_card=None):
     return training, validation
 
 
+def collection_splits(holdout_deck=None, holdout_card=None, generalization_deck=None, generalization_card=None):
+    if generalization_deck or generalization_card:
+        retained, test = matchup_splits(generalization_deck, generalization_card)
+        return retained, retained, test
+    train, validation = matchup_splits(holdout_deck, holdout_card)
+    return train, validation, ()
+
+
 def play(colors, seed, starter, examples_per_seat, limits=COLLECTION_LIMITS):
     game = create_game(colors, seed, starter)
     agents = (_Agent * 2)(*(_Agent(0, 2, *_budget) for _ in range(2)))
@@ -752,7 +760,9 @@ def collect(args):
     if args.seed != 62_000_000:
         config["seed"] = args.seed
     extended = not args.legacy
-    partitions = matchup_splits(args.holdout_deck, args.holdout_card)
+    training, validation, test = collection_splits(args.holdout_deck, args.holdout_card,
+                                                  args.generalization_deck, args.generalization_card)
+    partitions = training, validation
     if extended:
         config.update(format=3, tactical_per_seat=args.tactical_per_seat, holdout_deck=args.holdout_deck,
                       teacher=args.teacher, teacher_sha256=digest(args.teacher_model) if args.teacher_model else None,
@@ -762,6 +772,9 @@ def collect(args):
         config.update(format=4, open_lists=args.open_lists, feature_flags=args.feature_flags)
     if args.holdout_card:
         config["holdout_card"] = args.holdout_card
+    if test:
+        config.update(generalization_deck=args.generalization_deck, generalization_card=args.generalization_card,
+                      generalization_matchups=["/".join(pair) for pair in test])
     if args.opponent:
         config.update(opponents=args.opponent, opponent_sha256=digest(args.opponent_model) if args.opponent_model else None)
     limits = (args.turn_limit, args.decision_limit)
@@ -1054,6 +1067,10 @@ def fit(args):
     manifest = json.loads((directory / "dataset.json").read_text(encoding="utf-8"))
     extended = manifest.get("format", 0) >= 3
     schema = manifest.get("schema", 2)
+    if args.archive_epochs:
+        if schema not in TACTICAL_SCHEMAS:
+            raise ValueError("Epoch export requires Schema 4 or 5")
+        args.archive_epochs.mkdir(parents=True, exist_ok=False)
     enable_history = extended and args.history
     metadata = manifest.get("transitions", {})
     if args.transition_weight and (schema not in TACTICAL_SCHEMAS or metadata.get("version") != 1
@@ -1073,6 +1090,7 @@ def fit(args):
         return games, examples
 
     games, examples = count(training)
+    new_games, new_examples = games, examples
     validation_games, validation_examples = count(validation)
     if ((games, validation_games) != (manifest["games"] * len(manifest.get("train_matchups", PAIRINGS)),
                                     manifest["validation_games"] * len(manifest.get("validation_matchups", PAIRINGS)))
@@ -1083,10 +1101,16 @@ def fit(args):
     for output in (args.checkpoint, args.model):
         output.parent.mkdir(parents=True, exist_ok=True)
     weighted = "tiered_budgets" in manifest
+    dataset_ids = {dataset_identity(manifest)}
+    replay_datasets = []
     for previous in args.replay_data:
         replay = json.loads((previous / "dataset.json").read_text(encoding="utf-8"))
+        identity = dataset_identity(replay)
+        if identity in dataset_ids:
+            continue
         weighted |= "tiered_budgets" in replay
-        matching = ("native", "schema", "format", "holdout_deck", "holdout_card", "feature_flags", "open_lists")
+        matching = ("native", "schema", "format", "holdout_deck", "holdout_card", "generalization_deck",
+                    "generalization_card", "train_matchups", "validation_matchups", "feature_flags", "open_lists")
         if any(replay.get(field) != manifest.get(field) for field in matching):
             raise ValueError(f"Replay dataset uses different rules, features or holdout split: {previous}")
         previous_shards = sorted(previous.glob("train-*.npz"))
@@ -1096,6 +1120,8 @@ def fit(args):
         training.extend(previous_shards)
         games += previous_games
         examples += previous_examples
+        dataset_ids.add(identity)
+        replay_datasets.append(dict(identity=identity, games=previous_games, examples=previous_examples))
     selected = fair_replay_rows(training, args.replay_capacity, args.seed) if 0 < args.replay_capacity < examples else None
     if selected is not None:
         print(f"Replay retained {sum(map(len, selected.values()))}/{examples} positions for this fit.", flush=True)
@@ -1202,8 +1228,9 @@ def fit(args):
     significant_loss = float("inf")
     stalled = 0
     for epoch in range(1, args.epochs + 1):
-        losses = dict(policy_loss=0.0, value_loss=0.0)
+        losses = dict(policy_loss=0.0, value_loss=0.0, gradient_norm=0.0)
         fitted = 0
+        max_gradient_norm = 0.0
         labeled_positions, transition_loss = 0, 0.0
         for index in rng.permutation(len(training) if selected is None else list(selected)):
             shard = Shard(training[index], semantics, **options)
@@ -1211,6 +1238,7 @@ def fit(args):
             for start in range(0, len(order), args.batch_size):
                 batch = [shard.item(i) for i in order[start:start + args.batch_size]]
                 metrics_batch = model.train_batch(batch, learning_rate=args.learning_rate)
+                max_gradient_norm = max(max_gradient_norm, metrics_batch["gradient_norm"])
                 fitted += len(batch)
                 for key in losses:
                     losses[key] += len(batch) * metrics_batch[key]
@@ -1219,10 +1247,14 @@ def fit(args):
                     labeled_positions += labeled
                     transition_loss += labeled * metrics_batch["transition_loss"]
         training_metrics = {key: total / fitted for key, total in losses.items()}
+        training_metrics["max_gradient_norm"] = max_gradient_norm
         if args.transition_weight:
             training_metrics.update(transition_loss=transition_loss / labeled_positions, transition_positions=labeled_positions)
         result = validate(epoch, training_metrics)
         metrics.append(result)
+        if args.archive_epochs:
+            flags = (manifest["feature_flags"] | 1) if enable_history else (manifest["feature_flags"] & ~8)
+            export_tactical(model, args.archive_epochs / f"epoch-{epoch:03}.pv", flags, schema)
         loss = result["policy_cross_entropy"] + result["value_mse"]
         if loss < best_loss:
             best_loss, best_epoch = loss, epoch
@@ -1257,6 +1289,9 @@ def fit(args):
     args.checkpoint.with_suffix(".metrics.json").write_text(json.dumps(dict(
         wall_seconds=(perf_counter_ns() - wall_started) / 1e9, cpu_seconds=(process_time_ns() - cpu_started) / 1e9,
         train_games=games, train_examples=examples, validation_games=validation_games,
+        new_training_games=new_games, replay_training_games=games - new_games, new_training_examples=new_examples,
+        available_training_examples=examples, selected_training_examples=sum(map(len, selected.values())) if selected is not None else examples,
+        replay_datasets=replay_datasets, dataset_identity=dataset_identity(manifest),
         replay_capacity=args.replay_capacity, fit_examples=sum(map(len, selected.values())) if selected is not None else examples,
         validation_examples=validation_examples, encoder=f"schema-{schema}", stopped_early=len(metrics) - 1 < args.epochs,
         dataset_sha256=digest(directory / "dataset.json"),
@@ -1269,6 +1304,11 @@ def count_arg(text):
     if value < 1:
         raise argparse.ArgumentTypeError("expected a positive integer")
     return value
+
+
+def dataset_identity(manifest):
+    """Canonical identity of the collection settings, including the seed and teacher."""
+    return sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def main():
@@ -1285,6 +1325,8 @@ def main():
     holdout = collect_args.add_mutually_exclusive_group()
     holdout.add_argument("--holdout-deck", choices=COLORS, help="reserve every matchup with this ANB deck for validation")
     holdout.add_argument("--holdout-card", help="reserve every matchup containing this card for validation")
+    holdout.add_argument("--generalization-deck", choices=COLORS, help="reserve this deck for a separate final test")
+    holdout.add_argument("--generalization-card", help="reserve decks containing this card for a separate final test")
     collect_args.add_argument("--teacher", choices=(*BUILTIN_TEACHERS, *LEARNED_TEACHERS),
                               default="heuristic")
     collect_args.add_argument("--teacher-model", type=Path, help="native model for the PUCT teacher")
@@ -1323,6 +1365,7 @@ def main():
     fit_args.add_argument("--replay-data", type=Path, action="append", default=[])
     fit_args.add_argument("--replay-capacity", type=int, default=0, help="maximum active training positions (0 uses all data)")
     fit_args.add_argument("--warm-start", type=Path)
+    fit_args.add_argument("--archive-epochs", type=Path, help="directory for tactical snapshots after each fitting epoch")
     fit_args.add_argument("--batch-size", type=count_arg, default=64)
     fit_args.add_argument("--hidden", type=count_arg, default=24)
     fit_args.add_argument("--seed", type=int, default=71)
@@ -1358,6 +1401,8 @@ def main():
         args.feature_flags = 2 * (not args.deck_features) + 4 * (not args.live_features) + 8 * args.opponent_features
         if not 0 <= args.seed <= 0xFFFFFFFF - 20_000_000:
             parser.error("dataset seed is out of range")
+        if args.legacy and (args.generalization_deck or args.generalization_card):
+            parser.error("A generalization test split requires extended collection")
         if (args.schema in TACTICAL_SCHEMAS and args.legacy) or (args.schema == 2 and (args.feature_flags or args.open_lists)):
             parser.error("feature switches and --open-lists require non-legacy schema 4 or 5")
         if not 1 <= args.worlds <= min(args.iterations, 64) or args.depth > 128 or args.iterations > 1_000_000:

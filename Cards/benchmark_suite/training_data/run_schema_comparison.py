@@ -57,7 +57,9 @@ def main():
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--teacher", type=Path, required=True, help="frozen policy/value checkpoint used for both teachers")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--holdout-deck", choices=native.COLORS)
+    split = parser.add_mutually_exclusive_group()
+    split.add_argument("--holdout-deck", choices=native.COLORS)
+    split.add_argument("--generalization-deck", choices=native.COLORS)
     parser.add_argument("--games-per-matchup", type=native.count_arg, default=10)
     parser.add_argument("--validation-games", type=native.count_arg, default=5)
     parser.add_argument("--jobs", type=native.count_arg, default=4)
@@ -74,7 +76,10 @@ def main():
     root = args.output.resolve()
     common = ("--library", library, "--worlds", 4, "--depth", 12, "--jobs", args.jobs, "--open-lists",
               "--turn-limit", args.turn_limit, "--decision-limit", 1200)
-    holdout = ("--holdout-deck", args.holdout_deck) if args.holdout_deck else ()
+    holdout = (("--holdout-deck", args.holdout_deck) if args.holdout_deck else
+               ("--generalization-deck", args.generalization_deck) if args.generalization_deck else ())
+    arena_deck = args.generalization_deck or args.holdout_deck
+    arena_split = ("--holdout-deck", arena_deck) if arena_deck else ()
     model_dirs = {schema: root / f"schema-{schema}" for schema in native.TACTICAL_SCHEMAS}
     for schema, work in model_dirs.items():
         work.mkdir()
@@ -87,7 +92,8 @@ def main():
     requirements = verify_dataset_pair(*(work / "data" for work in model_dirs.values()))
     print(f"Matched teacher targets. Requirement rows: {requirements}", flush=True)
     result = {"teacher_sha256": native.digest(teacher), "library_sha256": native.digest(library), "seed": args.seed,
-              "holdout_deck": args.holdout_deck, "requirement_rows": requirements, "models": {}, "arenas": {}}
+              "holdout_deck": args.holdout_deck, "generalization_deck": args.generalization_deck,
+              "requirement_rows": requirements, "models": {}, "arenas": {}}
     for schema, work in model_dirs.items():
         print(f"Fitting Schema {schema}. Log: {work / 'fit.log'}", flush=True)
         run(TOOLS / "train_native.py", work / "fit.log", "train", "--library", library, "--data", work / "data",
@@ -103,7 +109,7 @@ def main():
     summary.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     for budget in args.budgets:
         print(f"Paired arena at {budget}. Log: {root / (budget + '.log')}", flush=True)
-        run(TOOLS / "evaluate_native_prior.py", root / (budget + ".log"), *common, *holdout, *budget_options(budget),
+        run(TOOLS / "evaluate_native_prior.py", root / (budget + ".log"), *common, *arena_split, *budget_options(budget),
             "--model", model_dirs[5] / "agent.pv", "--baseline-model", model_dirs[4] / "agent.pv",
             "--output", root / budget, "--seed", args.seed + 50000000, "--pairs-per-matchup", args.pairs_per_matchup)
         result["arenas"][budget] = read(root / budget / "summary.json")

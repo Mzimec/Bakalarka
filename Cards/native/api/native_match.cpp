@@ -398,8 +398,7 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                     || agents[1].backend == SearchBackend::ismcts_uct_uniform_mana
                     || agents[0].backend == SearchBackend::ismcts_uct_mana_requests
                     || agents[1].backend == SearchBackend::ismcts_uct_mana_requests
-                    || agents[0].backend == SearchBackend::ismcts_final_neural_bounded
-                    || agents[1].backend == SearchBackend::ismcts_final_neural_bounded)) {
+                    || bounded_backend(agents[0].backend) || bounded_backend(agents[1].backend))) {
                 auto settings = *game;
                 settings.menu_flags |= MenuFlag::offer_mana;
                 return cards_start_game(&settings);
@@ -579,7 +578,7 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                     if (!full) budget_flags |= training_cheap_search;
                 }
                 const auto backend = agents[actor].backend;
-                const bool bounded = backend == SearchBackend::ismcts_final_neural_bounded;
+                const bool bounded = bounded_backend(backend);
                 const auto* root_exploration = image->phase != code(Phase::pregame)
                     && (exploration_seats & (1u << actor)) && !(budget_flags & training_cheap_search)
                     ? exploration : nullptr;
@@ -813,8 +812,7 @@ int cards_play_candidate_match(const GameConfig* game, const MatchAgent* agents,
         int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
         std::int64_t budget_ns, const CandidateSearchOptions* seat_options) noexcept {
     if (!agents || !seat_options || budget_ns < 0 || budget_ns > 60'000'000'000LL
-            || agents[0].backend != SearchBackend::ismcts_final_neural_bounded
-            || agents[1].backend != SearchBackend::ismcts_final_neural_bounded
+            || !bounded_backend(agents[0].backend) || !bounded_backend(agents[1].backend)
             || !valid_candidate_options(seat_options[0]) || !valid_candidate_options(seat_options[1])) return 0;
     return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
                       no_target, nullptr, budget_ns, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,

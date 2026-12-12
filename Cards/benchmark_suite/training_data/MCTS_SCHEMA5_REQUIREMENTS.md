@@ -6,6 +6,10 @@ bundles, base mechanic links, action argument trees, deck profiles,
 opponent features and belief inputs use the established tactical encoder.
 Schema 4 remains available for comparison.
 
+The [replication and head ablations](MCTS_SCHEMA5_VALIDATION.md)
+measure how the pilot result changes across initialization seeds
+and exported epochs.
+
 ## What the factorized graph represents
 
 The generated catalog provides the static requirement templates.

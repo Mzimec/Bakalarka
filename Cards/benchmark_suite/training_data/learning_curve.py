@@ -25,35 +25,68 @@ def verified_model(record):
     return path
 
 
-def checkpoints(manifests):
+def checkpoints(manifests, initial_training_games=None):
+    if initial_training_games is None:
+        initial_training_games = manifests[0].get("initial_experience", {}).get("training_games")
     games = 0
     collection_cpu_hours = 0.0
     experiment_cpu_hours = 0.0
     previous = manifests[0]["options"]["initial"]
+    seen_datasets = set()
+    seen_generations = set()
+    run_datasets = {}
+    run_games = {}
     for state in manifests:
-        if state["options"]["initial"]["sha256"] != previous["sha256"]:
+        run = native.dataset_identity(state["options"])
+        if run not in run_datasets and state["options"]["initial"]["sha256"] != previous["sha256"]:
             raise ValueError("Runs must form a teacher chain in chronological order")
+        within_run = run_datasets.setdefault(run, set())
         for generation in state["generations"]:
             dataset = Path(generation["dataset"])
+            manifest = read(dataset / "dataset.json")
+            identity = native.dataset_identity(manifest)
+            generation_key = (run, generation["number"], identity, generation["candidate"]["sha256"])
+            if generation_key in seen_generations:
+                continue
+            seen_generations.add(generation_key)
+            training_games = manifest["games"] * len(manifest.get("train_matchups", native.PAIRINGS))
+            new_games = 0 if identity in seen_datasets else training_games
+            games += new_games
+            if identity not in within_run:
+                run_games[run] = run_games.get(run, 0) + training_games
+                within_run.add(identity)
             collection = read(dataset / "collection.json")
             training = [row for name, row in collection["matchups"].items() if name.startswith("train-")]
             validation = [row for name, row in collection["matchups"].items() if name.startswith("validation-")]
             fit_path = Path(generation["candidate"]["weights"]).with_suffix(".metrics.json")
             metrics = read(fit_path)
-            games += metrics["train_games"]
             cpu = sum(row["cpu_seconds"] for row in training) / 3600 if training else None
             validation_cpu = sum(row["cpu_seconds"] for row in validation) / 3600 if validation else None
             fit_cpu = metrics.get("cpu_seconds")
+            if identity in seen_datasets:
+                counted_cpu, counted_validation_cpu = 0., 0.
+            else:
+                counted_cpu, counted_validation_cpu = cpu, validation_cpu
+                seen_datasets.add(identity)
             if collection_cpu_hours is not None:
-                collection_cpu_hours = collection_cpu_hours + cpu if cpu is not None else None
+                collection_cpu_hours = collection_cpu_hours + counted_cpu if counted_cpu is not None else None
             if experiment_cpu_hours is not None:
-                experiment_cpu_hours = (experiment_cpu_hours + cpu + validation_cpu + fit_cpu / 3600
-                                        if all(value is not None for value in (cpu, validation_cpu, fit_cpu)) else None)
+                experiment_cpu_hours = (experiment_cpu_hours + counted_cpu + counted_validation_cpu + fit_cpu / 3600
+                                        if all(value is not None for value in (counted_cpu, counted_validation_cpu, fit_cpu)) else None)
+            initial_known = initial_training_games is not None
             yield dict(games=games, candidate=generation["candidate"], previous=previous,
+                       dataset_identity=identity, dataset_training_games=training_games, new_training_games=new_games,
+                       replay_training_games=metrics.get("replay_training_games", metrics["train_games"] - training_games),
+                       available_training_examples=metrics.get("available_training_examples", metrics["train_examples"]),
+                       selected_training_examples=metrics.get("selected_training_examples", metrics.get("fit_examples", metrics["train_examples"])),
+                       run_generated_training_games=run_games[run], cumulative_unique_training_games=games,
+                       initial_training_games=initial_training_games,
+                       known_chain_training_games=games + (initial_training_games if initial_known else 0),
+                       total_chain_training_games=games + initial_training_games if initial_known else None,
                        train_cpu_hours=cpu, cumulative_train_cpu_hours=collection_cpu_hours,
                        validation_cpu_hours=validation_cpu, cumulative_experiment_cpu_hours=experiment_cpu_hours,
                        fit_cpu_seconds=fit_cpu, fit_wall_seconds=metrics.get("wall_seconds"),
-                       dataset_library_sha256=read(dataset / "dataset.json")["native"],
+                       dataset_library_sha256=manifest["native"],
                        selected_epoch=next(row for row in metrics["epochs"] if row["epoch"] == metrics["best_epoch"]),
                        dataset=str(dataset), fit_metrics=str(fit_path), promotion_arena=generation["arena"])
             previous = generation["candidate"]
@@ -79,7 +112,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--budgets", nargs="+", default=("policy", "24", "128", "256", "50ms"))
+    parser.add_argument("--lightweight-budgets", nargs="+", default=(), help="evaluate these budgets at every archived generation")
     parser.add_argument("--milestones", type=native.count_arg, nargs="+", default=MILESTONES)
+    parser.add_argument("--initial-training-games", type=int, help="known game count of the first imported checkpoint")
     parser.add_argument("--pairs-per-matchup", type=native.count_arg, default=10)
     parser.add_argument("--jobs", type=native.count_arg, default=2)
     parser.add_argument("--worlds", type=native.count_arg, default=4)
@@ -92,7 +127,9 @@ def main():
                         help="override the latest run's deck visibility for every arena")
     parser.add_argument("--summary-only", action="store_true", help="summarize training and archived arenas without new matches")
     args = parser.parse_args()
-    if not all(map(valid_budget, args.budgets)):
+    if args.initial_training_games is not None and args.initial_training_games < 0:
+        parser.error("--initial-training-games must be nonnegative")
+    if not all(map(valid_budget, (*args.budgets, *args.lightweight_budgets))):
         parser.error("budgets must be policy, a trajectory count, or a deadline such as 50ms")
     manifests = [read(run / "state.json") for run in args.run]
     open_lists = manifests[-1]["options"].get("open_lists", False) if args.open_lists is None else args.open_lists
@@ -115,7 +152,7 @@ def main():
         common.extend(("--holdout-deck", args.deck))
     rows = []
     thresholds = set(args.milestones)
-    for row in checkpoints(manifests):
+    for row in checkpoints(manifests, args.initial_training_games):
         reached = {milestone for milestone in thresholds if milestone <= row["games"]}
         thresholds -= reached
         row["milestones"] = sorted(reached)
@@ -124,10 +161,11 @@ def main():
         if args.deck:
             row["deck_in_current_training_split"] = any(
                 args.deck in matchup.split("/") for matchup in read(Path(row["dataset"]) / "dataset.json")["train_matchups"])
-        if reached and not args.summary_only:
+        budgets = dict.fromkeys((*args.lightweight_budgets, *(args.budgets if reached else ())))
+        if budgets and not args.summary_only:
             for role, record in (("fixed", reference), ("previous", row["previous"])):
                 opponent = verified_model(record)
-                for budget in args.budgets:
+                for budget in budgets:
                     destination = args.output / f"games-{row['games']}-{row['candidate']['sha256'][:12]}" / record["sha256"] / budget
                     result_path = destination / "summary.json"
                     if not result_path.exists():

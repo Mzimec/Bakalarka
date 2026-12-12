@@ -146,6 +146,8 @@ def generation(args, root, number, incumbent, best, teacher, previous, reference
     train_common = ["--library", args.library, "--depth", args.depth, "--worlds", args.worlds, "--jobs", args.jobs]
     holdout = (["--holdout-deck", args.holdout_deck] if args.holdout_deck else
                ["--holdout-card", args.holdout_card] if args.holdout_card else [])
+    generalization = (["--generalization-deck", args.generalization_deck] if args.generalization_deck else
+                      ["--generalization-card", args.generalization_card] if args.generalization_card else [])
     teacher_model = ["--teacher-model", teacher["model"]] if args.teacher in native.LEARNED_TEACHERS else []
     opponents = [value for name, weight in args.opponent for value in ("--opponent", f"{name}:{weight}")]
     if any(name == "puct-checkpoint" for name, _ in args.opponent):
@@ -169,7 +171,7 @@ def generation(args, root, number, incumbent, best, teacher, previous, reference
                       "--iterations", args.teacher_iterations, "--games-per-matchup", games,
                       "--shard-size", args.shard_size, *collect_progress, *transition_data,
                       "--validation-games", args.validation_games, "--turn-limit", args.turn_limit,
-                      "--decision-limit", args.decision_limit, *cutoff_target, *holdout, *visible]
+                      "--decision-limit", args.decision_limit, *cutoff_target, *holdout, *generalization, *visible]
     trained = work / "trained.json"
     if not trained.exists():
         invoke("train_native.py", "collect", *train_common, *collect_config)
@@ -191,6 +193,8 @@ def generation(args, root, number, incumbent, best, teacher, previous, reference
             or native.digest(Path(candidate["weights"])) != candidate["weights_sha256"]):
         raise ValueError(f"Candidate changed after training in generation {number}")
     flags = [*train_common, *holdout, *visible, "--neural-value"]
+    if generalization:
+        flags.extend((generalization[0].replace("--generalization-", "--exclude-"), generalization[1]))
     if args.cutoff_value is not None:
         flags.extend(("--turn-limit", args.turn_limit, "--decision-limit", args.decision_limit))
     if args.teacher in ("puct-final-neural", "puct-final-bounded"):
@@ -247,7 +251,7 @@ def run(args):
         options.pop(key)
     for key in ("opponent", "opponent_features", "latest_self_play", "exploration", "replay_capacity", "random_start",
                 "initial_games", "collection_diagnostics", "game_timings", "tiered_budgets", "cache_menus",
-                "transition_worlds", "transition_weight", "cutoff_value"):
+                "transition_worlds", "transition_weight", "cutoff_value", "generalization_deck", "generalization_card"):
         if not options[key]:
             options.pop(key)
     for key, default in zip(("turn_limit", "decision_limit"), native.COLLECTION_LIMITS):
@@ -256,9 +260,13 @@ def run(args):
     if args.shard_size == native.COLLECTION_SHARD_SIZE:
         options.pop("shard_size")
     with run_lock(root):
+        created_initial = args.initial_model is None
         initial = initial_teacher(args, root)
         options["initial"] = initial
-        state = read(manifest) if manifest.exists() else dict(options=options, teacher=initial, generations=[], stalled=0)
+        state = read(manifest) if manifest.exists() else dict(
+            options=options, teacher=initial, generations=[], stalled=0,
+            initial_experience=dict(source="random" if created_initial else "imported",
+                                    training_games=0 if created_initial else None))
         if state["options"] != options:
             raise ValueError("Use the original settings and library to resume this run")
         if state.get("stop_reason"):
@@ -312,6 +320,8 @@ def main():
     holdout = parser.add_mutually_exclusive_group()
     holdout.add_argument("--holdout-deck", choices=native.COLORS)
     holdout.add_argument("--holdout-card")
+    holdout.add_argument("--generalization-deck", choices=native.COLORS)
+    holdout.add_argument("--generalization-card")
     parser.add_argument("--schema", type=int, choices=(2, *native.TACTICAL_SCHEMAS), default=4)
     parser.add_argument("--teacher", choices=(*native.BUILTIN_TEACHERS, *native.LEARNED_TEACHERS), default="puct-neural")
     parser.add_argument("--latest-self-play", action="store_true",

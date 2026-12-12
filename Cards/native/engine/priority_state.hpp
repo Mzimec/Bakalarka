@@ -286,11 +286,15 @@ constexpr bool current_belief_backend(SearchBackend backend) noexcept {
 constexpr bool experimental_uct_backend(SearchBackend backend) noexcept {
     return backend >= SearchBackend::ismcts_uct_c04 && backend <= SearchBackend::ismcts_uct_uniform_mana;
 }
+constexpr bool bounded_backend(SearchBackend backend) noexcept {
+    return backend == SearchBackend::ismcts_final_neural_bounded || backend == SearchBackend::ismcts_bounded_prior
+        || backend == SearchBackend::ismcts_bounded_value;
+}
 constexpr bool final_leaf_backend(SearchBackend backend) noexcept {
     return (backend >= SearchBackend::ismcts_final_material && backend <= SearchBackend::ismcts_terminal_uniform)
         || experimental_uct_backend(backend) || backend == SearchBackend::ismcts_uct_terminal_greedy
         || backend == SearchBackend::ismcts_final_neural_value
-        || backend == SearchBackend::ismcts_final_neural_bounded;
+        || bounded_backend(backend);
 }
 constexpr bool uniform_rollout_uct(SearchBackend backend, const SampledSearchConfig& config) noexcept {
     return (backend == SearchBackend::ismcts_terminal_uniform || experimental_uct_backend(backend))

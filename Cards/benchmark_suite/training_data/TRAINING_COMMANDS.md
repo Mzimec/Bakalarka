@@ -230,3 +230,12 @@ interval and completion count when interpreting each point.
 The [Schema 5 experiment](MCTS_SCHEMA5_REQUIREMENTS.md) includes a
 paired collection and training command for comparing the two requirement
 representations on one frozen teacher's games.
+
+The learning curve counts distinct collection manifests from the runs
+you pass. Replay games and the number of examples available and selected
+for each fit are reported separately. Use `--initial-training-games`
+when the first imported checkpoint has a verified game count.
+Use `--lightweight-budgets policy 24` to evaluate every generation
+at those budgets while reserving `--budgets` for the specified milestones.
+The [Schema 5 validation commands](MCTS_SCHEMA5_VALIDATION.md) cover
+initialization replicates, separate test decks and individual head ablations.

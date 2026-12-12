@@ -595,7 +595,8 @@ enum class SearchBackend : std::int32_t {
     ismcts_uct_solved, ismcts_uct_staged_amaf_legal, ismcts_uct_ranked_combat, ismcts_uct_ranked_combat_80,
     ismcts_uct_ranked_requests, ismcts_uct_mana_requests, ismcts_uct_uniform_mana,
     ismcts_uct_terminal_greedy, ismcts_final_neural_value, ismcts_final_neural_bounded,
-    neural_policy // Match-only agent that scores the current atomic menu without search.
+    neural_policy, // Match-only agent that scores the current atomic menu without search.
+    ismcts_bounded_prior, ismcts_bounded_value
 };
 
 // Two slots in a wide 64-action menu are reserved for anchors.
