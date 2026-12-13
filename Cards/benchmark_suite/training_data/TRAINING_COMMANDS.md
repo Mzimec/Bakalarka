@@ -8,6 +8,10 @@ The [neural stabilization experiments](MCTS_NEURAL_STABILIZATION.md) describe
 the optional relation and entity-group pooling settings and their paired
 benchmarks.
 
+The [stack-context benchmark and pilot](MCTS_STACK_CONTEXT.md) show how to
+train the contextual Schema 5 encoder with mixed-shard batches, value-only
+positions, and masked terminal targets for capped games.
+
 ## Build and choose the starting checkpoint
 
 ```powershell

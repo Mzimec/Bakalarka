@@ -409,11 +409,13 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
         std::ifstream file(std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(path))), std::ios::binary);
         std::uint32_t hidden = 0;
         char magic[8]{};
-        if (!file.read(magic, sizeof(magic)) || std::string_view(magic, 7) != "CARDPV0"
-                || magic[7] < '1' || magic[7] > '9'
+        if (!file.read(magic, sizeof(magic))) return nullptr;
+        const auto header = std::string_view(magic, sizeof(magic));
+        const bool contextual = header == "CARDPV10";
+        if ((!contextual && (header.substr(0, 7) != "CARDPV0" || magic[7] < '1' || magic[7] > '9'))
                 || !file.read(reinterpret_cast<char*>(&hidden), sizeof(hidden)) || !hidden || hidden > 1024) return nullptr;
         auto model = std::make_unique<PooledModel>();
-        model->schema = magic[7] - '0';
+        model->schema = contextual ? 10 : magic[7] - '0';
         if (model->schema >= 5) {
             std::uint32_t flags = 0;
             model->dynamic_decks = model->schema >= 6;
@@ -428,6 +430,14 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
                 model->factorized_requirements = schema == 5;
                 model->relation_pooling = static_cast<cards::detail::RelationPooling>(pooling);
                 model->mean_entity_groups = model->schema == 9;
+                if (contextual) {
+                    std::uint32_t context = 0;
+                    if (schema != 5 || model->relation_pooling != cards::detail::RelationPooling::mean
+                            || !file.read(reinterpret_cast<char*>(&context), sizeof(context)) || context < 1
+                            || context > static_cast<std::uint32_t>(cards::detail::StackContext::entity_mean)) return nullptr;
+                    model->stack_context = static_cast<cards::detail::StackContext>(context);
+                    model->mean_entity_groups = true;
+                }
             }
             model->schema = model->dynamic_decks ? 4 : 2;
             model->extended_entities = true;
@@ -541,7 +551,7 @@ bool cards_native_model_predict_features(const PooledModel* model, const PolicyV
             || batch->entities.width != widths[3] - hidden || batch->relations.width != widths[4] - 2 * hidden
             || batch->arguments.width != widths[5] - 3 * hidden) return false;
     return cards::detail::predict_rows(&model->weights, batch, logits, values, model->relation_pooling,
-                                       model->mean_entity_groups);
+                                       model->mean_entity_groups, model->stack_context);
 }
 
 /*!

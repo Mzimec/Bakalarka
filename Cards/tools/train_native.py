@@ -41,7 +41,7 @@ from game.ai.training.training_model import PolicyValueModel
 from game.cards.decks import load_arena_starter
 from game.simulation.native_match import _Action, _Agent, _Event, _GameConfig, _Report
 from native.tools.compare.search_comparison import Config, Knowledge
-from transition_training import RELATION_POOLING, VALUE_OBJECTIVES, TRANSITION_FIELDS, TRANSITION_SCALE, TransitionPolicyValueModel
+from transition_training import STACK_CONTEXTS, RELATION_POOLING, VALUE_OBJECTIVES, TRANSITION_FIELDS, TRANSITION_SCALE, TransitionPolicyValueModel
 
 COLORS = ("white", "blue", "black", "red", "green")
 TACTICAL_SCHEMAS = (4, 5)
@@ -158,8 +158,13 @@ def add_collection_limit_args(parser):
                         help="stop games that exceed this turn limit")
     parser.add_argument("--decision-limit", type=count_arg, default=COLLECTION_LIMITS[1],
                         help="stop games that exceed this decision limit for either seat")
-    parser.add_argument("--cutoff-value", type=float,
-                        help="retain capped games with this value for both seats (-1 < value < 0); otherwise retry")
+    cutoff = parser.add_mutually_exclusive_group()
+    cutoff.add_argument("--cutoff-value", type=float,
+                        help="retain capped games with a legacy value for both seats (-1 < value < 0)")
+    cutoff.add_argument("--mask-cutoffs", action="store_true",
+                        help="retain policy from capped games and omit their unknown terminal values")
+    parser.add_argument("--value-only-per-seat", type=int, default=0,
+                        help="sample this many played positions per seat that lack an eligible policy menu")
 
 
 def add_exploration_args(parser):
@@ -402,18 +407,42 @@ def play_training_match(game, agents, report, observer, exploration=None, seat_m
 
 def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat, open_lists=False,
                     opponent="teacher", teacher_seat=0, exploration=None, limits=COLLECTION_LIMITS, attempts=None,
-                    transition_worlds=0, cutoff_value=None, tiered=False, game_timings=False, cache_menus=False):
+                    transition_worlds=0, cutoff_value=None, tiered=False, game_timings=False, cache_menus=False,
+                    mask_cutoffs=False, value_only_per_seat=0):
     """Keep the best random keys per seat and stratum, then deduplicate overlapping samples."""
     game = create_game(colors, seed, starter, open_lists)
     agents = match_agents(opponent, teacher_seat)
     report = _Report()
     rng = random.Random(seed ^ 0xC1011EC7)
+    value_rng = random.Random(seed ^ 0x5D1FA2E3)
+    value_only = ([], [])
+    value_seen = [0, 0]
     slots = (tuple([] for _ in range(7)), tuple([] for _ in range(7)))
     earlier = ({}, {})
     timing_pairs = ([], [])
     paired_turns = (set(), set())
     errors = []
     serial = observed = neural_values = material_fallbacks = 0
+
+    def retain_value(position, knowledge, history, event, flags):
+        if not value_only_per_seat:
+            return
+        seat = event.actor
+        value_seen[seat] += 1
+        reservoir = value_only[seat]
+        index = len(reservoir) if len(reservoir) < value_only_per_seat else value_rng.randrange(value_seen[seat])
+        if index >= value_only_per_seat:
+            return
+        item = encode_root(position, knowledge, (_Action * 0)(), history=history, extended=True)
+        if item is None:
+            return
+        public = np.ctypeslib.as_array(history.contents).copy() if history else np.zeros((2, HISTORY_WIDTH), dtype=np.int32)
+        item.update(visits=np.empty(0, dtype=np.int32), q=np.empty(0, dtype=np.float32),
+                    root_value=0., history=public, turn=event.turn, phase=event.phase,
+                    decision=event.decision, decision_id=-value_seen[seat], context_flags=flags,
+                    policy_weight=0., value_weight=1., search_trajectories=event.trajectories,
+                    sample_buckets=1 << 8, timing_pair=0)
+        reservoir[index:index + 1] = [item]
 
     @HISTORY_OBSERVER
     def observe(_, position, knowledge, pointer, history, flags):
@@ -428,6 +457,7 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat,
                 return 1
             count = event.root_statistics_count
             if not 2 <= count <= 64 or event.covered_actions < 2:
+                retain_value(position, knowledge, history, event, flags)
                 return 1
             serial += 1
             own_priority = not flags & 1 and event.decision == 0
@@ -452,6 +482,7 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat,
             make_pair = (tactical_per_seat and postcombat and event.turn in earlier[event.actor]
                          and event.turn not in paired_turns[event.actor])
             if not (updates or keep_earlier or make_pair):
+                retain_value(position, knowledge, history, event, flags)
                 return 1
             rows = event.root_statistics[:count]
             actions = (_Action * count)(*(row.action for row in rows))
@@ -463,8 +494,8 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat,
             public = np.ctypeslib.as_array(history.contents).copy() if history else np.zeros((2, HISTORY_WIDTH), dtype=np.int32)
             item.update(visits=visits, q=q, root_value=float(q @ (visits / visits.sum())), history=public,
                         turn=event.turn, phase=event.phase, decision=event.decision, decision_id=serial, context_flags=flags)
-            if tiered:
-                item.update(policy_weight=float(not flags & TRAINING_CHEAP_SEARCH), value_weight=1.0,
+            if tiered or mask_cutoffs or value_only_per_seat:
+                item.update(policy_weight=float(not (tiered and flags & TRAINING_CHEAP_SEARCH)), value_weight=1.0,
                             search_trajectories=event.trajectories)
             if transition_worlds and event.decision == 1 and count == 2 and {action.kind for action in actions} == {3, 4}:
                 # The label sampler is independent of the teacher's play and sampling RNGs.
@@ -507,11 +538,12 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat,
     if not ok or report.status in (4, 5, 6):
         raise RuntimeError(f"Native match failed on {colors}, seed {seed}, status {report.status}.")
     capped = report.status in (2, 3)
-    if capped and cutoff_value is None:
+    if capped and cutoff_value is None and not mask_cutoffs:
         return None
     items = []
     for seat in range(2):
-        outcome = cutoff_value if capped else (0 if report.status == 1 else (-1 if report.lost_players & (1 << seat) else 1))
+        outcome = (0 if mask_cutoffs else cutoff_value) if capped else (
+            0 if report.status == 1 else (-1 if report.lost_players & (1 << seat) else 1))
         selected = {}
         masks = {}
         for bucket, reservoir in enumerate(slots[seat]):
@@ -528,12 +560,18 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat,
         for decision_id, item in sorted(selected.items()):
             item["sample_buckets"] = masks[decision_id]
             item["timing_pair"] = pair_ids.get(decision_id, 0)
+            if mask_cutoffs and capped:
+                item["value_weight"] = 0.
+                if not item["policy_weight"]:
+                    continue
             items.append((seed, seat, outcome, item))
+        if not (mask_cutoffs and capped):
+            items.extend((seed, seat, outcome, item) for item in value_only[seat])
     return items
 
 
 def save_shard(path, rows, games, skipped_limits, extended=False, matchups=None, attempts=None, transitions=False,
-               cutoff_value=None, tiered=False, attempt_fields=ATTEMPT_FIELDS):
+               cutoff_value=None, tiered=False, attempt_fields=ATTEMPT_FIELDS, masked=False):
     arrays = {
         "state": np.asarray([item["state"] for _, _, _, item in rows], dtype=np.float32),
         "seeds": np.asarray([seed for seed, _, _, _ in rows], dtype=np.uint32),
@@ -545,7 +583,7 @@ def save_shard(path, rows, games, skipped_limits, extended=False, matchups=None,
     }
     if cutoff_value is not None:
         arrays["cutoff_value"] = np.float64(cutoff_value)
-    if tiered:
+    if tiered or masked:
         for field in ("policy_weight", "value_weight", "search_trajectories"):
             arrays[field] = np.asarray([item[field] for _, _, _, item in rows],
                                        dtype=np.int32 if field == "search_trajectories" else np.float32)
@@ -583,7 +621,7 @@ def save_shard(path, rows, games, skipped_limits, extended=False, matchups=None,
 def collect_shard(task):
     (path, pair, split, start, stop, examples_per_seat, tactical_per_seat, extended,
      seed, open_lists, specs, exploration, limits, diagnostics, transition_worlds, cutoff_value, tiered,
-     game_timings, cache_menus) = task
+     game_timings, cache_menus, mask_cutoffs, value_only_per_seat) = task
     attempt_fields = (*ATTEMPT_FIELDS, "wall_ns") if game_timings else ATTEMPT_FIELDS
     rows = []
     attempts = [] if diagnostics else None
@@ -606,7 +644,8 @@ def collect_shard(task):
             if extended:
                 items = play_stratified(PAIRINGS[pair], game_seed, starter, examples_per_seat,
                                         tactical_per_seat, open_lists, opponent, teacher_seat, exploration, limits,
-                                        attempts, transition_worlds, cutoff_value, tiered, game_timings, cache_menus)
+                                        attempts, transition_worlds, cutoff_value, tiered, game_timings, cache_menus,
+                                        mask_cutoffs, value_only_per_seat)
             else:
                 items = play(PAIRINGS[pair], game_seed, starter, examples_per_seat, limits)
             if items is not None:
@@ -622,7 +661,7 @@ def collect_shard(task):
                                   encoding="utf-8")
             raise RuntimeError(f"Unable to finish {PAIRINGS[pair]} game {index}.")
     save_shard(path, rows, stop - start, skipped, extended, matchups, attempts, bool(transition_worlds), cutoff_value, tiered,
-               attempt_fields)
+               attempt_fields, masked=mask_cutoffs or bool(value_only_per_seat))
     timing = ""
     if game_timings:
         slowest = max(attempts, key=lambda row: row[-1])
@@ -657,7 +696,12 @@ def export_tactical(model, output, flags, schema=4, relation_pooling=None):
         raise ValueError("The export must match the fitted model's relation pooling")
     pooling_id = RELATION_POOLING.index(relation_pooling or declared_pooling or "sum")
     mean_entity_groups = getattr(model, "mean_entity_groups", False)
-    if mean_entity_groups:
+    stack_context = STACK_CONTEXTS.index(getattr(model, "stack_context", "none"))
+    if stack_context:
+        if schema != 5 or not mean_entity_groups or pooling_id != RELATION_POOLING.index("mean"):
+            raise ValueError("Stack context requires Schema 5 and dual mean pooling")
+        magic = b"CARDPV10"
+    elif mean_entity_groups:
         magic = b"CARDPV09"
     elif pooling_id:
         magic = b"CARDPV08"
@@ -667,6 +711,8 @@ def export_tactical(model, output, flags, schema=4, relation_pooling=None):
         stream.write(pack("<8sII", magic, model.hidden, flags))
         if mean_entity_groups or pooling_id:
             stream.write(pack("<II", schema, pooling_id))
+        if stack_context:
+            stream.write(pack("<I", stack_context))
         for layer in layers:
             stream.write(model.weights[layer].astype("<f8", copy=False).tobytes(order="C"))
 
@@ -676,6 +722,7 @@ def training_checkpoint(model, schema):
     pooling = getattr(model, "relation_pooling", "sum")
     mean_entity_groups = getattr(model, "mean_entity_groups", False)
     value_objective = getattr(model, "value_objective", "mse")
+    stack_context = getattr(model, "stack_context", "none")
     if schema != 5 and pooling == "sum" and not mean_entity_groups and value_objective == "mse":
         return snapshot
     # Schema 5 uses the tactical model's tensor shapes and optimizer, but its
@@ -688,6 +735,8 @@ def training_checkpoint(model, schema):
             metadata["mean_entity_groups"] = np.asarray(True)
         if value_objective != "mse":
             metadata["value_objective"] = np.asarray(value_objective)
+        if stack_context != "none":
+            metadata["stack_context"] = np.asarray(stack_context)
         np.savez(stream, **archive, **metadata)
         return stream.getvalue()
 
@@ -721,17 +770,27 @@ def checkpoint_value_objective(path):
     return objective
 
 
+def checkpoint_stack_context(path):
+    with np.load(path, allow_pickle=False) as archive:
+        context = str(archive["stack_context"]) if "stack_context" in archive else "none"
+    if context not in STACK_CONTEXTS:
+        raise ValueError("Unknown checkpoint stack context")
+    return context
+
+
 def load_training_model(path):
     base = PolicyValueModel.load(path)
     pooling = checkpoint_pooling(path)
     mean_entity_groups = checkpoint_mean_entity_groups(path)
     value_objective = checkpoint_value_objective(path)
+    stack_context = checkpoint_stack_context(path)
     if pooling == "sum" and not mean_entity_groups and value_objective == "mse":
         return base
     if checkpoint_schema(path, base) not in TACTICAL_SCHEMAS:
         raise ValueError("Normalized pooling and BCE require Schema 4 or 5")
     model = TransitionPolicyValueModel(hidden=base.hidden, seed=0, transition_weight=0, relation_pooling=pooling,
-                                      mean_entity_groups=mean_entity_groups, value_objective=value_objective)
+                                      mean_entity_groups=mean_entity_groups, value_objective=value_objective,
+                                      stack_context=stack_context)
     model.resume(base, path)
     return model
 
@@ -764,7 +823,7 @@ def predict_tactical_export(dll, handle, model, reference):
     return dict(logits=logits, values=values)
 
 
-def collection_report(directory, completed, total, diagnostics, cutoff_value=None, attempt_fields=ATTEMPT_FIELDS):
+def collection_report(directory, completed, total, diagnostics, retain_cutoffs=False, attempt_fields=ATTEMPT_FIELDS):
     summary = dict(completed_games=completed, scheduled_games=total, complete=completed == total)
     if diagnostics:
         groups = defaultdict(list)
@@ -800,7 +859,7 @@ def collection_report(directory, completed, total, diagnostics, cutoff_value=Non
                     p99_seconds=float(np.percentile(times, 99)) / 1e9, max_seconds=times[longest] / 1e9,
                     max_seed=fields["seed"][longest], max_turn=fields["turns"][longest],
                     max_status=MATCH_OUTCOMES[fields["status"][longest]])
-            if cutoff_value is not None:
+            if retain_cutoffs:
                 result["retained_cutoffs"] = counts["turn_limit"] + counts["decision_limit"]
             return result
 
@@ -827,12 +886,17 @@ def collect(args):
     budget = (args.worlds, args.iterations, args.depth, 8)
     config = dict(games=args.games_per_matchup, validation_games=args.validation_games, examples=args.examples_per_seat,
                   budget=list(budget), native=digest(args.library), schema=args.schema, games_per_shard=args.shard_size)
-    diagnostics = args.collection_diagnostics or args.game_timings or args.cutoff_value is not None
+    retain_cutoffs = args.mask_cutoffs or args.cutoff_value is not None
+    diagnostics = args.collection_diagnostics or args.game_timings or retain_cutoffs
     attempt_fields = (*ATTEMPT_FIELDS, "wall_ns") if args.game_timings else ATTEMPT_FIELDS
     if diagnostics:
         config["collection_attempt_fields"] = list(attempt_fields)
     if args.cutoff_value is not None:
         config["cutoff_value"] = args.cutoff_value
+    if args.mask_cutoffs:
+        config["mask_cutoffs"] = True
+    if args.value_only_per_seat:
+        config["value_only_per_seat"] = args.value_only_per_seat
     if args.tiered_budgets:
         if not hasattr(bind(args.library.resolve()), "cards_play_tiered_training_match"):
             raise ValueError("Rebuild the DLL to collect with tiered budgets.")
@@ -858,6 +922,8 @@ def collect(args):
                       validation_matchups=["/".join(pair) for pair in partitions[1]])
     if args.schema in TACTICAL_SCHEMAS:
         config.update(format=4, open_lists=args.open_lists, feature_flags=args.feature_flags)
+    if args.stack_context != "none":
+        config["stack_context"] = args.stack_context
     if args.holdout_card:
         config["holdout_card"] = args.holdout_card
     if test:
@@ -883,7 +949,10 @@ def collect(args):
     if not scaffold.exists():
         source = directory / "encoder-seed.npz"
         if args.schema in TACTICAL_SCHEMAS:
-            export_tactical(TacticalPolicyValueModel(hidden=4, seed=13), scaffold, args.feature_flags | 1, args.schema)
+            encoder = (TacticalPolicyValueModel(hidden=4, seed=13) if args.stack_context == "none" else
+                       TransitionPolicyValueModel(hidden=4, seed=13, transition_weight=0, relation_pooling="mean",
+                                                  mean_entity_groups=True, stack_context=args.stack_context))
+            export_tactical(encoder, scaffold, args.feature_flags | 1, args.schema)
         elif extended:
             source.write_bytes(DeepSetsPolicyValueModel(hidden=4, seed=13).to_bytes())
             export_extended(source, scaffold, history=True)
@@ -906,7 +975,7 @@ def collect(args):
                                   extended, args.seed, args.open_lists, args.opponent,
                                   args.exploration if split == 0 else None, limits, diagnostics,
                                   args.transition_worlds, args.cutoff_value, args.tiered_budgets and split == 0,
-                                  args.game_timings, args.cache_menus))
+                                  args.game_timings, args.cache_menus, args.mask_cutoffs, args.value_only_per_seat))
     total = args.games_per_matchup * len(partitions[0]) + args.validation_games * len(partitions[1])
     print(f"Native collection: {completed}/{total} completed games, budget {budget}, {args.jobs} workers.", flush=True)
     with ProcessPoolExecutor(max_workers=args.jobs, initializer=initialize,
@@ -924,7 +993,7 @@ def collect(args):
             pool.shutdown(wait=False, cancel_futures=True)
             raise
     if args.max_shards or diagnostics:
-        collection_report(directory, completed, total, diagnostics, args.cutoff_value, attempt_fields)
+        collection_report(directory, completed, total, diagnostics, retain_cutoffs, attempt_fields)
     if completed != total:
         print(f"Collection paused with {completed}/{total} games archived.", flush=True)
 
@@ -977,7 +1046,8 @@ class Shard:
             check(all(field in data and data[field].shape == (len(self),) for field in masks))
             for field in masks[:2]:
                 check(np.isin(data[field], (0, 1)).all())
-            check(np.all((data["search_trajectories"] > 0) & (data["search_trajectories"] <= 256)))
+            moves = data["search_trajectories"]
+            check(moves.dtype.kind in "iu" and np.all((0 <= moves) & (moves <= 1_000_000)))
         if not len(self):
             return
         state = data["state"]
@@ -995,7 +1065,13 @@ class Shard:
             check(offsets.shape == (len(self) + 1,) and offsets.dtype.kind in "iu"
                   and offsets[0] == 0 and offsets[-1] == len(rows) and (offsets[1:] >= offsets[:-1]).all())
             counts[name] = np.diff(offsets)
-        check((counts["actions"] >= 2).all() and (counts["entities"] > 0).all())
+        has_policy_menu = counts["actions"] >= 2
+        allowed_empty = counts["actions"] == 0
+        if "policy_weight" in data:
+            allowed_empty &= data["policy_weight"] == 0
+        else:
+            allowed_empty[:] = False
+        check((has_policy_menu | allowed_empty).all() and (counts["entities"] > 0).all())
 
         def references(column, low, high):
             check(((column >= low) & (column < high)).all())
@@ -1027,7 +1103,9 @@ class Shard:
                   and (owner[previous] == owner[links]).all())
         visits = data["visits"]
         check(visits.shape == (len(data["actions"]),) and visits.dtype.kind in "iu" and (visits >= 0).all())
-        check((np.add.reduceat(visits, data["actions_offsets"][:-1]) > 0).all())
+        offsets = data["actions_offsets"]
+        totals = np.concatenate(([0], np.cumsum(visits, dtype=np.int64)))
+        check((np.diff(totals[offsets])[has_policy_menu] > 0).all())
         if "history" in data:
             check(data["history"].shape == (len(self), 2, HISTORY_WIDTH) and (data["history"] >= 0).all())
             check(data["q"].shape == visits.shape and np.isfinite(data["q"]).all() and (np.abs(data["q"]) <= 1).all())
@@ -1062,7 +1140,7 @@ class Shard:
             action.__dict__["_validated_record"] = True
         low, high = self.data["actions_offsets"][i:i + 2]
         visits = self.data["visits"][low:high]
-        visit_policy = visits / visits.sum()
+        visit_policy = visits / visits.sum() if len(visits) else visits.astype(np.float64)
         policy = visit_policy
         if self.policy_q_weight:
             eligible = visits >= self.min_q_visits
@@ -1074,7 +1152,7 @@ class Shard:
                 policy = (1 - self.policy_q_weight) * visit_policy + self.policy_q_weight * q_policy
         terminal = float(self.data["outcome"][i])
         value = terminal
-        if self.value_teacher_weight and terminal in (-1, 0, 1):
+        if len(visits) and self.value_teacher_weight and terminal in (-1, 0, 1):
             value = (1 - self.value_teacher_weight) * terminal + self.value_teacher_weight * float(self.data["root_value"][i])
         worlds = self.data.get("transition_worlds")
         transition = self.data["transitions"][low:high] if worlds is not None and worlds[i] else None
@@ -1094,17 +1172,22 @@ class Example:
 def evaluate(model, batch):
     rows = []
     for row, (logits, value) in zip(batch, model.predict_batch([(item.state, item.actions) for item in batch])):
-        scores = np.asarray(logits)
-        stable = scores - scores.max()
-        log_probabilities = stable - np.log(np.exp(stable).sum())
-        hit = row.visit_policy[scores.argmax()] == row.visit_policy.max()
-        decisive_hit = np.sign(value) == row.terminal if abs(row.terminal) == 1 else None
-        positive = row.visit_policy[row.visit_policy > 0]
-        visit_entropy = -float(positive @ np.log(positive))
-        policy_entropy = -float(np.exp(log_probabilities) @ log_probabilities)
-        rows.append((-float(row.visit_policy @ log_probabilities), (value - row.terminal) ** 2, bool(hit), decisive_hit,
-                     -float(row.policy @ log_probabilities), (value - row.outcome) ** 2, policy_entropy, visit_entropy,
-                     (1 + float(value)) / 2, (1 + row.terminal) / 2))
+        ce = target_ce = hit = policy_entropy = visit_entropy = None
+        if row.policy_weight:
+            scores = np.asarray(logits)
+            stable = scores - scores.max()
+            log_probabilities = stable - np.log(np.exp(stable).sum())
+            hit = bool(row.visit_policy[scores.argmax()] == row.visit_policy.max())
+            positive = row.visit_policy[row.visit_policy > 0]
+            visit_entropy = -float(positive @ np.log(positive))
+            policy_entropy = -float(np.exp(log_probabilities) @ log_probabilities)
+            ce, target_ce = -float(row.visit_policy @ log_probabilities), -float(row.policy @ log_probabilities)
+        mse = target_mse = decisive_hit = predicted = actual = None
+        if row.value_weight:
+            mse, target_mse = (value - row.terminal) ** 2, (value - row.outcome) ** 2
+            decisive_hit = np.sign(value) == row.terminal if abs(row.terminal) == 1 else None
+            predicted, actual = (1 + float(value)) / 2, (1 + row.terminal) / 2
+        rows.append((ce, mse, hit, decisive_hit, target_ce, target_mse, policy_entropy, visit_entropy, predicted, actual))
     return rows
 
 
@@ -1149,12 +1232,33 @@ def fair_replay_rows(paths, capacity, seed):
     return selected
 
 
+def training_batches(paths, semantics, options, selected, batch_size, mix_shards, rng):
+    """Keep the original batch sizes and mix rows from a bounded group of loaded shards."""
+    order = rng.permutation(len(paths) if selected is None else list(selected))
+    for group in range(0, len(order), mix_shards):
+        sizes, rows = [], []
+        for index in order[group:group + mix_shards]:
+            shard = Shard(paths[index], semantics, **options)
+            indexes = rng.permutation(len(shard) if selected is None else selected[index])
+            rows.extend((shard, i) for i in indexes)
+            sizes.extend(min(batch_size, len(indexes) - start) for start in range(0, len(indexes), batch_size))
+        permutation = rng.permutation(len(rows)) if mix_shards > 1 and len(sizes) > 1 else range(len(rows))
+        start = 0
+        for size in sizes:
+            batch = (rows[i] for i in permutation[start:start + size])
+            yield [shard.item(index) for shard, index in batch]
+            start += size
+
+
 def fit(args):
     wall_started, cpu_started = perf_counter_ns(), process_time_ns()
     directory = args.data.resolve()
     manifest = json.loads((directory / "dataset.json").read_text(encoding="utf-8"))
     extended = manifest.get("format", 0) >= 3
     schema = manifest.get("schema", 2)
+    stack_context = manifest.get("stack_context", "none")
+    if stack_context != "none" and (schema != 5 or args.relation_pooling != "mean" or not args.mean_entity_groups):
+        raise ValueError("Contextual training requires Schema 5 and dual mean pooling")
     if (args.relation_pooling != "sum" or args.mean_entity_groups or args.value_objective != "mse") and schema not in TACTICAL_SCHEMAS:
         raise ValueError("Normalized pooling and BCE require Schema 4 or 5 data")
     for archive in (args.archive_epochs, args.archive_weights):
@@ -1192,7 +1296,8 @@ def fit(args):
         raise ValueError("Choose new output paths for the checkpoint and native model.")
     for output in (args.checkpoint, args.model):
         output.parent.mkdir(parents=True, exist_ok=True)
-    weighted = "tiered_budgets" in manifest
+    weighted_fields = ("tiered_budgets", "mask_cutoffs", "value_only_per_seat")
+    weighted = any(field in manifest for field in weighted_fields)
     dataset_ids = {dataset_identity(manifest)}
     replay_datasets = []
     for previous in args.replay_data:
@@ -1200,9 +1305,10 @@ def fit(args):
         identity = dataset_identity(replay)
         if identity in dataset_ids:
             continue
-        weighted |= "tiered_budgets" in replay
+        weighted |= any(field in replay for field in weighted_fields)
         matching = ("native", "schema", "format", "holdout_deck", "holdout_card", "generalization_deck",
-                    "generalization_card", "train_matchups", "validation_matchups", "feature_flags", "open_lists")
+                    "generalization_card", "train_matchups", "validation_matchups", "feature_flags", "open_lists",
+                    "stack_context", "mask_cutoffs", "cutoff_value")
         if any(replay.get(field) != manifest.get(field) for field in matching):
             raise ValueError(f"Replay dataset uses different rules, features or holdout split: {previous}")
         previous_shards = sorted(previous.glob("train-*.npz"))
@@ -1236,12 +1342,13 @@ def fit(args):
     if warm and (checkpoint_schema(args.warm_start, warm) != schema or warm.hidden != args.hidden
                  or checkpoint_pooling(args.warm_start) != args.relation_pooling
                  or checkpoint_mean_entity_groups(args.warm_start) != args.mean_entity_groups
-                 or checkpoint_value_objective(args.warm_start) != args.value_objective):
+                 or checkpoint_value_objective(args.warm_start) != args.value_objective
+                 or checkpoint_stack_context(args.warm_start) != stack_context):
         raise ValueError("Warm-start checkpoint must match training schema, hidden width, pooling and value objective")
     if args.transition_weight or weighted or args.relation_pooling != "sum" or args.mean_entity_groups or args.value_objective == "bce":
         model = TransitionPolicyValueModel(transition_weight=args.transition_weight, hidden=args.hidden, seed=args.seed,
                                            relation_pooling=args.relation_pooling, mean_entity_groups=args.mean_entity_groups,
-                                           value_objective=args.value_objective)
+                                           value_objective=args.value_objective, stack_context=stack_context)
         if warm:
             model.resume(warm, args.warm_start)
     else:
@@ -1291,15 +1398,22 @@ def fit(args):
                                 slices[label].append(score)
         (ce, mse, hit, correct, target_ce, target_mse, policy_entropy,
          visit_entropy, predicted_scores, actual_scores) = zip(*metrics)
-        decisive = [value for value in correct if value is not None]
-        result = dict(epoch=epoch, policy_cross_entropy=mean(ce), value_mse=mean(mse), policy_top1=mean(hit),
-                      value_accuracy=mean(map(bool, decisive)) if decisive else None,
-                      policy_target_cross_entropy=mean(target_ce), value_target_mse=mean(target_mse),
-                      policy_entropy=mean(policy_entropy), root_visit_entropy=mean(visit_entropy),
-                      root_visit_policy_kl=mean(ce) - mean(visit_entropy))
+        def average(values):
+            present = [value for value in values if value is not None]
+            return mean(present) if present else None
+
+        policy_ce, root_entropy = average(ce), average(visit_entropy)
+        result = dict(epoch=epoch, policy_cross_entropy=policy_ce, value_mse=average(mse), policy_top1=average(hit),
+                      value_accuracy=average(map(lambda value: bool(value) if value is not None else None, correct)),
+                      policy_target_cross_entropy=average(target_ce), value_target_mse=average(target_mse),
+                      policy_entropy=average(policy_entropy), root_visit_entropy=root_entropy,
+                      root_visit_policy_kl=policy_ce - root_entropy if policy_ce is not None else None,
+                      policy_positions=sum(value is not None for value in ce),
+                      value_positions=sum(value is not None for value in mse))
         calibration = defaultdict(list)
         for prediction, actual in zip(predicted_scores, actual_scores):
-            calibration[min(9, max(0, int(prediction * 10)))].append((prediction, actual))
+            if actual is not None:
+                calibration[min(9, max(0, int(prediction * 10)))].append((prediction, actual))
         result["expected_score_calibration"] = [
             dict(bin=index, positions=len(rows), predicted=mean(row[0] for row in rows), observed=mean(row[1] for row in rows))
             for index, rows in sorted(calibration.items())
@@ -1318,8 +1432,8 @@ def fit(args):
                                         no_change_contrast_mae=dict(zip(TRANSITION_FIELDS,
                                                                         np.abs(target_contrast).mean(axis=0).tolist())))
         if extended:
-            result["slices"] = {key: dict(positions=len(rows), policy_top1=mean(row[2] for row in rows),
-                                          value_mse=mean(row[1] for row in rows))
+            result["slices"] = {key: dict(positions=len(rows), policy_top1=average(row[2] for row in rows),
+                                          value_mse=average(row[1] for row in rows))
                                 for key, rows in sorted(slices.items())}
         print(json.dumps(result), flush=True)
         return result
@@ -1338,23 +1452,19 @@ def fit(args):
         fitted = 0
         max_gradient_norm = 0.0
         labeled_positions, transition_loss = 0, 0.0
-        for index in rng.permutation(len(training) if selected is None else list(selected)):
-            shard = Shard(training[index], semantics, **options)
-            order = rng.permutation(len(shard) if selected is None else selected[index])
-            for start in range(0, len(order), args.batch_size):
-                batch = [shard.item(i) for i in order[start:start + args.batch_size]]
-                metrics_batch = model.train_batch(batch, learning_rate=args.learning_rate)
-                updates += 1
-                if updates in (1, 5):
-                    archive_weights(f"batch-{updates:03}")
-                max_gradient_norm = max(max_gradient_norm, metrics_batch["gradient_norm"])
-                fitted += len(batch)
-                for key in losses:
-                    losses[key] += len(batch) * metrics_batch[key]
-                if args.transition_weight:
-                    labeled = sum(item.transition is not None for item in batch)
-                    labeled_positions += labeled
-                    transition_loss += labeled * metrics_batch["transition_loss"]
+        for batch in training_batches(training, semantics, options, selected, args.batch_size, args.mix_shards, rng):
+            metrics_batch = model.train_batch(batch, learning_rate=args.learning_rate)
+            updates += 1
+            if updates in (1, 5):
+                archive_weights(f"batch-{updates:03}")
+            max_gradient_norm = max(max_gradient_norm, metrics_batch["gradient_norm"])
+            fitted += len(batch)
+            for key in losses:
+                losses[key] += len(batch) * metrics_batch[key]
+            if args.transition_weight:
+                labeled = sum(item.transition is not None for item in batch)
+                labeled_positions += labeled
+                transition_loss += labeled * metrics_batch["transition_loss"]
         training_metrics = {key: total / fitted for key, total in losses.items()}
         training_metrics["max_gradient_norm"] = max_gradient_norm
         if args.transition_weight:
@@ -1365,7 +1475,7 @@ def fit(args):
         if args.archive_epochs:
             flags = (manifest["feature_flags"] | 1) if enable_history else (manifest["feature_flags"] & ~8)
             export_tactical(model, args.archive_epochs / f"epoch-{epoch:03}.pv", flags, schema, args.relation_pooling)
-        loss = result["policy_cross_entropy"] + result["value_mse"]
+        loss = (result["policy_cross_entropy"] or 0.) + (result["value_mse"] or 0.)
         if loss < best_loss:
             best_loss, best_epoch = loss, epoch
             model.training_games_seen = games
@@ -1409,7 +1519,9 @@ def fit(args):
         replay_datasets=replay_datasets, dataset_identity=dataset_identity(manifest),
         replay_capacity=args.replay_capacity, fit_examples=sum(map(len, selected.values())) if selected is not None else examples,
         validation_examples=validation_examples, encoder=f"schema-{schema}", relation_pooling=args.relation_pooling,
-        mean_entity_groups=args.mean_entity_groups, value_objective=args.value_objective, stopped_early=len(metrics) - 1 < args.epochs,
+        mix_shards=args.mix_shards,
+        mean_entity_groups=args.mean_entity_groups, value_objective=args.value_objective, stack_context=stack_context,
+        stopped_early=len(metrics) - 1 < args.epochs,
         dataset_sha256=digest(directory / "dataset.json"),
         targets=(dict(options, transition_weight=args.transition_weight) if args.transition_weight else options),
         best_epoch=best_epoch, epochs=metrics), indent=2) + "\n", encoding="utf-8")
@@ -1450,6 +1562,7 @@ def main():
     collect_args.add_argument("--opponent-model", type=Path, help="native model for the puct-checkpoint opponent")
     collect_args.add_argument("--opponent-features", action="store_true", help="encode a public behavior profile")
     collect_args.add_argument("--schema", type=int, choices=(2, *TACTICAL_SCHEMAS), default=2)
+    collect_args.add_argument("--stack-context", choices=STACK_CONTEXTS, default="none")
     collect_args.add_argument("--seed", type=int, default=62_000_000, help="base seed for a dataset")
     collect_args.add_argument("--open-lists", action="store_true", help="expose both deck profiles to the tactical encoder")
     collect_args.add_argument("--deck-features", action=argparse.BooleanOptionalAction, default=True)
@@ -1488,6 +1601,8 @@ def main():
     fit_args.add_argument("--value-objective", choices=VALUE_OBJECTIVES, default="mse")
     fit_args.add_argument("--dataset-library", type=Path, help="original collection DLL when evaluating a new inference build")
     fit_args.add_argument("--batch-size", type=count_arg, default=64)
+    fit_args.add_argument("--mix-shards", type=int, choices=range(1, 9), default=1,
+                          help="shuffle batches across at most this many loaded shards")
     fit_args.add_argument("--hidden", type=count_arg, default=24)
     fit_args.add_argument("--seed", type=int, default=71)
     fit_args.add_argument("--learning-rate", type=float, default=0.001)
@@ -1519,7 +1634,12 @@ def main():
             parser.error("match limits must fit in a signed 32-bit integer")
         if args.cutoff_value is not None and (args.legacy or not -1 < args.cutoff_value < 0):
             parser.error("--cutoff-value requires non-legacy collection and a value strictly between -1 and 0")
+        if (not 0 <= args.value_only_per_seat <= 64
+                or (args.mask_cutoffs or args.value_only_per_seat) and (args.legacy or args.schema not in TACTICAL_SCHEMAS)):
+            parser.error("Use Schema 4 or 5 and 0–64 value-only samples per seat")
         args.feature_flags = 2 * (not args.deck_features) + 4 * (not args.live_features) + 8 * args.opponent_features
+        if args.stack_context != "none" and (args.schema != 5 or args.legacy):
+            parser.error("Stack context requires Schema 5 collection")
         if not 0 <= args.seed <= 0xFFFFFFFF - 20_000_000:
             parser.error("dataset seed is out of range")
         if args.legacy and (args.generalization_deck or args.generalization_card):

@@ -187,7 +187,7 @@ def test_generation_initial_export(tmp_path, pooling, mean_groups, objective, ma
 
     args = SimpleNamespace(initial_model=None, initial_checkpoint=None, schema=5, hidden=4, seed=19,
                            relation_pooling=pooling, mean_entity_groups=mean_groups, value_objective=objective,
-                           opponent_features=False, transition_weight=0)
+                           opponent_features=False, transition_weight=0, stack_context="none")
     initial = initial_teacher(args, tmp_path)
     assert Path(initial["model"]).read_bytes()[:8] == magic
     assert native.checkpoint_pooling(initial["weights"]) == pooling

@@ -507,6 +507,7 @@ struct EntityEncoder {
     RequirementRelations& relation_requirements;
     std::array<int, cards_capacity + 2> indices;
     std::array<int, cards_capacity> card_indices;
+    std::array<int, cards_capacity> stack_spell_indices;
     std::vector<LiveCard>& visible;
     std::vector<LiveLink>& links;
     std::vector<Check>& checks;
@@ -530,6 +531,7 @@ struct EntityEncoder {
         relation_requirements.profile = profile;
         indices.fill(-1);
         card_indices.fill(-1);
+        if (model.stack_context == StackContext::arguments) stack_spell_indices.fill(-1);
     }
 
     int entity(int slot) const {
@@ -669,14 +671,17 @@ struct EntityEncoder {
             row[entity_base_width - 3] = one;
             row[entity_base_width - 2] = norm(i);
             row[entity_base_width - 1] = i + 1 == f[stack_size] ? one : 0.;
-            relation(3, from, entity(source), i);
+            relation(stack_source_column, from, entity(source), i);
+            if (model.stack_context == StackContext::arguments && kind == StackKind::spell && entity(source) >= 0) {
+                stack_spell_indices[source] = i;
+            }
             const int second = p.layout.stores_second_targets() ? (f[p.layout.stack_second + i] & target_mask) - 1 : -1;
             const std::array targets{unpack_target(packed), second};
             const auto order = kind == StackKind::spell && definition ? spell_entities[model.schema - 2][definition].stack_targets
                                                                      : std::array{0, 1};
             int ordinal = 0;
             for (const int selector : order) {
-                if (selector >= 0 && entity(targets[selector]) >= 0) relation(4, from, entity(targets[selector]), ordinal++);
+                if (selector >= 0 && entity(targets[selector]) >= 0) relation(stack_target_column, from, entity(targets[selector]), ordinal++);
             }
         }
         if (model.schema >= 3) encode_profiles(globals, reuse_decks);
@@ -1162,6 +1167,35 @@ struct EntityEncoder {
         });
     }
 
+    void stack_target_arguments(int owner, int slot, const ArgumentTemplate& binding, int parent) {
+        if (model.stack_context != StackContext::arguments || !p.valid_card(slot)) return;
+        const auto i = stack_spell_indices[slot];
+        if (i < 0) return;
+        const auto& fields = p.fields;
+        const auto packed = fields[p.layout.stack + i];
+        const auto second = p.layout.stores_second_targets() ? fields[p.layout.stack_second + i] : 0;
+        const auto emit = [&](int target, int revision, int ordinal) {
+            const auto to = entity(target);
+            // A re-entered or no longer visible permanent is a different object.
+            if (to < 0 || (p.valid_card(target) && fields[p.layout.revisions + target] != revision)) return;
+            emit_argument(owner, entity(slot), to, 0, parent, [&](const auto& write) {
+                write(7, norm(binding.group));
+                write(8, norm(ordinal));
+                context_features([&](int column, double value) { write(11 + column, value); }, context_affects_source, -1, -1);
+            });
+        };
+        emit(unpack_target(packed), fields[p.layout.stack_revisions + i], 0);
+        emit(event_subject(second), event_revision(second), 1);
+        if (p.layout.extra_bindings) {
+            const auto payment = p.layout.stores_sources() ? fields[p.layout.stack_sources + i] : 0;
+            const auto count = p.definition(slot).spell_binding_count(payment);
+            for (int ordinal = 2; ordinal < count; ++ordinal) {
+                const int target = fields[p.layout.bindings(i) + ordinal - 2];
+                emit(event_subject(target), event_revision(target), ordinal);
+            }
+        }
+    }
+
     void argument_tree(int owner, int id, int ancestor, int source, int target,
                        int parent = -1, int depth = 0, int index = 0) {
         const auto& check = checks[id];
@@ -1423,7 +1457,9 @@ struct EntityEncoder {
         for (int i = recipe.bindings.begin; i < recipe.bindings.end; ++i) {
             const auto& ref = argument_templates[i];
             if (const int target = entity(targets[ref.selector]); target >= 0) {
+                const auto parent = static_cast<int>(arguments.owner.size());
                 argument(owner, 0, ref.role, ref.group, ref.order, target, ref.semantics);
+                stack_target_arguments(owner, targets[ref.selector], ref, parent);
             }
         }
         for (int i = 0; i < static_cast<int>(row[23]); ++i) argument(owner, 1, 0, 0, i, entity(sources[i]));
@@ -1490,7 +1526,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
                                         workspace->prediction, decks, encoder.deck_relation_offset, requirements,
                                         reuse_state, forward_work, projection_options, argument_semantics,
                                         {workspace->argument_ends, workspace->argument_features}, model.relation_pooling,
-                                        model.mean_entity_groups);
+                                        model.mean_entity_groups, model.stack_context);
         const auto forward = finish();
         if (profile) profile->forward_ns += forward;
         if (search_work) search_work->forward_ns += forward;

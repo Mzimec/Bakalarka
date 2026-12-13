@@ -123,7 +123,8 @@ def objective_gradients(path, batch, transition_weight):
     model = native.TransitionPolicyValueModel(hidden=base.hidden, seed=0, transition_weight=0,
                                                relation_pooling=native.checkpoint_pooling(path),
                                                mean_entity_groups=native.checkpoint_mean_entity_groups(path),
-                                               value_objective=native.checkpoint_value_objective(path))
+                                               value_objective=native.checkpoint_value_objective(path),
+                                               stack_context=native.checkpoint_stack_context(path))
     model.resume(base, path)
     gradient = {}
     for objective in ("policy", "value", "transition"):

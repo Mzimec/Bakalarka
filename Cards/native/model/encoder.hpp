@@ -62,6 +62,7 @@ struct PooledModel {
     bool factorized_requirements = false;
     cards::detail::RelationPooling relation_pooling = cards::detail::RelationPooling::sum;
     bool mean_entity_groups = false;
+    cards::detail::StackContext stack_context = cards::detail::StackContext::none;
     std::vector<double> semantic_embeddings, argument_semantic_projections;
     std::array<DeckModelProfile, 2> decks;
     mutable std::mutex deck_cache_mutex;

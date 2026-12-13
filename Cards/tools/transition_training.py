@@ -14,11 +14,12 @@ TRANSITION_SCALE = np.asarray((20, 20, 8, 8, 8, 8, 8, 8), dtype=np.float64)
 HEAD_PARAMETERS = ("wtransition", "btransition")
 RELATION_POOLING = ("sum", "mean", "sqrt", "log-mean")
 VALUE_OBJECTIVES = ("mse", "bce")
+STACK_CONTEXTS = ("none", "arguments", "entity-mean")
 
 
 class TransitionPolicyValueModel(TacticalPolicyValueModel):
     def __init__(self, *, transition_weight, hidden, seed, relation_pooling="sum", mean_entity_groups=False,
-                 value_objective="mse"):
+                 value_objective="mse", stack_context="none"):
         super().__init__(hidden=hidden, seed=seed)
         if relation_pooling not in RELATION_POOLING:
             raise ValueError(f"Unknown relation pooling {relation_pooling}")
@@ -27,6 +28,10 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         if value_objective not in VALUE_OBJECTIVES:
             raise ValueError(f"Unknown value objective {value_objective}")
         self.value_objective = value_objective
+        if stack_context not in STACK_CONTEXTS or (stack_context != "none" and
+                                                   (relation_pooling != "mean" or not mean_entity_groups)):
+            raise ValueError("Stack context requires dual mean pooling")
+        self.stack_context = stack_context
         self.transition_weight = transition_weight
         rng = np.random.default_rng(seed ^ 0x434F4D42)
         self.weights["wtransition"] = rng.normal(0, 0.01 / sqrt(3 * hidden), (3 * hidden, len(TRANSITION_FIELDS)))
@@ -98,6 +103,8 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
             data["group_scale"] = 1 / np.maximum(data["group_counts"].reshape(-1), 1)
             groups = data["groups"] * data["group_scale"][:, None]
             data["Xs"][:, self.global_size:self.global_size + self.groups * self.hidden] = groups.reshape(len(items), -1)
+        if self.stack_context == "entity-mean":
+            self._encode_contextual_actions(data, items)
         weights = self.weights
         state = np.tanh(data["Xs"] @ weights["ws"] + weights["bs"])
         actions = data["ha"]
@@ -105,6 +112,39 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         values = np.tanh(state @ weights["wv"] + weights["bv"][0])
         data.update(hs=state, logits=logits, values=values)
         return data
+
+    def _encode_contextual_actions(self, data, items):
+        # Relation types 3 and 4 connect a public stack entity to its
+        # spell card and its targets respectively. Only spell cards get
+        # a residual based on messages to their visible targets.
+        source, target = data["rsource"], data["rtarget"]
+        rows = data["Xr"]
+        stacks = np.full(len(data["he"]), -1, dtype=np.int64)
+        valid = (source >= 0) & (target >= 0)
+        links = np.flatnonzero((rows[:, 3] != 0) & valid)
+        links = links[np.isin(data["egroups"][target[links]] % self.groups, (2, 7))]
+        stacks[source[links]] = target[links]
+        messages = np.flatnonzero((rows[:, 4] != 0) & valid)
+        messages = messages[stacks[source[messages]] >= 0]
+        if not len(messages):
+            return
+        spells = stacks[source[messages]]
+        scales = 1 / np.bincount(spells)[spells]
+        endpoints = data["endpoints"].copy()
+        np.add.at(endpoints, spells, data["hr"][messages] * scales[:, None])
+        h = self.hidden
+        argument_inputs = data["Xg"]
+        argument_inputs[:, self.argument_size:self.argument_size + h] = endpoints[data["gsource"]]
+        argument_inputs[:, self.argument_size + h:self.argument_size + 2 * h] = endpoints[data["gtarget"]]
+        arguments, auxiliary, roots = self._argument_hidden(argument_inputs, items)
+        action_inputs = data["Xa"]
+        action_inputs[:, self.action_size:self.action_size + h] = endpoints[data["asource"]]
+        pooled = action_inputs[:, -h:]
+        pooled.fill(0.)
+        np.add.at(pooled, data["gowners"][roots], arguments[roots])
+        action = np.tanh(action_inputs @ self.weights["wa"] + self.weights["ba"])
+        data.update(hg=arguments, argument_aux=auxiliary, argument_roots=roots, ha=action,
+                    context_messages=messages, context_spells=spells, context_scales=scales)
 
     def predict_transitions(self, items):
         encoded = self._transition_input(self._forward(items))
@@ -213,6 +253,8 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         endpoint(data["gsource"], argument_input[:, argument_base:argument_base + hidden])
         endpoint(data["gtarget"], argument_input[:, argument_base + hidden:argument_base + 2 * hidden])
         np.add.at(semantics_grad, data["gbundles"], argument_input[:, argument_base + 2 * hidden:])
+        if "context_messages" in data:
+            context_grad = entity_grad[data["context_spells"]] * data["context_scales"][:, None]
         relation_offset = self.global_size + self.groups * (hidden + 1)
         groups = state_input[:, self.global_size:relation_offset - self.groups].reshape((-1, hidden))
         if "group_scale" in data:
@@ -221,6 +263,8 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         relation_grad = state_input[:, relation_offset:relation_offset + hidden][data["rowners"]]
         if "relation_scale" in data:
             relation_grad *= data["relation_scale"][data["rowners"], None]
+        if "context_messages" in data:
+            relation_grad[data["context_messages"]] += context_grad
         relation_input = layer("relation", data["Xr"], data["hr"], relation_grad)
         endpoint(data["rsource"], relation_input[:, self.relation_size:self.relation_size + hidden])
         endpoint(data["rtarget"], relation_input[:, self.relation_size + hidden:])

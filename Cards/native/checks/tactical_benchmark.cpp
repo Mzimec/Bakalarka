@@ -699,27 +699,32 @@ void removal_before_blocks(Suite& suite) {
 
 // Both spells are legal Counterspell targets. Losing the creature is acceptable
 // because only the second Shock threatens to end the game this turn.
-void counter_the_lethal_spell(Suite& suite) {
+void counter_the_lethal_spell(Suite& suite, std::string_view name = "stack/counter-lethal-instead-of-bait",
+                              bool lethal_first = false, bool reverse_slots = false, bool player_bait = false) {
     Board board(20);
     board.image.life[0] = 2;
     board.image.active = board.image.priority = 1;
     const int creature = board.add(CardKind::nest_robber, 0, Zone::battlefield);
     const int counter = board.add(CardKind::counterspell, 0, Zone::hand);
-    const int bait = board.add(CardKind::shock, 1, Zone::hand);
-    const int lethal = board.add(CardKind::shock, 1, Zone::hand);
+    const int first = board.add(CardKind::shock, 1, Zone::hand);
+    const int second = board.add(CardKind::shock, 1, Zone::hand);
+    const int bait = reverse_slots ? second : first;
+    const int lethal = reverse_slots ? first : second;
     board.image.mana[code(Color::blue)][0] = 2;
     board.image.mana[code(Color::red)][1] = 2;
     auto good = load(board.image);
-    play(good, cast(bait, creature));
-    play(good, cast(lethal, first_player_target));
+    const auto bait_cast = cast(bait, player_bait ? first_player_target + 1 : creature);
+    const auto lethal_cast = cast(lethal, first_player_target);
+    play(good, lethal_first ? lethal_cast : bait_cast);
+    play(good, lethal_first ? bait_cast : lethal_cast);
     play(good, pass);
-    record(suite, "stack/counter-lethal-instead-of-bait", good, cast(counter, lethal));
+    record(suite, name, good, cast(counter, lethal));
     auto wrong = load(*snapshot(good));
 
     play(good, cast(counter, lethal));
     settle_stack(good);
     const auto saved = snapshot(good);
-    require(saved->life[0] == 2 && saved->cards[creature].zone == code(Zone::graveyard),
+    require(saved->life[0] == 2 && (player_bait ? saved->life[1] == 18 : saved->cards[creature].zone == code(Zone::graveyard)),
             "countering the lethal Shock must save the player and leave the other Shock to resolve");
 
     play(wrong, cast(counter, bait));
@@ -2008,6 +2013,18 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         const auto mode = argc > 1 ? std::string_view(argv[1]) : "";
+        if (mode == "--export-stack-variants") {
+            require(argc == 3, "--export-stack-variants PATH");
+            Suite suite;
+            counter_the_lethal_spell(suite);
+            counter_the_lethal_spell(suite, "stack/swapped-card-slots", false, true);
+            counter_the_lethal_spell(suite, "stack/lethal-below-bait", true);
+            counter_the_lethal_spell(suite, "stack/lethal-below-bait-swapped-slots", true, true);
+            counter_the_lethal_spell(suite, "stack/nonlethal-player-target", false, false, true);
+            counter_the_lethal_spell(suite, "stack/nonlethal-player-target-on-top", true, true, true);
+            export_fixtures(suite, argv[2]);
+            return 0;
+        }
         if (mode == "--request-study") {
             require(argc <= 6, "--request-study [ITERATIONS [WORLDS [DEPTH [RANDOM_CANDIDATES]]]]");
             const int iterations = argc >= 3 ? read_count(argv[2], 1, 1000000) : 32;

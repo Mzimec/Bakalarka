@@ -64,7 +64,7 @@ def initial_teacher(args, root):
                                native.TransitionPolicyValueModel(
                                    hidden=args.hidden, seed=args.seed, transition_weight=args.transition_weight,
                                    relation_pooling=args.relation_pooling, mean_entity_groups=args.mean_entity_groups,
-                                   value_objective=args.value_objective))
+                                   value_objective=args.value_objective, stack_context=args.stack_context))
             temporary = weights.with_suffix(".tmp")
             temporary.write_bytes(native.training_checkpoint(initial_weights, args.schema))
             temporary.replace(weights)
@@ -85,7 +85,8 @@ def initial_teacher(args, root):
     if (native.checkpoint_schema(args.initial_checkpoint, model) != args.schema or model.hidden != args.hidden
             or native.checkpoint_pooling(args.initial_checkpoint) != args.relation_pooling
             or native.checkpoint_mean_entity_groups(args.initial_checkpoint) != args.mean_entity_groups
-            or native.checkpoint_value_objective(args.initial_checkpoint) != args.value_objective):
+            or native.checkpoint_value_objective(args.initial_checkpoint) != args.value_objective
+            or native.checkpoint_stack_context(args.initial_checkpoint) != args.stack_context):
         raise ValueError("Initial training checkpoint must match the requested schema, width, pooling and value objective")
     with args.initial_model.open("rb") as stream:
         magic = stream.read(8)
@@ -93,7 +94,7 @@ def initial_teacher(args, root):
         flags = int.from_bytes(stream.read(4), "little")
     with TemporaryDirectory(dir=root) as directory:
         export = Path(directory) / "check.pv"
-        if magic in (b"CARDPV06", b"CARDPV07", b"CARDPV08", b"CARDPV09"):
+        if magic in (b"CARDPV06", b"CARDPV07", b"CARDPV08", b"CARDPV09", b"CARDPV10"):
             native.export_tactical(model, export, flags, args.schema, args.relation_pooling)
         elif magic == b"CARDPV05":
             native.export_extended(args.initial_checkpoint, export, bool(flags))
@@ -176,7 +177,12 @@ def generation(args, root, number, incumbent, best, teacher, previous, reference
         collect_progress.extend(("--max-shards", args.collection_shards_per_pass))
     transition_data = ["--transition-worlds", args.transition_worlds] if args.transition_worlds else []
     cutoff_target = ["--cutoff-value", args.cutoff_value] if args.cutoff_value is not None else []
-    collect_config = ["--schema", args.schema, "--output", dataset, "--seed", args.seed + 22_000_000 * (number - 1),
+    if args.mask_cutoffs:
+        cutoff_target.append("--mask-cutoffs")
+    if args.value_only_per_seat:
+        collect_progress.extend(("--value-only-per-seat", args.value_only_per_seat))
+    collect_config = ["--schema", args.schema, "--stack-context", args.stack_context,
+                      "--output", dataset, "--seed", args.seed + 22_000_000 * (number - 1),
                       "--teacher", args.teacher, *teacher_model, *opponents, *encoder_options, *exploration,
                       "--iterations", args.teacher_iterations, "--games-per-matchup", games,
                       "--shard-size", args.shard_size, *collect_progress, *transition_data,
@@ -195,6 +201,7 @@ def generation(args, root, number, incumbent, best, teacher, previous, reference
         transition_fit = ["--transition-weight", args.transition_weight] if args.transition_weight else []
         invoke("train_native.py", "train", "--library", args.library, "--data", dataset, "--checkpoint", weights,
                "--model", model, "--epochs", args.epochs, "--patience", args.patience, "--min-delta", args.min_delta,
+               "--mix-shards", args.mix_shards,
                "--hidden", args.hidden, "--seed", number + 70, "--replay-capacity", args.replay_capacity,
                "--relation-pooling", args.relation_pooling, "--value-objective", args.value_objective,
                *(("--mean-entity-groups",) if args.mean_entity_groups else ()), *transition_fit, *replay, *warm_start)
@@ -206,7 +213,7 @@ def generation(args, root, number, incumbent, best, teacher, previous, reference
     flags = [*train_common, *holdout, *visible, "--neural-value"]
     if generalization:
         flags.extend((generalization[0].replace("--generalization-", "--exclude-"), generalization[1]))
-    if args.cutoff_value is not None:
+    if args.mask_cutoffs or args.cutoff_value is not None:
         flags.extend(("--turn-limit", args.turn_limit, "--decision-limit", args.decision_limit))
     if args.teacher in ("puct-final-neural", "puct-final-bounded"):
         flags.append("--final-neural-value")
@@ -262,7 +269,8 @@ def run(args):
         options.pop(key)
     for key in ("opponent", "opponent_features", "latest_self_play", "exploration", "replay_capacity", "random_start",
                 "initial_games", "collection_diagnostics", "game_timings", "tiered_budgets", "cache_menus",
-                "transition_worlds", "transition_weight", "cutoff_value", "generalization_deck", "generalization_card"):
+                "transition_worlds", "transition_weight", "cutoff_value", "mask_cutoffs", "value_only_per_seat",
+                "generalization_deck", "generalization_card"):
         if not options[key]:
             options.pop(key)
     for key, default in zip(("turn_limit", "decision_limit"), native.COLLECTION_LIMITS):
@@ -276,6 +284,10 @@ def run(args):
         options.pop("mean_entity_groups")
     if args.value_objective == "mse":
         options.pop("value_objective")
+    if args.stack_context == "none":
+        options.pop("stack_context")
+    if args.mix_shards == 1:
+        options.pop("mix_shards")
     with run_lock(root):
         created_initial = args.initial_model is None
         initial = initial_teacher(args, root)
@@ -341,6 +353,7 @@ def main():
     holdout.add_argument("--generalization-card")
     parser.add_argument("--schema", type=int, choices=(2, *native.TACTICAL_SCHEMAS), default=4)
     parser.add_argument("--relation-pooling", choices=native.RELATION_POOLING, default="sum")
+    parser.add_argument("--stack-context", choices=native.STACK_CONTEXTS, default="none")
     parser.add_argument("--mean-entity-groups", action="store_true")
     parser.add_argument("--value-objective", choices=native.VALUE_OBJECTIVES, default="mse")
     parser.add_argument("--teacher", choices=(*native.BUILTIN_TEACHERS, *native.LEARNED_TEACHERS), default="puct-neural")
@@ -366,6 +379,7 @@ def main():
     parser.add_argument("--transition-worlds", type=int, default=0, help="sample matched worlds for combat transition labels")
     parser.add_argument("--transition-weight", type=float, default=0, help="auxiliary combat transition loss weight")
     parser.add_argument("--min-delta", type=float, default=0.001)
+    parser.add_argument("--mix-shards", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--promotion-score", type=float, default=0.55)
     parser.add_argument("--alpha", type=float, default=0.05, help="promotion error budget across all planned generations")
     parser.add_argument("--arena-clock-ms", type=float, default=0)
@@ -376,6 +390,8 @@ def main():
     native.add_exploration_args(parser)
     native.add_collection_limit_args(parser)
     args = parser.parse_args()
+    if args.stack_context != "none" and (args.schema != 5 or args.relation_pooling != "mean" or not args.mean_entity_groups):
+        parser.error("Stack context requires Schema 5 and dual mean pooling")
     if (args.relation_pooling != "sum" or args.mean_entity_groups or args.value_objective != "mse") and args.schema not in native.TACTICAL_SCHEMAS:
         parser.error("Normalized pooling and BCE require Schema 4 or 5")
     args.exploration = native.exploration_options(args, parser)
@@ -386,6 +402,9 @@ def main():
         parser.error("tiered budgets require Schema 4 or 5 neural self-play, a 256-trajectory ceiling and up to eight worlds")
     if args.cutoff_value is not None and not -1 < args.cutoff_value < 0:
         parser.error("--cutoff-value must be strictly between -1 and 0")
+    if (not 0 <= args.value_only_per_seat <= 64
+            or (args.mask_cutoffs or args.value_only_per_seat) and args.schema not in native.TACTICAL_SCHEMAS):
+        parser.error("Use Schema 4 or 5 and 0–64 value-only samples per seat")
     try:
         _, matchups = native.matchup_splits(args.holdout_deck, args.holdout_card)
     except ValueError as error:

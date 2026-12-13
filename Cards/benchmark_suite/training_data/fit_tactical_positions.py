@@ -77,7 +77,7 @@ def load_samples(dll, features_model, fixtures, records):
     return samples, unsupported
 
 
-def collision_report(samples):
+def collision_report(samples, stack_context="none"):
     states, roots = defaultdict(list), defaultdict(list)
     action_conflicts, projection_conflicts = [], []
     for row in samples:
@@ -86,7 +86,8 @@ def collision_report(samples):
         if row.branch is not None:
             continue
         roots[(example.state, example.actions)].append(row)
-        projections = [action_projection_inputs(example.state, action) for action in example.actions]
+        resolver = projected_endpoints(example.state, stack_context)
+        projections = [action_projection_inputs(example.state, action, resolver) for action in example.actions]
         for left, right in combinations(range(len(example.actions)), 2):
             if example.policy[left] != example.policy[right]:
                 conflict = dict(fixture=row.name, left=left, right=right)
@@ -113,11 +114,23 @@ def collision_report(samples):
                 holdout_exact_menu_duplicates=duplicated_holdout)
 
 
-def action_projection_inputs(state, action):
-    """Canonicalize the features the action scorer actually sees for its bound entities."""
-    def endpoint(index):
-        return (state.entities[index], tuple(sorted(state.semantics[index]))) if index >= 0 else ()
+def projected_endpoints(state, stack_context):
+    base = [(row, tuple(sorted(semantics))) for row, semantics in zip(state.entities, state.semantics)]
+    if stack_context != "entity-mean":
+        return base
+    sources = {i: j for i, j, row in state.relations if row[3] and state.groups[j] in (2, 7)}
+    messages = defaultdict(list)
+    for i, j, row in state.relations:
+        if row[4] and i in sources:
+            messages[sources[i]].append((row, base[i], base[j]))
+    return [(*payload, tuple(sorted(messages[i]))) for i, payload in enumerate(base)]
 
+
+def action_projection_inputs(state, action, endpoints=None):
+    """Canonicalize the features the action scorer actually sees for its bound entities."""
+    endpoints = projected_endpoints(state, "none") if endpoints is None else endpoints
+    def endpoint(index):
+        return endpoints[index] if index >= 0 else ()
     forest = [[] for _ in range(len(action.arguments) + 1)]
     for index in reversed(range(len(action.arguments))):
         node = action.arguments[index]
@@ -229,7 +242,7 @@ def main(args):
     archive = args.data / "fixtures.bin"
     report_path = args.data / "reference.json"
     reference = json.loads(report_path.read_text(encoding="utf-8"))
-    if (reference["settings"]["library"] != native.digest(args.library)
+    if (reference["settings"]["library"] != native.digest(args.reference_library or args.library)
             or reference["settings"]["fixture_archive"] != native.digest(archive)):
         raise ValueError("Reference data must match the fixture archive and native library")
     fixtures, records = read_fixtures(archive), reference["fixtures"]
@@ -239,7 +252,7 @@ def main(args):
     dll = bind(args.library.resolve(strict=True))
     model = native.TransitionPolicyValueModel(hidden=args.hidden, seed=args.seed, transition_weight=0.,
                                               relation_pooling="mean", mean_entity_groups=True,
-                                              value_objective=args.value_objective)
+                                              value_objective=args.value_objective, stack_context=args.stack_context)
     initial = args.output / "initial.pv"
     native.export_tactical(model, initial, 1, args.schema)
     handle = native.load_model(dll, initial.resolve(), (args.schema,))
@@ -247,7 +260,7 @@ def main(args):
         samples, unsupported = load_samples(dll, handle, fixtures, records)
     finally:
         dll.cards_pooled_model_destroy(handle)
-    collision = collision_report(samples)
+    collision = collision_report(samples, args.stack_context)
     roots = [r for r in samples if r.split == "train" and r.branch is None]
     successors = [r for r in samples if r.split == "train" and r.branch is not None]
     evaluation = {"train": roots + successors, "holdout": [r for r in samples if r.split == "holdout"]}
@@ -274,7 +287,8 @@ def main(args):
     steps = sorted({0, args.updates, *(step for step in (100, 500, 1000, 5000) if step < args.updates)})
     provenance = dict(schema=args.schema, seed=args.seed, objective=args.objective, hidden=args.hidden, batch_size=args.batch_size,
                       root_positions_per_update=root_count, successor_positions_per_update=child_count,
-                      value_objective=args.value_objective, learning_rate=args.learning_rate,
+                      value_objective=args.value_objective, stack_context=args.stack_context, learning_rate=args.learning_rate,
+                      inference_library_sha256=native.digest(args.library),
                       reference_sha256=native.digest(report_path))
     result = dict(settings=provenance, collision=collision, unsupported=unsupported, evaluations={}, search={})
     summary = args.output / "summary.json"
@@ -330,6 +344,8 @@ if __name__ == "__main__":
     for name in ("library", "data", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--schema", type=int, choices=(4, 5), default=5)
+    parser.add_argument("--reference-library", type=Path, help="original fixture label generator when re-encoding with a new DLL")
+    parser.add_argument("--stack-context", choices=native.STACK_CONTEXTS, default="none")
     parser.add_argument("--objective", choices=("policy", "value", "joint"), default="joint")
     parser.add_argument("--value-objective", choices=native.VALUE_OBJECTIVES, default="mse")
     parser.add_argument("--updates", type=native.count_arg, default=1000)
@@ -343,6 +359,7 @@ if __name__ == "__main__":
     parser.add_argument("--depth", type=native.count_arg, default=12)
     parser.add_argument("--skip-search", action="store_true")
     args = parser.parse_args()
-    if not np.isfinite(args.learning_rate) or not 0 < args.learning_rate or args.batch_size < 2 or args.worlds > min(64, *args.budgets):
+    if (not np.isfinite(args.learning_rate) or not 0 < args.learning_rate or args.batch_size < 2
+            or args.worlds > min(64, *args.budgets) or args.stack_context != "none" and args.schema != 5):
         parser.error("Use a positive learning rate and a search budget covering the sampled worlds")
     main(args)

@@ -77,6 +77,10 @@ extern "C" CARDS_API bool cards_policy_value_predict(const PolicyValueWeights* w
 
 namespace cards::detail {
 enum class RelationPooling : std::uint32_t { sum, mean, sqrt_count, log_mean };
+enum class StackContext : std::uint32_t { none, arguments, entity_mean };
+
+// Fixed columns in the dense public stack relation prefix.
+inline constexpr std::size_t stack_source_column = 3, stack_target_column = 4;
 
 struct DeckFeatureEmbeddings {
     std::array<double, 15> globals{};
@@ -122,6 +126,8 @@ struct PredictionWorkspace {
     std::vector<double> states, actions, semantics, entities, groups, relations, arguments, children;
     std::vector<double> group_counts, relation_counts, row;
     std::vector<std::size_t> depths;
+    std::vector<std::size_t> stack_sources, stack_context_counts;
+    std::vector<double> stack_context;
     std::vector<std::vector<std::size_t>> levels;
     std::array<EntityProjection, 2> relation_endpoints, argument_endpoints;
     using SubtreeKey = std::tuple<std::int64_t, std::int64_t, std::int64_t,
@@ -144,9 +150,11 @@ bool predict_embedded(const PolicyValueWeights& weights, const PolicyValueBatch&
                       std::size_t deck_relation_offset = 0, SparseRelationView requirements = {},
                       bool reuse_state = false, NeuralForwardWork* work = nullptr, int forward_options = 0,
                       std::span<const double> argument_semantics = {}, SparseArgumentView sparse_arguments = {},
-                      RelationPooling pooling = RelationPooling::sum, bool mean_entity_groups = false);
+                      RelationPooling pooling = RelationPooling::sum, bool mean_entity_groups = false,
+                      StackContext stack_context = StackContext::none);
 bool predict_rows(const PolicyValueWeights* weights, const PolicyValueBatch* batch,
-                  double* logits, double* values, RelationPooling pooling, bool mean_entity_groups = false);
+                  double* logits, double* values, RelationPooling pooling, bool mean_entity_groups = false,
+                  StackContext stack_context = StackContext::none);
 double pooled_value(const PolicyValueWeights& weights, std::span<const double> features, std::span<double> hidden);
 double pooled_logit(const PolicyValueWeights& weights, std::span<const double> features,
                     std::span<const double> state_hidden, std::span<double> hidden, double scale);
