@@ -12,6 +12,10 @@ The [stack-context benchmark and pilot](MCTS_STACK_CONTEXT.md) show how to
 train the contextual Schema 5 encoder with mixed-shard batches, value-only
 positions, and masked terminal targets for capped games.
 
+[Generation commands](MCTS_GENERATION_COMMANDS.md) continue that pilot with
+its optimizer state and replay data, and benchmark each trained candidate
+against its predecessor.
+
 ## Build and choose the starting checkpoint
 
 ```powershell

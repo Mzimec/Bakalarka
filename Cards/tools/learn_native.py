@@ -117,9 +117,9 @@ def paired_p_value(wins, losses):
     return fsum(exp(constant - lgamma(k + 1) - lgamma(n - k + 1)) for k in range(wins, n + 1))
 
 
-def decide(summary, threshold, minimum_pairs, alpha):
+def decide(summary, threshold, minimum_pairs, alpha, minimum_completion=0.95):
     if (summary["completed_pairs"] < minimum_pairs
-            or 20 * summary["completed_pairs"] < 19 * summary["scheduled_pairs"]):
+            or summary["completed_pairs"] < minimum_completion * summary["scheduled_pairs"]):
         return "too-few-completed-pairs"
     if (summary["paired_score"] >= threshold
             and paired_p_value(summary["paired_wins"], summary["paired_losses"]) <= alpha):
@@ -171,6 +171,8 @@ def generation(args, root, number, incumbent, best, teacher, previous, reference
         collect_progress.append("--game-timings")
     if args.tiered_budgets:
         collect_progress.append("--tiered-budgets")
+    if args.validation_tiered_budgets:
+        collect_progress.append("--validation-tiered-budgets")
     if args.cache_menus:
         collect_progress.append("--cache-menus")
     if args.collection_shards_per_pass:
@@ -224,14 +226,15 @@ def generation(args, root, number, incumbent, best, teacher, previous, reference
     arena, summary = run_arena(args, work, "arena", candidate, best, flags, seed)
     p_value = paired_p_value(summary["paired_wins"], summary["paired_losses"])
     alpha = args.alpha / args.generations
-    best_decision = decide(summary, args.promotion_score, args.min_pairs, alpha)
+    best_decision = decide(summary, args.promotion_score, args.min_pairs, alpha, args.min_completion_rate)
     decision = best_decision
     reference_result = {}
     if reference and reference["sha256"] != best["sha256"]:
         path, score = run_arena(args, work, "reference", candidate, reference, flags, seed)
         reference_result = dict(reference_arena=str(path), reference_score=score["paired_score"])
         print(f"Generation {number} fixed-reference score {score['paired_score']}", flush=True)
-        if decision == "promoted" and decide(score, args.promotion_score, args.min_pairs, alpha) != "promoted":
+        if decision == "promoted" and decide(score, args.promotion_score, args.min_pairs, alpha,
+                                              args.min_completion_rate) != "promoted":
             decision = "reference-gate"
     if decision == "promoted" and args.random_start and not reference:
         decision = "reference-required"
@@ -265,10 +268,21 @@ def run(args):
         options["arena_reference"] = reference
     options["library"] = str(args.library)
     options["library_sha256"] = native.digest(args.library)
+    inherited = [path.resolve(strict=True) for path in args.replay_data]
+    if inherited:
+        options["replay_data"] = []
+        for path in inherited:
+            replay_path = path / "dataset.json"
+            replay = read(replay_path)
+            if (replay["native"] != options["library_sha256"] or replay["schema"] != args.schema
+                    or replay.get("stack_context", "none") != args.stack_context):
+                raise ValueError(f"Replay dataset requires the matching native library and encoder: {path}")
+            options["replay_data"].append(dict(path=str(path), sha256=native.digest(replay_path)))
     for key in native.EXPLORATION_DEFAULTS:
         options.pop(key)
     for key in ("opponent", "opponent_features", "latest_self_play", "exploration", "replay_capacity", "random_start",
-                "initial_games", "collection_diagnostics", "game_timings", "tiered_budgets", "cache_menus",
+                "initial_games", "initial_training_games", "collection_diagnostics", "game_timings", "tiered_budgets",
+                "validation_tiered_budgets", "replay_data", "cache_menus",
                 "transition_worlds", "transition_weight", "cutoff_value", "mask_cutoffs", "value_only_per_seat",
                 "generalization_deck", "generalization_card"):
         if not options[key]:
@@ -288,6 +302,8 @@ def run(args):
         options.pop("stack_context")
     if args.mix_shards == 1:
         options.pop("mix_shards")
+    if args.min_completion_rate == 0.95:
+        options.pop("min_completion_rate")
     with run_lock(root):
         created_initial = args.initial_model is None
         initial = initial_teacher(args, root)
@@ -295,7 +311,7 @@ def run(args):
         state = read(manifest) if manifest.exists() else dict(
             options=options, teacher=initial, generations=[], stalled=0,
             initial_experience=dict(source="random" if created_initial else "imported",
-                                    training_games=0 if created_initial else None))
+                                    training_games=0 if created_initial else args.initial_training_games))
         if state["options"] != options:
             raise ValueError("Use the original settings and library to resume this run")
         if state.get("stop_reason"):
@@ -313,11 +329,12 @@ def run(args):
             teacher = state.get("self_play_teacher", incumbent)
             for record in (incumbent, best, teacher):
                 verify_checkpoint(record)
-            recent = state["generations"][-args.replay_generations:] if args.replay_generations else []
+            history = [*inherited, *(row["dataset"] for row in state["generations"])]
+            recent = history[-args.replay_generations:] if args.replay_generations else []
             if reference:
                 verify_checkpoint(reference)
             result = generation(args, root, len(state["generations"]) + 1, incumbent, best, teacher,
-                                [row["dataset"] for row in recent], reference)
+                                recent, reference)
             if result is None:
                 return
             state["generations"].append(result)
@@ -368,6 +385,7 @@ def main():
                           ("jobs", 4), ("hidden", 24), ("epochs", 8), ("patience", 2), ("pairs", 50), ("min-pairs", 40)):
         parser.add_argument(f"--{name}", type=native.count_arg, default=default)
     parser.add_argument("--initial-games", type=native.count_arg, help="training games per matchup before the first update")
+    parser.add_argument("--initial-training-games", type=native.count_arg, help="known unique game count of the imported model")
     parser.add_argument("--shard-size", type=native.count_arg, default=native.COLLECTION_SHARD_SIZE)
     parser.add_argument("--collection-shards-per-pass", type=native.count_arg, help="pause after this many new shards per generation")
     parser.add_argument("--pause-after-generation", type=native.count_arg,
@@ -375,17 +393,22 @@ def main():
     parser.add_argument("--collection-diagnostics", action="store_true")
     parser.add_argument("--game-timings", action="store_true", help="log game wall time during collection")
     parser.add_argument("--tiered-budgets", action="store_true", help="sample search budgets by training request")
+    parser.add_argument("--validation-tiered-budgets", action="store_true", help="sample validation search budgets by request")
     parser.add_argument("--cache-menus", action="store_true", help="reuse exact-path menus in bounded collection searches")
     parser.add_argument("--transition-worlds", type=int, default=0, help="sample matched worlds for combat transition labels")
     parser.add_argument("--transition-weight", type=float, default=0, help="auxiliary combat transition loss weight")
     parser.add_argument("--min-delta", type=float, default=0.001)
     parser.add_argument("--mix-shards", type=int, choices=range(1, 9), default=1)
     parser.add_argument("--promotion-score", type=float, default=0.55)
+    parser.add_argument("--min-completion-rate", type=float, default=0.95,
+                        help="minimum fraction of mirrored pairs that must finish before promotion")
     parser.add_argument("--alpha", type=float, default=0.05, help="promotion error budget across all planned generations")
     parser.add_argument("--arena-clock-ms", type=float, default=0)
     parser.add_argument("--arena-reference-model", type=Path, help="evaluate and gate promotion against this fixed trained model")
     parser.add_argument("--seed", type=int, default=62_000_000)
     parser.add_argument("--replay-generations", type=int, default=2)
+    parser.add_argument("--replay-data", type=Path, action="append", default=[],
+                        help="include archived datasets from earlier runs, oldest first, in the replay window")
     parser.add_argument("--replay-capacity", type=int, default=0, help="cap active training positions")
     native.add_exploration_args(parser)
     native.add_collection_limit_args(parser)
@@ -397,7 +420,7 @@ def main():
     args.exploration = native.exploration_options(args, parser)
     if args.cache_menus and (args.schema not in native.TACTICAL_SCHEMAS or args.teacher != "puct-final-bounded"):
         parser.error("--cache-menus requires the schema 4 or 5 puct-final-bounded teacher")
-    if args.tiered_budgets and (args.schema not in native.TACTICAL_SCHEMAS or args.opponent or args.teacher_iterations != 256 or args.worlds > 8
+    if (args.tiered_budgets or args.validation_tiered_budgets) and (args.schema not in native.TACTICAL_SCHEMAS or args.opponent or args.teacher_iterations != 256 or args.worlds > 8
                                or args.teacher not in ("puct-neural", "puct-final-neural", "puct-final-bounded")):
         parser.error("tiered budgets require Schema 4 or 5 neural self-play, a 256-trajectory ceiling and up to eight worlds")
     if args.cutoff_value is not None and not -1 < args.cutoff_value < 0:
@@ -409,7 +432,8 @@ def main():
         _, matchups = native.matchup_splits(args.holdout_deck, args.holdout_card)
     except ValueError as error:
         parser.error(str(error))
-    if (args.initial_checkpoint and not args.initial_model or args.opponent_features and args.schema not in native.TACTICAL_SCHEMAS
+    if ((args.initial_checkpoint or args.initial_training_games) and not args.initial_model
+            or args.opponent_features and args.schema not in native.TACTICAL_SCHEMAS
             or args.latest_self_play and args.teacher not in native.LEARNED_TEACHERS
             or len({name for name, _ in args.opponent}) != len(args.opponent)
             or sum(weight for _, weight in args.opponent) > 1000):
@@ -418,7 +442,8 @@ def main():
             or bool(args.transition_worlds) != bool(args.transition_weight)
             or args.transition_worlds and args.schema not in native.TACTICAL_SCHEMAS):
         parser.error("enable combat transitions with schema 4 or 5, 1–64 transition worlds and a positive weight up to 1")
-    if (not 0 <= args.replay_generations <= 100 or args.replay_capacity < 0 or not 0.5 <= args.promotion_score <= 1 or args.generations > 100
+    if (not 0 <= args.replay_generations <= 100 or args.replay_capacity < 0 or args.replay_data and not args.replay_generations
+            or not 0.5 <= args.promotion_score <= 1 or not 0 <= args.min_completion_rate <= 1 or args.generations > 100
             or not 0 < args.alpha < 1 or not 0 <= args.seed < 500_000_000 or args.open_lists and args.schema not in native.TACTICAL_SCHEMAS
             or not isfinite(args.min_delta) or args.min_delta < 0 or not 0 <= args.arena_clock_ms <= 60000
             or 0 < args.arena_clock_ms < 0.001

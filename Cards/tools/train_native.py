@@ -897,10 +897,13 @@ def collect(args):
         config["mask_cutoffs"] = True
     if args.value_only_per_seat:
         config["value_only_per_seat"] = args.value_only_per_seat
-    if args.tiered_budgets:
+    if args.tiered_budgets or args.validation_tiered_budgets:
         if not hasattr(bind(args.library.resolve()), "cards_play_tiered_training_match"):
             raise ValueError("Rebuild the DLL to collect with tiered budgets.")
+    if args.tiered_budgets:
         config["tiered_budgets"] = TIERED_BUDGET
+    if args.validation_tiered_budgets:
+        config["validation_tiered_budgets"] = TIERED_BUDGET
     if args.cache_menus:
         if not hasattr(bind(args.library.resolve()), "cards_play_cached_training_match"):
             raise ValueError("Rebuild the DLL to collect with menu caching.")
@@ -974,7 +977,8 @@ def collect(args):
                     tasks.append((path, pair, split, start, stop, args.examples_per_seat, args.tactical_per_seat,
                                   extended, args.seed, args.open_lists, args.opponent,
                                   args.exploration if split == 0 else None, limits, diagnostics,
-                                  args.transition_worlds, args.cutoff_value, args.tiered_budgets and split == 0,
+                                  args.transition_worlds, args.cutoff_value,
+                                  args.validation_tiered_budgets if split else args.tiered_budgets,
                                   args.game_timings, args.cache_menus, args.mask_cutoffs, args.value_only_per_seat))
     total = args.games_per_matchup * len(partitions[0]) + args.validation_games * len(partitions[1])
     print(f"Native collection: {completed}/{total} completed games, budget {budget}, {args.jobs} workers.", flush=True)
@@ -1296,7 +1300,7 @@ def fit(args):
         raise ValueError("Choose new output paths for the checkpoint and native model.")
     for output in (args.checkpoint, args.model):
         output.parent.mkdir(parents=True, exist_ok=True)
-    weighted_fields = ("tiered_budgets", "mask_cutoffs", "value_only_per_seat")
+    weighted_fields = ("tiered_budgets", "validation_tiered_budgets", "mask_cutoffs", "value_only_per_seat")
     weighted = any(field in manifest for field in weighted_fields)
     dataset_ids = {dataset_identity(manifest)}
     replay_datasets = []
@@ -1582,6 +1586,8 @@ def main():
     collect_args.add_argument("--cache-menus", action="store_true", help="reuse exact-path menus in bounded neural search")
     collect_args.add_argument("--tiered-budgets", action="store_true",
                               help="randomize training search budgets by decision type and mask cheap policy targets")
+    collect_args.add_argument("--validation-tiered-budgets", action="store_true",
+                              help="apply the same budget schedule and policy masks to validation")
     collect_args.add_argument("--transition-worlds", type=int, default=0,
                               help="sample this many matched worlds per attack/skip training target")
     fit_args = commands.add_parser("train", help="fit one Deep Sets v2 model across all matchups")
@@ -1627,7 +1633,7 @@ def main():
             parser.error("--validation-games must be nonnegative")
         if args.games_per_matchup == args.validation_games == 0:
             parser.error("collect at least one training or validation game per matchup")
-        if args.tiered_budgets and (args.schema not in TACTICAL_SCHEMAS or args.legacy or args.teacher not in ("puct-neural", "puct-final-neural", "puct-final-bounded")
+        if (args.tiered_budgets or args.validation_tiered_budgets) and (args.schema not in TACTICAL_SCHEMAS or args.legacy or args.teacher not in ("puct-neural", "puct-final-neural", "puct-final-bounded")
                                    or args.opponent or args.iterations != 256 or args.worlds > 8):
             parser.error("tiered budgets require Schema 4 or 5 neural self-play, a 256-trajectory ceiling and up to eight worlds")
         if max(args.turn_limit, args.decision_limit) > 2**31 - 1:

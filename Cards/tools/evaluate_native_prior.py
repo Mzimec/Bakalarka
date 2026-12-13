@@ -64,7 +64,7 @@ def initialize(library, model, budget, neural_value, baseline_model=None, clock_
 
 
 def play_pair(task):
-    matchup, repeat, base_seed, open_lists, limits = task
+    matchup, repeat, base_seed, open_lists, limits, trace_actions = task
     colors = native.PAIRINGS[matchup]
     seed = base_seed + matchup * 10_000 + repeat
     game = native.create_game(colors, seed, repeat % 2, open_lists)
@@ -78,12 +78,18 @@ def play_pair(task):
         neural_priors = prior_fallbacks = neural_values = value_fallbacks = baseline_priors = baseline_values = 0
         baseline_prior_fallbacks = baseline_value_fallbacks = 0
         telemetry = [{name: 0 for name in (*WORK_SUMS[3:], *WORK_MAXIMA)} for _ in range(2)]
+        actions = []
 
         @_Observer
         def observe(_, pointer):
             nonlocal neural_priors, prior_fallbacks, neural_values, value_fallbacks, baseline_priors, baseline_values
             nonlocal baseline_prior_fallbacks, baseline_value_fallbacks
             event = pointer.contents
+            if trace_actions:
+                actions.append(dict(turn=event.turn, phase=event.phase, decision=event.decision, actor=event.actor,
+                                    options=event.options, action=[getattr(event.action, name) for name, _ in native._Action._fields_],
+                                    trajectories=event.trajectories, neural_values=event.neural_values,
+                                    material_values=event.heuristic_values))
             work = telemetry[event.actor]
             if event.trajectories:
                 work["search_wall_ns"] += event.elapsed_ns
@@ -136,6 +142,8 @@ def play_pair(task):
                             prior_fallbacks=prior_fallbacks, neural_values=neural_values, value_fallbacks=value_fallbacks,
                             baseline_prior_fallbacks=baseline_prior_fallbacks, baseline_value_fallbacks=baseline_value_fallbacks,
                             baseline_priors=baseline_priors, baseline_values=baseline_values, work=work))
+        if trace_actions:
+            results[-1]["actions"] = actions
     return results
 
 
@@ -170,6 +178,7 @@ def summarize(games, pairs_by_matchup, start, args):
                 baseline_sha256=native.digest(args.baseline_model) if args.baseline_model else None,
                 holdout_deck=args.holdout_deck, holdout_card=args.holdout_card,
                 exclude_deck=args.exclude_deck, exclude_card=args.exclude_card,
+                selected_matchup=args.matchup, pair_index=args.pair_index, trace_actions=args.trace_actions,
                 seed=args.seed, open_lists=args.open_lists, scheduled_pairs=len(games) // 2,
                 winners=dict(winners), paired_outcomes=dict(paired), completed_pairs=len(scores),
                 matchups={name: dict(Counter(game["winner"] for pair in pairs for game in pair))
@@ -198,9 +207,12 @@ def main():
     holdout.add_argument("--holdout-card", help="restrict matches to deck pairings containing this card")
     holdout.add_argument("--exclude-deck", choices=native.COLORS, help="evaluate without this deck")
     holdout.add_argument("--exclude-card", help="evaluate without decks containing this card")
+    holdout.add_argument("--matchup", nargs=2, choices=native.COLORS, help="evaluate only this deck pair")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--library", type=Path, default=native.LIBRARY)
     parser.add_argument("--pairs-per-matchup", type=native.count_arg, default=20)
+    parser.add_argument("--pair-index", type=int, help="replay just this zero-based pair index in the selected matchup")
+    parser.add_argument("--trace-actions", action="store_true", help="include the committed decisions in each game log row")
     parser.add_argument("--iterations", type=native.count_arg, default=32)
     parser.add_argument("--worlds", type=native.count_arg, default=4)
     parser.add_argument("--depth", type=native.count_arg, default=8)
@@ -246,6 +258,10 @@ def main():
         parser.error("invalid native search budget")
     if args.jobs > 61 or args.pairs_per_matchup > 10000:
         parser.error("maximums are 61 workers and 10000 pairs per matchup")
+    if args.pair_index is not None and (not args.matchup or not 0 <= args.pair_index < 10000):
+        parser.error("--pair-index requires a matchup and an index from 0 to 9999")
+    if args.matchup and args.matchup[0] == args.matchup[1]:
+        parser.error("--matchup requires two different decks")
     if max(args.turn_limit, args.decision_limit) > 2**31 - 1:
         parser.error("match limits must fit in a signed 32-bit integer")
     if not 0 <= args.seed <= 0xFFFFFFFF - 100_000:
@@ -256,13 +272,16 @@ def main():
     if args.baseline_model:
         args.baseline_model = args.baseline_model.resolve(strict=True)
     args.output.mkdir(parents=True, exist_ok=True)
-    if args.exclude_deck or args.exclude_card:
+    if args.matchup:
+        matchups = [next(pair for pair in native.PAIRINGS if set(pair) == set(args.matchup))]
+    elif args.exclude_deck or args.exclude_card:
         matchups, _ = native.matchup_splits(args.exclude_deck, args.exclude_card)
     else:
         _, matchups = native.matchup_splits(args.holdout_deck, args.holdout_card)
     limits = (args.turn_limit, args.decision_limit)
-    tasks = [(native.PAIRINGS.index(colors), repeat, args.seed, args.open_lists, limits)
-             for repeat in range(args.pairs_per_matchup) for colors in matchups]
+    repeats = [args.pair_index] if args.pair_index is not None else range(args.pairs_per_matchup)
+    tasks = [(native.PAIRINGS.index(colors), repeat, args.seed, args.open_lists, limits, args.trace_actions)
+             for repeat in repeats for colors in matchups]
     results = []
     pairings = defaultdict(list)
     start = perf_counter()
