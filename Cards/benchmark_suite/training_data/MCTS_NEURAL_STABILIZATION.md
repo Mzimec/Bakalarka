@@ -122,8 +122,36 @@ arena. The frozen teacher had previously seen red.
 | Sums | 99.99% | 1.00 | .2500 | 65.97% |
 | Mean relations and entity groups | 0.00% | 4.79 | .2117 | 86.29% |
 
-These are first-epoch measures. The two-epoch fits and paired arenas for
-seeds 71–73 have their own results under `group-mean-600` as they finish.
+## Larger archive, completed comparison
+
+All six two-epoch fits and all paired arenas completed. Each initialization
+used 80 mirrored games across four red matchups. The table gives dual-mean
+wins, original-sum wins and capped games.
+
+| Initialization seed | Direct policy | Full bounded PUCT, 24 trajectories |
+| --- | ---: | ---: |
+| 71 | 58–22–0 | 49–22–9 |
+| 72 | 36–42–2 | 36–44–0 |
+| 73 | 36–44–0 | 47–33–0 |
+| Total | 130–108–2 | 132–99–9 |
+
+With caps scored as half a point, the totals represent 54.58% and 56.88%.
+The mean paired score for full PUCT was 59.58% after excluding incomplete
+mirrored pairs. Across seeds it ranged from 45.0% to 75.0%.
+
+The final selected checkpoints were also evaluated on the same independent
+96-position subset. This table uses the subset for each seed.
+
+| Seed | Sum saturation | Dual-mean saturation | Sum Brier | Dual-mean Brier |
+| --- | ---: | ---: | ---: | ---: |
+| 71 | 99.94% | 0.20% | .2499 | .2098 |
+| 72 | 100.00% | 1.95% | .2499 | .1959 |
+| 73 | 100.00% | 5.14% | .2503 | .2066 |
+
+The artifacts are under `Cards/artifacts/stabilization-groups-build/group-mean-600`
+and in `group-mean-600-selected-latents.json` in the same build directory.
+The numerical benefits replicated. Winning strength still varies by
+initialization, and the pooled result uses a single held-out deck family.
 
 ## Reproduce the experiment
 
@@ -210,3 +238,6 @@ original sums lost its matched arena 8–32. MSE remains the default.
   value-weighted positions. The fit batches draw from one shard at a time.
   The value distribution and batch correlations can now be studied with
   the pooling failure controlled.
+
+The [native tactical learnability benchmark](MCTS_TACTICAL_LEARNABILITY.md)
+tests the resulting architecture on independently supervised game positions.

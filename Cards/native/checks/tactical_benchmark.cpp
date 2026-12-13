@@ -16,6 +16,7 @@
 #include <charconv>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <iterator>
@@ -145,6 +146,28 @@ struct Checkpoint {
     SearchKnowledge knowledge{};
 };
 using Suite = std::vector<Checkpoint>;
+
+// Keep the verified fixture setup and its search evidence in one native ABI archive.
+void export_fixtures(const Suite& suite, const std::filesystem::path& output) {
+    require(!std::filesystem::exists(output), "fixture archive already exists");
+    std::ofstream stream(output, std::ios::binary);
+    const auto write = [&stream](const auto& value) {
+        stream.write(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    stream.write("CARDFIX1", 8);
+    for (const auto width : {sizeof(PositionImage), sizeof(SearchKnowledge), sizeof(PriorityAction), suite.size()}) {
+        write(static_cast<std::uint32_t>(width));
+    }
+    for (const auto& point : suite) {
+        write(static_cast<std::uint32_t>(point.name.size()));
+        stream.write(point.name.data(), static_cast<std::streamsize>(point.name.size()));
+        write(*point.image);
+        write(point.knowledge);
+        write(point.expected);
+    }
+    stream.close();
+    require(bool(stream), "could not write fixture archive");
+}
 
 void record(Suite& suite, std::string_view name, const Position& position, PriorityAction expected,
             SearchKnowledge knowledge = {}) {
@@ -2009,6 +2032,8 @@ int main(int argc, char* argv[]) {
         const bool compare_rollouts = mode == "--rollout-study";
         const bool compare_t1 = mode == "--t1-study";
         const bool compare_teacher_budgets = mode == "--teacher-budgets";
+        const bool export_positions = mode == "--export-fixtures";
+        if (export_positions) require(argc == 3, "--export-fixtures PATH");
         if (mode == "--head-to-head" || mode == "--oracle" || mode == "--oracle-vs-history"
                 || mode == "--shuffle-worlds" || mode == "--larger-pool" || mode == "--root-value-matches") {
             require(argc == 2 || (argc == 4 && std::string_view(argv[2]) == "--seeds"),
@@ -2037,7 +2062,7 @@ int main(int argc, char* argv[]) {
         int iterations = 128, worlds = 4, depth = model_study ? 16 : 8, reference_iterations = 12800, trace_seed = 7;
         if (model_study) require(argc >= 3, "the leaf benchmark requires a model path");
         if (compare_teacher_budgets) require(argc == 2, "--teacher-budgets takes no arguments");
-        if (!verify && !belief && !compare_glint && !compare_teacher_budgets) {
+        if (!verify && !belief && !compare_glint && !compare_teacher_budgets && !export_positions) {
             constexpr auto usage = "usage: cards_tactical_benchmark [--verify | --belief | --paired-glint | --matches | "
                                    "[--head-to-head | --oracle | --oracle-vs-history | --shuffle-worlds | --larger-pool | --root-value-matches] [--seeds N] | "
                                    "[--summary | --root-value-study | --leaf-value-study MODEL | --murder-trace MODEL | --rollout-study MODEL | --t1-study MODEL | --teacher-budgets] "
@@ -2087,6 +2112,10 @@ int main(int argc, char* argv[]) {
         scry_to_find_lethal(suite);
         pay_mana_to_play_around_shock(suite);
         verify_hidden_pair(suite);
+        if (export_positions) {
+            export_fixtures(suite, argv[2]);
+            return 0;
+        }
         if (compare_teacher_budgets) {
             teacher_budgets(suite);
             return 0;

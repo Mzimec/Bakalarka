@@ -153,6 +153,9 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         policy_loss, offset = 0.0, 0
         for item, count, weight in zip(batch, data["counts"], policy_weights):
             target = np.asarray(item.policy)
+            if not count and not weight and target.shape == (0,):
+                # Value-only successors use the same empty action menu as leaf inference.
+                continue
             if target.shape != (count,) or not count or np.any(target < 0) or not np.isclose(target.sum(), 1):
                 raise ValueError("Invalid policy target")
             scope = slice(offset, offset + count)

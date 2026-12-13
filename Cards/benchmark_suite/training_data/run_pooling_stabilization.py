@@ -14,12 +14,13 @@ from run_schema_comparison import TOOLS, read, run, verify_dataset_pair
 from validation_cost import native
 
 
-VARIANTS = {"4-sum": (4, "sum"), "4-mean": (4, "mean"), "5-sum": (5, "sum"),
+VARIANTS = {"4-sum": (4, "sum"), "4-mean": (4, "mean"), "4-mean-groups": (4, "mean"), "5-sum": (5, "sum"),
             "5-mean": (5, "mean"), "5-sqrt": (5, "sqrt"), "5-log-mean": (5, "log-mean"),
             "5-mean-groups": (5, "mean"), "5-sum-bce": (5, "sum"), "5-mean-groups-bce": (5, "mean")}
 RELATION_MATRIX = ("4-sum", "4-mean", "5-sum", "5-mean", "5-sqrt", "5-log-mean")
 CONTRASTS = (("4-mean", "4-sum"), ("5-mean", "5-sum"), ("5-mean", "4-mean"),
              ("5-sum", "4-sum"), ("5-sqrt", "5-sum"), ("5-log-mean", "5-sum"),
+             ("4-mean-groups", "4-sum"), ("5-mean-groups", "4-mean-groups"),
              ("5-mean-groups", "5-mean"), ("5-mean-groups", "5-sum"),
              ("5-sum-bce", "5-sum"), ("5-mean-groups-bce", "5-mean-groups"))
 
@@ -41,7 +42,7 @@ def fitted_directory(args, seed, variant):
 
 def fit(args, seed, variant):
     schema, pooling = VARIANTS[variant]
-    mean_entity_groups = variant in ("5-mean-groups", "5-mean-groups-bce")
+    mean_entity_groups = "mean-groups" in variant
     value_objective = "bce" if variant.endswith("-bce") else "mse"
     root = directory(args, seed, variant)
     path = fitted_directory(args, seed, variant)

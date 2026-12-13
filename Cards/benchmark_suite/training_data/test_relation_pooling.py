@@ -202,3 +202,18 @@ def test_export_rejects_mismatched_pooling(tmp_path):
     model = native.TransitionPolicyValueModel(hidden=4, seed=19, transition_weight=0, relation_pooling="mean")
     with pytest.raises(ValueError, match="relation pooling"):
         native.export_tactical(model, tmp_path / "weights.pv", 1, 5, "sum")
+
+
+def test_empty_menu_is_a_value_only_training_example():
+    model = native.TransitionPolicyValueModel(hidden=4, seed=19, transition_weight=0,
+                                              relation_pooling="mean", mean_entity_groups=True)
+    sample_with_menu = sample(model, 1)
+    leaf = native.Example(sample_with_menu.state, (), np.empty(0), .75, np.empty(0), .75, policy_weight=0)
+    loss, gradient = model.loss_gradients([leaf], weight_decay=0)
+    assert loss["policy_loss"] == 0.
+    assert loss["value_loss"] > 0.
+    assert np.linalg.norm(gradient["wv"]) > 0.
+    np.testing.assert_array_equal(gradient["wp"], 0.)
+    leaf.policy_weight = 1.
+    with pytest.raises(ValueError, match="policy target"):
+        model.loss_gradients([leaf], weight_decay=0)
