@@ -1,5 +1,10 @@
 # Contextual Schema 5 generation commands
 
+The saved console transcripts are in [Generation 1](../../training_logs/alpha_zero_gen1.txt)
+and [Generation 2](../../training_logs/alpha_zero_gen2.txt). For new runs,
+`learn_native.py` saves console output automatically to
+`<output>/generation-NNN/generation.log` and appends when you resume.
+
 ## Continue from Generation 1
 
 Run from the repository root in PowerShell. Use the finished pilot's candidate,
@@ -27,7 +32,7 @@ $run = "$build/contextual-schema5-g2-g5"
     --teacher-iterations 256 --worlds 4 --depth 12 --tiered-budgets --validation-tiered-budgets `
     --epochs 20 --patience 4 --min-delta 0.001 --mix-shards 4 `
     --value-only-per-seat 4 --turn-limit 50 --decision-limit 8000 --mask-cutoffs `
-    --shard-size 10 --jobs 6 --game-timings --arena-iterations 128 --pairs 10 --min-pairs 40 `
+    --shard-size 10 --jobs  --game-timings --arena-iterations 128 --pairs 10 --min-pairs 40 `
     2>&1 | Tee-Object -FilePath "$build/contextual-schema5-g2-g5.log" -Append
 ```
 
@@ -48,6 +53,72 @@ Use the same output directory and settings to resume. Use a fresh directory
 for changes to search, data, training, or promotion settings. Worker count and
 pause controls can change when resuming. `--min-completion-rate` sets the
 promotion threshold for a new run. Keep the 0.95 default for continuity.
+
+## Continue from Generation 2 with optimized fitting
+
+The [Generation 3 command](MCTS_FITTING_PROFILE.md#generation-3-after-verification)
+uses Generation 2's promoted candidate and optimizer checkpoint, with the
+verified G1 and G2 dictionaries as replay. Run it from the main checkout.
+It writes a separate Generation 3 run and enables the combined NumPy kernels
+and dictionary storage explicitly.
+
+Follow the Generation 3 log from a second PowerShell window once collection
+starts. The run numbers this generation locally as `001`.
+
+```powershell
+Get-Content 'Cards/artifacts/fitting/contextual-schema5-g3/generation-001/generation.log' -Tail 30 -Wait
+```
+
+## Overnight Generation 3 through Generation 6
+
+Run from the main repository root in PowerShell. This schedules 2,000 training
+and 400 held-out validation games per generation across the ten matchups. G3
+warm-starts from the promoted G2 model and optimizer. The latest candidate
+supplies the next generation's self-play even if the arena retains the
+incumbent for deployment. Replay always uses the previous two generations,
+starting with the archived G1 and G2 dictionaries. See the [preflight
+report](MCTS_OVERNIGHT_PREFLIGHT_20261213.md) for the fitting, collection and
+resume measurements.
+
+```powershell
+$python = '.venv/Scripts/python.exe'
+$g2State = Get-Content 'Cards/artifacts/stack-context-build/contextual-schema5-g2-g5/state.json' -Raw | ConvertFrom-Json
+$g2 = $g2State.generations[0].candidate
+$replay = 'Cards/artifacts/worktrees/fitting-optimization/Cards/artifacts/fitting/20261213-epochs'
+$run = 'Cards/artifacts/fitting/contextual-schema5-g3-g6-20261213'
+
+$env:OPENBLAS_NUM_THREADS = '1'
+$env:OMP_NUM_THREADS = '1'
+$env:MKL_NUM_THREADS = '1'
+$env:BLIS_NUM_THREADS = '1'
+
+& $python -B Cards/tools/learn_native.py --library $g2State.options.library `
+    --output $run --initial-model $g2.model --initial-checkpoint $g2.weights `
+    --initial-training-games 2000 --replay-data "$replay/g1-dictionary" --replay-data "$replay/g2-dictionary" `
+    --replay-generations 2 --schema 5 --stack-context entity-mean --relation-pooling mean `
+    --mean-entity-groups --hidden 32 --value-objective mse --teacher puct-final-bounded `
+    --cache-menus --latest-self-play --games 200 --validation-games 40 --generations 4 `
+    --teacher-iterations 256 --worlds 4 --depth 12 --tiered-budgets --validation-tiered-budgets `
+    --epochs 10 --patience 3 --min-delta 0.001 --mix-shards 4 --value-only-per-seat 4 `
+    --turn-limit 50 --decision-limit 8000 --mask-cutoffs --shard-size 10 --jobs 16 `
+    --game-timings --arena-iterations 128 --pairs 10 --min-pairs 40 --seed 240000000 `
+    --fit-kernels combined --fit-storage dictionary --fit-threads 8 --profile-fitting
+```
+
+The run names G3–G6 `generation-001` through `generation-004`. Follow the
+active `generation.log` and find per-phase timings in `fit/fit-profile.json`.
+Collection and arenas inherit the one-thread shell settings. Fitting uses
+eight BLAS threads through `--fit-threads 8`.
+Each completed fitting epoch saves its model and optimizer in
+`fit/checkpoint-epochs/`. The final `fit/checkpoint.npz` comes from the best
+validation epoch. The matching `fit/candidate.pv` is checked against Python
+inference before publication.
+
+To resume, wait for the interrupted command to exit, then rerun the same
+command with the same output directory and BLAS settings. Completed collection
+shards and published arenas are reused. Fitting repeats only an unfinished
+epoch and restores batch order, optimizer state and early stopping from the
+last completed epoch. An in-progress arena is restarted.
 
 ## Repeated benchmark against the predecessor
 

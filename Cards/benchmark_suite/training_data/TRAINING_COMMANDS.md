@@ -16,6 +16,9 @@ positions, and masked terminal targets for capped games.
 its optimizer state and replay data, and benchmark each trained candidate
 against its predecessor.
 
+The [fitting guide](MCTS_FITTING_PROFILE.md) covers the combined NumPy
+kernels, lossless dictionary shards, and the Generation 3 warm start.
+
 ## Build and choose the starting checkpoint
 
 ```powershell
@@ -128,11 +131,13 @@ fresh output folder:
     --games 90 --validation-games 10 --shard-size 2 --jobs 6 --generations 1 `
     --turn-limit 50 --decision-limit 1200 --cutoff-value -0.05 `
     --transition-worlds 4 --transition-weight 0.25 --hidden 32 --epochs 20 --patience 2 --min-delta 0.001 `
-    --arena-iterations 24 --pairs 10 --min-pairs 40 `
-    2>&1 | Tee-Object -FilePath "$runs/request-tiers-generation.log" -Append
+    --arena-iterations 24 --pairs 10 --min-pairs 40
 ```
 
-The generation log includes collection timings and epoch metrics.
+Each generation mirrors collection, fitting and arena output to the console
+and `<output>/generation-NNN/generation.log`. The UTF-8 log includes warnings,
+game timing summaries from `--game-timings`, and epoch metrics. Resuming
+appends to the same log.
 The arena compares candidate and incumbent under the common final-leaf
 search budget. Its games and paired score are saved under the generation.
 

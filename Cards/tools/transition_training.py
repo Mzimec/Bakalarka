@@ -6,6 +6,7 @@ from math import sqrt
 import numpy as np
 
 from game.ai.training.tactical_model import TacticalPolicyValueModel
+from packed_fitting import FIT_KERNELS, SemanticRows, batch_inputs, from_objects, project
 
 
 TRANSITION_FIELDS = ("own_life", "opponent_life", "own_hand", "opponent_hand",
@@ -32,6 +33,7 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
                                                    (relation_pooling != "mean" or not mean_entity_groups)):
             raise ValueError("Stack context requires dual mean pooling")
         self.stack_context = stack_context
+        self.fit_kernels = "reference"
         self.transition_weight = transition_weight
         rng = np.random.default_rng(seed ^ 0x434F4D42)
         self.weights["wtransition"] = rng.normal(0, 0.01 / sqrt(3 * hidden), (3 * hidden, len(TRANSITION_FIELDS)))
@@ -77,7 +79,35 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         action = data["ha"]
         return np.concatenate((state, action, state * action), axis=1)
 
+    def configure_fitting(self, kernels, bundles, measure=None):
+        if kernels not in FIT_KERNELS:
+            raise ValueError(f"Unknown fitting kernels {kernels}")
+        self.fit_kernels = kernels
+        if kernels != "reference":
+            self.fit_semantics = SemanticRows(bundles, self.semantic_size)
+            self.measure_packing = measure
+
+    def _relation_scale(self, relation_counts):
+        counts = relation_counts.astype(np.float64)
+        scale = np.ones_like(counts)
+        present = counts > 0
+        if self.relation_pooling == "mean":
+            scale[present] = 1 / counts[present]
+        elif self.relation_pooling == "sqrt":
+            scale[present] = 1 / np.sqrt(counts[present])
+        elif self.relation_pooling == "log-mean":
+            scale[present] = np.log1p(counts[present]) / counts[present]
+        return scale
+
     def _forward(self, items, *, use_native=False):
+        if self.fit_kernels != "reference" and not use_native:
+            if isinstance(items, dict):
+                packed = items
+            elif self.measure_packing is not None:
+                packed = self.measure_packing("pack_objects", from_objects, items, self, self.fit_semantics)
+            else:
+                packed = from_objects(items, self, self.fit_semantics)
+            return project(self, packed, self.fit_semantics, self.fit_kernels != "arrays")
         if self.relation_pooling == "sum" and not self.mean_entity_groups:
             return super()._forward(items, use_native=use_native)
         if use_native:
@@ -87,15 +117,7 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         # the changed input, so reuse the rest of that forward pass.
         data = super()._forward(items)
         if self.relation_pooling != "sum":
-            counts = data["relation_counts"].astype(np.float64)
-            scale = np.ones_like(counts)
-            present = counts > 0
-            if self.relation_pooling == "mean":
-                scale[present] = 1 / counts[present]
-            elif self.relation_pooling == "sqrt":
-                scale[present] = 1 / np.sqrt(counts[present])
-            else:
-                scale[present] = np.log1p(counts[present]) / counts[present]
+            scale = self._relation_scale(data["relation_counts"])
             data["relation_pool"] *= scale[:, None]
             data["relation_scale"] = scale
             data["Xs"][:, -self.hidden - 1:-1] = data["relation_pool"]
@@ -113,7 +135,7 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         data.update(hs=state, logits=logits, values=values)
         return data
 
-    def _encode_contextual_actions(self, data, items):
+    def _contextual_endpoints(self, data):
         # Relation types 3 and 4 connect a public stack entity to its
         # spell card and its targets respectively. Only spell cards get
         # a residual based on messages to their visible targets.
@@ -127,11 +149,18 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         messages = np.flatnonzero((rows[:, 4] != 0) & valid)
         messages = messages[stacks[source[messages]] >= 0]
         if not len(messages):
-            return
+            return data["endpoints"]
         spells = stacks[source[messages]]
         scales = 1 / np.bincount(spells)[spells]
         endpoints = data["endpoints"].copy()
         np.add.at(endpoints, spells, data["hr"][messages] * scales[:, None])
+        data.update(context_messages=messages, context_spells=spells, context_scales=scales)
+        return endpoints
+
+    def _encode_contextual_actions(self, data, items):
+        endpoints = self._contextual_endpoints(data)
+        if endpoints is data["endpoints"]:
+            return
         h = self.hidden
         argument_inputs = data["Xg"]
         argument_inputs[:, self.argument_size:self.argument_size + h] = endpoints[data["gsource"]]
@@ -143,8 +172,7 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         pooled.fill(0.)
         np.add.at(pooled, data["gowners"][roots], arguments[roots])
         action = np.tanh(action_inputs @ self.weights["wa"] + self.weights["ba"])
-        data.update(hg=arguments, argument_aux=auxiliary, argument_roots=roots, ha=action,
-                    context_messages=messages, context_spells=spells, context_scales=scales)
+        data.update(hg=arguments, argument_aux=auxiliary, argument_roots=roots, ha=action)
 
     def predict_transitions(self, items):
         encoded = self._transition_input(self._forward(items))
@@ -180,7 +208,7 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         """Backpropagate the three losses through one shared Deep Sets forward pass."""
         if not batch or any(not np.isfinite(v) or v < 0 for v in (weight_decay, value_weight)):
             raise ValueError("Invalid training batch or loss weights")
-        data = self._forward([(item.state, item.actions) for item in batch])
+        data = self._forward(batch_inputs(batch))
         hidden, weights = self.hidden, self.weights
         targets = np.asarray([item.outcome for item in batch])
         policy_weights = np.asarray([getattr(item, "policy_weight", 1.0) for item in batch], dtype=np.float64)
@@ -270,7 +298,9 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         endpoint(data["rtarget"], relation_input[:, self.relation_size + hidden:])
         entity_input = layer("entity", data["Xe"], data["he"], entity_grad)
         np.add.at(semantics_grad, data["ebundles"], entity_input[:, self.entity_size:])
-        layer("sem", data["Xsem"], data["hsem"], semantics_grad[data["semowners"]])
+        multiplicity = data.get("semantic_multiplicity")
+        semantic_grad = semantics_grad[data["semowners"]] if multiplicity is None else multiplicity.T @ semantics_grad
+        layer("sem", data["Xsem"], data["hsem"], semantic_grad)
         regularization = 0.0
         for name, weight in weights.items():
             if name.startswith("w"):

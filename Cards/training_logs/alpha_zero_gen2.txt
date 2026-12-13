@@ -1,0 +1,308 @@
+$python = ".venv/Scripts/python.exe"
+>> $suite = "Cards/benchmark_suite/training_data"
+>> $build = "Cards/artifacts/stack-context-build"
+>> $pilot = "$build/full-game-pilot"
+>> $pilotState = Get-Content "$pilot/state.json" -Raw | ConvertFrom-Json
+>> $g1 = $pilotState.generations[0]
+>> $library = $pilotState.options.library
+>> $run = "$build/contextual-schema5-g2-g5"
+>> 
+>> & $python -B Cards/tools/learn_native.py `
+>>     --initial-model $g1.candidate.model --initial-checkpoint $g1.candidate.weights `
+>>     --initial-training-games 1000 --replay-data $g1.dataset --replay-generations 2 `
+>>     --library $library --output $run --seed 84000000 `
+>>     --schema 5 --stack-context entity-mean --relation-pooling mean --mean-entity-groups `
+>>     --hidden 32 --value-objective mse --teacher puct-final-bounded --cache-menus `
+>>     --latest-self-play --games 100 --validation-games 20 --generations 4 --pause-after-generation 1 `
+>>     --teacher-iterations 256 --worlds 4 --depth 12 --tiered-budgets --validation-tiered-budgets `
+>>     --epochs 20 --patience 4 --min-delta 0.001 --mix-shards 4 `
+>>     --value-only-per-seat 4 --turn-limit 50 --decision-limit 8000 --mask-cutoffs `
+>>     --shard-size 10 --jobs 8 --game-timings --arena-iterations 128 --pairs 10 --min-pairs 40 `
+>>     2>&1 | Tee-Object -FilePath "$build/contextual-schema5-g2-g5.log" -Append
+
+Native collection: 0/1200 completed games, budget (4, 256, 12, 8), 8 workers.
+10/1200 games | train-blue-black-0000.npz | 284 examples | 0 limit retries | attempt wall mean 1.23 s | max 1.85 s (seed 92000001, turn 27)
+20/1200 games | train-white-blue-0000.npz | 249 examples | 0 limit retries | attempt wall mean 1.22 s | max 1.79 s (seed 84000004, turn 21)
+30/1200 games | train-blue-green-0000.npz | 305 examples | 0 limit retries | attempt wall mean 1.49 s | max 3.37 s (seed 96000009, turn 23)
+40/1200 games | train-blue-red-0000.npz | 263 examples | 0 limit retries | attempt wall mean 1.63 s | max 4.71 s (seed 94000009, turn 16)
+50/1200 games | train-black-red-0000.npz | 313 examples | 0 limit retries | attempt wall mean 1.89 s | max 3.27 s (seed 98000002, turn 19)
+60/1200 games | train-white-red-0000.npz | 323 examples | 0 limit retries | attempt wall mean 2.78 s | max 5.05 s (seed 88000000, turn 19)
+70/1200 games | train-white-green-0000.npz | 327 examples | 0 limit retries | attempt wall mean 3.11 s | max 6.05 s (seed 90000005, turn 26)
+80/1200 games | train-black-green-0000.npz | 317 examples | 0 limit retries | attempt wall mean 2.20 s | max 3.41 s (seed 100000004, turn 32)
+90/1200 games | train-white-blue-0010.npz | 275 examples | 0 limit retries | attempt wall mean 2.51 s | max 5.18 s (seed 84000017, turn 26)
+100/1200 games | train-white-black-0010.npz | 287 examples | 0 limit retries | attempt wall mean 2.45 s | max 5.76 s (seed 86000011, turn 27)
+110/1200 games | train-red-green-0000.npz | 302 examples | 0 limit retries | attempt wall mean 3.10 s | max 5.74 s (seed 102000005, turn 25)
+120/1200 games | train-white-black-0000.npz | 343 examples | 0 limit retries | attempt wall mean 4.41 s | max 9.55 s (seed 86000001, turn 20)
+130/1200 games | train-blue-black-0010.npz | 270 examples | 0 limit retries | attempt wall mean 1.40 s | max 2.31 s (seed 92000015, turn 18)
+140/1200 games | train-blue-red-0010.npz | 247 examples | 0 limit retries | attempt wall mean 1.91 s | max 4.90 s (seed 94000018, turn 18)
+150/1200 games | train-black-red-0010.npz | 306 examples | 0 limit retries | attempt wall mean 2.06 s | max 3.28 s (seed 98000019, turn 30)
+160/1200 games | train-white-red-0010.npz | 326 examples | 0 limit retries | attempt wall mean 4.29 s | max 8.08 s (seed 88000016, turn 23)
+170/1200 games | train-white-green-0010.npz | 332 examples | 0 limit retries | attempt wall mean 3.81 s | max 8.45 s (seed 90000011, turn 31)
+180/1200 games | train-blue-green-0010.npz | 320 examples | 0 limit retries | attempt wall mean 2.77 s | max 5.72 s (seed 96000018, turn 26)
+190/1200 games | train-white-blue-0020.npz | 268 examples | 0 limit retries | attempt wall mean 2.28 s | max 4.51 s (seed 84000021, turn 26)
+200/1200 games | train-black-green-0010.npz | 334 examples | 0 limit retries | attempt wall mean 2.52 s | max 4.04 s (seed 100000013, turn 22)
+210/1200 games | train-red-green-0010.npz | 313 examples | 0 limit retries | attempt wall mean 3.19 s | max 5.08 s (seed 102000012, turn 24)
+220/1200 games | train-white-black-0020.npz | 280 examples | 0 limit retries | attempt wall mean 2.22 s | max 3.13 s (seed 86000023, turn 18)
+230/1200 games | train-blue-red-0020.npz | 241 examples | 0 limit retries | attempt wall mean 1.59 s | max 2.33 s (seed 94000028, turn 14)
+240/1200 games | train-blue-black-0020.npz | 289 examples | 0 limit retries | attempt wall mean 1.76 s | max 2.66 s (seed 92000026, turn 18)
+250/1200 games | train-white-green-0020.npz | 324 examples | 0 limit retries | attempt wall mean 2.64 s | max 3.80 s (seed 90000022, turn 19)
+260/1200 games | train-blue-green-0020.npz | 301 examples | 0 limit retries | attempt wall mean 2.11 s | max 3.74 s (seed 96000024, turn 32)
+270/1200 games | train-black-red-0020.npz | 292 examples | 0 limit retries | attempt wall mean 2.16 s | max 5.15 s (seed 98000026, turn 25)
+280/1200 games | train-black-green-0020.npz | 318 examples | 0 limit retries | attempt wall mean 2.12 s | max 3.52 s (seed 100000025, turn 21)
+290/1200 games | train-white-red-0020.npz | 317 examples | 0 limit retries | attempt wall mean 3.70 s | max 6.20 s (seed 88000024, turn 21)
+300/1200 games | train-red-green-0020.npz | 313 examples | 0 limit retries | attempt wall mean 2.95 s | max 5.31 s (seed 102000020, turn 19)
+310/1200 games | train-white-black-0030.npz | 315 examples | 0 limit retries | attempt wall mean 2.34 s | max 4.58 s (seed 86000037, turn 28)
+320/1200 games | train-white-blue-0030.npz | 278 examples | 0 limit retries | attempt wall mean 2.39 s | max 5.16 s (seed 84000030, turn 21)
+330/1200 games | train-blue-black-0030.npz | 280 examples | 0 limit retries | attempt wall mean 2.14 s | max 6.14 s (seed 92000032, turn 25)
+340/1200 games | train-blue-red-0030.npz | 265 examples | 0 limit retries | attempt wall mean 1.83 s | max 3.52 s (seed 94000033, turn 19)
+350/1200 games | train-blue-green-0030.npz | 317 examples | 0 limit retries | attempt wall mean 2.18 s | max 3.68 s (seed 96000038, turn 26)
+360/1200 games | train-black-green-0030.npz | 308 examples | 0 limit retries | attempt wall mean 1.88 s | max 2.83 s (seed 100000034, turn 16)
+370/1200 games | train-white-green-0030.npz | 322 examples | 0 limit retries | attempt wall mean 3.74 s | max 9.30 s (seed 90000032, turn 21)
+380/1200 games | train-black-red-0030.npz | 272 examples | 0 limit retries | attempt wall mean 2.26 s | max 6.23 s (seed 98000035, turn 21)
+390/1200 games | train-white-red-0030.npz | 314 examples | 0 limit retries | attempt wall mean 4.07 s | max 6.70 s (seed 88000036, turn 21)
+400/1200 games | train-white-blue-0040.npz | 283 examples | 0 limit retries | attempt wall mean 2.18 s | max 5.93 s (seed 84000047, turn 22)
+410/1200 games | train-blue-red-0040.npz | 241 examples | 0 limit retries | attempt wall mean 1.61 s | max 3.76 s (seed 94000045, turn 29)
+420/1200 games | train-red-green-0030.npz | 323 examples | 0 limit retries | attempt wall mean 3.63 s | max 5.43 s (seed 102000037, turn 19)
+430/1200 games | train-blue-black-0040.npz | 283 examples | 0 limit retries | attempt wall mean 1.81 s | max 3.47 s (seed 92000049, turn 31)
+440/1200 games | train-white-black-0040.npz | 330 examples | 0 limit retries | attempt wall mean 3.77 s | max 8.74 s (seed 86000043, turn 27)
+450/1200 games | train-black-red-0040.npz | 300 examples | 0 limit retries | attempt wall mean 1.91 s | max 3.13 s (seed 98000040, turn 17)
+460/1200 games | train-blue-green-0040.npz | 316 examples | 0 limit retries | attempt wall mean 2.40 s | max 5.61 s (seed 96000044, turn 29)
+470/1200 games | train-white-green-0040.npz | 304 examples | 0 limit retries | attempt wall mean 3.05 s | max 8.70 s (seed 90000047, turn 24)
+480/1200 games | train-black-green-0040.npz | 314 examples | 0 limit retries | attempt wall mean 1.72 s | max 2.48 s (seed 100000046, turn 23)
+490/1200 games | train-white-red-0040.npz | 334 examples | 0 limit retries | attempt wall mean 4.42 s | max 8.42 s (seed 88000045, turn 16)
+500/1200 games | train-red-green-0040.npz | 308 examples | 0 limit retries | attempt wall mean 2.90 s | max 9.41 s (seed 102000047, turn 25)
+510/1200 games | train-blue-black-0050.npz | 295 examples | 0 limit retries | attempt wall mean 1.87 s | max 3.55 s (seed 92000051, turn 31)
+520/1200 games | train-blue-red-0050.npz | 258 examples | 0 limit retries | attempt wall mean 2.45 s | max 6.50 s (seed 94000050, turn 22)
+530/1200 games | train-white-black-0050.npz | 308 examples | 0 limit retries | attempt wall mean 3.41 s | max 5.97 s (seed 86000058, turn 30)
+540/1200 games | train-blue-green-0050.npz | 307 examples | 0 limit retries | attempt wall mean 2.25 s | max 3.26 s (seed 96000058, turn 20)
+550/1200 games | train-black-green-0050.npz | 308 examples | 0 limit retries | attempt wall mean 1.95 s | max 4.06 s (seed 100000052, turn 23)
+560/1200 games | train-black-red-0050.npz | 299 examples | 0 limit retries | attempt wall mean 2.36 s | max 6.54 s (seed 98000059, turn 25)
+570/1200 games | train-white-red-0050.npz | 309 examples | 0 limit retries | attempt wall mean 4.44 s | max 13.78 s (seed 88000053, turn 23)
+580/1200 games | train-white-blue-0050.npz | 289 examples | 0 limit retries | attempt wall mean 5.62 s | max 29.03 s (seed 84000052, turn 51)
+590/1200 games | train-red-green-0050.npz | 257 examples | 0 limit retries | attempt wall mean 1.74 s | max 3.90 s (seed 102000051, turn 18)
+600/1200 games | train-white-green-0050.npz | 345 examples | 0 limit retries | attempt wall mean 6.00 s | max 17.30 s (seed 90000050, turn 21)
+610/1200 games | train-blue-black-0060.npz | 268 examples | 0 limit retries | attempt wall mean 1.57 s | max 3.12 s (seed 92000063, turn 29)
+620/1200 games | train-white-blue-0060.npz | 310 examples | 0 limit retries | attempt wall mean 2.93 s | max 6.66 s (seed 84000066, turn 19)
+630/1200 games | train-blue-red-0060.npz | 259 examples | 0 limit retries | attempt wall mean 1.84 s | max 3.50 s (seed 94000069, turn 21)
+640/1200 games | train-white-black-0060.npz | 329 examples | 0 limit retries | attempt wall mean 4.34 s | max 10.61 s (seed 86000060, turn 30)
+650/1200 games | train-white-green-0060.npz | 310 examples | 0 limit retries | attempt wall mean 3.43 s | max 8.06 s (seed 90000061, turn 28)
+660/1200 games | train-black-red-0060.npz | 271 examples | 0 limit retries | attempt wall mean 2.01 s | max 3.87 s (seed 98000061, turn 19)
+670/1200 games | train-black-green-0060.npz | 330 examples | 0 limit retries | attempt wall mean 2.63 s | max 3.82 s (seed 100000060, turn 27)
+680/1200 games | train-white-blue-0070.npz | 269 examples | 0 limit retries | attempt wall mean 2.33 s | max 6.13 s (seed 84000077, turn 20)
+690/1200 games | train-white-red-0060.npz | 338 examples | 0 limit retries | attempt wall mean 5.00 s | max 7.86 s (seed 88000066, turn 25)
+700/1200 games | train-blue-green-0060.npz | 324 examples | 0 limit retries | attempt wall mean 4.40 s | max 18.69 s (seed 96000063, turn 35)
+710/1200 games | train-red-green-0060.npz | 294 examples | 0 limit retries | attempt wall mean 3.05 s | max 5.58 s (seed 102000063, turn 25)
+720/1200 games | train-white-black-0070.npz | 289 examples | 0 limit retries | attempt wall mean 2.77 s | max 10.39 s (seed 86000073, turn 18)
+730/1200 games | train-blue-red-0070.npz | 260 examples | 0 limit retries | attempt wall mean 1.71 s | max 3.02 s (seed 94000072, turn 16)
+740/1200 games | train-black-green-0070.npz | 273 examples | 0 limit retries | attempt wall mean 1.41 s | max 2.01 s (seed 100000078, turn 16)
+750/1200 games | train-blue-black-0070.npz | 305 examples | 0 limit retries | attempt wall mean 2.54 s | max 4.65 s (seed 92000077, turn 25)
+760/1200 games | train-black-red-0070.npz | 296 examples | 0 limit retries | attempt wall mean 1.94 s | max 2.83 s (seed 98000071, turn 17)
+770/1200 games | train-white-red-0070.npz | 300 examples | 0 limit retries | attempt wall mean 3.68 s | max 6.62 s (seed 88000071, turn 17)
+780/1200 games | train-blue-green-0070.npz | 279 examples | 0 limit retries | attempt wall mean 2.47 s | max 8.39 s (seed 96000079, turn 51)
+790/1200 games | train-white-blue-0080.npz | 294 examples | 0 limit retries | attempt wall mean 2.22 s | max 3.72 s (seed 84000081, turn 24)
+800/1200 games | train-red-green-0070.npz | 281 examples | 0 limit retries | attempt wall mean 2.62 s | max 5.56 s (seed 102000073, turn 25)
+810/1200 games | train-blue-red-0080.npz | 266 examples | 0 limit retries | attempt wall mean 1.63 s | max 3.63 s (seed 94000089, turn 19)
+820/1200 games | train-blue-black-0080.npz | 301 examples | 0 limit retries | attempt wall mean 2.45 s | max 6.10 s (seed 92000088, turn 27)
+830/1200 games | train-blue-green-0080.npz | 281 examples | 0 limit retries | attempt wall mean 1.65 s | max 2.91 s (seed 96000082, turn 22)
+840/1200 games | train-black-red-0080.npz | 296 examples | 0 limit retries | attempt wall mean 2.03 s | max 3.26 s (seed 98000083, turn 27)
+850/1200 games | train-white-black-0080.npz | 359 examples | 0 limit retries | attempt wall mean 4.70 s | max 11.50 s (seed 86000083, turn 40)
+860/1200 games | train-black-green-0080.npz | 300 examples | 0 limit retries | attempt wall mean 2.38 s | max 4.93 s (seed 100000081, turn 26)
+870/1200 games | train-white-blue-0090.npz | 270 examples | 0 limit retries | attempt wall mean 2.09 s | max 4.38 s (seed 84000098, turn 29)
+880/1200 games | train-red-green-0080.npz | 310 examples | 0 limit retries | attempt wall mean 3.21 s | max 4.85 s (seed 102000086, turn 24)
+890/1200 games | train-white-green-0080.npz | 301 examples | 0 limit retries | attempt wall mean 6.02 s | max 17.30 s (seed 90000088, turn 38)
+900/1200 games | train-white-red-0080.npz | 341 examples | 0 limit retries | attempt wall mean 6.27 s | max 24.55 s (seed 88000089, turn 37)
+910/1200 games | train-blue-black-0090.npz | 279 examples | 0 limit retries | attempt wall mean 1.51 s | max 2.17 s (seed 92000098, turn 28)
+920/1200 games | train-white-red-0090.npz | 310 examples | 0 limit retries | attempt wall mean 3.16 s | max 6.86 s (seed 88000092, turn 26)
+930/1200 games | train-white-black-0090.npz | 312 examples | 0 limit retries | attempt wall mean 3.70 s | max 15.63 s (seed 86000096, turn 28)
+940/1200 games | train-blue-red-0090.npz | 255 examples | 0 limit retries | attempt wall mean 1.74 s | max 3.23 s (seed 94000091, turn 17)
+950/1200 games | train-black-red-0090.npz | 273 examples | 0 limit retries | attempt wall mean 1.95 s | max 3.85 s (seed 98000098, turn 18)
+960/1200 games | train-blue-green-0090.npz | 303 examples | 0 limit retries | attempt wall mean 2.55 s | max 7.80 s (seed 96000096, turn 31)
+970/1200 games | train-white-green-0090.npz | 351 examples | 0 limit retries | attempt wall mean 4.22 s | max 9.88 s (seed 90000098, turn 28)
+980/1200 games | train-black-green-0090.npz | 303 examples | 0 limit retries | attempt wall mean 1.85 s | max 2.77 s (seed 100000093, turn 21)
+990/1200 games | train-white-green-0070.npz | 308 examples | 0 limit retries | attempt wall mean 13.68 s | max 70.99 s (seed 90000076, turn 46)
+1000/1200 games | validation-white-black-0000.npz | 296 examples | 0 limit retries | attempt wall mean 2.40 s | max 3.74 s (seed 87000009, turn 18)
+1010/1200 games | train-red-green-0090.npz | 331 examples | 0 limit retries | attempt wall mean 2.95 s | max 5.36 s (seed 102000091, turn 29)
+1020/1200 games | validation-blue-red-0000.npz | 252 examples | 0 limit retries | attempt wall mean 2.02 s | max 3.93 s (seed 95000002, turn 16)
+1030/1200 games | validation-white-blue-0000.npz | 307 examples | 0 limit retries | attempt wall mean 3.25 s | max 10.03 s (seed 85000004, turn 31)
+1040/1200 games | validation-blue-black-0000.npz | 271 examples | 0 limit retries | attempt wall mean 2.46 s | max 9.53 s (seed 93000000, turn 29)
+1050/1200 games | validation-white-green-0000.npz | 329 examples | 0 limit retries | attempt wall mean 2.97 s | max 7.40 s (seed 91000002, turn 27)
+1060/1200 games | validation-black-red-0000.npz | 293 examples | 0 limit retries | attempt wall mean 1.93 s | max 3.95 s (seed 99000000, turn 20)
+1070/1200 games | validation-blue-green-0000.npz | 299 examples | 0 limit retries | attempt wall mean 2.08 s | max 6.16 s (seed 97000005, turn 33)
+1080/1200 games | validation-black-green-0000.npz | 325 examples | 0 limit retries | attempt wall mean 1.90 s | max 3.42 s (seed 101000006, turn 20)
+1090/1200 games | validation-white-red-0000.npz | 337 examples | 0 limit retries | attempt wall mean 5.01 s | max 12.50 s (seed 89000009, turn 27)
+1100/1200 games | validation-blue-black-0010.npz | 295 examples | 0 limit retries | attempt wall mean 1.77 s | max 2.94 s (seed 93000019, turn 31)
+1110/1200 games | validation-blue-red-0010.npz | 258 examples | 0 limit retries | attempt wall mean 1.61 s | max 2.59 s (seed 95000013, turn 21)
+1120/1200 games | validation-white-blue-0010.npz | 300 examples | 0 limit retries | attempt wall mean 3.32 s | max 7.85 s (seed 85000014, turn 27)
+1130/1200 games | validation-red-green-0000.npz | 327 examples | 0 limit retries | attempt wall mean 3.48 s | max 6.97 s (seed 103000008, turn 18)
+1140/1200 games | validation-white-black-0010.npz | 323 examples | 0 limit retries | attempt wall mean 4.25 s | max 12.98 s (seed 87000011, turn 22)
+1150/1200 games | validation-black-red-0010.npz | 287 examples | 0 limit retries | attempt wall mean 1.81 s | max 2.84 s (seed 99000013, turn 18)
+1160/1200 games | validation-black-green-0010.npz | 304 examples | 0 limit retries | attempt wall mean 1.96 s | max 5.59 s (seed 101000010, turn 23)
+1170/1200 games | validation-white-green-0010.npz | 343 examples | 0 limit retries | attempt wall mean 4.37 s | max 10.23 s (seed 91000016, turn 33)
+1180/1200 games | validation-red-green-0010.npz | 314 examples | 0 limit retries | attempt wall mean 3.14 s | max 5.74 s (seed 103000017, turn 23)
+1190/1200 games | validation-blue-green-0010.npz | 349 examples | 0 limit retries | attempt wall mean 4.42 s | max 10.95 s (seed 97000010, turn 44)
+1200/1200 games | validation-white-red-0010.npz | 352 examples | 0 limit retries | attempt wall mean 6.83 s | max 31.89 s (seed 89000011, turn 32)
+train cpu_per_game: mean 2.75 s, median 2.04 s, p90 4.85 s, max 69.11 s at seed 90000076 (turn 46, win)
+train wall_per_game: mean 2.82 s, median 2.09 s, p90 5.02 s, max 70.99 s at seed 90000076 (turn 46, win)
+validation cpu_per_game: mean 2.98 s, median 2.09 s, p90 5.73 s, max 31.25 s at seed 89000011 (turn 32, win)
+validation wall_per_game: mean 3.05 s, median 2.15 s, p90 5.77 s, max 31.89 s at seed 89000011 (turn 32, win)
+Deep Sets schema 5: 2000 train games (66246 examples), 200 held-out games (6161 examples). Pooling: mean.
+{"epoch": 0, "policy_cross_entropy": 1.080684527248561, "value_mse": 0.6417150651729333, "policy_top1": 0.4944301628106255, "value_accuracy": 0.7664340204512254, "policy_target_cross_entropy": 1.080684527248561, "value_target_mse": 0.6417150651729333, "policy_entropy": 1.0810330085366555, "root_visit_entropy": 0.9548695003360431, "root_visit_policy_kl": 0.1258150269125179, "policy_positions": 1167, "value_positions": 6161, "expected_score_calibration": [{"bin": 0, "positions": 780, "predicted": 0.05367048287352498, "observed": 0.07307692307692308}, {"bin": 1, "positions": 826, "predicted": 0.14898818989691853, "observed": 0.1343825665859564}, {"bin": 2, "positions": 619, "predicted": 0.2526287097633211, "observed": 0.2988691437802908}, {"bin": 3, "positions": 542, "predicted": 0.35063021988509324, "observed": 0.43911439114391143}, {"bin": 4, "positions": 530, "predicted": 0.44781767674700257, "observed": 0.49056603773584906}, {"bin": 5, "positions": 516, "predicted": 0.5495016787356332, "observed": 0.6027131782945736}, {"bin": 6, "positions": 502, "predicted": 0.6505630174243376, "observed": 0.7231075697211156}, {"bin": 7, "positions": 525, "predicted": 0.7487007788211335, "observed": 0.8057142857142857}, {"bin": 8, "positions": 554, "predicted": 0.8520377556298558, "observed": 0.8790613718411552}, {"bin": 9, "positions": 767, "predicted": 0.9547046378900866, "observed": 0.9022164276401564}], "slices": {"main1_priority": {"positions": 2334, "policy_top1": 0.46234309623430964, "value_mse": 0.6950791034567415}, "main2_priority": {"positions": 1081, "policy_top1": 0.40408163265306124, "value_mse": 0.6186204685015606}, "opponent_turn": {"positions": 578, "policy_top1": 0.6410256410256411, "value_mse": 0.6816717469368885}, "stack": {"positions": 522, "policy_top1": 0.8585858585858586, "value_mse": 0.6407939779256996}, "timing_pair": {"positions": 1246, "policy_top1": 0.34983498349834985, "value_mse": 0.6716982145717593}, "wide_menu": {"positions": 1070, "policy_top1": 0.4139194139194139, "value_mse": 0.6031779298300431}}}
+{"epoch": 1, "policy_cross_entropy": 1.0423831634982643, "value_mse": 0.5685915303725383, "policy_top1": 0.6452442159383034, "value_accuracy": 0.7868852459016393, "policy_target_cross_entropy": 1.0423831634982643, "value_target_mse": 0.5685915303725383, "policy_entropy": 1.0574961056986092, "root_visit_entropy": 0.9548695003360431, "root_visit_policy_kl": 0.0875136631622212, "policy_positions": 1167, "value_positions": 6161, "expected_score_calibration": [{"bin": 0, "positions": 1216, "predicted": 0.047372014671939223, "observed": 0.03618421052631579}, {"bin": 1, "positions": 546, "predicted": 0.15118966933494987, "observed": 0.19597069597069597}, {"bin": 2, "positions": 484, "predicted": 0.25211880982166435, "observed": 0.2768595041322314}, {"bin": 3, "positions": 511, "predicted": 0.3526662251701212, "observed": 0.44031311154598823}, {"bin": 4, "positions": 476, "predicted": 0.4479384327972065, "observed": 0.5168067226890757}, {"bin": 5, "positions": 382, "predicted": 0.5473022891489817, "observed": 0.612565445026178}, {"bin": 6, "positions": 421, "predicted": 0.6498901380844956, "observed": 0.66270783847981}, {"bin": 7, "positions": 416, "predicted": 0.7485869444318536, "observed": 0.7091346153846154}, {"bin": 8, "positions": 435, "predicted": 0.8549388747832904, "observed": 0.8206896551724138}, {"bin": 9, "positions": 1274, "predicted": 0.96435907298127, "observed": 0.9466248037676609}], "training": {"policy_loss": 1.0636101001372165, "value_loss": 0.5262969816791105, "gradient_norm": 2.0262209242480687, "max_gradient_norm": 23.5757267398316}, "slices": {"main1_priority": {"positions": 2334, "policy_top1": 0.6485355648535565, "value_mse": 0.6151312586047655}, "main2_priority": {"positions": 1081, "policy_top1": 0.8040816326530612, "value_mse": 0.5486083561831951}, "opponent_turn": {"positions": 578, "policy_top1": 0.6324786324786325, "value_mse": 0.6607362719548393}, "stack": {"positions": 522, "policy_top1": 0.7777777777777778, "value_mse": 0.5514587520794811}, "timing_pair": {"positions": 1246, "policy_top1": 0.6996699669966997, "value_mse": 0.6033085891514218}, "wide_menu": {"positions": 1070, "policy_top1": 0.46153846153846156, "value_mse": 0.5444466040408897}}}
+{"epoch": 2, "policy_cross_entropy": 1.0414097575770214, "value_mse": 0.5188126770879138, "policy_top1": 0.6272493573264781, "value_accuracy": 0.8074987826651517, "policy_target_cross_entropy": 1.0414097575770214, "value_target_mse": 0.5188126770879138, "policy_entropy": 1.049999577895221, "root_visit_entropy": 0.9548695003360431, "root_visit_policy_kl": 0.08654025724097825, "policy_positions": 1167, "value_positions": 6161, "expected_score_calibration": [{"bin": 0, "positions": 1001, "predicted": 0.04340472240812515, "observed": 0.024975024975024976}, {"bin": 1, "positions": 527, "predicted": 0.14306339753517996, "observed": 0.09297912713472485}, {"bin": 2, "positions": 305, "predicted": 0.2488858953249255, "observed": 0.21639344262295082}, {"bin": 3, "positions": 446, "predicted": 0.3545555062047756, "observed": 0.3004484304932735}, {"bin": 4, "positions": 603, "predicted": 0.4491421110910577, "observed": 0.40298507462686567}, {"bin": 5, "positions": 514, "predicted": 0.5494957938422124, "observed": 0.5233463035019456}, {"bin": 6, "positions": 543, "predicted": 0.6508828356700578, "observed": 0.6390423572744015}, {"bin": 7, "positions": 561, "predicted": 0.7523160399608712, "observed": 0.7557932263814616}, {"bin": 8, "positions": 535, "predicted": 0.8508001731742383, "observed": 0.8841121495327103}, {"bin": 9, "positions": 1126, "predicted": 0.9630767598994421, "observed": 0.9742451154529307}], "training": {"policy_loss": 1.059124565629952, "value_loss": 0.5150456797127215, "gradient_norm": 1.943580623804741, "max_gradient_norm": 22.71078152521329}, "slices": {"main1_priority": {"positions": 2334, "policy_top1": 0.6485355648535565, "value_mse": 0.5643737984041854}, "main2_priority": {"positions": 1081, "policy_top1": 0.7510204081632653, "value_mse": 0.49547580051425355}, "opponent_turn": {"positions": 578, "policy_top1": 0.5555555555555556, "value_mse": 0.6339547931436625}, "stack": {"positions": 522, "policy_top1": 0.7676767676767676, "value_mse": 0.5159315196529386}, "timing_pair": {"positions": 1246, "policy_top1": 0.6633663366336634, "value_mse": 0.5485899097113335}, "wide_menu": {"positions": 1070, "policy_top1": 0.45787545787545786, "value_mse": 0.4854906904758551}}}
+{"epoch": 3, "policy_cross_entropy": 1.0380767664726824, "value_mse": 0.5065778569212904, "policy_top1": 0.6666666666666666, "value_accuracy": 0.8126927446843045, "policy_target_cross_entropy": 1.0380767664726824, "value_target_mse": 0.5065778569212904, "policy_entropy": 1.0475956701589915, "root_visit_entropy": 0.9548695003360431, "root_visit_policy_kl": 0.08320726613663931, "policy_positions": 1167, "value_positions": 6161, "expected_score_calibration": [{"bin": 0, "positions": 1476, "predicted": 0.03570867133917902, "observed": 0.03861788617886179}, {"bin": 1, "positions": 448, "predicted": 0.14407531886311672, "observed": 0.14732142857142858}, {"bin": 2, "positions": 377, "predicted": 0.25078110273976056, "observed": 0.3156498673740053}, {"bin": 3, "positions": 464, "predicted": 0.3508167215676836, "observed": 0.4267241379310345}, {"bin": 4, "positions": 389, "predicted": 0.44708905479004557, "observed": 0.506426735218509}, {"bin": 5, "positions": 335, "predicted": 0.5499328483315068, "observed": 0.5940298507462687}, {"bin": 6, "positions": 439, "predicted": 0.6500178797667657, "observed": 0.6924829157175398}, {"bin": 7, "positions": 367, "predicted": 0.750113650472446, "observed": 0.7329700272479565}, {"bin": 8, "positions": 417, "predicted": 0.85012908200454, "observed": 0.8009592326139089}, {"bin": 9, "positions": 1449, "predicted": 0.969365807721947, "observed": 0.9551414768806074}], "training": {"policy_loss": 1.0585602227066826, "value_loss": 0.5054697988911028, "gradient_norm": 1.8409318607092726, "max_gradient_norm": 11.78509392697698}, "slices": {"main1_priority": {"positions": 2334, "policy_top1": 0.6799163179916318, "value_mse": 0.5571770705151772}, "main2_priority": {"positions": 1081, "policy_top1": 0.7387755102040816, "value_mse": 0.485364831405454}, "opponent_turn": {"positions": 578, "policy_top1": 0.6581196581196581, "value_mse": 0.6266652445616696}, "stack": {"positions": 522, "policy_top1": 0.8282828282828283, "value_mse": 0.5016126857664276}, "timing_pair": {"positions": 1246, "policy_top1": 0.693069306930693, "value_mse": 0.5523921018686909}, "wide_menu": {"positions": 1070, "policy_top1": 0.4945054945054945, "value_mse": 0.46204434069140926}}}
+{"epoch": 4, "policy_cross_entropy": 1.04610207158713, "value_mse": 0.564821044072602, "policy_top1": 0.6700942587832048, "value_accuracy": 0.7940269436779743, "policy_target_cross_entropy": 1.04610207158713, "value_target_mse": 0.564821044072602, "policy_entropy": 1.0641325349525077, "root_visit_entropy": 0.9548695003360431, "root_visit_policy_kl": 0.09123257125108697, "policy_positions": 1167, "value_positions": 6161, "expected_score_calibration": [{"bin": 0, "positions": 1367, "predicted": 0.028527003019258416, "observed": 0.04462326261887344}, {"bin": 1, "positions": 317, "predicted": 0.14955032683359434, "observed": 0.1608832807570978}, {"bin": 2, "positions": 272, "predicted": 0.2504942920192698, "observed": 0.18382352941176472}, {"bin": 3, "positions": 252, "predicted": 0.3510293684184864, "observed": 0.3611111111111111}, {"bin": 4, "positions": 247, "predicted": 0.4505502568841144, "observed": 0.3724696356275304}, {"bin": 5, "positions": 277, "predicted": 0.5537735575056857, "observed": 0.4404332129963899}, {"bin": 6, "positions": 445, "predicted": 0.6534732447257026, "observed": 0.5101123595505618}, {"bin": 7, "positions": 479, "predicted": 0.7512742951230402, "observed": 0.5887265135699373}, {"bin": 8, "positions": 647, "predicted": 0.8549792526039675, "observed": 0.6584234930448223}, {"bin": 9, "positions": 1858, "predicted": 0.9722808071717182, "observed": 0.9284176533907428}], "training": {"policy_loss": 1.0594974064971756, "value_loss": 0.5066146781248578, "gradient_norm": 1.827266647396342, "max_gradient_norm": 13.242247936180458}, "slices": {"main1_priority": {"positions": 2334, "policy_top1": 0.6589958158995816, "value_mse": 0.6004270196868609}, "main2_priority": {"positions": 1081, "policy_top1": 0.7877551020408163, "value_mse": 0.5896942834814471}, "opponent_turn": {"positions": 578, "policy_top1": 0.6837606837606838, "value_mse": 0.653834837520061}, "stack": {"positions": 522, "policy_top1": 0.8383838383838383, "value_mse": 0.5470270140411135}, "timing_pair": {"positions": 1246, "policy_top1": 0.6666666666666666, "value_mse": 0.6241637048087382}, "wide_menu": {"positions": 1070, "policy_top1": 0.4725274725274725, "value_mse": 0.5327135053297948}}}
+{"epoch": 5, "policy_cross_entropy": 1.040126132588831, "value_mse": 0.6033833721187166, "policy_top1": 0.6589545844044559, "value_accuracy": 0.7797435481253043, "policy_target_cross_entropy": 1.040126132588831, "value_target_mse": 0.6033833721187166, "policy_entropy": 1.0527747406638224, "root_visit_entropy": 0.9548695003360431, "root_visit_policy_kl": 0.08525663225278779, "policy_positions": 1167, "value_positions": 6161, "expected_score_calibration": [{"bin": 0, "positions": 1196, "predicted": 0.03675584938539078, "observed": 0.05100334448160535}, {"bin": 1, "positions": 476, "predicted": 0.14752454196993872, "observed": 0.16596638655462184}, {"bin": 2, "positions": 299, "predicted": 0.24876759747426572, "observed": 0.2408026755852843}, {"bin": 3, "positions": 272, "predicted": 0.3479633918533388, "observed": 0.35661764705882354}, {"bin": 4, "positions": 292, "predicted": 0.4524616664808394, "observed": 0.410958904109589}, {"bin": 5, "positions": 331, "predicted": 0.5505250544763534, "observed": 0.4622356495468278}, {"bin": 6, "positions": 401, "predicted": 0.6504918269650931, "observed": 0.513715710723192}, {"bin": 7, "positions": 492, "predicted": 0.7552232472896957, "observed": 0.6178861788617886}, {"bin": 8, "positions": 627, "predicted": 0.8517766210889108, "observed": 0.671451355661882}, {"bin": 9, "positions": 1775, "predicted": 0.9711305344592234, "observed": 0.9092957746478874}], "training": {"policy_loss": 1.0543050290920715, "value_loss": 0.48901038163501853, "gradient_norm": 1.8284656281462637, "max_gradient_norm": 17.410295293218123}, "slices": {"main1_priority": {"positions": 2334, "policy_top1": 0.6715481171548117, "value_mse": 0.6433118514189715}, "main2_priority": {"positions": 1081, "policy_top1": 0.7551020408163265, "value_mse": 0.5877533477553256}, "opponent_turn": {"positions": 578, "policy_top1": 0.5897435897435898, "value_mse": 0.7237958008377371}, "stack": {"positions": 522, "policy_top1": 0.797979797979798, "value_mse": 0.5444827657897432}, "timing_pair": {"positions": 1246, "policy_top1": 0.6765676567656765, "value_mse": 0.6378469585185116}, "wide_menu": {"positions": 1070, "policy_top1": 0.4835164835164835, "value_mse": 0.5382829938404075}}}
+{"epoch": 6, "policy_cross_entropy": 1.041698041716374, "value_mse": 0.5711112147435413, "policy_top1": 0.6332476435304198, "value_accuracy": 0.7826651517610778, "policy_target_cross_entropy": 1.041698041716374, "value_target_mse": 0.5711112147435413, "policy_entropy": 1.0427441911197273, "root_visit_entropy": 0.9548695003360431, "root_visit_policy_kl": 0.0868285413803308, "policy_positions": 1167, "value_positions": 6161, "expected_score_calibration": [{"bin": 0, "positions": 1475, "predicted": 0.029353679237422478, "observed": 0.05491525423728814}, {"bin": 1, "positions": 408, "predicted": 0.14519084263947285, "observed": 0.20833333333333334}, {"bin": 2, "positions": 366, "predicted": 0.2537024723923187, "observed": 0.3469945355191257}, {"bin": 3, "positions": 331, "predicted": 0.35146775819878134, "observed": 0.4471299093655589}, {"bin": 4, "positions": 345, "predicted": 0.45188105171868354, "observed": 0.5043478260869565}, {"bin": 5, "positions": 431, "predicted": 0.5508477403264226, "observed": 0.5011600928074246}, {"bin": 6, "positions": 431, "predicted": 0.6480428888660547, "observed": 0.5916473317865429}, {"bin": 7, "positions": 413, "predicted": 0.7496652302323019, "observed": 0.6876513317191283}, {"bin": 8, "positions": 381, "predicted": 0.8532404894854262, "observed": 0.7427821522309711}, {"bin": 9, "positions": 1580, "predicted": 0.9756263146549771, "observed": 0.9329113924050633}], "training": {"policy_loss": 1.0558166581412496, "value_loss": 0.49230462246214957, "gradient_norm": 1.8393368676884068, "max_gradient_norm": 21.39520465884955}, "slices": {"main1_priority": {"positions": 2334, "policy_top1": 0.6422594142259415, "value_mse": 0.60143385784995}, "main2_priority": {"positions": 1081, "policy_top1": 0.726530612244898, "value_mse": 0.5398797813225734}, "opponent_turn": {"positions": 578, "policy_top1": 0.6324786324786325, "value_mse": 0.6910580458897015}, "stack": {"positions": 522, "policy_top1": 0.7373737373737373, "value_mse": 0.5889956743068246}, "timing_pair": {"positions": 1246, "policy_top1": 0.7095709570957096, "value_mse": 0.5891792028970413}, "wide_menu": {"positions": 1070, "policy_top1": 0.4358974358974359, "value_mse": 0.5478220044298494}}}
+{"epoch": 7, "policy_cross_entropy": 1.040219574807252, "value_mse": 0.5177468351960103, "policy_top1": 0.6546700942587832, "value_accuracy": 0.8052264242817725, "policy_target_cross_entropy": 1.040219574807252, "value_target_mse": 0.5177468351960103, "policy_entropy": 1.0552614091917871, "root_visit_entropy": 0.9548695003360431, "root_visit_policy_kl": 0.0853500744712089, "policy_positions": 1167, "value_positions": 6161, "expected_score_calibration": [{"bin": 0, "positions": 1528, "predicted": 0.03336831474440576, "observed": 0.04450261780104712}, {"bin": 1, "positions": 486, "predicted": 0.145567206563879, "observed": 0.19958847736625515}, {"bin": 2, "positions": 469, "predicted": 0.25111252166912335, "observed": 0.2942430703624733}, {"bin": 3, "positions": 532, "predicted": 0.35127739080200704, "observed": 0.5018796992481203}, {"bin": 4, "positions": 605, "predicted": 0.45038857013635797, "observed": 0.5338842975206611}, {"bin": 5, "positions": 429, "predicted": 0.5469361807671215, "observed": 0.6596736596736597}, {"bin": 6, "positions": 384, "predicted": 0.6498517995259517, "observed": 0.8203125}, {"bin": 7, "positions": 319, "predicted": 0.7473824293627289, "observed": 0.8840125391849529}, {"bin": 8, "positions": 424, "predicted": 0.8534061274110191, "observed": 0.9127358490566038}, {"bin": 9, "positions": 985, "predicted": 0.9636830679038146, "observed": 0.9817258883248731}], "training": {"policy_loss": 1.0583224699728255, "value_loss": 0.4913528691443453, "gradient_norm": 1.807677964438221, "max_gradient_norm": 18.88859744954539}, "slices": {"main1_priority": {"positions": 2334, "policy_top1": 0.6380753138075314, "value_mse": 0.5733288005774883}, "main2_priority": {"positions": 1081, "policy_top1": 0.8081632653061225, "value_mse": 0.48121160484058756}, "opponent_turn": {"positions": 578, "policy_top1": 0.5897435897435898, "value_mse": 0.6427935025143471}, "stack": {"positions": 522, "policy_top1": 0.7474747474747475, "value_mse": 0.5702234419886741}, "timing_pair": {"positions": 1246, "policy_top1": 0.7029702970297029, "value_mse": 0.5371412981843728}, "wide_menu": {"positions": 1070, "policy_top1": 0.46886446886446886, "value_mse": 0.47802452291611536}}}
+20/200 games in 20.1 s
+40/200 games in 29.4 s
+60/200 games in 42.0 s
+80/200 games in 57.4 s
+100/200 games in 76.9 s
+120/200 games in 88.1 s
+140/200 games in 100.2 s
+160/200 games in 119.1 s
+180/200 games in 137.0 s
+200/200 games in 154.8 s
+{
+  "budget": {
+    "worlds": 4,
+    "iterations": 128,
+    "depth": 12,
+    "settlement": 8,
+    "clock_ms": 0.0,
+    "turn_limit": 50,
+    "decision_limit": 8000
+  },
+  "neural_leaf_evaluation": true,
+  "final_neural_value": true,
+  "policy_only": false,
+  "head_ablation": null,
+  "bounded_candidate": true,
+  "candidate_settings": [
+    0,
+    0,
+    1
+  ],
+  "baseline_candidate_settings": [
+    0,
+    0,
+    1
+  ],
+  "model_sha256": "bd20715283667460ea96acae317474c122750155f75e5aff5401afb72b944d11",
+  "library_sha256": "915f2562b819935e6484e79750e0b0acd3d43ed21c28194f31715e42cfc8a9bb",
+  "baseline_sha256": "97171dbb6e814ac27e127bd29f3ea061bc3132a2ce159e0dd6d2af3447a33c67",
+  "holdout_deck": null,
+  "holdout_card": null,
+  "exclude_deck": null,
+  "exclude_card": null,
+  "selected_matchup": null,
+  "pair_index": null,
+  "trace_actions": false,
+  "seed": 3084100000,
+  "open_lists": false,
+  "scheduled_pairs": 100,
+  "winners": {
+    "baseline": 78,
+    "neural": 122
+  },
+  "paired_outcomes": {
+    "neural/neural": 23,
+    "baseline/neural": 76,
+    "baseline/baseline": 1
+  },
+  "completed_pairs": 100,
+  "matchups": {
+    "black/green": {
+      "neural": 13,
+      "baseline": 7
+    },
+    "black/red": {
+      "neural": 13,
+      "baseline": 7
+    },
+    "blue/black": {
+      "neural": 10,
+      "baseline": 10
+    },
+    "blue/green": {
+      "baseline": 8,
+      "neural": 12
+    },
+    "blue/red": {
+      "baseline": 10,
+      "neural": 10
+    },
+    "red/green": {
+      "baseline": 9,
+      "neural": 11
+    },
+    "white/black": {
+      "neural": 16,
+      "baseline": 4
+    },
+    "white/blue": {
+      "neural": 11,
+      "baseline": 9
+    },
+    "white/green": {
+      "neural": 13,
+      "baseline": 7
+    },
+    "white/red": {
+      "neural": 13,
+      "baseline": 7
+    }
+  },
+  "paired_score": 0.61,
+  "paired_wins": 23,
+  "paired_losses": 1,
+  "paired_bootstrap_95": [
+    0.57,
+    0.65
+  ],
+  "neural_priors": 585754,
+  "heuristic_fallbacks": 839,
+  "neural_values": 903643,
+  "baseline_priors": 422636,
+  "baseline_values": 749152,
+  "baseline_prior_fallbacks": 802,
+  "baseline_value_fallbacks": 388,
+  "heuristic_value_fallbacks": 2584,
+  "work": {
+    "candidate": {
+      "searches": 7681,
+      "trajectories": 983168,
+      "advances": 11320001,
+      "search_wall_ns": 660753390400,
+      "opening_searches": 217,
+      "opening_trajectories": 27776,
+      "timed_searches": 0,
+      "deadline_overshoots": 0,
+      "deadline_overshoot_ns": 0,
+      "policy_calls": 0,
+      "policy_wall_ns": 0,
+      "max_search_wall_ns": 1547040600,
+      "max_deadline_overshoot_ns": 0
+    },
+    "opponent": {
+      "searches": 6312,
+      "trajectories": 807936,
+      "advances": 9170897,
+      "search_wall_ns": 487537007800,
+      "opening_searches": 217,
+      "opening_trajectories": 27776,
+      "timed_searches": 0,
+      "deadline_overshoots": 0,
+      "deadline_overshoot_ns": 0,
+      "policy_calls": 0,
+      "policy_wall_ns": 0,
+      "max_search_wall_ns": 1777267800,
+      "max_deadline_overshoot_ns": 0
+    }
+  },
+  "cpu_seconds": 1133.171875,
+  "elapsed_seconds": 155.44037209999806
+}
+Generation 1 promoted (paired score 0.61, 95% interval [0.57, 0.65], sign-test p=1.49e-06)
+Paused after generation 1. Resume with the same run settings.

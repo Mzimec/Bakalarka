@@ -6,12 +6,15 @@ import json
 from math import exp, fsum, isfinite, lgamma, log
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import traceback
 from uuid import uuid4
 
 import train_native as native
+from fitting_storage import CODECS, convert_dataset
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -43,8 +46,34 @@ def publish(path, value):
     temporary.replace(path)
 
 
-def invoke(script, *arguments):
-    subprocess.run([sys.executable, "-B", str(TOOLS / script), *map(str, arguments)], check=True)
+def invoke(emit, script, *arguments, blas_threads=None):
+    command = [sys.executable, "-B", "-u", str(TOOLS / script), *map(str, arguments)]
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    if blas_threads is not None:
+        env.update(dict.fromkeys(("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS"),
+                                 str(blas_threads)))
+    # Keep cancellation scoped to this stage, including its collection or arena workers.
+    group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+             else {"start_new_session": True})
+    with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          encoding="utf-8", errors="replace", **group) as process:
+        try:
+            for line in process.stdout:
+                emit(line, end="")
+            returncode = process.wait()
+        except BaseException:
+            if process.poll() is None:
+                try:
+                    if os.name == "nt":
+                        process.send_signal(signal.CTRL_BREAK_EVENT)
+                    else:
+                        os.killpg(process.pid, signal.SIGINT)
+                except OSError:
+                    process.kill()
+                process.wait()
+            raise
+    if returncode:
+        raise subprocess.CalledProcessError(returncode, command)
 
 
 def checkpoint(path, weights=None):
@@ -133,11 +162,12 @@ def new_attempt(directory, name):
     return path
 
 
-def run_arena(args, work, name, candidate, baseline, flags, seed):
+def run_arena(args, work, name, candidate, baseline, flags, seed, emit):
     arena = work / f"{name}.json"
     if not arena.exists():
         attempt = new_attempt(work, name)
-        invoke("evaluate_native_prior.py", *flags, "--model", candidate["model"],
+        emit(f"Running {name} arena in {attempt}")
+        invoke(emit, "evaluate_native_prior.py", *flags, "--model", candidate["model"],
                "--baseline-model", baseline["model"], "--output", attempt,
                "--iterations", args.arena_iterations, "--pairs-per-matchup", args.pairs,
                "--clock-ms", args.arena_clock_ms, "--seed", seed)
@@ -152,6 +182,25 @@ def run_arena(args, work, name, candidate, baseline, flags, seed):
 def generation(args, root, number, incumbent, best, teacher, previous, reference):
     work = root / f"generation-{number:03}"
     work.mkdir(exist_ok=True)
+    path = work / "generation.log"
+    with path.open("a", encoding="utf-8", buffering=1) as stream:
+        def emit(message, *, end="\n"):
+            print(message, end=end, file=stream, flush=True)
+            try:
+                print(message, end=end, flush=True)
+            except UnicodeEncodeError:
+                encoding = sys.stdout.encoding
+                print(message.encode(encoding, "backslashreplace").decode(encoding), end=end, flush=True)
+
+        emit(f"\nStarting or resuming generation {number}. Log {path}")
+        try:
+            return run_generation(args, work, number, incumbent, best, teacher, previous, reference, emit)
+        except (Exception, KeyboardInterrupt):
+            traceback.print_exc(file=stream)
+            raise
+
+
+def run_generation(args, work, number, incumbent, best, teacher, previous, reference, emit):
     dataset = work / "data"
     visible = ["--open-lists"] if args.open_lists else []
     train_common = ["--library", args.library, "--depth", args.depth, "--worlds", args.worlds, "--jobs", args.jobs]
@@ -191,22 +240,34 @@ def generation(args, root, number, incumbent, best, teacher, previous, reference
                       "--validation-games", args.validation_games, "--turn-limit", args.turn_limit,
                       "--decision-limit", args.decision_limit, *cutoff_target, *holdout, *generalization, *visible]
     trained = work / "trained.json"
+    fitting_dataset = dataset if args.fit_storage == "dense" else work / "fit-data"
     if not trained.exists():
-        invoke("train_native.py", "collect", *train_common, *collect_config)
+        emit("Collecting training and validation games")
+        invoke(emit, "train_native.py", "collect", *train_common, *collect_config)
         if args.collection_shards_per_pass and not read(dataset / "collection.json")["complete"]:
+            emit("Collection paused at the configured shard limit")
             return None
-        attempt = new_attempt(work, "fit")
+        if fitting_dataset != dataset:
+            conversion = convert_dataset(dataset, fitting_dataset, args.fit_storage, resume=True)
+            emit(f"Fitting archive uses {conversion['codec']} feature rows at {fitting_dataset}")
+        attempt = work / "fit"
+        attempt.mkdir(exist_ok=True)
         weights = attempt / "checkpoint.npz"
         model = attempt / "candidate.pv"
         replay = [value for path in previous for value in ("--replay-data", path)]
         warm_start = ["--warm-start", teacher["weights"]] if teacher["weights"] else []
         transition_fit = ["--transition-weight", args.transition_weight] if args.transition_weight else []
-        invoke("train_native.py", "train", "--library", args.library, "--data", dataset, "--checkpoint", weights,
+        fit_profile = ["--fit-profile", attempt / "fit-profile.json"] if args.profile_fitting else []
+        fit_kernels = ["--fit-kernels", args.fit_kernels] if args.fit_kernels != "reference" else []
+        emit(f"Fitting the candidate in {attempt}")
+        invoke(emit, "train_native.py", "train", "--library", args.library, "--data", fitting_dataset, "--checkpoint", weights,
                "--model", model, "--epochs", args.epochs, "--patience", args.patience, "--min-delta", args.min_delta,
-               "--mix-shards", args.mix_shards,
+               "--mix-shards", args.mix_shards, "--resume-fit",
+               "--shard-cache-mib", args.shard_cache_mib,
                "--hidden", args.hidden, "--seed", number + 70, "--replay-capacity", args.replay_capacity,
                "--relation-pooling", args.relation_pooling, "--value-objective", args.value_objective,
-               *(("--mean-entity-groups",) if args.mean_entity_groups else ()), *transition_fit, *replay, *warm_start)
+               *(("--mean-entity-groups",) if args.mean_entity_groups else ()), *transition_fit, *fit_profile,
+               *fit_kernels, *replay, *warm_start, blas_threads=args.fit_threads)
         publish(trained, checkpoint(model, weights))
     candidate = read(trained)
     if (native.digest(Path(candidate["model"])) != candidate["sha256"]
@@ -223,27 +284,32 @@ def generation(args, root, number, incumbent, best, teacher, previous, reference
         flags.extend(("--bounded-candidate", "--candidate-settings", "0", "0", "1",
                       "--baseline-candidate-settings", "0", "0", "1"))
     seed = 3_000_000_000 + args.seed % 100_000_000 + number * 100_000
-    arena, summary = run_arena(args, work, "arena", candidate, best, flags, seed)
+    arena, summary = run_arena(args, work, "arena", candidate, best, flags, seed, emit)
     p_value = paired_p_value(summary["paired_wins"], summary["paired_losses"])
     alpha = args.alpha / args.generations
     best_decision = decide(summary, args.promotion_score, args.min_pairs, alpha, args.min_completion_rate)
     decision = best_decision
     reference_result = {}
     if reference and reference["sha256"] != best["sha256"]:
-        path, score = run_arena(args, work, "reference", candidate, reference, flags, seed)
+        path, score = run_arena(args, work, "reference", candidate, reference, flags, seed, emit)
         reference_result = dict(reference_arena=str(path), reference_score=score["paired_score"])
-        print(f"Generation {number} fixed-reference score {score['paired_score']}", flush=True)
+        emit(f"Generation {number} fixed-reference score {score['paired_score']}")
         if decision == "promoted" and decide(score, args.promotion_score, args.min_pairs, alpha,
                                               args.min_completion_rate) != "promoted":
             decision = "reference-gate"
     if decision == "promoted" and args.random_start and not reference:
         decision = "reference-required"
-    print(f"Generation {number} {decision} (paired score {summary['paired_score']}, "
-          f"95% interval {summary['paired_bootstrap_95']}, sign-test p={p_value:.4g})", flush=True)
+    emit(f"Generation {number} {decision} (paired score {summary['paired_score']}, "
+         f"95% interval {summary['paired_bootstrap_95']}, sign-test p={p_value:.4g})")
+    prepared = {"fitting_dataset": str(fitting_dataset), "fit_storage": args.fit_storage} if fitting_dataset != dataset else {}
+    if args.fit_kernels != "reference":
+        prepared["fit_kernels"] = args.fit_kernels
+    if args.shard_cache_mib:
+        prepared["shard_cache_mib"] = args.shard_cache_mib
     return dict(number=number, decision=decision, candidate=candidate, dataset=str(dataset),
                 self_play_teacher=teacher if teacher_model else None,
                 arena=str(arena), paired_score=summary["paired_score"], interval=summary["paired_bootstrap_95"],
-                sign_test_p=p_value, best_decision=best_decision, **reference_result)
+                sign_test_p=p_value, best_decision=best_decision, **reference_result, **prepared)
 
 
 def verify_checkpoint(record):
@@ -262,7 +328,7 @@ def run(args):
     reference = checkpoint(args.arena_reference_model) if args.arena_reference_model else None
     options = vars(args).copy()
     for key in ("jobs", "output", "initial_model", "initial_checkpoint", "arena_reference_model",
-                "collection_shards_per_pass", "pause_after_generation"):
+                "collection_shards_per_pass", "pause_after_generation", "profile_fitting"):
         options.pop(key)
     if reference:
         options["arena_reference"] = reference
@@ -302,6 +368,14 @@ def run(args):
         options.pop("stack_context")
     if args.mix_shards == 1:
         options.pop("mix_shards")
+    if args.fit_kernels == "reference":
+        options.pop("fit_kernels")
+    if args.fit_threads is None:
+        options.pop("fit_threads")
+    if args.fit_storage == "dense":
+        options.pop("fit_storage")
+    if not args.shard_cache_mib:
+        options.pop("shard_cache_mib")
     if args.min_completion_rate == 0.95:
         options.pop("min_completion_rate")
     with run_lock(root):
@@ -329,7 +403,7 @@ def run(args):
             teacher = state.get("self_play_teacher", incumbent)
             for record in (incumbent, best, teacher):
                 verify_checkpoint(record)
-            history = [*inherited, *(row["dataset"] for row in state["generations"])]
+            history = [*inherited, *(row.get("fitting_dataset", row["dataset"]) for row in state["generations"])]
             recent = history[-args.replay_generations:] if args.replay_generations else []
             if reference:
                 verify_checkpoint(reference)
@@ -399,6 +473,12 @@ def main():
     parser.add_argument("--transition-weight", type=float, default=0, help="auxiliary combat transition loss weight")
     parser.add_argument("--min-delta", type=float, default=0.001)
     parser.add_argument("--mix-shards", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--profile-fitting", action="store_true", help="archive time and memory telemetry for future fits")
+    parser.add_argument("--fit-kernels", choices=native.FIT_KERNELS, default="reference")
+    parser.add_argument("--fit-threads", type=native.count_arg, help="BLAS threads for fitting only")
+    parser.add_argument("--fit-storage", choices=("dense", *CODECS), default="dense",
+                        help="prepare a separate lossless fitting archive for each newly collected generation")
+    parser.add_argument("--shard-cache-mib", type=int, default=0, help="fit-time byte budget for encoded shards in memory")
     parser.add_argument("--promotion-score", type=float, default=0.55)
     parser.add_argument("--min-completion-rate", type=float, default=0.95,
                         help="minimum fraction of mirrored pairs that must finish before promotion")
@@ -442,7 +522,8 @@ def main():
             or bool(args.transition_worlds) != bool(args.transition_weight)
             or args.transition_worlds and args.schema not in native.TACTICAL_SCHEMAS):
         parser.error("enable combat transitions with schema 4 or 5, 1–64 transition worlds and a positive weight up to 1")
-    if (not 0 <= args.replay_generations <= 100 or args.replay_capacity < 0 or args.replay_data and not args.replay_generations
+    if (not 0 <= args.replay_generations <= 100 or args.replay_capacity < 0 or args.shard_cache_mib < 0
+            or args.replay_data and not args.replay_generations
             or not 0.5 <= args.promotion_score <= 1 or not 0 <= args.min_completion_rate <= 1 or args.generations > 100
             or not 0 < args.alpha < 1 or not 0 <= args.seed < 500_000_000 or args.open_lists and args.schema not in native.TACTICAL_SCHEMAS
             or not isfinite(args.min_delta) or args.min_delta < 0 or not 0 <= args.arena_clock_ms <= 60000

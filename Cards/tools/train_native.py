@@ -1,7 +1,7 @@
 """Collect native IS-MCTS self-play and train a policy/value checkpoint."""
 
 import argparse
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import ctypes as c
 from hashlib import sha256
@@ -41,6 +41,9 @@ from game.ai.training.training_model import PolicyValueModel
 from game.cards.decks import load_arena_starter
 from game.simulation.native_match import _Action, _Agent, _Event, _GameConfig, _Report
 from native.tools.compare.search_comparison import Config, Knowledge
+from fit_profile import FitProfile, unmeasured
+from fitting_storage import EncodedRows, open_features
+from packed_fitting import FIT_KERNELS, ROW_NAMES, FitTarget, FittingBatch, batch_inputs, from_shards
 from transition_training import STACK_CONTEXTS, RELATION_POOLING, VALUE_OBJECTIVES, TRANSITION_FIELDS, TRANSITION_SCALE, TransitionPolicyValueModel
 
 COLORS = ("white", "blue", "black", "red", "green")
@@ -674,6 +677,16 @@ def digest(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
+def atomic_bytes(path, payload):
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_bytes(payload)
+    temporary.replace(path)
+
+
+def atomic_json(path, value):
+    atomic_bytes(path, (json.dumps(value, indent=2) + "\n").encode("utf-8"))
+
+
 def export_extended(checkpoint, output, history):
     """Keep the v2 weight layout and mark the expanded native encoder in the header."""
     with TemporaryDirectory(dir=output.parent) as directory:
@@ -946,22 +959,24 @@ def collect(args):
         if json.loads(manifest.read_text(encoding="utf-8")) != config:
             raise ValueError("This output directory already has a different dataset configuration.")
     else:
-        manifest.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+        atomic_json(manifest, config)
     scaffold = directory / (f"encoder-v{args.schema}.pv" if args.schema in TACTICAL_SCHEMAS
                             else "encoder-history.pv" if extended else "encoder-v2.pv")
     if not scaffold.exists():
         source = directory / "encoder-seed.npz"
+        temporary = scaffold.with_suffix(".tmp")
         if args.schema in TACTICAL_SCHEMAS:
             encoder = (TacticalPolicyValueModel(hidden=4, seed=13) if args.stack_context == "none" else
                        TransitionPolicyValueModel(hidden=4, seed=13, transition_weight=0, relation_pooling="mean",
                                                   mean_entity_groups=True, stack_context=args.stack_context))
-            export_tactical(encoder, scaffold, args.feature_flags | 1, args.schema)
+            export_tactical(encoder, temporary, args.feature_flags | 1, args.schema)
         elif extended:
             source.write_bytes(DeepSetsPolicyValueModel(hidden=4, seed=13).to_bytes())
-            export_extended(source, scaffold, history=True)
+            export_extended(source, temporary, history=True)
         else:
             source.write_bytes(DeepSetsPolicyValueModel(hidden=4, seed=13).to_bytes())
-            export_checkpoint(source, scaffold)
+            export_checkpoint(source, temporary)
+        temporary.replace(scaffold)
     tasks = []
     completed = 0
     for split, games in enumerate((args.games_per_matchup, args.validation_games)):
@@ -1015,20 +1030,59 @@ def semantic_bundles(dll):
     return bundles
 
 
+def decoded_shard(path):
+    with np.load(path, allow_pickle=False) as data:
+        return open_features({name: data[name] for name in data.files})
+
+
+class ShardCache:
+    """Keep compact shards under a byte budget without changing sampling order."""
+
+    def __init__(self, budget):
+        self.budget = budget
+        self.entries = OrderedDict()
+        self.bytes = self.peak = self.hits = self.misses = self.evictions = self.uncached = 0
+
+    def load(self, path, read):
+        if path in self.entries:
+            self.hits += 1
+            self.entries.move_to_end(path)
+            return self.entries[path][0]
+        self.misses += 1
+        shard = read(path)
+        size = sum(array.nbytes for array in shard.data.values())
+        if size > self.budget or not any(isinstance(array, EncodedRows) for array in shard.data.values()):
+            self.uncached += 1
+            return shard
+        while self.bytes + size > self.budget:
+            _, (_, removed) = self.entries.popitem(last=False)
+            self.bytes -= removed
+            self.evictions += 1
+        self.entries[path] = shard, size
+        self.bytes += size
+        self.peak = max(self.bytes, self.peak)
+        return shard
+
+    def stats(self):
+        return dict(budget_bytes=self.budget, retained_bytes=self.bytes, peak_retained_bytes=self.peak,
+                    hits=self.hits, misses=self.misses, evictions=self.evictions, uncached=self.uncached)
+
+
 class Shard:
     def __init__(self, path, semantics, *, history=True, value_teacher_weight=0, policy_q_weight=0,
-                 q_temperature=0.25, min_q_visits=2, schema=2):
+                 q_temperature=0.25, min_q_visits=2, schema=2, measure=unmeasured):
         self.semantics = semantics
         self.tactical = schema in TACTICAL_SCHEMAS
         self.value_teacher_weight = value_teacher_weight
         self.policy_q_weight = policy_q_weight
         self.q_temperature = q_temperature
         self.min_q_visits = min_q_visits
-        with np.load(path) as data:
-            self.data = {name: data[name] for name in data.files}
-        self.validate(path)
+        self.data = measure("npz_decode", decoded_shard, path)
+        measure("shard_validate", self.validate, path)
         if not history and "history" in self.data and len(self):
             player_rows = np.isin(self.data["entities_index"][:, 0], (10, 11))
+            if isinstance(self.data["entities"], EncodedRows):
+                self.data["entities"] = self.data["entities"][:]
             self.data["entities"][player_rows, HISTORY_COLUMN:HISTORY_COLUMN + HISTORY_WIDTH + OPPONENT_WIDTH] = 0
 
     def validate(self, path):
@@ -1063,7 +1117,7 @@ class Shard:
                   if self.tactical else ROW_WIDTHS)
         for name, width in widths.items():
             rows, indexes, offsets = (data[key] for key in (name, name + "_index", name + "_offsets"))
-            check(rows.shape == (len(rows), width) and np.isfinite(rows).all())
+            check(rows.shape == (len(rows), width) and (rows.finite() if isinstance(rows, EncodedRows) else np.isfinite(rows).all()))
             columns = len(ROW_INDEXES[name]) + (self.tactical and name == "arguments")
             check(indexes.shape == (len(rows), columns) and indexes.dtype.kind in "iu")
             check(offsets.shape == (len(self) + 1,) and offsets.dtype.kind in "iu"
@@ -1142,6 +1196,9 @@ class Shard:
         state.__dict__["_validated_record"] = True
         for action in features:
             action.__dict__["_validated_record"] = True
+        return Example(state, features, *self.target(i))
+
+    def target(self, i):
         low, high = self.data["actions_offsets"][i:i + 2]
         visits = self.data["visits"][low:high]
         visit_policy = visits / visits.sum() if len(visits) else visits.astype(np.float64)
@@ -1161,7 +1218,7 @@ class Shard:
         worlds = self.data.get("transition_worlds")
         transition = self.data["transitions"][low:high] if worlds is not None and worlds[i] else None
         weights = (self.data["policy_weight"][i], self.data["value_weight"][i]) if "policy_weight" in self.data else (1.0, 1.0)
-        return Example(state, features, policy, value, visit_policy, terminal, transition, *weights)
+        return FitTarget(policy, value, visit_policy, terminal, transition, *weights)
 
 
 class Example:
@@ -1175,7 +1232,7 @@ class Example:
 
 def evaluate(model, batch):
     rows = []
-    for row, (logits, value) in zip(batch, model.predict_batch([(item.state, item.actions) for item in batch])):
+    for row, (logits, value) in zip(batch, model.predict_batch(batch_inputs(batch))):
         ce = target_ce = hit = policy_entropy = visit_entropy = None
         if row.policy_weight:
             scores = np.asarray(logits)
@@ -1236,13 +1293,17 @@ def fair_replay_rows(paths, capacity, seed):
     return selected
 
 
-def training_batches(paths, semantics, options, selected, batch_size, mix_shards, rng):
+def training_batches(paths, semantics, options, selected, batch_size, mix_shards, rng, *, load=None, measure=unmeasured,
+                     pack=False, batch_order=None):
     """Keep the original batch sizes and mix rows from a bounded group of loaded shards."""
     order = rng.permutation(len(paths) if selected is None else list(selected))
     for group in range(0, len(order), mix_shards):
         sizes, rows = [], []
+        shard_indices = {} if batch_order else None
         for index in order[group:group + mix_shards]:
-            shard = Shard(paths[index], semantics, **options)
+            shard = load(paths[index]) if load else Shard(paths[index], semantics, **options)
+            if shard_indices is not None:
+                shard_indices[id(shard)] = index
             indexes = rng.permutation(len(shard) if selected is None else selected[index])
             rows.extend((shard, i) for i in indexes)
             sizes.extend(min(batch_size, len(indexes) - start) for start in range(0, len(indexes), batch_size))
@@ -1250,16 +1311,33 @@ def training_batches(paths, semantics, options, selected, batch_size, mix_shards
         start = 0
         for size in sizes:
             batch = (rows[i] for i in permutation[start:start + size])
-            yield [shard.item(index) for shard, index in batch]
+            if batch_order:
+                batch = list(batch)
+                batch_order.update(pack_order_batch(shard_indices, batch))
+            if pack:
+                yield measure("pack_shard_arrays", from_shards, list(batch), GROUPS)
+            else:
+                yield measure("batch_reconstruction", lambda: [shard.item(index) for shard, index in batch])
             start += size
+
+
+def pack_order_batch(shard_indices, batch):
+    """Use logical shard indices so a lossless conversion leaves the trace unchanged."""
+    data = np.asarray([(shard_indices[id(shard)], row) for shard, row in batch], dtype="<i8")
+    return pack("<Q", len(batch)) + data.tobytes()
 
 
 def fit(args):
     wall_started, cpu_started = perf_counter_ns(), process_time_ns()
     directory = args.data.resolve()
     manifest = json.loads((directory / "dataset.json").read_text(encoding="utf-8"))
+    storage_path = directory / "feature-storage.json"
+    fit_storage = json.loads(storage_path.read_text(encoding="utf-8"))["codec"] if storage_path.exists() else "dense"
     extended = manifest.get("format", 0) >= 3
     schema = manifest.get("schema", 2)
+    if args.fit_kernels != "reference" and schema not in TACTICAL_SCHEMAS:
+        raise ValueError("Optimized fitting kernels require a tactical Schema 4 or 5 dataset")
+    pack_arrays = args.fit_kernels in ("arrays", "combined")
     stack_context = manifest.get("stack_context", "none")
     if stack_context != "none" and (schema != 5 or args.relation_pooling != "mean" or not args.mean_entity_groups):
         raise ValueError("Contextual training requires Schema 5 and dual mean pooling")
@@ -1296,10 +1374,25 @@ def fit(args):
                                     manifest["validation_games"] * len(manifest.get("validation_matchups", PAIRINGS)))
             or not examples or not validation_examples):
         raise ValueError("The dataset is incomplete or empty.")
-    if args.checkpoint.resolve() == args.model.resolve() or args.checkpoint.exists() or args.model.exists():
+    journal = args.checkpoint.with_suffix(".resume.json") if args.resume_fit else None
+    progress = json.loads(journal.read_text(encoding="utf-8")) if journal and journal.exists() else None
+    resuming = progress is not None
+    if (args.checkpoint.resolve() == args.model.resolve()
+            or not progress and (args.checkpoint.exists() or args.model.exists())):
         raise ValueError("Choose new output paths for the checkpoint and native model.")
     for output in (args.checkpoint, args.model):
         output.parent.mkdir(parents=True, exist_ok=True)
+    if args.fit_profile:
+        fit_outputs = (args.checkpoint, args.model, args.checkpoint.with_suffix(".metrics.json"), journal)
+        if ((args.fit_profile.exists() and not progress)
+                or args.fit_profile.resolve() in {path.resolve() for path in fit_outputs if path}):
+            raise ValueError("Choose a new and separate fitting profile path")
+        args.fit_profile.parent.mkdir(parents=True, exist_ok=True)
+    profile = (FitProfile(args.fit_profile, numpy=np.__version__, batch_size=args.batch_size, mix_shards=args.mix_shards,
+                          schema=schema, stack_context=stack_context, dataset=str(directory), replay_capacity=args.replay_capacity)
+               if args.fit_profile else None)
+    measure = profile.measure if profile else unmeasured
+    shard_cache = ShardCache(args.shard_cache_mib * 2**20) if args.shard_cache_mib else None
     weighted_fields = ("tiered_budgets", "validation_tiered_budgets", "mask_cutoffs", "value_only_per_seat")
     weighted = any(field in manifest for field in weighted_fields)
     dataset_ids = {dataset_identity(manifest)}
@@ -1342,48 +1435,107 @@ def fit(args):
     dll = bind(args.library)
     semantics = semantic_bundles(dll if dataset_library.resolve() == args.library.resolve() else bind(dataset_library))
     model_type = TacticalPolicyValueModel if schema in TACTICAL_SCHEMAS else DeepSetsPolicyValueModel
-    warm = PolicyValueModel.load(args.warm_start) if args.warm_start else None
-    if warm and (checkpoint_schema(args.warm_start, warm) != schema or warm.hidden != args.hidden
-                 or checkpoint_pooling(args.warm_start) != args.relation_pooling
-                 or checkpoint_mean_entity_groups(args.warm_start) != args.mean_entity_groups
-                 or checkpoint_value_objective(args.warm_start) != args.value_objective
-                 or checkpoint_stack_context(args.warm_start) != stack_context):
+    epoch_files = args.checkpoint.with_name(args.checkpoint.stem + "-epochs")
+    completed_epoch = 0
+    if journal:
+        if journal.resolve() == args.model.resolve():
+            raise ValueError("The fit journal and native model require separate paths.")
+        # Refuse to pair recovered optimizer state with changed data or fit options.
+        settings = json.dumps(vars(args), sort_keys=True, default=str)
+        files = []
+        for path in (*training, *validation):
+            stat = path.stat()
+            files.append((str(path.resolve()), stat.st_size, stat.st_mtime_ns))
+        threads = [os.environ.get(name) for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS")]
+        identity = sha256(json.dumps([settings, files, manifest, replay_datasets, threads, np.__version__,
+                                      digest(args.library), digest(args.warm_start) if args.warm_start else None],
+                                      sort_keys=True).encode("utf-8")).hexdigest()
+        if progress and (progress["version"] != 1 or progress["identity"] != identity):
+            raise ValueError("Use the original datasets, checkpoint, and fitting settings to resume.")
+        if not progress:
+            progress = dict(version=1, identity=identity, metrics=[])
+        completed_epoch = max(0, len(progress["metrics"]) - 1)
+        if profile and progress["metrics"]:
+            profile.restore(completed_epoch)
+    warm_path = epoch_files / f"epoch-{completed_epoch:03}.npz" if completed_epoch else args.warm_start
+    warm = PolicyValueModel.load(warm_path) if warm_path else None
+    if warm and (checkpoint_schema(warm_path, warm) != schema or warm.hidden != args.hidden
+                 or checkpoint_pooling(warm_path) != args.relation_pooling
+                 or checkpoint_mean_entity_groups(warm_path) != args.mean_entity_groups
+                 or checkpoint_value_objective(warm_path) != args.value_objective
+                 or checkpoint_stack_context(warm_path) != stack_context):
         raise ValueError("Warm-start checkpoint must match training schema, hidden width, pooling and value objective")
-    if args.transition_weight or weighted or args.relation_pooling != "sum" or args.mean_entity_groups or args.value_objective == "bce":
+    use_transition_model = (args.transition_weight or weighted or args.relation_pooling != "sum"
+                            or args.mean_entity_groups or args.value_objective == "bce")
+    if args.fit_kernels != "reference" and not use_transition_model:
+        raise ValueError("Packed fitting requires the existing normalized, weighted, or transition-aware objective")
+    if use_transition_model:
         model = TransitionPolicyValueModel(transition_weight=args.transition_weight, hidden=args.hidden, seed=args.seed,
                                            relation_pooling=args.relation_pooling, mean_entity_groups=args.mean_entity_groups,
                                            value_objective=args.value_objective, stack_context=stack_context)
         if warm:
-            model.resume(warm, args.warm_start)
+            model.resume(warm, warm_path)
+        model.configure_fitting(args.fit_kernels, semantics, measure if profile else None)
     else:
         model = warm if warm else model_type(hidden=args.hidden, seed=args.seed)
+    if profile:
+        profile.instrument_model(model)
     rng = np.random.default_rng(args.seed)
     options = dict(schema=schema, history=enable_history, value_teacher_weight=args.value_teacher_weight, policy_q_weight=args.policy_q_weight,
                    q_temperature=args.q_temperature, min_q_visits=args.min_q_visits)
-    for archive in (args.archive_epochs, args.archive_weights):
-        if archive:
-            archive.mkdir(parents=True, exist_ok=False)
+    archives = [path for path in (args.archive_epochs, args.archive_weights) if path]
+    if journal:
+        if any(path.resolve() == epoch_files.resolve() for path in archives):
+            raise ValueError("Use separate directories for fitting recovery and optional archives.")
+        if not resuming:
+            for path in [epoch_files, *archives]:
+                if path.exists():
+                    raise FileExistsError(f"Choose a new archive directory: {path}")
+            atomic_json(journal, progress)
+        epoch_files.mkdir(exist_ok=True)
+    for archive in archives:
+        archive.mkdir(parents=True, exist_ok=resuming)
+
+    def read_shard(path):
+        return measure("shard_load", Shard, path, semantics, **options, measure=measure)
+
+    def load_shard(path):
+        return shard_cache.load(path, read_shard) if shard_cache else read_shard(path)
 
     def archive_weights(label):
         if args.archive_weights:
-            (args.archive_weights / f"{label}.npz").write_bytes(training_checkpoint(model, schema))
+            write_checkpoint(args.archive_weights / f"{label}.npz")
+
+    def write_checkpoint(path):
+        payload = measure("checkpoint_serialize", training_checkpoint, model, schema)
+        measure("checkpoint_write", atomic_bytes, path, payload)
+
+    def read_batch(shard, start, stop):
+        if pack_arrays:
+            return measure("pack_shard_arrays", from_shards, [(shard, i) for i in range(start, stop)], GROUPS)
+        return [shard.item(i) for i in range(start, stop)]
 
     def validate(epoch, training_metrics=None):
         metrics = []
         slices = defaultdict(list)
         transition_errors, transition_targets = [], []
         for path in validation:
-            shard = Shard(path, semantics, **options)
+            shard = load_shard(path)
             for start in range(0, len(shard), args.batch_size):
                 stop = min(start + args.batch_size, len(shard))
-                batch = [shard.item(i) for i in range(start, stop)]
+                batch = read_batch(shard, start, stop) if pack_arrays else measure("batch_reconstruction", read_batch, shard, start, stop)
                 scored = evaluate(model, batch)
                 metrics.extend(scored)
                 if args.transition_weight:
                     labeled = [item for item in batch if item.transition is not None]
                     if labeled:
                         truth = np.stack([item.transition for item in labeled])
-                        predictions = model.predict_transitions([(item.state, item.actions) for item in labeled])
+                        inputs = batch_inputs(batch) if isinstance(batch, FittingBatch) else batch_inputs(labeled)
+                        predictions = model.predict_transitions(inputs)
+                        if isinstance(batch, FittingBatch):
+                            counts = batch.features["counts"]
+                            mask = np.repeat([item.transition is not None for item in batch], counts)
+                            predictions = predictions[mask]
                         errors = predictions.reshape(truth.shape) - truth
                         transition_errors.append(errors)
                         transition_targets.append(truth)
@@ -1444,20 +1596,48 @@ def fit(args):
 
     print(f"Deep Sets schema {schema}: {games} train games ({examples} examples), "
           f"{validation_games} held-out games ({validation_examples} examples). Pooling: {args.relation_pooling}.", flush=True)
-    archive_weights("initial")
-    metrics = [validate(0)]
-    best_loss = float("inf")
-    best_epoch = 0
-    significant_loss = float("inf")
-    stalled = 0
-    updates = 0
-    for epoch in range(1, args.epochs + 1):
+    metrics = progress["metrics"] if progress else []
+    if not metrics:
+        archive_weights("initial")
+        if profile:
+            profile.publish("setup")
+        metrics.append(measure("validation", validate, 0))
+        if profile:
+            profile.publish("validation-000", validation_positions=validation_examples)
+        if journal:
+            atomic_json(journal, progress)
+    elif profile:
+        profile.publish(f"resume-{completed_epoch:03}")
+    best_loss = progress.get("best_loss", float("inf")) if progress else float("inf")
+    best_epoch = progress.get("best_epoch", 0) if progress else 0
+    significant_loss = progress.get("significant_loss", float("inf")) if progress else float("inf")
+    stalled = progress.get("stalled", 0) if progress else 0
+    updates = progress.get("updates", 0) if progress else 0
+    if completed_epoch:
+        rng.bit_generator.state = progress["rng"]
+        print(f"Resuming fitting after completed epoch {completed_epoch} ({updates} updates).", flush=True)
+    for epoch in range(completed_epoch + 1, args.epochs + 1):
+        if args.patience and stalled >= args.patience:
+            break
+        batch_order = sha256() if profile else None
+        first_update = updates
+        feature_rows = dict(entities=0, relations=0, arguments=0, actions=0)
         losses = dict(policy_loss=0.0, value_loss=0.0, gradient_norm=0.0)
         fitted = 0
         max_gradient_norm = 0.0
         labeled_positions, transition_loss = 0, 0.0
-        for batch in training_batches(training, semantics, options, selected, args.batch_size, args.mix_shards, rng):
-            metrics_batch = model.train_batch(batch, learning_rate=args.learning_rate)
+        for batch in training_batches(training, semantics, options, selected, args.batch_size, args.mix_shards, rng,
+                                      load=load_shard if profile or shard_cache else None, measure=measure, pack=pack_arrays,
+                                      batch_order=batch_order):
+            metrics_batch = measure("training_update", model.train_batch, batch, learning_rate=args.learning_rate)
+            if profile and isinstance(batch, FittingBatch):
+                for name in ROW_NAMES:
+                    feature_rows[name] += len(batch.features[name])
+            elif profile:
+                feature_rows["entities"] += sum(len(row.state.entities) for row in batch)
+                feature_rows["relations"] += sum(len(row.state.relations) for row in batch)
+                feature_rows["actions"] += sum(len(row.actions) for row in batch)
+                feature_rows["arguments"] += sum(len(action.arguments) for row in batch for action in row.actions)
             updates += 1
             if updates in (1, 5):
                 archive_weights(f"batch-{updates:03}")
@@ -1470,52 +1650,77 @@ def fit(args):
                 labeled_positions += labeled
                 transition_loss += labeled * metrics_batch["transition_loss"]
         training_metrics = {key: total / fitted for key, total in losses.items()}
+        if batch_order:
+            training_metrics["batch_order_sha256"] = batch_order.hexdigest()
         training_metrics["max_gradient_norm"] = max_gradient_norm
         if args.transition_weight:
             training_metrics.update(transition_loss=transition_loss / labeled_positions, transition_positions=labeled_positions)
-        result = validate(epoch, training_metrics)
+        result = measure("validation", validate, epoch, training_metrics)
         metrics.append(result)
         archive_weights(f"epoch-{epoch:03}")
         if args.archive_epochs:
             flags = (manifest["feature_flags"] | 1) if enable_history else (manifest["feature_flags"] & ~8)
-            export_tactical(model, args.archive_epochs / f"epoch-{epoch:03}.pv", flags, schema, args.relation_pooling)
+            measure("native_export", export_tactical, model, args.archive_epochs / f"epoch-{epoch:03}.pv", flags, schema,
+                    args.relation_pooling)
         loss = (result["policy_cross_entropy"] or 0.) + (result["value_mse"] or 0.)
         if loss < best_loss:
             best_loss, best_epoch = loss, epoch
             model.training_games_seen = games
-            temporary = args.checkpoint.with_suffix(".tmp")
-            temporary.write_bytes(training_checkpoint(model, schema))
-            temporary.replace(args.checkpoint)
+            if not journal:
+                write_checkpoint(args.checkpoint)
         if loss < significant_loss - args.min_delta:
             significant_loss, stalled = loss, 0
         else:
             stalled += 1
-        if args.patience and stalled >= args.patience:
-            break
-    trained = load_training_model(args.checkpoint)
+        if journal:
+            write_checkpoint(epoch_files / f"epoch-{epoch:03}.npz")
+        if profile:
+            profile.publish(f"epoch-{epoch:03}", training_positions=fitted, validation_positions=validation_examples,
+                            updates=updates - first_update, feature_rows=feature_rows,
+                            shard_cache=shard_cache.stats() if shard_cache else None)
+        if journal:
+            progress.update(best_loss=best_loss, best_epoch=best_epoch, significant_loss=significant_loss,
+                            stalled=stalled, updates=updates, rng=rng.bit_generator.state)
+            # The journal commits the epoch after its optimizer snapshot and profile are on disk.
+            atomic_json(journal, progress)
+    if journal:
+        payload = measure("checkpoint_read", (epoch_files / f"epoch-{best_epoch:03}.npz").read_bytes)
+        measure("checkpoint_write", atomic_bytes, args.checkpoint, payload)
+    trained = measure("checkpoint_load", load_training_model, args.checkpoint)
+    export = args.model.with_name(args.model.name + ".tmp")
     if schema in TACTICAL_SCHEMAS:
-        export_tactical(trained, args.model, (manifest["feature_flags"] | 1) if enable_history else
-                        (manifest["feature_flags"] & ~8), schema, args.relation_pooling)
+        measure("native_export", export_tactical, trained, export, (manifest["feature_flags"] | 1) if enable_history else
+                (manifest["feature_flags"] & ~8), schema, args.relation_pooling)
     elif extended:
-        export_extended(args.checkpoint, args.model, history=enable_history)
+        measure("native_export", export_extended, args.checkpoint, export, history=enable_history)
     else:
-        export_checkpoint(args.checkpoint, args.model)
+        measure("native_export", export_checkpoint, args.checkpoint, export)
     shard = next(Shard(path, semantics, **options) for path in validation if count([path])[1])
     batch = [shard.item(i) for i in range(min(len(shard), 16))]
     items = [(example.state, example.actions) for example in batch]
-    reference = trained._forward(items)
-    handle = load_model(dll, args.model.resolve(), (schema,))
+    reference = measure("export_reference_prediction", trained._forward, items)
+    if args.fit_kernels != "reference":
+        trained.configure_fitting(args.fit_kernels, semantics)
+        optimized_batch = read_batch(shard, 0, len(batch)) if pack_arrays else batch
+        optimized = measure("export_optimized_prediction", trained._forward, batch_inputs(optimized_batch))
+        for key in ("logits", "values"):
+            np.testing.assert_allclose(reference[key], optimized[key], atol=1e-10, rtol=1e-10)
+        trained.configure_fitting("reference", semantics)
+    handle = load_model(dll, export.resolve(), (schema,))
     try:
         if schema in TACTICAL_SCHEMAS and hasattr(dll, "cards_native_model_predict_features"):
-            predictions = predict_tactical_export(dll, handle, trained, reference)
+            predictions = measure("export_native_prediction", predict_tactical_export, dll, handle, trained, reference)
         else:
             trained._native_library = str(args.library.resolve())
-            predictions = trained._forward(items, use_native=True)
+            predictions = measure("export_native_prediction", trained._forward, items, use_native=True)
         for key in ("logits", "values"):
             np.testing.assert_allclose(reference[key], predictions[key], atol=1e-10, rtol=1e-10)
     finally:
         dll.cards_pooled_model_destroy(handle)
-    args.checkpoint.with_suffix(".metrics.json").write_text(json.dumps(dict(
+    export.replace(args.model)
+    if profile:
+        profile.publish("export")
+    atomic_json(args.checkpoint.with_suffix(".metrics.json"), dict(
         wall_seconds=(perf_counter_ns() - wall_started) / 1e9, cpu_seconds=(process_time_ns() - cpu_started) / 1e9,
         train_games=games, train_examples=examples, validation_games=validation_games,
         new_training_games=new_games, replay_training_games=games - new_games, new_training_examples=new_examples,
@@ -1523,12 +1728,12 @@ def fit(args):
         replay_datasets=replay_datasets, dataset_identity=dataset_identity(manifest),
         replay_capacity=args.replay_capacity, fit_examples=sum(map(len, selected.values())) if selected is not None else examples,
         validation_examples=validation_examples, encoder=f"schema-{schema}", relation_pooling=args.relation_pooling,
-        mix_shards=args.mix_shards,
+        mix_shards=args.mix_shards, fit_kernels=args.fit_kernels, fit_storage=fit_storage, shard_cache_mib=args.shard_cache_mib,
         mean_entity_groups=args.mean_entity_groups, value_objective=args.value_objective, stack_context=stack_context,
         stopped_early=len(metrics) - 1 < args.epochs,
         dataset_sha256=digest(directory / "dataset.json"),
         targets=(dict(options, transition_weight=args.transition_weight) if args.transition_weight else options),
-        best_epoch=best_epoch, epochs=metrics), indent=2) + "\n", encoding="utf-8")
+        best_epoch=best_epoch, epochs=metrics))
 
 
 def count_arg(text):
@@ -1600,6 +1805,7 @@ def main():
     fit_args.add_argument("--replay-data", type=Path, action="append", default=[])
     fit_args.add_argument("--replay-capacity", type=int, default=0, help="maximum active training positions (0 uses all data)")
     fit_args.add_argument("--warm-start", type=Path)
+    fit_args.add_argument("--resume-fit", action="store_true", help="save and resume fitting at completed epochs")
     fit_args.add_argument("--archive-epochs", type=Path, help="directory for tactical snapshots after each fitting epoch")
     fit_args.add_argument("--archive-weights", type=Path, help="archive weights at initialization, batches 1 and 5, and each epoch")
     fit_args.add_argument("--relation-pooling", choices=RELATION_POOLING, default="sum")
@@ -1607,6 +1813,11 @@ def main():
     fit_args.add_argument("--value-objective", choices=VALUE_OBJECTIVES, default="mse")
     fit_args.add_argument("--dataset-library", type=Path, help="original collection DLL when evaluating a new inference build")
     fit_args.add_argument("--batch-size", type=count_arg, default=64)
+    fit_args.add_argument("--fit-profile", type=Path, help="write detailed fitting time and memory telemetry to a new JSON file")
+    fit_args.add_argument("--shard-cache-mib", type=int, default=0,
+                          help="bounded decoded payload cache for losslessly encoded shards")
+    fit_args.add_argument("--fit-kernels", choices=FIT_KERNELS, default="reference",
+                          help="opt into packed tactical NumPy kernels or an ablation")
     fit_args.add_argument("--mix-shards", type=int, choices=range(1, 9), default=1,
                           help="shuffle batches across at most this many loaded shards")
     fit_args.add_argument("--hidden", type=count_arg, default=24)
@@ -1672,7 +1883,8 @@ def main():
             parser.error("legacy collection uses the original teacher and all ANB deck pairs")
         collect(args)
     else:
-        if args.patience < 0 or not isfinite(args.min_delta) or args.min_delta < 0 or args.replay_capacity < 0:
+        if (args.patience < 0 or not isfinite(args.min_delta) or args.min_delta < 0
+                or args.replay_capacity < 0 or args.shard_cache_mib < 0):
             parser.error("patience, minimum delta and replay capacity must be nonnegative")
         if args.hidden > 1024 or not isfinite(args.learning_rate) or args.learning_rate <= 0:
             parser.error("use 1–1024 hidden units and a positive finite learning rate")
