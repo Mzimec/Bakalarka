@@ -291,7 +291,8 @@ ReadRow semantic_row(const Rows& rows, std::size_t i, std::size_t bundles, std::
 void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix& states,
                   Matrix& semantic_pool, Matrix& entities, ReadRow embedded, cards::detail::PredictionWorkspace& workspace,
                   std::array<const cards::detail::DeckFeatureEmbeddings*, 2> decks, std::size_t deck_relation_offset,
-                  cards::detail::SparseRelationView requirements, NeuralForwardWork* work, int forward_options) {
+                  cards::detail::SparseRelationView requirements, NeuralForwardWork* work, int forward_options,
+                  cards::detail::RelationPooling pooling, bool mean_entity_groups) {
     const auto hidden = w.hidden;
     const auto state_count = b.states.count;
     const auto entity_count = b.entities.count;
@@ -394,9 +395,28 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         ++relation_counts[0];
     }
     ForwardTimer timing(work, &NeuralForwardWork::global_state, state_count);
-    for (double& count : group_counts) count = std::log1p(count);
+    for (std::size_t group = 0; group < group_counts.size(); ++group) {
+        double& count = group_counts[group];
+        if (mean_entity_groups && count > 0) {
+            const double scale = 1. / count;
+            for (double& value : groups.row(group)) value *= scale;
+        }
+        count = std::log1p(count);
+    }
     for (std::size_t i = 0; i < state_count; ++i) {
-        const double count = std::log1p(relation_counts[i]);
+        const double rows = relation_counts[i];
+        const double count = std::log1p(rows);
+        // All relation sources have contributed to one sum and one count at this point.
+        if (rows > 0 && pooling != cards::detail::RelationPooling::sum) {
+            double scale = 1.;
+            switch (pooling) {
+                case cards::detail::RelationPooling::mean: scale = 1. / rows; break;
+                case cards::detail::RelationPooling::sqrt_count: scale = 1. / std::sqrt(rows); break;
+                case cards::detail::RelationPooling::log_mean: scale = count / rows; break;
+                case cards::detail::RelationPooling::sum: break;
+            }
+            for (double& value : relations.row(i)) value *= scale;
+        }
         encode(states.row(i), w.state, {row(b.states, i),
             std::span(groups.values).subspan(i * b.groups * hidden, b.groups * hidden),
             std::span(group_counts).subspan(i * b.groups, b.groups), relations.row(i), ReadRow(&count, 1)});
@@ -586,7 +606,8 @@ bool cards::detail::predict_embedded(const PolicyValueWeights& w, const PolicyVa
                                      PredictionWorkspace& workspace, std::array<const DeckFeatureEmbeddings*, 2> decks,
                                      std::size_t deck_relation_offset, SparseRelationView requirements,
                                      bool reuse_state, NeuralForwardWork* work, int forward_options,
-                                     std::span<const double> argument_semantics, SparseArgumentView sparse_arguments) {
+                                     std::span<const double> argument_semantics, SparseArgumentView sparse_arguments,
+                                     RelationPooling pooling, bool mean_entity_groups) {
     if (work) {
         ++work->batches;
         if (reuse_state) ++work->reused_state_batches;
@@ -598,7 +619,7 @@ bool cards::detail::predict_embedded(const PolicyValueWeights& w, const PolicyVa
         Matrix entities(workspace.entities, b.entities.count + 1, w.hidden, work);
         Matrix semantic_pool(workspace.semantics, semantics.empty() ? b.bundles : 0, w.hidden, work);
         encode_board(w, b, states, semantic_pool, entities, semantics, workspace, decks, deck_relation_offset,
-                     requirements, work, forward_options);
+                     requirements, work, forward_options, pooling, mean_entity_groups);
     }
     Matrix states(std::span(workspace.states), w.hidden);
     Matrix entities(std::span(workspace.entities), w.hidden);
@@ -637,8 +658,8 @@ double cards::detail::pooled_logit(const PolicyValueWeights& weights, std::span<
 /*!
  * @brief Validate and evaluate a caller-owned batch, computing semantic embeddings when needed.
  */
-bool cards_policy_value_predict(const PolicyValueWeights* weights, const PolicyValueBatch* batch,
-                                double* logits, double* values) {
+bool cards::detail::predict_rows(const PolicyValueWeights* weights, const PolicyValueBatch* batch,
+                                double* logits, double* values, RelationPooling pooling, bool mean_entity_groups) {
     if (!weights || !batch || !weights->hidden || !weights->policy_head || !weights->value_head
         || !batch->states.count || !values || (batch->actions.count && !logits)) return false;
     const auto& w = *weights;
@@ -649,7 +670,8 @@ bool cards_policy_value_predict(const PolicyValueWeights* weights, const PolicyV
     try {
         if (b.groups) {
             cards::detail::PredictionWorkspace workspace;
-            return cards::detail::predict_embedded(w, b, {}, logits, values, workspace);
+            return predict_embedded(w, b, {}, logits, values, workspace, {}, 0, {}, false, nullptr, 0, {}, {}, pooling,
+                                    mean_entity_groups);
         }
         Matrix states(b.states.count, w.hidden);
         const auto scale = std::sqrt(static_cast<double>(w.hidden));
@@ -665,4 +687,9 @@ bool cards_policy_value_predict(const PolicyValueWeights* weights, const PolicyV
     } catch (const std::exception&) {
         return false;
     }
+}
+
+bool cards_policy_value_predict(const PolicyValueWeights* weights, const PolicyValueBatch* batch,
+                                double* logits, double* values) {
+    return cards::detail::predict_rows(weights, batch, logits, values, cards::detail::RelationPooling::sum);
 }

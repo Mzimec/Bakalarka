@@ -53,7 +53,8 @@ def prediction_rows(model, data, semantics, schema, split):
                 ordered = q[left] != q[right]
                 delta = options[left[ordered]] - options[right[ordered]]
                 agrees = np.sign(delta) == np.sign(q[left[ordered]] - q[right[ordered]])
-                yield stage, matchup, dict(relations=len(samples[row].state.relations), pool=features["relation_pool"][row],
+                yield stage, matchup, dict(decision=int(shard.data["decision"][i]), relations=len(samples[row].state.relations),
+                                  pool=features["relation_pool"][row],
                                   hidden=features["hs"][row], pre=pre[row], value=features["values"][row],
                                   teacher=shard.data["root_value"][i], terminal=shard.data["outcome"][i],
                                   entropy=float(-np.dot(policy, np.log(np.maximum(policy, np.finfo(float).tiny)))),
@@ -76,12 +77,15 @@ def summarize(rows):
     calibration = [dict(bin=int(i), count=int((bins == i).sum()), prediction=float(expected[bins == i].mean()),
                         actual=float(actual[bins == i].mean())) for i in sorted(set(bins))]
     pairs = int(field("compared").sum())
+    variance = hidden.var(axis=0)
     return dict(positions=len(rows), relation_rows_mean=float(field("relations").mean()),
                 pool_l1_mean=float(np.abs(pool).sum(axis=1).mean()), pool_l2_mean=float(np.linalg.norm(pool, axis=1).mean()),
                 pool_abs_max=float(np.abs(pool).max()), preactivation_abs_quantiles=np.quantile(np.abs(pre), (.5, .9, .99)).tolist(),
                 saturated_fraction=float(saturated.mean()), saturation_vs_rows=correlation(saturated, field("relations")),
-                latent_variance=hidden.var(axis=0).tolist(), latent_effective_rank=effective_rank(hidden),
-                policy_entropy=float(field("entropy").mean()), value_quantiles=np.quantile(values, (.1, .5, .9)).tolist(),
+                latent_variance=variance.tolist(), latent_effective_rank=effective_rank(hidden),
+                pairwise_embedding_rms_distance=float(np.sqrt(2 * len(hidden) * variance.sum() / (len(hidden) - 1))) if len(hidden) > 1 else None,
+                policy_entropy=float(field("entropy").mean()), value_variance=float(values.var()),
+                value_quantiles=np.quantile(values, (.1, .5, .9)).tolist(),
                 value_mse=float(np.mean((values[terminal] - outcomes[terminal]) ** 2)) if terminal.any() else None,
                 brier=float(np.mean((expected - actual) ** 2)) if terminal.any() else None, calibration=calibration,
                 root_value_teacher_rank=correlation(ranks(values), ranks(field("teacher"))),
@@ -102,17 +106,20 @@ def main():
     for schema in native.TACTICAL_SCHEMAS:
         directory = f"schema-{schema}"
         checkpoint = (args.models or args.source) / directory / "checkpoint.npz"
-        model = native.PolicyValueModel.load(checkpoint)
+        model = native.load_training_model(checkpoint)
         if native.checkpoint_schema(checkpoint, model) != schema:
             raise ValueError(f"Checkpoint has the wrong schema: {checkpoint}")
         grouped = {stage: [] for stage in STAGES}
         matchups = {}
+        decisions = {}
         for stage, matchup, row in prediction_rows(model, args.source / directory / "data", semantics, schema, args.split):
             grouped[stage].append(row)
             matchups.setdefault(matchup, []).append(row)
+            decisions.setdefault(row["decision"], []).append(row)
         result[schema] = {stage: summarize(rows) for stage, rows in grouped.items()}
         result[schema]["all"] = summarize([row for rows in grouped.values() for row in rows])
         result[schema]["by_matchup"] = {name: summarize(rows) for name, rows in matchups.items()}
+        result[schema]["by_decision"] = {name: summarize(rows) for name, rows in decisions.items()}
     with args.output.open("x", encoding="utf-8") as output:
         json.dump({"split": args.split, "results": result}, output, indent=2)
         output.write("\n")

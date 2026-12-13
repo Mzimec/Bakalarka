@@ -34,14 +34,14 @@ from game.ai.training.entity_features import (
     EntityAction, EntityArgument, EntityState,
 )
 from game.ai.training.export_native_checkpoint import export_checkpoint
-from game.ai.training.native_inference import _Batch
+from game.ai.training.native_inference import _Batch, _Rows
 from game.ai.training.tactical_features import TacticalEntityAction, TacticalEntityState, TACTICAL_ARGUMENT_SIZE
 from game.ai.training.tactical_model import TacticalPolicyValueModel
 from game.ai.training.training_model import PolicyValueModel
 from game.cards.decks import load_arena_starter
 from game.simulation.native_match import _Action, _Agent, _Event, _GameConfig, _Report
 from native.tools.compare.search_comparison import Config, Knowledge
-from transition_training import TRANSITION_FIELDS, TRANSITION_SCALE, TransitionPolicyValueModel
+from transition_training import RELATION_POOLING, VALUE_OBJECTIVES, TRANSITION_FIELDS, TRANSITION_SCALE, TransitionPolicyValueModel
 
 COLORS = ("white", "blue", "black", "red", "green")
 TACTICAL_SCHEMAS = (4, 5)
@@ -237,7 +237,7 @@ def matrix(rows):
     return np.ctypeslib.as_array(rows.values, (rows.count * rows.width,)).reshape(rows.count, rows.width)
 
 
-def encode_root(position, knowledge, actions, *, history=None, extended=False, dtype=np.float32):
+def encode_root(position, knowledge, actions, *, history=None, extended=False, dtype=np.float32, model=None):
     encoded = {}
     errors = []
 
@@ -259,11 +259,12 @@ def encode_root(position, knowledge, actions, *, history=None, extended=False, d
         except Exception as error:
             errors.append(error)
 
+    encoder = _encoder if model is None else model
     if extended:
         ok = _library.cards_visit_entity_features_with_history(
-            _encoder, position, knowledge, history, actions, len(actions), receive, None)
+            encoder, position, knowledge, history, actions, len(actions), receive, None)
     else:
-        ok = _library.cards_visit_entity_features(_encoder, position, knowledge, actions, len(actions), receive, None)
+        ok = _library.cards_visit_entity_features(encoder, position, knowledge, actions, len(actions), receive, None)
     if errors:
         raise errors[0]
     return encoded if ok else None
@@ -646,25 +647,48 @@ def export_extended(checkpoint, output, history):
             copyfileobj(source, stream)
 
 
-def export_tactical(model, output, flags, schema=4):
+def export_tactical(model, output, flags, schema=4, relation_pooling=None):
     if schema not in TACTICAL_SCHEMAS:
         raise ValueError(f"Unknown tactical export schema {schema}")
     layers = ("ws", "bs", "wa", "ba", "wsem", "bsem", "wentity", "bentity", "wrelation", "brelation",
               "wargument", "bargument", "wp", "wv", "bv", "wtree")
+    declared_pooling = getattr(model, "relation_pooling", None)
+    if relation_pooling is not None and declared_pooling is not None and relation_pooling != declared_pooling:
+        raise ValueError("The export must match the fitted model's relation pooling")
+    pooling_id = RELATION_POOLING.index(relation_pooling or declared_pooling or "sum")
+    mean_entity_groups = getattr(model, "mean_entity_groups", False)
+    if mean_entity_groups:
+        magic = b"CARDPV09"
+    elif pooling_id:
+        magic = b"CARDPV08"
+    else:
+        magic = b"CARDPV07" if schema == 5 else b"CARDPV06"
     with output.open("xb") as stream:
-        stream.write(pack("<8sII", b"CARDPV07" if schema == 5 else b"CARDPV06", model.hidden, flags))
+        stream.write(pack("<8sII", magic, model.hidden, flags))
+        if mean_entity_groups or pooling_id:
+            stream.write(pack("<II", schema, pooling_id))
         for layer in layers:
             stream.write(model.weights[layer].astype("<f8", copy=False).tobytes(order="C"))
 
 
 def training_checkpoint(model, schema):
     snapshot = model.to_bytes()
-    if schema != 5:
+    pooling = getattr(model, "relation_pooling", "sum")
+    mean_entity_groups = getattr(model, "mean_entity_groups", False)
+    value_objective = getattr(model, "value_objective", "mse")
+    if schema != 5 and pooling == "sum" and not mean_entity_groups and value_objective == "mse":
         return snapshot
     # Schema 5 uses the tactical model's tensor shapes and optimizer, but its
     # requirement inputs have different semantics.
     with np.load(BytesIO(snapshot), allow_pickle=False) as archive, BytesIO() as stream:
-        np.savez(stream, **archive, native_schema=np.asarray(schema))
+        metadata = {"native_schema": np.asarray(schema)}
+        if pooling != "sum":
+            metadata["relation_pooling"] = np.asarray(pooling)
+        if mean_entity_groups:
+            metadata["mean_entity_groups"] = np.asarray(True)
+        if value_objective != "mse":
+            metadata["value_objective"] = np.asarray(value_objective)
+        np.savez(stream, **archive, **metadata)
         return stream.getvalue()
 
 
@@ -674,6 +698,70 @@ def checkpoint_schema(path, model):
     if schema not in (model.feature_version, 5) or (schema == 5 and model.feature_version != 4):
         raise ValueError("Invalid native checkpoint schema")
     return schema
+
+
+def checkpoint_pooling(path):
+    with np.load(path, allow_pickle=False) as archive:
+        pooling = str(archive["relation_pooling"]) if "relation_pooling" in archive else "sum"
+    if pooling not in RELATION_POOLING:
+        raise ValueError("Unknown checkpoint relation pooling")
+    return pooling
+
+
+def checkpoint_mean_entity_groups(path):
+    with np.load(path, allow_pickle=False) as archive:
+        return bool(archive["mean_entity_groups"]) if "mean_entity_groups" in archive else False
+
+
+def checkpoint_value_objective(path):
+    with np.load(path, allow_pickle=False) as archive:
+        objective = str(archive["value_objective"]) if "value_objective" in archive else "mse"
+    if objective not in VALUE_OBJECTIVES:
+        raise ValueError("Unknown checkpoint value objective")
+    return objective
+
+
+def load_training_model(path):
+    base = PolicyValueModel.load(path)
+    pooling = checkpoint_pooling(path)
+    mean_entity_groups = checkpoint_mean_entity_groups(path)
+    value_objective = checkpoint_value_objective(path)
+    if pooling == "sum" and not mean_entity_groups and value_objective == "mse":
+        return base
+    if checkpoint_schema(path, base) not in TACTICAL_SCHEMAS:
+        raise ValueError("Normalized pooling and BCE require Schema 4 or 5")
+    model = TransitionPolicyValueModel(hidden=base.hidden, seed=0, transition_weight=0, relation_pooling=pooling,
+                                      mean_entity_groups=mean_entity_groups, value_objective=value_objective)
+    model.resume(base, path)
+    return model
+
+
+def pack_tactical_batch(model, data):
+    """Keep the converted feature buffers alive alongside the ABI batch."""
+    h = model.hidden
+    rows = (
+        _Rows(data["Xs"][:, :model.global_size]),
+        _Rows(data["Xa"][:, :model.action_size], owner=data["aowners"], source=data["asource"], bundle=data["abundles"]),
+        _Rows(data["Xsem"], owner=data["semowners"]),
+        _Rows(data["Xe"][:, :-h], owner=data["egroups"], bundle=data["ebundles"]),
+        _Rows(data["Xr"][:, :-2*h], owner=data["rowners"], source=data["rsource"], target=data["rtarget"]),
+        _Rows(data["Xg"][:, :-3*h], owner=data["gowners"], source=data["gsource"], target=data["gtarget"],
+              bundle=data["gbundles"], parent=data["argument_aux"][0]),
+    )
+    return _Batch(*rows, model.groups, len(data["pooled_sem"])), rows
+
+
+def predict_tactical_export(dll, handle, model, reference):
+    """Verify the saved model against the actual Python training feature rows."""
+    data = reference
+    batch, rows = pack_tactical_batch(model, data)
+    predict = dll.cards_native_model_predict_features
+    predict.argtypes = (c.c_void_p, c.POINTER(_Batch), DOUBLE, DOUBLE)
+    predict.restype = c.c_bool
+    logits, values = (np.empty_like(data[key]) for key in ("logits", "values"))
+    if not predict(handle, c.byref(batch), logits.ctypes.data_as(DOUBLE), values.ctypes.data_as(DOUBLE)):
+        raise RuntimeError("The native export rejected the tactical training features")
+    return dict(logits=logits, values=values)
 
 
 def collection_report(directory, completed, total, diagnostics, cutoff_value=None, attempt_fields=ATTEMPT_FIELDS):
@@ -1067,16 +1155,20 @@ def fit(args):
     manifest = json.loads((directory / "dataset.json").read_text(encoding="utf-8"))
     extended = manifest.get("format", 0) >= 3
     schema = manifest.get("schema", 2)
-    if args.archive_epochs:
+    if (args.relation_pooling != "sum" or args.mean_entity_groups or args.value_objective != "mse") and schema not in TACTICAL_SCHEMAS:
+        raise ValueError("Normalized pooling and BCE require Schema 4 or 5 data")
+    for archive in (args.archive_epochs, args.archive_weights):
+        if not archive:
+            continue
         if schema not in TACTICAL_SCHEMAS:
             raise ValueError("Epoch export requires Schema 4 or 5")
-        args.archive_epochs.mkdir(parents=True, exist_ok=False)
     enable_history = extended and args.history
     metadata = manifest.get("transitions", {})
     if args.transition_weight and (schema not in TACTICAL_SCHEMAS or metadata.get("version") != 1
                                    or metadata.get("fields") != list(TRANSITION_FIELDS)):
         raise ValueError("Transition training requires Schema 4 or 5 data collected with --transition-worlds.")
-    if digest(args.library) != manifest["native"]:
+    dataset_library = args.dataset_library or args.library
+    if digest(dataset_library) != manifest["native"]:
         raise ValueError("The native library differs from the build that generated this dataset.")
     training = sorted(directory.glob("train-*.npz"))
     validation = sorted(directory.glob("validation-*.npz"))
@@ -1138,13 +1230,18 @@ def fit(args):
         if not have_labels(training, selected) or not have_labels(validation):
             raise ValueError("Transition training requires labeled positions in both the active training data and validation.")
     dll = bind(args.library)
-    semantics = semantic_bundles(dll)
+    semantics = semantic_bundles(dll if dataset_library.resolve() == args.library.resolve() else bind(dataset_library))
     model_type = TacticalPolicyValueModel if schema in TACTICAL_SCHEMAS else DeepSetsPolicyValueModel
     warm = PolicyValueModel.load(args.warm_start) if args.warm_start else None
-    if warm and (checkpoint_schema(args.warm_start, warm) != schema or warm.hidden != args.hidden):
-        raise ValueError("Warm-start checkpoint must match training schema and hidden width")
-    if args.transition_weight or weighted:
-        model = TransitionPolicyValueModel(transition_weight=args.transition_weight, hidden=args.hidden, seed=args.seed)
+    if warm and (checkpoint_schema(args.warm_start, warm) != schema or warm.hidden != args.hidden
+                 or checkpoint_pooling(args.warm_start) != args.relation_pooling
+                 or checkpoint_mean_entity_groups(args.warm_start) != args.mean_entity_groups
+                 or checkpoint_value_objective(args.warm_start) != args.value_objective):
+        raise ValueError("Warm-start checkpoint must match training schema, hidden width, pooling and value objective")
+    if args.transition_weight or weighted or args.relation_pooling != "sum" or args.mean_entity_groups or args.value_objective == "bce":
+        model = TransitionPolicyValueModel(transition_weight=args.transition_weight, hidden=args.hidden, seed=args.seed,
+                                           relation_pooling=args.relation_pooling, mean_entity_groups=args.mean_entity_groups,
+                                           value_objective=args.value_objective)
         if warm:
             model.resume(warm, args.warm_start)
     else:
@@ -1152,6 +1249,13 @@ def fit(args):
     rng = np.random.default_rng(args.seed)
     options = dict(schema=schema, history=enable_history, value_teacher_weight=args.value_teacher_weight, policy_q_weight=args.policy_q_weight,
                    q_temperature=args.q_temperature, min_q_visits=args.min_q_visits)
+    for archive in (args.archive_epochs, args.archive_weights):
+        if archive:
+            archive.mkdir(parents=True, exist_ok=False)
+
+    def archive_weights(label):
+        if args.archive_weights:
+            (args.archive_weights / f"{label}.npz").write_bytes(training_checkpoint(model, schema))
 
     def validate(epoch, training_metrics=None):
         metrics = []
@@ -1221,12 +1325,14 @@ def fit(args):
         return result
 
     print(f"Deep Sets schema {schema}: {games} train games ({examples} examples), "
-          f"{validation_games} held-out games ({validation_examples} examples).", flush=True)
+          f"{validation_games} held-out games ({validation_examples} examples). Pooling: {args.relation_pooling}.", flush=True)
+    archive_weights("initial")
     metrics = [validate(0)]
     best_loss = float("inf")
     best_epoch = 0
     significant_loss = float("inf")
     stalled = 0
+    updates = 0
     for epoch in range(1, args.epochs + 1):
         losses = dict(policy_loss=0.0, value_loss=0.0, gradient_norm=0.0)
         fitted = 0
@@ -1238,6 +1344,9 @@ def fit(args):
             for start in range(0, len(order), args.batch_size):
                 batch = [shard.item(i) for i in order[start:start + args.batch_size]]
                 metrics_batch = model.train_batch(batch, learning_rate=args.learning_rate)
+                updates += 1
+                if updates in (1, 5):
+                    archive_weights(f"batch-{updates:03}")
                 max_gradient_norm = max(max_gradient_norm, metrics_batch["gradient_norm"])
                 fitted += len(batch)
                 for key in losses:
@@ -1252,9 +1361,10 @@ def fit(args):
             training_metrics.update(transition_loss=transition_loss / labeled_positions, transition_positions=labeled_positions)
         result = validate(epoch, training_metrics)
         metrics.append(result)
+        archive_weights(f"epoch-{epoch:03}")
         if args.archive_epochs:
             flags = (manifest["feature_flags"] | 1) if enable_history else (manifest["feature_flags"] & ~8)
-            export_tactical(model, args.archive_epochs / f"epoch-{epoch:03}.pv", flags, schema)
+            export_tactical(model, args.archive_epochs / f"epoch-{epoch:03}.pv", flags, schema, args.relation_pooling)
         loss = result["policy_cross_entropy"] + result["value_mse"]
         if loss < best_loss:
             best_loss, best_epoch = loss, epoch
@@ -1268,24 +1378,29 @@ def fit(args):
             stalled += 1
         if args.patience and stalled >= args.patience:
             break
+    trained = load_training_model(args.checkpoint)
     if schema in TACTICAL_SCHEMAS:
-        export_tactical(PolicyValueModel.load(args.checkpoint), args.model,
-                        (manifest["feature_flags"] | 1) if enable_history else (manifest["feature_flags"] & ~8), schema)
+        export_tactical(trained, args.model, (manifest["feature_flags"] | 1) if enable_history else
+                        (manifest["feature_flags"] & ~8), schema, args.relation_pooling)
     elif extended:
         export_extended(args.checkpoint, args.model, history=enable_history)
     else:
         export_checkpoint(args.checkpoint, args.model)
-    handle = load_model(dll, args.model.resolve(), (schema,))
-    dll.cards_pooled_model_destroy(handle)
-    trained = PolicyValueModel.load(args.checkpoint)
-    trained._native_library = str(args.library.resolve())
     shard = next(Shard(path, semantics, **options) for path in validation if count([path])[1])
     batch = [shard.item(i) for i in range(min(len(shard), 16))]
     items = [(example.state, example.actions) for example in batch]
     reference = trained._forward(items)
-    native = trained._forward(items, use_native=True)
-    for key in ("logits", "values"):
-        np.testing.assert_allclose(reference[key], native[key], atol=1e-10, rtol=1e-10)
+    handle = load_model(dll, args.model.resolve(), (schema,))
+    try:
+        if schema in TACTICAL_SCHEMAS and hasattr(dll, "cards_native_model_predict_features"):
+            predictions = predict_tactical_export(dll, handle, trained, reference)
+        else:
+            trained._native_library = str(args.library.resolve())
+            predictions = trained._forward(items, use_native=True)
+        for key in ("logits", "values"):
+            np.testing.assert_allclose(reference[key], predictions[key], atol=1e-10, rtol=1e-10)
+    finally:
+        dll.cards_pooled_model_destroy(handle)
     args.checkpoint.with_suffix(".metrics.json").write_text(json.dumps(dict(
         wall_seconds=(perf_counter_ns() - wall_started) / 1e9, cpu_seconds=(process_time_ns() - cpu_started) / 1e9,
         train_games=games, train_examples=examples, validation_games=validation_games,
@@ -1293,7 +1408,8 @@ def fit(args):
         available_training_examples=examples, selected_training_examples=sum(map(len, selected.values())) if selected is not None else examples,
         replay_datasets=replay_datasets, dataset_identity=dataset_identity(manifest),
         replay_capacity=args.replay_capacity, fit_examples=sum(map(len, selected.values())) if selected is not None else examples,
-        validation_examples=validation_examples, encoder=f"schema-{schema}", stopped_early=len(metrics) - 1 < args.epochs,
+        validation_examples=validation_examples, encoder=f"schema-{schema}", relation_pooling=args.relation_pooling,
+        mean_entity_groups=args.mean_entity_groups, value_objective=args.value_objective, stopped_early=len(metrics) - 1 < args.epochs,
         dataset_sha256=digest(directory / "dataset.json"),
         targets=(dict(options, transition_weight=args.transition_weight) if args.transition_weight else options),
         best_epoch=best_epoch, epochs=metrics), indent=2) + "\n", encoding="utf-8")
@@ -1366,6 +1482,11 @@ def main():
     fit_args.add_argument("--replay-capacity", type=int, default=0, help="maximum active training positions (0 uses all data)")
     fit_args.add_argument("--warm-start", type=Path)
     fit_args.add_argument("--archive-epochs", type=Path, help="directory for tactical snapshots after each fitting epoch")
+    fit_args.add_argument("--archive-weights", type=Path, help="archive weights at initialization, batches 1 and 5, and each epoch")
+    fit_args.add_argument("--relation-pooling", choices=RELATION_POOLING, default="sum")
+    fit_args.add_argument("--mean-entity-groups", action="store_true", help="ablate sum pooling within each entity group")
+    fit_args.add_argument("--value-objective", choices=VALUE_OBJECTIVES, default="mse")
+    fit_args.add_argument("--dataset-library", type=Path, help="original collection DLL when evaluating a new inference build")
     fit_args.add_argument("--batch-size", type=count_arg, default=64)
     fit_args.add_argument("--hidden", type=count_arg, default=24)
     fit_args.add_argument("--seed", type=int, default=71)

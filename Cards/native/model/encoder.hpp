@@ -18,6 +18,7 @@
 
 // Python evaluation/search_encoding.py and training/training_features.py, schema 1.
 inline constexpr std::size_t pooled_state_width = 587, pooled_action_width = 3276;
+inline constexpr std::size_t entity_group_count = 12;
 
 /*!
  * @brief Store deck-conditioned card roles and links loaded with a model.
@@ -59,6 +60,8 @@ struct PooledModel {
     bool extended_entities = false, encode_history = false, dynamic_decks = false;
     bool deck_features = true, live_features = true, opponent_features = false;
     bool factorized_requirements = false;
+    cards::detail::RelationPooling relation_pooling = cards::detail::RelationPooling::sum;
+    bool mean_entity_groups = false;
     std::vector<double> semantic_embeddings, argument_semantic_projections;
     std::array<DeckModelProfile, 2> decks;
     mutable std::mutex deck_cache_mutex;
@@ -85,6 +88,9 @@ CARDS_API void cards_pooled_model_destroy(PooledModel* model) noexcept;
 CARDS_API int cards_pooled_predict_v1(const PooledModel* model, const PriorityPosition* position,
     const SearchKnowledge* knowledge, const PriorityAction* actions, std::size_t count, double* logits, double* value) noexcept;
 CARDS_API int cards_native_model_schema(const PooledModel* model) noexcept;
+// Evaluate packed training rows with the same weights and pooling as live inference.
+CARDS_API bool cards_native_model_predict_features(const PooledModel* model, const PolicyValueBatch* batch,
+                                                   double* logits, double* values) noexcept;
 /*!
  * @brief Check model compatibility with the game's deck configuration.
  */

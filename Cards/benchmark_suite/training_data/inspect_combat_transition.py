@@ -32,7 +32,9 @@ def main():
     dll.cards_priority_permanent_facts.restype = c.c_bool
     semantics = native.semantic_bundles(dll)
     base = native.PolicyValueModel.load(args.checkpoint)
-    model = native.TransitionPolicyValueModel(transition_weight=0, hidden=base.hidden, seed=71)
+    model = native.TransitionPolicyValueModel(transition_weight=0, hidden=base.hidden, seed=71,
+                                             relation_pooling=native.checkpoint_pooling(args.checkpoint),
+                                             mean_entity_groups=native.checkpoint_mean_entity_groups(args.checkpoint))
     if not model.resume(base, args.checkpoint):
         raise ValueError("The checkpoint does not contain a trained transition head")
     serra = dll.cards_definition_id(b"Serra Angel", len(b"Serra Angel"))

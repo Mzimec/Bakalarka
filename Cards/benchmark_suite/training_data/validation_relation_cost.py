@@ -23,6 +23,8 @@ def main():
     if (native.digest(library) != config["native"]
             or native.digest(weights) != run["options"]["initial"]["weights_sha256"]):
         raise ValueError("The engine or initial weights differ from the collection")
+    if native.checkpoint_pooling(weights) != "sum" or native.checkpoint_mean_entity_groups(weights):
+        raise ValueError("This historical relation-pruning benchmark uses sum pooling. Use benchmark_pooling_inference.py to compare pooling modes.")
     semantics = native.semantic_bundles(native.bind(library))
     model = native.PolicyValueModel.load(weights)
     model._native_library = str(library)

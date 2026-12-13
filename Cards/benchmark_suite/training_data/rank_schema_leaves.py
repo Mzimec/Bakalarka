@@ -9,15 +9,30 @@ from compare_bounded_positions import BOUNDED, OFFER_MANA, PositionImage, Result
 from profile_schema_latents import correlation, ranks
 
 
-def compare(dll, position, before, history, knowledge, config, models):
+def compare(dll, position, before, history, knowledge, config, models, latents, semantics):
     rows, count, result = (RootRow * 4096)(), c.c_size_t(), Result()
-    if not dll.cards_priority_search_report(position, c.byref(config), BOUNDED, c.byref(result), rows, len(rows), c.byref(count)):
+    if (not dll.cards_priority_search_report(position, c.byref(config), BOUNDED, c.byref(result), rows, len(rows), c.byref(count))
+            or not 0 < count.value <= len(rows)):
         raise RuntimeError(f"Reference search failed on turn {before.turn}")
     actor = dll.cards_priority_actor(position)
     public = dll.cards_priority_public_history(history, position)
     # Freeze the observed prefix for both heads. Counterfactual commits update
     # visible card evidence without appending to the actual game's history.
     prefix = native.PUBLIC_HISTORY.from_buffer_copy(public.contents) if public else None
+    activation = {}
+    for name, model in latents.items():
+        actions = (native._Action * 1)(native._Action.from_buffer_copy(rows[0].action))
+        encoded = native.encode_root(position, c.byref(knowledge), actions, history=prefix, extended=True,
+                                     dtype=native.np.float64, model=models[name])
+        if encoded is None:
+            raise RuntimeError(f"Could not encode the visible root for {name}")
+        features = native.unpack_features(encoded.pop("state").tolist(),
+            {key: (tuple(map(tuple, values.tolist())), indexes.tolist()) for key, (values, indexes) in encoded.items()},
+            semantics, True)
+        data = model._forward([features])
+        activation[name] = dict(entities=len(features[0].entities), relations=len(features[0].relations),
+                                state_saturated=float(native.np.mean(native.np.abs(data["hs"]) >= .99)),
+                                value=float(data["values"][0]))
     mark, key = dll.cards_priority_mark(position), dll.cards_priority_hash(position)
     estimates = {schema: [] for schema in models}
     reference = []
@@ -61,9 +76,12 @@ def compare(dll, position, before, history, knowledge, config, models):
         diff = (values[left] - values[right])[distinct]
         agreement = native.np.sign(diff) == native.np.sign(direction[distinct])
         scores[schema] = dict(rank=correlation(ranks(values), ranks(target)),
+                              value_variance=float(values.var()) if len(values) else None,
+                              value_span=float(native.np.ptp(values)) if len(values) else None,
+                              tied_pairs=int((diff == 0).sum()),
                               pairwise_accuracy=float((agreement.sum() + .5 * (diff == 0).sum()) / len(diff)) if len(diff) else None)
     return dict(reference_trajectories=result.search.trajectories, eligible=eligible, compared=len(reference),
-                scored_pairs=int(distinct.sum()), scores=scores)
+                scored_pairs=int(distinct.sum()), scores=scores, root_activations=activation)
 
 
 def main():
@@ -71,7 +89,11 @@ def main():
     parser.add_argument("--actions", type=Path, required=True)
     parser.add_argument("--library", type=Path, required=True)
     parser.add_argument("--teacher", type=Path, required=True)
-    parser.add_argument("--models", type=Path, required=True)
+    models_arg = parser.add_mutually_exclusive_group(required=True)
+    models_arg.add_argument("--models", type=Path)
+    models_arg.add_argument("--model", type=Path, action="append", help="compare explicit exports, repeatable")
+    parser.add_argument("--latent-checkpoint", type=Path, action="append", default=[],
+                        help="report root saturation for a fitted checkpoint under the same directory as an explicit model")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--turn", type=int, nargs="+", required=True)
     parser.add_argument("--iterations", type=native.count_arg, default=512)
@@ -80,7 +102,7 @@ def main():
     with args.actions.open(encoding="utf-8") as stream:
         archive = json.loads(next(stream))
         events = [json.loads(line) for line in stream]
-    native.initialize(library, None, tuple(archive["budget"]))
+    native.initialize(library, None, tuple(archive["budget"]), extended=bool(args.latent_checkpoint))
     dll = bind_replay(library)
     dll.cards_priority_mark.argtypes, dll.cards_priority_mark.restype = (c.c_void_p,), c.c_size_t
     dll.cards_priority_undo.argtypes, dll.cards_priority_undo.restype = (c.c_void_p, c.c_size_t), c.c_int
@@ -88,8 +110,21 @@ def main():
         c.POINTER(native.PUBLIC_HISTORY), c.POINTER(native._Action), c.c_size_t, c.c_int, native.DOUBLE, native.DOUBLE)
     dll.cards_predict_neural_menu.restype = c.c_int
     teacher = native.load_model(dll, args.teacher.resolve(strict=True))
-    models = {schema: native.load_model(dll, (args.models / f"schema-{schema}/agent.pv").resolve(strict=True), (schema,))
-              for schema in native.TACTICAL_SCHEMAS}
+    paths = ({str(path.parent.name): path for path in args.model} if args.model else
+             {schema: args.models / f"schema-{schema}/agent.pv" for schema in native.TACTICAL_SCHEMAS})
+    if args.model and len(paths) != len(args.model):
+        raise ValueError("Explicit model paths must have distinct parent directory names")
+    models = {name: native.load_model(dll, path.resolve(strict=True)) for name, path in paths.items()}
+    latents = {}
+    for checkpoint in args.latent_checkpoint:
+        name = checkpoint.parent.name
+        if name not in models or name in latents:
+            parser.error("Use a single checkpoint in the same directory as each exported model")
+        model = native.load_training_model(checkpoint)
+        if native.checkpoint_schema(checkpoint, model) != dll.cards_native_model_schema(models[name]):
+            parser.error("Latent checkpoint schema differs from the native export")
+        latents[name] = model
+    semantics = native.semantic_bundles(native._library) if latents else None
     game = native.create_game(archive.get("matchup", ("white", "red")), archive["seed"], archive["starter"], archive["open_lists"])
     game.menu_flags |= OFFER_MANA
     position, history = dll.cards_start_game(c.byref(game)), dll.cards_priority_history_create()
@@ -109,7 +144,7 @@ def main():
             if turn in wanted and event["trajectories"] and event["decision"] == 0:
                 config = native.Config(archive["seed"] + turn, worlds, args.iterations, depth, knowledge, 3,
                                        settlement, teacher, history, 3)
-                rows.append(dict(turn=turn, **compare(dll, position, before, history, knowledge, config, models)))
+                rows.append(dict(turn=turn, **compare(dll, position, before, history, knowledge, config, models, latents, semantics)))
                 wanted.remove(turn)
                 if not wanted:
                     break

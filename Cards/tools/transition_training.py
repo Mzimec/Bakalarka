@@ -12,11 +12,21 @@ TRANSITION_FIELDS = ("own_life", "opponent_life", "own_hand", "opponent_hand",
                      "own_creatures", "opponent_creatures", "own_ready_creatures", "opponent_ready_creatures")
 TRANSITION_SCALE = np.asarray((20, 20, 8, 8, 8, 8, 8, 8), dtype=np.float64)
 HEAD_PARAMETERS = ("wtransition", "btransition")
+RELATION_POOLING = ("sum", "mean", "sqrt", "log-mean")
+VALUE_OBJECTIVES = ("mse", "bce")
 
 
 class TransitionPolicyValueModel(TacticalPolicyValueModel):
-    def __init__(self, *, transition_weight, hidden, seed):
+    def __init__(self, *, transition_weight, hidden, seed, relation_pooling="sum", mean_entity_groups=False,
+                 value_objective="mse"):
         super().__init__(hidden=hidden, seed=seed)
+        if relation_pooling not in RELATION_POOLING:
+            raise ValueError(f"Unknown relation pooling {relation_pooling}")
+        self.relation_pooling = relation_pooling
+        self.mean_entity_groups = mean_entity_groups
+        if value_objective not in VALUE_OBJECTIVES:
+            raise ValueError(f"Unknown value objective {value_objective}")
+        self.value_objective = value_objective
         self.transition_weight = transition_weight
         rng = np.random.default_rng(seed ^ 0x434F4D42)
         self.weights["wtransition"] = rng.normal(0, 0.01 / sqrt(3 * hidden), (3 * hidden, len(TRANSITION_FIELDS)))
@@ -61,6 +71,40 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         state = data["hs"][data["aowners"]]
         action = data["ha"]
         return np.concatenate((state, action, state * action), axis=1)
+
+    def _forward(self, items, *, use_native=False):
+        if self.relation_pooling == "sum" and not self.mean_entity_groups:
+            return super()._forward(items, use_native=use_native)
+        if use_native:
+            raise ValueError("Normalized inference requires a native model exported with pooling metadata")
+        # The reference encoder already gives us the per-state relation sums and
+        # the action embeddings. Only the state projection and output heads use
+        # the changed input, so reuse the rest of that forward pass.
+        data = super()._forward(items)
+        if self.relation_pooling != "sum":
+            counts = data["relation_counts"].astype(np.float64)
+            scale = np.ones_like(counts)
+            present = counts > 0
+            if self.relation_pooling == "mean":
+                scale[present] = 1 / counts[present]
+            elif self.relation_pooling == "sqrt":
+                scale[present] = 1 / np.sqrt(counts[present])
+            else:
+                scale[present] = np.log1p(counts[present]) / counts[present]
+            data["relation_pool"] *= scale[:, None]
+            data["relation_scale"] = scale
+            data["Xs"][:, -self.hidden - 1:-1] = data["relation_pool"]
+        if self.mean_entity_groups:
+            data["group_scale"] = 1 / np.maximum(data["group_counts"].reshape(-1), 1)
+            groups = data["groups"] * data["group_scale"][:, None]
+            data["Xs"][:, self.global_size:self.global_size + self.groups * self.hidden] = groups.reshape(len(items), -1)
+        weights = self.weights
+        state = np.tanh(data["Xs"] @ weights["ws"] + weights["bs"])
+        actions = data["ha"]
+        logits = actions @ weights["wp"] + np.sum(actions * state[data["aowners"]], axis=1) / sqrt(self.hidden)
+        values = np.tanh(state @ weights["wv"] + weights["bv"][0])
+        data.update(hs=state, logits=logits, values=values)
+        return data
 
     def predict_transitions(self, items):
         encoded = self._transition_input(self._forward(items))
@@ -120,7 +164,16 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
             offset += count
 
         state, action, value = data["hs"], data["ha"], data["values"]
-        value_delta = 2 * value_weight * value_weights * (value - targets) * (1 - value ** 2)
+        if self.value_objective == "bce":
+            # sigmoid(2u) == (tanh(u) + 1) / 2. Compute the loss in logit
+            # space so even a confident wrong prediction retains its gradient.
+            logits = 2 * (state @ weights["wv"] + weights["bv"][0])
+            expected = (targets + 1) / 2
+            errors = expected * np.logaddexp(0, -logits) + (1 - expected) * np.logaddexp(0, logits)
+            value_delta = value_weight * value_weights * (value - targets)
+        else:
+            errors = (value - targets) ** 2
+            value_delta = 2 * value_weight * value_weights * (value - targets) * (1 - value ** 2)
         state_grad = value_delta[:, None] * weights["wv"]
         np.add.at(state_grad, data["aowners"], delta[:, None] * action / sqrt(hidden))
         action_grad = delta[:, None] * (weights["wp"] + state[data["aowners"]] / sqrt(hidden))
@@ -159,8 +212,12 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         np.add.at(semantics_grad, data["gbundles"], argument_input[:, argument_base + 2 * hidden:])
         relation_offset = self.global_size + self.groups * (hidden + 1)
         groups = state_input[:, self.global_size:relation_offset - self.groups].reshape((-1, hidden))
+        if "group_scale" in data:
+            groups = groups * data["group_scale"][:, None]
         entity_grad += groups[data["egroups"]]
         relation_grad = state_input[:, relation_offset:relation_offset + hidden][data["rowners"]]
+        if "relation_scale" in data:
+            relation_grad *= data["relation_scale"][data["rowners"], None]
         relation_input = layer("relation", data["Xr"], data["hr"], relation_grad)
         endpoint(data["rsource"], relation_input[:, self.relation_size:self.relation_size + hidden])
         endpoint(data["rtarget"], relation_input[:, self.relation_size + hidden:])
@@ -172,7 +229,7 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
             if name.startswith("w"):
                 grads[name] += weight_decay * weight
                 regularization += weight_decay * float(np.sum(weight ** 2)) / 2
-        value_loss = float(value_weights @ ((value - targets) ** 2))
+        value_loss = float(value_weights @ errors)
         loss = policy_loss + value_weight * value_loss + self.transition_weight * transition_loss + regularization
         return dict(policy_loss=policy_loss, value_loss=value_loss, transition_loss=transition_loss,
                     regularization=regularization, loss=loss), grads

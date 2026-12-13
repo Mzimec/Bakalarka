@@ -16,7 +16,7 @@
 
 namespace cards::detail {
 namespace {
-constexpr int groups = 12, base_globals = 24, action_width = 36;
+constexpr int groups = entity_group_count, base_globals = 24, action_width = 36;
 constexpr auto one = 0.69314718055994530942;  // log1p(1)
 
 struct Range { int begin, end; };
@@ -1489,7 +1489,8 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         const bool ok = predict_embedded(model.weights, encoder.batch(), model.semantic_embeddings, scores, &value,
                                         workspace->prediction, decks, encoder.deck_relation_offset, requirements,
                                         reuse_state, forward_work, projection_options, argument_semantics,
-                                        {workspace->argument_ends, workspace->argument_features});
+                                        {workspace->argument_ends, workspace->argument_features}, model.relation_pooling,
+                                        model.mean_entity_groups);
         const auto forward = finish();
         if (profile) profile->forward_ns += forward;
         if (search_work) search_work->forward_ns += forward;

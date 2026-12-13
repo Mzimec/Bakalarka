@@ -76,6 +76,8 @@ extern "C" CARDS_API bool cards_policy_value_predict(const PolicyValueWeights* w
     const PolicyValueBatch* batch, double* logits, double* values);
 
 namespace cards::detail {
+enum class RelationPooling : std::uint32_t { sum, mean, sqrt_count, log_mean };
+
 struct DeckFeatureEmbeddings {
     std::array<double, 15> globals{};
     std::vector<double> entities, relations;
@@ -141,7 +143,10 @@ bool predict_embedded(const PolicyValueWeights& weights, const PolicyValueBatch&
                       PredictionWorkspace& workspace, std::array<const DeckFeatureEmbeddings*, 2> decks = {},
                       std::size_t deck_relation_offset = 0, SparseRelationView requirements = {},
                       bool reuse_state = false, NeuralForwardWork* work = nullptr, int forward_options = 0,
-                      std::span<const double> argument_semantics = {}, SparseArgumentView sparse_arguments = {});
+                      std::span<const double> argument_semantics = {}, SparseArgumentView sparse_arguments = {},
+                      RelationPooling pooling = RelationPooling::sum, bool mean_entity_groups = false);
+bool predict_rows(const PolicyValueWeights* weights, const PolicyValueBatch* batch,
+                  double* logits, double* values, RelationPooling pooling, bool mean_entity_groups = false);
 double pooled_value(const PolicyValueWeights& weights, std::span<const double> features, std::span<double> hidden);
 double pooled_logit(const PolicyValueWeights& weights, std::span<const double> features,
                     std::span<const double> state_hidden, std::span<double> hidden, double scale);

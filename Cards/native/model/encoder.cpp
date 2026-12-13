@@ -410,7 +410,7 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
         std::uint32_t hidden = 0;
         char magic[8]{};
         if (!file.read(magic, sizeof(magic)) || std::string_view(magic, 7) != "CARDPV0"
-                || magic[7] < '1' || magic[7] > '7'
+                || magic[7] < '1' || magic[7] > '9'
                 || !file.read(reinterpret_cast<char*>(&hidden), sizeof(hidden)) || !hidden || hidden > 1024) return nullptr;
         auto model = std::make_unique<PooledModel>();
         model->schema = magic[7] - '0';
@@ -420,6 +420,15 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
             model->factorized_requirements = model->schema == 7;
             if (!file.read(reinterpret_cast<char*>(&flags), sizeof(flags)) || flags > (model->dynamic_decks ? 15u : 1u)
                     || ((flags & 8u) && !(flags & 1u))) return nullptr;
+            if (model->schema >= 8) {
+                std::uint32_t schema = 0, pooling = 0;
+                if (!file.read(reinterpret_cast<char*>(&schema), sizeof(schema)) || (schema != 4 && schema != 5)
+                        || !file.read(reinterpret_cast<char*>(&pooling), sizeof(pooling)) || (model->schema == 8 && pooling < 1)
+                        || pooling > static_cast<std::uint32_t>(cards::detail::RelationPooling::log_mean)) return nullptr;
+                model->factorized_requirements = schema == 5;
+                model->relation_pooling = static_cast<cards::detail::RelationPooling>(pooling);
+                model->mean_entity_groups = model->schema == 9;
+            }
             model->schema = model->dynamic_decks ? 4 : 2;
             model->extended_entities = true;
             model->encode_history = (flags & 1u) != 0;
@@ -520,6 +529,19 @@ int cards_pooled_predict_v1(const PooledModel* model, const PriorityPosition* po
 
 int cards_native_model_schema(const PooledModel* model) noexcept {
     return model ? (model->factorized_requirements ? 5 : model->schema) : 0;
+}
+
+bool cards_native_model_predict_features(const PooledModel* model, const PolicyValueBatch* batch,
+                                         double* logits, double* values) noexcept {
+    if (!model || model->schema != 4 || !batch || batch->groups != entity_group_count) return false;
+    const auto hidden = model->weights.hidden;
+    const auto widths = cards::detail::model_layer_widths(4, hidden);
+    if (batch->states.width != widths[0] - batch->groups * (hidden + 1) - hidden - 1
+            || batch->actions.width != widths[1] - 3 * hidden || batch->semantics.width != widths[2]
+            || batch->entities.width != widths[3] - hidden || batch->relations.width != widths[4] - 2 * hidden
+            || batch->arguments.width != widths[5] - 3 * hidden) return false;
+    return cards::detail::predict_rows(&model->weights, batch, logits, values, model->relation_pooling,
+                                       model->mean_entity_groups);
 }
 
 /*!

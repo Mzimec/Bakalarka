@@ -1018,25 +1018,29 @@ struct Trial {
 };
 
 Trial search(const Checkpoint& point, const Mode& mode, std::uint32_t seed, int iterations, int worlds, int depth,
-             const PooledModel* model = nullptr) {
+             const PooledModel* model = nullptr, bool complete_plans = false) {
     auto position = load(*point.image);
     const auto key = cards_priority_hash(position.get());
     const auto mark = cards_priority_mark(position.get());
     const SampledSearchConfig settings{seed, worlds, iterations, depth, point.knowledge, mode.selection, 8, model};
     Trial trial;
-    trial.rows.resize(cards_priority_actions(position.get(), nullptr, 0));
+    if (!complete_plans) trial.rows.resize(cards_priority_actions(position.get(), nullptr, 0));
+    std::array<PriorityAction, spell_binding_capacity + 1> plan{};
     std::size_t count = 0;
     const auto start = std::chrono::steady_clock::now();
-    const auto ok = mode.random_candidates == no_target
-        ? cards_priority_search_report(position.get(), &settings, mode.backend,
-                                       &trial.result, trial.rows.data(), trial.rows.size(), &count)
-        : cards_priority_ranked_search_report(position.get(), &settings, mode.random_candidates,
-                                              &trial.result, trial.rows.data(), trial.rows.size(), &count);
+    const auto ok = complete_plans
+        ? cards_priority_choose_plan(position.get(), &settings, mode.backend, &trial.result, plan.data(), plan.size(), &count)
+        : mode.random_candidates == no_target
+            ? cards_priority_search_report(position.get(), &settings, mode.backend,
+                                           &trial.result, trial.rows.data(), trial.rows.size(), &count)
+            : cards_priority_ranked_search_report(position.get(), &settings, mode.random_candidates,
+                                                  &trial.result, trial.rows.data(), trial.rows.size(), &count);
     trial.milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    require(ok && count <= trial.rows.size() && trial.result.search.trajectories == iterations, point.name);
+    require(ok && count <= (complete_plans ? plan.size() : trial.rows.size())
+            && trial.result.search.trajectories == iterations, point.name);
     require(cards_priority_hash(position.get()) == key && cards_priority_mark(position.get()) == mark,
             "search mutated its tactical checkpoint");
-    trial.rows.resize(count);
+    if (!complete_plans) trial.rows.resize(count);
     return trial;
 }
 
@@ -1155,20 +1159,27 @@ void t1_study(const Suite& suite, const PooledModel* model, int iterations, int 
 }
 
 void leaf_value_study(const Suite& suite, const PooledModel* model, int iterations, int worlds, int depth,
-                      int reference_iterations) {
-    constexpr Mode variants[]{
+                      int reference_iterations, bool bounded) {
+    constexpr Mode legacy_variants[]{
         {"material", SearchBackend::ismcts_neural_prior, SearchSelection::neural_puct},
         {"neural", SearchBackend::ismcts, SearchSelection::neural_puct},
         {"playout", SearchBackend::ismcts_greedy_playout, SearchSelection::neural_puct},
         {"mixed", SearchBackend::ismcts_neural_playout, SearchSelection::neural_puct},
     };
+    constexpr Mode bounded_variants[]{
+        {"material", SearchBackend::ismcts_bounded_prior, SearchSelection::neural_puct},
+        {"neural", SearchBackend::ismcts_final_neural_bounded, SearchSelection::neural_puct},
+        {"value-only", SearchBackend::ismcts_bounded_value, SearchSelection::neural_puct},
+        {"heuristic", SearchBackend::ismcts_final_neural_bounded, SearchSelection::heuristic_puct},
+    };
+    const auto variants = bounded ? std::span<const Mode>(bounded_variants) : std::span<const Mode>(legacy_variants);
     constexpr std::uint32_t seeds[]{7, 13, 31, 47, 101, 260, 1201, 2026};
     std::cout << "checkpoint,seed,mode,iterations,depth,worlds,hit,reference_agreement,advances,ms,"
                  "neural_priors,neural_values,value_fallbacks\n" << std::setprecision(9);
     for (const auto& point : suite) {
         for (std::size_t repeat = 0; repeat < std::size(seeds); ++repeat) {
             const auto seed = seeds[repeat];
-            const auto reference = search(point, variants[0], seed, reference_iterations, worlds, depth, model);
+            const auto reference = search(point, variants[0], seed, reference_iterations, worlds, depth, model, bounded);
             const auto report = [&](std::string_view mode, int budget, const Trial& trial) {
                 const auto& result = trial.result;
                 require(result.worlds == reference.result.worlds, "leaf variants admitted different world counts");
@@ -1180,7 +1191,8 @@ void leaf_value_study(const Suite& suite, const PooledModel* model, int iteratio
             };
             for (std::size_t offset = 0; offset < std::size(variants); ++offset) {
                 const auto& variant = variants[(repeat + offset) % std::size(variants)];
-                report(variant.name, iterations, search(point, variant, seed, iterations, worlds, depth, model));
+                const auto* weights = variant.name == "heuristic" ? nullptr : model;
+                report(variant.name, iterations, search(point, variant, seed, iterations, worlds, depth, weights, bounded));
             }
             report("reference", reference_iterations, reference);
         }
@@ -2020,7 +2032,7 @@ int main(int argc, char* argv[]) {
             }
             return 0;
         }
-        bool summary = false;
+        bool summary = false, bounded_leaf = false;
         const bool model_study = compare_leaf_value || murder_trace || compare_rollouts || compare_t1;
         int iterations = 128, worlds = 4, depth = model_study ? 16 : 8, reference_iterations = 12800, trace_seed = 7;
         if (model_study) require(argc >= 3, "the leaf benchmark requires a model path");
@@ -2029,11 +2041,15 @@ int main(int argc, char* argv[]) {
             constexpr auto usage = "usage: cards_tactical_benchmark [--verify | --belief | --paired-glint | --matches | "
                                    "[--head-to-head | --oracle | --oracle-vs-history | --shuffle-worlds | --larger-pool | --root-value-matches] [--seeds N] | "
                                    "[--summary | --root-value-study | --leaf-value-study MODEL | --murder-trace MODEL | --rollout-study MODEL | --t1-study MODEL | --teacher-budgets] "
-                                   "[--iterations N] [--worlds N] [--depth N] [--reference-iterations N] [--seed N]]";
+                                   "[--iterations N] [--worlds N] [--depth N] [--reference-iterations N] [--bounded-leaf] [--seed N]]";
             for (int i = model_study ? 3 : compare_root_value ? 2 : 1; i < argc; ++i) {
                 const std::string_view option(argv[i]);
                 if (option == "--summary") {
                     summary = true;
+                    continue;
+                }
+                if (option == "--bounded-leaf" && compare_leaf_value) {
+                    bounded_leaf = true;
                     continue;
                 }
                 require(i + 1 < argc, usage);
@@ -2090,7 +2106,7 @@ int main(int argc, char* argv[]) {
                 t1_study(suite, model.get(), iterations, worlds, depth, reference_iterations);
             } else {
                 require(reference_iterations >= iterations, "the reference must cover the measured budget");
-                leaf_value_study(suite, model.get(), iterations, worlds, depth, reference_iterations);
+                leaf_value_study(suite, model.get(), iterations, worlds, depth, reference_iterations, bounded_leaf);
             }
             return 0;
         }

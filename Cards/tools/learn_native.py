@@ -59,14 +59,21 @@ def initial_teacher(args, root):
         model = root / "initial.pv"
         if not weights.exists():
             model_type = native.TacticalPolicyValueModel if args.schema in native.TACTICAL_SCHEMAS else native.DeepSetsPolicyValueModel
+            initial_weights = (model_type(hidden=args.hidden, seed=args.seed) if args.relation_pooling == "sum"
+                               and not args.mean_entity_groups and args.value_objective == "mse" else
+                               native.TransitionPolicyValueModel(
+                                   hidden=args.hidden, seed=args.seed, transition_weight=args.transition_weight,
+                                   relation_pooling=args.relation_pooling, mean_entity_groups=args.mean_entity_groups,
+                                   value_objective=args.value_objective))
             temporary = weights.with_suffix(".tmp")
-            temporary.write_bytes(native.training_checkpoint(model_type(hidden=args.hidden, seed=args.seed), args.schema))
+            temporary.write_bytes(native.training_checkpoint(initial_weights, args.schema))
             temporary.replace(weights)
         if not model.exists():
             with TemporaryDirectory(dir=root) as directory:
                 temporary = Path(directory) / "initial.pv"
                 if args.schema in native.TACTICAL_SCHEMAS:
-                    native.export_tactical(native.PolicyValueModel.load(weights), temporary, 1 | (8 * args.opponent_features), args.schema)
+                    native.export_tactical(native.load_training_model(weights), temporary, 1 | (8 * args.opponent_features),
+                                           args.schema, native.checkpoint_pooling(weights))
                 else:
                     native.export_extended(weights, temporary, history=True)
                 temporary.replace(model)
@@ -74,17 +81,20 @@ def initial_teacher(args, root):
     initial = checkpoint(args.initial_model, args.initial_checkpoint)
     if not args.initial_checkpoint:
         return initial
-    model = native.PolicyValueModel.load(args.initial_checkpoint)
-    if native.checkpoint_schema(args.initial_checkpoint, model) != args.schema or model.hidden != args.hidden:
-        raise ValueError("Initial training checkpoint must match the requested schema and width")
+    model = native.load_training_model(args.initial_checkpoint)
+    if (native.checkpoint_schema(args.initial_checkpoint, model) != args.schema or model.hidden != args.hidden
+            or native.checkpoint_pooling(args.initial_checkpoint) != args.relation_pooling
+            or native.checkpoint_mean_entity_groups(args.initial_checkpoint) != args.mean_entity_groups
+            or native.checkpoint_value_objective(args.initial_checkpoint) != args.value_objective):
+        raise ValueError("Initial training checkpoint must match the requested schema, width, pooling and value objective")
     with args.initial_model.open("rb") as stream:
         magic = stream.read(8)
         stream.read(4)  # hidden width is already checked by the round trip below
         flags = int.from_bytes(stream.read(4), "little")
     with TemporaryDirectory(dir=root) as directory:
         export = Path(directory) / "check.pv"
-        if magic in (b"CARDPV06", b"CARDPV07"):
-            native.export_tactical(model, export, flags, args.schema)
+        if magic in (b"CARDPV06", b"CARDPV07", b"CARDPV08", b"CARDPV09"):
+            native.export_tactical(model, export, flags, args.schema, args.relation_pooling)
         elif magic == b"CARDPV05":
             native.export_extended(args.initial_checkpoint, export, bool(flags))
         elif magic == b"CARDPV02":
@@ -186,7 +196,8 @@ def generation(args, root, number, incumbent, best, teacher, previous, reference
         invoke("train_native.py", "train", "--library", args.library, "--data", dataset, "--checkpoint", weights,
                "--model", model, "--epochs", args.epochs, "--patience", args.patience, "--min-delta", args.min_delta,
                "--hidden", args.hidden, "--seed", number + 70, "--replay-capacity", args.replay_capacity,
-               *transition_fit, *replay, *warm_start)
+               "--relation-pooling", args.relation_pooling, "--value-objective", args.value_objective,
+               *(("--mean-entity-groups",) if args.mean_entity_groups else ()), *transition_fit, *replay, *warm_start)
         publish(trained, checkpoint(model, weights))
     candidate = read(trained)
     if (native.digest(Path(candidate["model"])) != candidate["sha256"]
@@ -259,6 +270,12 @@ def run(args):
             options.pop(key)
     if args.shard_size == native.COLLECTION_SHARD_SIZE:
         options.pop("shard_size")
+    if args.relation_pooling == "sum":
+        options.pop("relation_pooling")
+    if not args.mean_entity_groups:
+        options.pop("mean_entity_groups")
+    if args.value_objective == "mse":
+        options.pop("value_objective")
     with run_lock(root):
         created_initial = args.initial_model is None
         initial = initial_teacher(args, root)
@@ -323,6 +340,9 @@ def main():
     holdout.add_argument("--generalization-deck", choices=native.COLORS)
     holdout.add_argument("--generalization-card")
     parser.add_argument("--schema", type=int, choices=(2, *native.TACTICAL_SCHEMAS), default=4)
+    parser.add_argument("--relation-pooling", choices=native.RELATION_POOLING, default="sum")
+    parser.add_argument("--mean-entity-groups", action="store_true")
+    parser.add_argument("--value-objective", choices=native.VALUE_OBJECTIVES, default="mse")
     parser.add_argument("--teacher", choices=(*native.BUILTIN_TEACHERS, *native.LEARNED_TEACHERS), default="puct-neural")
     parser.add_argument("--latest-self-play", action="store_true",
                         help="train the next generation from the latest fitted model while the arena gates deployment")
@@ -356,6 +376,8 @@ def main():
     native.add_exploration_args(parser)
     native.add_collection_limit_args(parser)
     args = parser.parse_args()
+    if (args.relation_pooling != "sum" or args.mean_entity_groups or args.value_objective != "mse") and args.schema not in native.TACTICAL_SCHEMAS:
+        parser.error("Normalized pooling and BCE require Schema 4 or 5")
     args.exploration = native.exploration_options(args, parser)
     if args.cache_menus and (args.schema not in native.TACTICAL_SCHEMAS or args.teacher != "puct-final-bounded"):
         parser.error("--cache-menus requires the schema 4 or 5 puct-final-bounded teacher")

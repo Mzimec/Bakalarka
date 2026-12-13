@@ -32,13 +32,13 @@ def check_ability_associations():
 
 def check(library, weights, exported):
     check_ability_associations()
-    model = native.PolicyValueModel.load(weights)
+    model = native.load_training_model(weights)
     schema = native.checkpoint_schema(weights, model)
     native.initialize(library, exported, (2, 16, 8, 8), True, "uct-uniform-mana", schema=schema)
     dll = native._library
     with exported.open("rb") as stream:
         header = stream.read(16)
-    opponent_features = header[:8] in (b"CARDPV06", b"CARDPV07") and bool(unpack("<I", header[12:16])[0] & 8)
+    opponent_features = header[:8] in (b"CARDPV06", b"CARDPV07", b"CARDPV08", b"CARDPV09") and bool(unpack("<I", header[12:16])[0] & 8)
     semantics = native.semantic_bundles(dll)
     predict = dll.cards_native_predict_with_history
     predict.argtypes = (c.c_void_p, c.c_void_p, c.POINTER(native.Knowledge), c.POINTER(native.PUBLIC_HISTORY),

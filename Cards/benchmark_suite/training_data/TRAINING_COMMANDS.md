@@ -4,6 +4,10 @@ Run these examples from the repository root in PowerShell. Use a fresh
 output folder when changing generation options. The collector resumes
 an interrupted, identical command from completed shards.
 
+The [neural stabilization experiments](MCTS_NEURAL_STABILIZATION.md) describe
+the optional relation and entity-group pooling settings and their paired
+benchmarks.
+
 ## Build and choose the starting checkpoint
 
 ```powershell
