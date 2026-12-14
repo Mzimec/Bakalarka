@@ -1,7 +1,6 @@
 """Fit only the scalar value head and benchmark it against the fixed prior with material leaves."""
 
 import argparse
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -9,42 +8,50 @@ import sys
 from time import perf_counter
 
 from benchmark_fitting import archived_inputs, positive_int, set_threads, write_report
-from compare_fitting_kernels import pick_batches
 from learning_curve import EVALUATOR, budget_options, read
-
-
-HEAD = ("wv", "bv")
+from value_head_diagnostics import (HEAD, SHARED, SHARED_LAYERS, gradient_statistics, initialize_head,
+                                    reset_adam, stage_batches, summarize_gradients, value_head_loss)
 
 
 def gradient_probe(args, native, semantics, model):
-    np = native.np
     model.configure_fitting("combined", semantics)
     scores, shards = {}, {}
-    shared = ("wsem", "bsem", "wentity", "bentity", "wrelation", "brelation", "ws", "bs")
-    for band, rows in pick_batches(args, native).items():
-        for path, _, _ in rows:
-            if path not in shards:
-                shards[path] = native.Shard(path, semantics, schema=5)
-        batch = native.from_shards([(shards[path], index) for path, index, _ in rows], model.groups)
-        _, policy = model.loss_gradients(batch, weight_decay=0, value_weight=0)
-        value_batch = native.FittingBatch(batch.features, [target._replace(policy_weight=0.) for target in batch])
-        _, value = model.loss_gradients(value_batch, weight_decay=0)
-        left, right = (np.concatenate([grads[key].ravel() for key in shared]) for grads in (policy, value))
-        pn, vn = float(np.linalg.norm(left)), float(np.linalg.norm(right))
-        scores[band] = dict(positions=len(batch), policy_positions=sum(target.policy_weight > 0 for target in batch),
-                            value_positions=sum(target.value_weight > 0 for target in batch),
-                            policy_norm=pn, value_norm=vn, shared_cosine=float(left @ right / (pn * vn)) if pn and vn else None)
+    batches = stage_batches(args.data.glob("train-*.npz"), seed=args.seed, scan_shards=args.scan_shards,
+                            batch_size=args.batch_size, batches_per_stage=args.gradient_batches)
+    if not batches:
+        raise ValueError("No archived training positions for gradient diagnostics")
+    layers = {"shared": SHARED, **SHARED_LAYERS}
+    for band, groups in batches.items():
+        measured = []
+        for rows in groups:
+            for path, _ in rows:
+                if path not in shards:
+                    shards[path] = native.Shard(path, semantics, schema=5)
+            batch = native.from_shards([(shards[path], index) for path, index in rows], model.groups)
+            # Exclude auxiliary transition supervision from both task gradients.
+            policy_batch = native.FittingBatch(batch.features, [target._replace(transition=None) for target in batch])
+            value_batch = native.FittingBatch(batch.features, [target._replace(policy_weight=0., transition=None)
+                                                                for target in batch])
+            _, policy = model.loss_gradients(policy_batch, weight_decay=0, value_weight=0)
+            _, value = model.loss_gradients(value_batch, weight_decay=0)
+            measured.append(dict(positions=len(batch), policy_positions=sum(int(target.policy_weight > 0) for target in batch),
+                                 value_positions=sum(int(target.value_weight > 0) for target in batch),
+                                 joint_positions=sum(int(target.policy_weight > 0 and target.value_weight > 0) for target in batch),
+                                 layers={name: gradient_statistics(policy, value, keys) for name, keys in layers.items()}))
+        scores[band] = dict(batches=measured, summary={name: summarize_gradients([row["layers"][name] for row in measured])
+                                                      for name in layers})
     args.output.mkdir(parents=True, exist_ok=False)
-    write_report(args.output / "summary.json", dict(seed=args.seed, checkpoint_sha256=native.digest(args.checkpoint),
-                                                     parameters=shared, scores=scores))
-
+    write_report(args.output / "summary.json", dict(schema_version=2, seed=args.seed,
+                 checkpoint_sha256=native.digest(args.checkpoint), batch_size=args.batch_size,
+                 scan_shards=args.scan_shards, batches_per_stage=args.gradient_batches,
+                 parameters=layers, scores=scores))
 
 def archive_rows(args, native, semantics, model, directories, split):
     np = native.np
     paths = [path for directory in directories for path in sorted(directory.glob(f"{split}-*.npz"))]
     selected = native.fair_replay_rows(paths, args.capacity, args.seed) if split == "train" and args.capacity else None
     states, outcomes, phases, matchups = [], [], [], []
-    parity_batch = None
+    parity_groups = {}
     for index, path in enumerate(paths):
         if selected is not None and index not in selected:
             continue
@@ -55,8 +62,17 @@ def archive_rows(args, native, semantics, model, directories, split):
         for start in range(0, len(rows), args.batch_size):
             batch_rows = rows[start:start + args.batch_size]
             batch = native.from_shards([(shard, i) for i in batch_rows], model.groups)
-            if split == "validation" and parity_batch is None and len(batch.features["actions"]):
-                parity_batch = [shard.item(i) for i in batch_rows[:16]]
+            if split == "validation":
+                matchup = path.stem.rsplit("-", 1)[0].removeprefix("validation-")
+                offsets = shard.data["actions_offsets"]
+                for i in batch_rows:
+                    if offsets[i + 1] <= offsets[i]:
+                        continue
+                    turn = shard.data["turn"][i]
+                    band = 0 if turn <= 10 else 1 if turn <= 25 else 2
+                    examples = parity_groups.setdefault((matchup, band), [])
+                    if len(examples) < 2:
+                        examples.append(shard.item(i))
             features = batch.features.copy()
             for name in ("actions", "arguments", "asource", "aowners", "abundles", "gowners", "gsource", "gtarget", "gbundles", "parents"):
                 features[name] = features[name][:0]
@@ -68,25 +84,16 @@ def archive_rows(args, native, semantics, model, directories, split):
                 matchups.extend([path.stem.rsplit("-", 1)[0].removeprefix("validation-")] * len(batch_rows))
     if not states:
         raise ValueError(f"No usable positions in the {split} split")
+    parity_batch = [example for group in parity_groups.values() for example in group]
     return np.concatenate(states), np.concatenate(outcomes), np.asarray(phases), np.asarray(matchups), parity_batch
-
-
-def value_loss(np, model, arrays, weight_decay, value_weight):
-    state, target = arrays
-    value = np.tanh(state @ model.weights["wv"] + model.weights["bv"][0])
-    error = value - target
-    grad = 2 * value_weight / len(state) * error * (1 - value ** 2)
-    penalty = weight_decay * (model.weights["wv"] ** 2).sum() / 2
-    mse = (error ** 2).mean()
-    return dict(value_loss=float(mse), loss=float(value_weight * mse + penalty)), {
-        "wv": state.T @ grad + weight_decay * model.weights["wv"], "bv": np.asarray([grad.sum()])}
 
 
 def diagnostics(np, values, truth, phases, matchups):
     def summary(mask):
         estimates, actual = values[mask], truth[mask]
-        return dict(positions=len(actual), terminal_mse=float(np.mean((estimates - actual) ** 2)),
-                    predicted_score=float(np.mean((estimates + 1) / 2)), observed_score=float(np.mean((actual + 1) / 2)))
+        mse = float(np.mean((estimates - actual) ** 2))
+        return dict(positions=len(actual), terminal_mse=mse, brier=mse / 4,
+                    value_std=float(np.std(estimates)), predicted_score=float(np.mean((estimates + 1) / 2)), observed_score=float(np.mean((actual + 1) / 2)))
 
     counts = np.minimum(9, np.asarray((values + 1) * 5, dtype=int))
     return dict(**summary(np.ones(len(values), dtype=bool)),
@@ -136,23 +143,28 @@ def run(args):
     started = perf_counter()
     states, labels, *_ = archive_rows(args, native, semantics, model, replay, "train")
     val_states, truth, phases, matchups, parity_batch = archive_rows(args, native, semantics, model, [args.data], "validation")
-    if parity_batch is None:
+    if not parity_batch:
         raise ValueError("A validation action menu is required to verify policy parity")
     parity_items = [(example.state, example.actions) for example in parity_batch]
     model.configure_fitting("reference", semantics)
-    expected_logits = model._forward(parity_items)["logits"]
+    reference_features = model._forward(parity_items)
+    expected_logits = reference_features["logits"].copy()
+    expected_values = reference_features["values"].copy()
+    del reference_features
     packing_seconds = perf_counter() - started
 
     def score():
         return diagnostics(np, np.tanh(val_states @ model.weights["wv"] + model.weights["bv"][0]), truth, phases, matchups)
 
+    original_validation = score()
+    initialize_head(model, args.head_init, args.seed)
     history = [score()]
     best = history[0]["terminal_mse"]
     best_epoch = 0
     checkpoint = args.output / "checkpoint.npz"
     native.atomic_bytes(checkpoint, native.training_checkpoint(model, 5))
     def head_gradients(batch, *, weight_decay, value_weight):
-        return value_loss(np, model, batch, weight_decay, value_weight)
+        return value_head_loss(model.weights, *batch, weight_decay=weight_decay, value_weight=value_weight)
 
     model.loss_gradients = head_gradients
     rng = np.random.default_rng(args.seed)
@@ -174,18 +186,30 @@ def run(args):
             np.testing.assert_array_equal(selected.weights[key], original[key])
     features = selected._forward(parity_items)
     np.testing.assert_array_equal(features["logits"], expected_logits)
+    # The refit uses head-only Adam updates; do not publish their global step as
+    # if it described a joint-training optimizer. The selected weights are unchanged.
+    reset_adam(selected)
+    native.atomic_bytes(checkpoint, native.training_checkpoint(selected, 5))
     export = args.output / "candidate.pv"
     native.export_tactical(selected, export, flags, 5)
     dll = native.bind(args.library)
-    handle = native.load_model(dll, export)
-    try:
-        native_values = native.predict_tactical_export(dll, handle, selected, features)
-        for key in ("values", "logits"):
-            np.testing.assert_allclose(native_values[key], features[key], atol=1e-10, rtol=1e-10)
-    finally:
-        dll.cards_pooled_model_destroy(handle)
+    native_predictions = {}
+    for label, path, values in (("original", args.model, expected_values), ("refitted", export, features["values"])):
+        handle = native.load_model(dll, path)
+        try:
+            prediction = native.predict_tactical_export(dll, handle, selected, features)
+            np.testing.assert_allclose(prediction["values"], values, atol=1e-10, rtol=1e-10)
+            np.testing.assert_allclose(prediction["logits"], expected_logits, atol=1e-10, rtol=1e-10)
+            native_predictions[label] = prediction["logits"]
+        finally:
+            dll.cards_pooled_model_destroy(handle)
+    np.testing.assert_array_equal(native_predictions["original"], native_predictions["refitted"])
     report = dict(train_positions=len(states), validation_positions=len(truth), packing_seconds=packing_seconds,
                   fit_wall_seconds=perf_counter() - started, selected_epoch=best_epoch, validation=history,
+                  head_initialization=args.head_init, seed=args.seed, optimizer="fresh_adam_head_only",
+                  checkpoint_optimizer="reset", original_validation=original_validation,
+                  parity_positions=len(parity_items), parity_logits=len(expected_logits),
+                  policy_logits_unchanged_python=True, policy_logits_unchanged_native=True,
                   original_model_sha256=native.digest(args.model), selected_model_sha256=native.digest(export))
     write_report(args.output / "fit-summary.json", report)
     if args.arena_pairs:
@@ -203,6 +227,9 @@ def main():
     parser.add_argument("--model", type=Path, help="original native export for the frozen value arena")
     parser.add_argument("--gradient-probe", action="store_true", help="compare policy and value gradient directions without fitting")
     parser.add_argument("--scan-shards", type=positive_int, default=12)
+    parser.add_argument("--gradient-batches", type=positive_int, default=8, help="maximum disjoint batches per turn band")
+    parser.add_argument("--head-init", choices=("existing", "random"), default="existing",
+                        help="initial value-head weights; both lanes start with fresh Adam moments")
     parser.add_argument("--capacity", type=int, default=0)
     parser.add_argument("--learning-rate", type=float, default=.00025)
     parser.add_argument("--arena-pairs", type=int, default=0)
