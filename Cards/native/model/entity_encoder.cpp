@@ -461,6 +461,7 @@ void prepare_entity_model(PooledModel& model) {
  */
 struct EntityWorkspace {
     Rows state{0}, entities{0}, relations{0}, actions{0}, arguments{0};
+    LeafInferenceStatus failure = LeafInferenceStatus::projection_rejected;
     RequirementRelations requirements;
     std::vector<LiveCard> visible;
     std::vector<LiveLink> links;
@@ -476,6 +477,7 @@ struct EntityWorkspace {
     }
 
     void reset(const EntityWidths& widths) {
+        failure = LeafInferenceStatus::projection_rejected;
         state.clear();
         state.width = widths.globals;
         entities.clear();
@@ -495,6 +497,15 @@ struct EntityWorkspace {
 
 PooledInference::PooledInference() = default;
 PooledInference::~PooledInference() = default;
+
+std::span<const double> PooledInference::state_embedding() const noexcept {
+    if (!entity_workspace || entity_workspace->failure != LeafInferenceStatus::ok) return {};
+    return entity_workspace->prediction.states;
+}
+
+LeafInferenceStatus PooledInference::failure_stage() const noexcept {
+    return entity_workspace ? entity_workspace->failure : LeafInferenceStatus::unsupported_request;
+}
 
 // Relations and action arguments use the visible entity indices from this decision.
 struct EntityEncoder {
@@ -569,7 +580,10 @@ struct EntityEncoder {
      * Build state features and index visible entities before adding any action rows.
      */
     bool board(const PublicHistorySummary* history, bool reuse_decks = false) {
-        if (!view.supported) return false;
+        if (!view.supported) {
+            workspace.failure = view.failure;
+            return false;
+        }
         const auto boundary = p.current_decision();
         int request = -1;
         switch (boundary) {
@@ -581,12 +595,20 @@ struct EntityEncoder {
         case Decision::trigger_order: if (model.extended_entities) request = 14; break;
         case Decision::trigger_target: if (model.extended_entities) request = 16; break;
         case Decision::discard:
-            if (p.fields[decision_remaining] != 1 || p.next_in_mask(p.layout.discarded, no_target) >= 0) return false;
+            if (p.fields[decision_remaining] != 1 || p.next_in_mask(p.layout.discarded, no_target) >= 0) {
+                workspace.failure = LeafInferenceStatus::partial_discard;
+                return false;
+            }
             request = 6;
             break;
-        default: return false;
+        default:
+            workspace.failure = LeafInferenceStatus::unsupported_request;
+            return false;
         }
-        if (request < 0) return false;
+        if (request < 0) {
+            workspace.failure = LeafInferenceStatus::unsupported_request;
+            return false;
+        }
         auto globals = state.append();
         std::copy_n(view.state.begin(), base_globals, globals.begin());
         globals[base_globals + request] = one;
@@ -1507,6 +1529,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
                           (projection_options & neural_sparse_arguments) != 0,
                           (forward_options & neural_detailed_profile) ? forward_work : nullptr);
     if (!encoder.board(history, true)) return false;
+    workspace->failure = LeafInferenceStatus::forward_rejected;
     if (search_work) search_work->state_encoding_ns += finish();
     const std::array decks{encoder.cached_decks[0].get(), encoder.cached_decks[1].get()};
     const auto requirements = encoder.relation_requirements.view();
@@ -1533,7 +1556,9 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         return ok;
     };
     if (menu.empty()) {
-        return predict_chunk(nullptr, false);
+        const bool ok = predict_chunk(nullptr, false);
+        if (ok) workspace->failure = LeafInferenceStatus::ok;
+        return ok;
     }
     // Bound argument rows while sharing the board projection and value across action chunks.
     constexpr std::size_t action_chunk = 32;
@@ -1548,6 +1573,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         }
         if (!predict_chunk(logits.data() + start, start != 0 && !(forward_options & neural_repeat_board))) return false;
     }
+    workspace->failure = LeafInferenceStatus::ok;
     return true;
 }
 

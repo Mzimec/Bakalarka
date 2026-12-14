@@ -380,7 +380,8 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                       std::uint32_t exploration_seats = 0, bool tiered_budget = false,
                       const CandidateSearchOptions* candidate_options = nullptr,
                       const double* neural_leaf_weights = nullptr,
-                      NativeLeafScoreObserver leaf_observer = nullptr) noexcept {
+                      NativeLeafScoreObserver leaf_observer = nullptr,
+                      NativeLeafEmbeddingObserver embedding_observer = nullptr) noexcept {
     if (!game || !agents || !output || max_turns < 1 || max_decisions < 1
             || (report_roots != 0 && (report_roots != 1 || !(observer || training || history_training)))
             || (external_seat != 0 && !supported_agent(agents[0]))
@@ -608,7 +609,8 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                                             bounded ? root_exploration : nullptr, bounded ? &policy_choice : nullptr,
                                             candidate_options ? candidate_options[actor] : CandidateSearchOptions{},
                                             nullptr, nullptr, neural_default_forward,
-                                            neural_leaf_weights ? neural_leaf_weights[actor] : 1.0, leaf_observer, context)) break;
+                                            neural_leaf_weights ? neural_leaf_weights[actor] : 1.0, leaf_observer, context,
+                                            embedding_observer, report.decisions[0] + report.decisions[1])) break;
                     bounded_plan_actor = bounded ? actor : no_target;
                     search = result.summary;
                     if (choice_match) {
@@ -852,6 +854,21 @@ int cards_play_candidate_leaf_probe(const GameConfig* game, const MatchAgent* ag
     return play_match(game, agents, max_turns, max_decisions, output, nullptr, nullptr, context, 0,
                       no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
                       no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, seat_options, nullptr, observer);
+}
+
+int cards_play_candidate_embedding_probe(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, const CandidateSearchOptions* seat_options,
+        NativeLeafEmbeddingObserver observer, void* context) noexcept {
+    if (!agents || !seat_options || !observer || !valid_candidate_options(seat_options[0])
+            || !valid_candidate_options(seat_options[1])) return 0;
+    for (const int seat : {0, 1}) {
+        if (agents[seat].backend != SearchBackend::ismcts_final_neural_bounded || !agents[seat].model
+            || cards_native_model_schema(agents[seat].model) != 5) return 0;
+    }
+    return play_match(game, agents, max_turns, max_decisions, output, nullptr, nullptr, context, 0,
+                      no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                      no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, seat_options,
+                      nullptr, nullptr, observer);
 }
 
 int cards_play_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,

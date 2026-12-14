@@ -101,6 +101,8 @@ PooledEncoder::PooledEncoder(const PriorityPosition& p, int actor, const SearchK
     }
     if (f[layer_change_count] || f[draft_spell] || extended_stack) {
         supported = false;
+        failure = f[layer_change_count] ? LeafInferenceStatus::layer_change
+            : f[draft_spell] ? LeafInferenceStatus::draft_spell : LeafInferenceStatus::extended_stack;
         return;
     }
     const auto stage = f[phase];
@@ -173,6 +175,8 @@ PooledEncoder::PooledEncoder(const PriorityPosition& p, int actor, const SearchK
             if ((!allow_temporary && (f[p.layout.temporary + card] || p.temporary_toughness(card)
                     || p.temporary_keywords(card))) || (p.layout.untap_storage && p.has_bit(p.layout.skip_untap, card))) {
                 supported = false;
+                failure = p.layout.untap_storage && p.has_bit(p.layout.skip_untap, card)
+                    ? LeafInferenceStatus::skipped_untap : LeafInferenceStatus::temporary_effect;
                 return;
             }
             if (stats[power_known] && stats[toughness_known]) {

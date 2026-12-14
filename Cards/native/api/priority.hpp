@@ -673,6 +673,23 @@ struct NativeLeafScoreSample {
 };
 using NativeLeafScoreObserver = void (*)(void*, const NativeLeafScoreSample*);
 
+enum class LeafInferenceStatus : std::int32_t {
+    ok, projection_rejected, forward_rejected, nonfinite_value, unsupported_request,
+    partial_discard, layer_change, draft_spell, extended_stack, temporary_effect, skipped_untap
+};
+// Diagnostic ABI, separate from the original score-only callback.
+// embedding is borrowed until the callback returns; null on failed inference.
+struct NativeLeafEmbeddingSample {
+    std::int32_t turn, phase, decision, viewer, actor;
+    std::int32_t root_id, root_turn, root_phase, root_decision;
+    std::int32_t trajectory, world_index, tree_depth, first_edge;
+    LeafInferenceStatus status;
+    double material, neural;
+    const double* embedding;
+    std::size_t embedding_size;
+};
+using NativeLeafEmbeddingObserver = void (*)(void*, const NativeLeafEmbeddingSample*);
+
 struct UctExperimentWork {
     std::int64_t reuse_searches, reuse_matches, reuse_orderings;
     std::int64_t terminal_probes, terminal_proofs, terminal_cache_hits;
@@ -985,6 +1002,9 @@ CARDS_API int cards_priority_material_score(const PriorityPosition* position, in
 // Diagnostic only. Observe both scores at nonterminal sampled leaves while still backing up the neural value.
 CARDS_API int cards_play_candidate_leaf_probe(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, const CandidateSearchOptions* seat_options, NativeLeafScoreObserver observer, void* context) noexcept;
+// Observe final nonterminal leaf attempts, including failures, with the exact value-head input.
+CARDS_API int cards_play_candidate_embedding_probe(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+    NativeMatchReport* output, const CandidateSearchOptions* seat_options, NativeLeafEmbeddingObserver observer, void* context) noexcept;
 /*! @brief Lend the live root, actor knowledge and canonical action visits before committing a searched move. */
 CARDS_API int cards_play_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, NativeTrainingObserver observer, void* context) noexcept;

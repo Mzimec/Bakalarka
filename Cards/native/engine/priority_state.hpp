@@ -349,7 +349,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         CandidateSearchOptions candidate_options = {}, CandidateSearchWork* candidate_work = nullptr,
                         NeuralSearchWork* neural_work = nullptr, int forward_options = neural_default_forward,
                         double neural_leaf_weight = 1.0, NativeLeafScoreObserver leaf_observer = nullptr,
-                        void* leaf_context = nullptr);
+                        void* leaf_context = nullptr, NativeLeafEmbeddingObserver embedding_observer = nullptr,
+                        int diagnostic_root_id = -1);
 struct InformationView;
 class CombatOrdering;
 struct PooledEncoder;

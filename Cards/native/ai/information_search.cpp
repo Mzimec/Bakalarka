@@ -2709,7 +2709,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         int random_candidates, const SelfPlayExploration* exploration, PriorityAction* policy_choice,
                         CandidateSearchOptions candidate_options, CandidateSearchWork* candidate_work,
                         NeuralSearchWork* neural_work, int forward_options, double neural_leaf_weight,
-                        NativeLeafScoreObserver leaf_observer, void* leaf_context) {
+                        NativeLeafScoreObserver leaf_observer, void* leaf_context,
+                        NativeLeafEmbeddingObserver embedding_observer, int diagnostic_root_id) {
     const bool terminal_uct = terminal_rollout_uct(backend, config);
     if ((experimental_uct_backend(backend) || backend == SearchBackend::ismcts_uct_terminal_greedy)
             && !terminal_uct) return false;
@@ -3003,15 +3004,30 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         && backend != SearchBackend::ismcts_bounded_prior
         && backend != SearchBackend::ismcts_greedy_playout
         && (!final_only || backend == SearchBackend::ismcts_final_neural_value || bounded);
-    const auto evaluate = [&](PriorityPosition& world, const InformationView& view, Word previous_choice) {
+    const auto evaluate = [&](PriorityPosition& world, const InformationView& view, Word previous_choice,
+                              int diagnostic_iteration = -1, int diagnostic_world = -1,
+                              int diagnostic_depth = 0, int diagnostic_edge = -1) {
         if (world.fields[lost_players]) return terminal_reward(world.fields[lost_players], observer);
         double score;
         if (neural_value) {
             SearchStageTimer timing(candidate_work, &CandidateSearchWork::value);
-            if ((config.model->schema >= 2 || world.current_decision() == Decision::priority)
-                    && inference->predict(*config.model, world, observer, view.encoder_knowledge(), {}, &view.public_features,
-                                          candidate_work, forward_work, forward_options)
-                    && std::isfinite(inference->value)) {
+            const bool supported = config.model->schema >= 2 || world.current_decision() == Decision::priority;
+            const bool predicted = supported && inference->predict(*config.model, world, observer, view.encoder_knowledge(), {},
+                                         &view.public_features, candidate_work, forward_work, forward_options);
+            const bool finite = predicted && std::isfinite(inference->value);
+            if (embedding_observer && diagnostic_iteration >= 0) {
+                const auto status = !supported ? LeafInferenceStatus::unsupported_request
+                    : !predicted ? inference->failure_stage()
+                    : !finite ? LeafInferenceStatus::nonfinite_value : LeafInferenceStatus::ok;
+                const auto embedding = finite ? inference->state_embedding() : std::span<const double>{};
+                const NativeLeafEmbeddingSample sample{world.fields[turn], world.fields[phase],
+                    code(world.current_decision()), observer, world.actor(), diagnostic_root_id,
+                    position.fields[turn], position.fields[phase], code(position.current_decision()),
+                    diagnostic_iteration, diagnostic_world, diagnostic_depth, diagnostic_edge, status,
+                    world.material_value(observer), finite ? inference->value : 0., embedding.data(), embedding.size()};
+                embedding_observer(leaf_context, &sample);
+            }
+            if (finite) {
                 ++summary.neural_values;
                 score = inference->value;
                 if (leaf_observer || neural_leaf_weight != 1.0) {
@@ -3557,7 +3573,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         }
         if (trace) trace->leaf = GreedyTraceStage::leaf_start;
         const auto leaf_predictions = summary.neural_values;
-        double score = terminal_score ? *terminal_score : evaluate(world, view, previous_choice);
+        const int first_edge = embedding_observer && path_size && path[0].first == 0
+            ? static_cast<int>(path[0].second) : -1;
+        double score = terminal_score ? *terminal_score : evaluate(world, view, previous_choice,
+            iteration, sample, path_size, first_edge);
         if (neural_inputs && summary.neural_values > leaf_predictions) {
             const auto key = neural_input();
             ++neural_work->leaf_predictions;

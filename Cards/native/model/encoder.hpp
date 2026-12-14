@@ -145,6 +145,7 @@ struct PooledEncoder {
 
     std::array<double, pooled_state_width> state{};
     bool supported = true;
+    LeafInferenceStatus failure = LeafInferenceStatus::ok;
 
 private:
     friend struct EntityEncoder;
@@ -170,6 +171,9 @@ struct PooledInference {
                  NeuralForwardWork* forward_work = nullptr, int forward_options = neural_default_forward);
     std::vector<double> logits;
     double value = 0;
+    // Borrowed state embedding from the most recent successful entity inference.
+    std::span<const double> state_embedding() const noexcept;
+    LeafInferenceStatus failure_stage() const noexcept;
 
 private:
     std::array<double, pooled_action_width> action_row;
