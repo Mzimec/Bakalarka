@@ -2558,6 +2558,7 @@ struct CachedMenu {
 struct UctSelectionOptions {
     bool lower_exploration, tuned, fpu;
     std::vector<double> squares, parent_totals;
+    double puct_multiplier = 1.0;
 };
 
 /*!
@@ -2605,6 +2606,7 @@ const Candidate& pick(Index parent, const Node& node, std::vector<Edge>& edges, 
         double bonus = selection != SearchSelection::uct
             ? exploration * (weighted ? candidate.prior : 1.0) / (1 + edge.visits)
             : (options.lower_exploration ? 0.8 * std::sqrt(frequency) : std::sqrt(2.0 * frequency));
+        if (selection == SearchSelection::neural_puct) bonus *= options.puct_multiplier;
         const auto* backup = static_cast<std::size_t>(candidate.edge) < backups.size() ? &backups[candidate.edge] : nullptr;
         double mean = backup && backup->has_successor() ? backup->total / backup->samples
             : edge.visits ? edge.total / edge.visits : options.parent_totals[parent] / node.visits;
@@ -2710,7 +2712,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         CandidateSearchOptions candidate_options, CandidateSearchWork* candidate_work,
                         NeuralSearchWork* neural_work, int forward_options, double neural_leaf_weight,
                         NativeLeafScoreObserver leaf_observer, void* leaf_context,
-                        NativeLeafEmbeddingObserver embedding_observer, int diagnostic_root_id) {
+                        NativeLeafEmbeddingObserver embedding_observer, int diagnostic_root_id,
+                        double value_scale, double puct_multiplier) {
     const bool terminal_uct = terminal_rollout_uct(backend, config);
     if ((experimental_uct_backend(backend) || backend == SearchBackend::ismcts_uct_terminal_greedy)
             && !terminal_uct) return false;
@@ -3039,6 +3042,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                     }
                     if (neural_leaf_weight != 1.0) score = std::lerp(material, score, neural_leaf_weight);
                 }
+                // Diagnostic scaling never changes terminal rewards or inference failures.
+                score *= value_scale;
             } else {
                 ++summary.heuristic_values;
                 score = world.material_value(observer);
@@ -3255,7 +3260,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     const bool robust = backend == SearchBackend::ismcts_uct_robust || backend == SearchBackend::ismcts_uct_c04_robust;
     UctSelectionOptions selection_options{
         backend == SearchBackend::ismcts_uct_c04 || backend == SearchBackend::ismcts_uct_c04_robust,
-        backend == SearchBackend::ismcts_uct_tuned, backend == SearchBackend::ismcts_uct_fpu, {}, {}};
+        backend == SearchBackend::ismcts_uct_tuned, backend == SearchBackend::ismcts_uct_fpu, {}, {}, puct_multiplier};
     if (selection_options.fpu) selection_options.parent_totals.push_back(0);
     const bool adaptive = backend == SearchBackend::ismcts_uct_adaptive;
     const bool paired_finish = backend == SearchBackend::ismcts_uct_paired && root_menu.size() > 1

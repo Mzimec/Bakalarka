@@ -997,6 +997,11 @@ CARDS_API int cards_play_candidate_match(const GameConfig* game, const MatchAgen
 CARDS_API int cards_play_candidate_value_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, NativeDecisionObserver observer, void* context, std::int64_t budget_ns,
     const CandidateSearchOptions* seat_options, const double* neural_leaf_weights) noexcept;
+// Match-only experiment: scale successful neural leaves, leaving terminals and fallbacks intact.
+CARDS_API int cards_play_candidate_scaling_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+    NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+    const CandidateSearchOptions* seat_options, const double* value_scales,
+    const double* puct_multipliers, int report_roots) noexcept;
 // Score a diagnostic position with the same evaluator used for material leaves.
 CARDS_API int cards_priority_material_score(const PriorityPosition* position, int perspective, double* score) noexcept;
 // Diagnostic only. Observe both scores at nonterminal sampled leaves while still backing up the neural value.

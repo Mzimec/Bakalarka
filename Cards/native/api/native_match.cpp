@@ -381,7 +381,9 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                       const CandidateSearchOptions* candidate_options = nullptr,
                       const double* neural_leaf_weights = nullptr,
                       NativeLeafScoreObserver leaf_observer = nullptr,
-                      NativeLeafEmbeddingObserver embedding_observer = nullptr) noexcept {
+                      NativeLeafEmbeddingObserver embedding_observer = nullptr,
+                      const double* value_scales = nullptr, const double* puct_multipliers = nullptr,
+                      bool scaling_roots = false) noexcept {
     if (!game || !agents || !output || max_turns < 1 || max_decisions < 1
             || (report_roots != 0 && (report_roots != 1 || !(observer || training || history_training)))
             || (external_seat != 0 && !supported_agent(agents[0]))
@@ -599,7 +601,9 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                     root_rows.clear();
                     const auto deadline = started + std::chrono::nanoseconds(budget_ns);
                     SimulatorChoiceWork choices{};
-                    if (!information_search(*position, config, result, report_roots ? &root_rows : nullptr,
+                    // Diagnostic rows do not switch the match's pregame dispatch to training mode.
+                    const bool retain_rows = report_roots || (scaling_roots && bounded);
+                    if (!information_search(*position, config, result, retain_rows ? &root_rows : nullptr,
                                             backend, &plan, nullptr, 0, nullptr, nullptr, nullptr,
                                             budget_ns ? &deadline : nullptr, !report_roots || bounded,
                                             reuse_work ? &reuse_work[actor].experiment : experiment ? &experiment[actor] : nullptr,
@@ -610,7 +614,9 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                                             candidate_options ? candidate_options[actor] : CandidateSearchOptions{},
                                             nullptr, nullptr, neural_default_forward,
                                             neural_leaf_weights ? neural_leaf_weights[actor] : 1.0, leaf_observer, context,
-                                            embedding_observer, report.decisions[0] + report.decisions[1])) break;
+                                            embedding_observer, report.decisions[0] + report.decisions[1],
+                                            value_scales ? value_scales[actor] : 1.0,
+                                            puct_multipliers ? puct_multipliers[actor] : 1.0)) break;
                     bounded_plan_actor = bounded ? actor : no_target;
                     search = result.summary;
                     if (choice_match) {
@@ -835,6 +841,25 @@ int cards_play_candidate_value_match(const GameConfig* game, const MatchAgent* a
     return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
                       no_target, nullptr, budget_ns, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
                       no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, seat_options, neural_leaf_weights);
+}
+
+int cards_play_candidate_scaling_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+        const CandidateSearchOptions* seat_options, const double* value_scales,
+        const double* puct_multipliers, int report_roots) noexcept {
+    if (!agents || !seat_options || !value_scales || !puct_multipliers || !observer
+            || (report_roots != 0 && report_roots != 1)) return 0;
+    for (int seat = 0; seat < 2; ++seat) {
+        if (agents[seat].backend != SearchBackend::ismcts_final_neural_bounded || !agents[seat].model
+                || cards_native_model_schema(agents[seat].model) != 5
+                || !valid_candidate_options(seat_options[seat])
+                || !(value_scales[seat] > 0 && value_scales[seat] <= 1)
+                || !(puct_multipliers[seat] > 0 && puct_multipliers[seat] <= 16)) return 0;
+    }
+    return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
+                      no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                      no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, seat_options,
+                      nullptr, nullptr, nullptr, value_scales, puct_multipliers, report_roots != 0);
 }
 
 int cards_priority_material_score(const PriorityPosition* position, int perspective, double* score) noexcept {
