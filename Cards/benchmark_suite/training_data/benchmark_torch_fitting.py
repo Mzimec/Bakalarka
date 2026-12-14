@@ -18,7 +18,8 @@ def run(args):
     model = native.load_training_model(args.checkpoint)
     for learner in (model, reference):
         learner.configure_fitting("combined", semantics)
-    backend = TorchFitting(model, args.backend.removeprefix("torch-")) if args.backend.startswith("torch-") else None
+    backend = (TorchFitting(model, args.backend.removeprefix("torch-"), args.precision, args.transfer)
+               if args.backend.startswith("torch-") else None)
     batches = pick_batches(args, native)
     shards = {}
     for rows in batches.values():
@@ -30,9 +31,10 @@ def run(args):
         return native.from_shards([(shards[path], index) for path, index, _ in rows], model.groups)
 
     error = {"forward": 0., "loss": 0., "gradient": 0., "weights": 0., "adam": 0.}
+    tolerance = (1e-10, 1e-8) if args.precision == "float64" else (2e-5, 1e-4)
 
     def compare(stage, expected, actual):
-        np.testing.assert_allclose(actual, expected, atol=1e-10, rtol=1e-8)
+        np.testing.assert_allclose(actual, expected, atol=tolerance[0], rtol=tolerance[1])
         error[stage] = max(error[stage], float(np.max(np.abs(actual - expected), initial=0)))
 
     if backend:
@@ -71,7 +73,21 @@ def run(args):
         positions = len(rows) * args.repeats
         measurements.append(dict(phase=name, positions=positions, wall_seconds=elapsed, cpu_seconds=process_time() - cpu,
                                  positions_per_second=positions / elapsed))
-    write_report(args.output, dict(backend=args.backend, threads=args.threads, measurements=measurements,
+    profile_rows = None
+    if backend and args.profile_updates:
+        torch = backend.torch
+        activities = [torch.profiler.ProfilerActivity.CPU]
+        if backend.device.type == "cuda":
+            activities.append(torch.profiler.ProfilerActivity.CUDA)
+        sample = pack(max(batches.values(), key=lambda rows: sum(row[2] for row in rows)))
+        with torch.profiler.profile(activities=activities) as trace:
+            for _ in range(args.profile_updates):
+                model.train_batch(sample)
+        profile_rows = [dict(operator=row.key, calls=row.count, self_cpu_us=row.self_cpu_time_total,
+                             self_device_us=row.self_device_time_total) for row in trace.key_averages()]
+    write_report(args.output, dict(backend=args.backend, precision=args.precision, transfer=args.transfer,
+                                   threads=args.threads, measurements=measurements,
+                                   parity_atol=tolerance[0], parity_rtol=tolerance[1], profile_operators=profile_rows,
                                    maximum_absolute_error=error if backend else None, peak_rss_bytes=peak_rss_bytes(),
                                    device_memory=backend.memory() if backend else None))
 
@@ -83,7 +99,13 @@ def main():
     for name, default in (("seed", 71), ("threads", 8), ("batch-size", 64), ("scan-shards", 6), ("repeats", 8)):
         parser.add_argument(f"--{name}", type=positive_int, default=default)
     parser.add_argument("--backend", choices=("numpy", "torch-cpu", "torch-cuda"), required=True)
-    run(parser.parse_args())
+    parser.add_argument("--precision", choices=("float64", "float32"), default="float64")
+    parser.add_argument("--transfer", choices=("separate", "packed"), default="separate")
+    parser.add_argument("--profile-updates", type=positive_int, default=0, help="collect operator telemetry after timing")
+    args = parser.parse_args()
+    if args.backend == "numpy" and (args.profile_updates or args.precision != "float64" or args.transfer != "separate"):
+        parser.error("The optional precision, transfer mode and profiler require a PyTorch backend")
+    run(args)
 
 
 if __name__ == "__main__":

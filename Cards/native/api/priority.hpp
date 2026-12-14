@@ -667,6 +667,11 @@ struct NativeDecisionEvent {
 };
 
 using NativeDecisionObserver = int (*)(void*, const NativeDecisionEvent*);
+struct NativeLeafScoreSample {
+    std::int32_t turn, phase, decision, viewer;
+    double material, neural;
+};
+using NativeLeafScoreObserver = void (*)(void*, const NativeLeafScoreSample*);
 
 struct UctExperimentWork {
     std::int64_t reuse_searches, reuse_matches, reuse_orderings;
@@ -971,6 +976,15 @@ CARDS_API int cards_play_timed_match(const GameConfig* game, const MatchAgent* a
 CARDS_API int cards_play_candidate_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, NativeDecisionObserver observer, void* context, std::int64_t budget_ns,
     const CandidateSearchOptions* seat_options) noexcept;
+// Match-only experiment. Each entry mixes material and neural leaves for that seat.
+CARDS_API int cards_play_candidate_value_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+    NativeMatchReport* output, NativeDecisionObserver observer, void* context, std::int64_t budget_ns,
+    const CandidateSearchOptions* seat_options, const double* neural_leaf_weights) noexcept;
+// Score a diagnostic position with the same evaluator used for material leaves.
+CARDS_API int cards_priority_material_score(const PriorityPosition* position, int perspective, double* score) noexcept;
+// Diagnostic only. Observe both scores at nonterminal sampled leaves while still backing up the neural value.
+CARDS_API int cards_play_candidate_leaf_probe(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+    NativeMatchReport* output, const CandidateSearchOptions* seat_options, NativeLeafScoreObserver observer, void* context) noexcept;
 /*! @brief Lend the live root, actor knowledge and canonical action visits before committing a searched move. */
 CARDS_API int cards_play_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, NativeTrainingObserver observer, void* context) noexcept;

@@ -6,12 +6,14 @@ import json
 from pathlib import Path
 
 from compare_bounded_positions import BOUNDED, OFFER_MANA, PositionImage, Result, RootRow, bind_replay, native
+from evaluate_native_prior import BOUNDED_PRIOR
 from profile_schema_latents import correlation, ranks
 
 
-def compare(dll, position, before, history, knowledge, config, models, latents, semantics):
+def compare(dll, position, before, history, knowledge, config, models, latents, semantics,
+            include_material=False, reference_backend=BOUNDED):
     rows, count, result = (RootRow * 4096)(), c.c_size_t(), Result()
-    if (not dll.cards_priority_search_report(position, c.byref(config), BOUNDED, c.byref(result), rows, len(rows), c.byref(count))
+    if (not dll.cards_priority_search_report(position, c.byref(config), reference_backend, c.byref(result), rows, len(rows), c.byref(count))
             or not 0 < count.value <= len(rows)):
         raise RuntimeError(f"Reference search failed on turn {before.turn}")
     actor = dll.cards_priority_actor(position)
@@ -35,6 +37,8 @@ def compare(dll, position, before, history, knowledge, config, models, latents, 
                                 value=float(data["values"][0]))
     mark, key = dll.cards_priority_mark(position), dll.cards_priority_hash(position)
     estimates = {schema: [] for schema in models}
+    if include_material:
+        estimates["material"] = []
     reference = []
     eligible = 0
     after = PositionImage()
@@ -51,7 +55,7 @@ def compare(dll, position, before, history, knowledge, config, models, latents, 
             if after.lost_players:
                 lost = after.lost_players
                 score = 0. if lost == 3 else -1. if lost == 1 << actor else 1.
-                predicted = dict.fromkeys(models, score)
+                predicted = dict.fromkeys(estimates, score)
             else:
                 for schema, model in models.items():
                     value = c.c_double()
@@ -59,10 +63,15 @@ def compare(dll, position, before, history, knowledge, config, models, latents, 
                                                      c.byref(prefix) if prefix is not None else None,
                                                      None, 0, 30, None, c.byref(value)):
                         predicted[schema] = value.value
+                if include_material:
+                    value = c.c_double()
+                    if not dll.cards_priority_material_score(position, actor, c.byref(value)):
+                        raise RuntimeError("The native material scorer rejected the counterfactual successor")
+                    predicted["material"] = value.value
         finally:
             if not dll.cards_priority_undo(position, mark) or dll.cards_priority_hash(position) != key:
                 raise RuntimeError("Counterfactual did not restore the live root")
-        if len(predicted) == len(models):
+        if len(predicted) == len(estimates):
             reference.append(row.mean_value)
             for schema, value in predicted.items():
                 estimates[schema].append(value)
@@ -81,7 +90,8 @@ def compare(dll, position, before, history, knowledge, config, models, latents, 
                               tied_pairs=int((diff == 0).sum()),
                               pairwise_accuracy=float((agreement.sum() + .5 * (diff == 0).sum()) / len(diff)) if len(diff) else None)
     return dict(reference_trajectories=result.search.trajectories, eligible=eligible, compared=len(reference),
-                scored_pairs=int(distinct.sum()), scores=scores, root_activations=activation)
+                scored_pairs=int(distinct.sum()), scores=scores, root_activations=activation,
+                reference_values=reference, estimates=estimates)
 
 
 def main():
@@ -97,6 +107,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--turn", type=int, nargs="+", required=True)
     parser.add_argument("--iterations", type=native.count_arg, default=512)
+    parser.add_argument("--material", action="store_true", help="compare every neural head with the exact native material score")
+    parser.add_argument("--reference-material-leaves", action="store_true", help="use the fixed neural prior with material leaves for reference search")
     args = parser.parse_args()
     library = args.library.resolve(strict=True)
     with args.actions.open(encoding="utf-8") as stream:
@@ -109,6 +121,11 @@ def main():
     dll.cards_predict_neural_menu.argtypes = (c.c_void_p, c.c_void_p, c.c_int, c.POINTER(native.Knowledge),
         c.POINTER(native.PUBLIC_HISTORY), c.POINTER(native._Action), c.c_size_t, c.c_int, native.DOUBLE, native.DOUBLE)
     dll.cards_predict_neural_menu.restype = c.c_int
+    if args.material:
+        if not hasattr(dll, "cards_priority_material_score"):
+            parser.error("The supplied native library predates the material scoring diagnostic")
+        dll.cards_priority_material_score.argtypes = (c.c_void_p, c.c_int, native.DOUBLE)
+        dll.cards_priority_material_score.restype = c.c_int
     teacher = native.load_model(dll, args.teacher.resolve(strict=True))
     paths = ({str(path.parent.name): path for path in args.model} if args.model else
              {schema: args.models / f"schema-{schema}/agent.pv" for schema in native.TACTICAL_SCHEMAS})
@@ -126,7 +143,8 @@ def main():
         latents[name] = model
     semantics = native.semantic_bundles(native._library) if latents else None
     game = native.create_game(archive.get("matchup", ("white", "red")), archive["seed"], archive["starter"], archive["open_lists"])
-    game.menu_flags |= OFFER_MANA
+    if archive.get("offer_mana", True):
+        game.menu_flags |= OFFER_MANA
     position, history = dll.cards_start_game(c.byref(game)), dll.cards_priority_history_create()
     try:
         if not position or not history:
@@ -144,7 +162,10 @@ def main():
             if turn in wanted and event["trajectories"] and event["decision"] == 0:
                 config = native.Config(archive["seed"] + turn, worlds, args.iterations, depth, knowledge, 3,
                                        settlement, teacher, history, 3)
-                rows.append(dict(turn=turn, **compare(dll, position, before, history, knowledge, config, models, latents, semantics)))
+                backend = BOUNDED_PRIOR if args.reference_material_leaves else BOUNDED
+                rows.append(dict(turn=turn, phase=before.phase, actor=event["actor"],
+                                 **compare(dll, position, before, history, knowledge, config, models, latents, semantics,
+                                           args.material, backend)))
                 wanted.remove(turn)
                 if not wanted:
                     break

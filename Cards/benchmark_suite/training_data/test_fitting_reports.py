@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from types import SimpleNamespace
 
 from fitting_batch_report import batch_throughput
 from fitting_dataset_report import array_shape, ragged_padding, semantic_usage
@@ -68,7 +69,8 @@ def test_td_respects_same_seat_order_root_quality_and_value_masks():
     np.testing.assert_array_equal(native.td_targets(data, .9, 1.), data["outcome"])
 
 
-def test_torch_gradients_keep_transition_labels_and_empty_policy_rows():
+@pytest.mark.parametrize("precision,transfer", [("float64", "separate"), ("float64", "packed"), ("float32", "packed")])
+def test_torch_gradients_keep_transition_labels_and_empty_policy_rows(precision, transfer):
     pytest.importorskip("torch")
     from torch_fitting import TorchFitting
 
@@ -81,10 +83,24 @@ def test_torch_gradients_keep_transition_labels_and_empty_policy_rows():
     empty = FitTarget(np.empty(0), -1., np.empty(0), -1., None, np.float32(0.), np.float32(1.))
     batch = FittingBatch(features, [row, empty])
     expected, expected_grads = model.loss_gradients(batch)
-    actual, grads = TorchFitting(model, "cpu").loss_gradients(batch)
-    np.testing.assert_allclose(list(actual.values()), list(expected.values()), atol=1e-12, rtol=1e-10)
+    actual, grads = TorchFitting(model, "cpu", precision, transfer).loss_gradients(batch)
+    atol, rtol = (1e-12, 1e-10) if precision == "float64" else (2e-6, 1e-5)
+    np.testing.assert_allclose(list(actual.values()), list(expected.values()), atol=atol, rtol=rtol)
     for key in grads:
-        np.testing.assert_allclose(grads[key], expected_grads[key], atol=1e-12, rtol=1e-10)
+        np.testing.assert_allclose(grads[key], expected_grads[key], atol=atol, rtol=rtol)
+
+
+def test_learning_rate_schedules_use_only_completed_epochs():
+    args = SimpleNamespace(learning_rate=1., learning_rate_decay=.5, learning_rate_min_ratio=.1,
+                           learning_rate_plateau_patience=2, min_delta=.01, epochs=5)
+    metrics = [dict(policy_cross_entropy=0.0, value_mse=value) for value in (1., .8, .81, .81, .5)]
+    for mode, expected in (("constant", [1., 1., 1., 1., 1.]), ("exponential", [1., .5, .25, .125, .0625]),
+                           ("plateau", [1., 1., 1., .5, .5])):
+        args.learning_rate_schedule = mode
+        assert [native.fitting_learning_rate(args, i, metrics[:i]) for i in range(1, 6)] == expected
+    args.learning_rate_schedule = "cosine"
+    assert native.fitting_learning_rate(args, 1, metrics[:1]) == pytest.approx(1.)
+    assert native.fitting_learning_rate(args, 5, metrics[:5]) == pytest.approx(.1)
 
 
 def test_semantic_kernel_preserves_predictions_and_gradients():

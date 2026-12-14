@@ -135,7 +135,7 @@ def main():
             or native.digest(args.model) != manifest["teacher_sha256"]):
         raise ValueError("The archived engine or model does not match the dataset")
     budget = tuple(manifest["budget"])
-    native.initialize(args.archive_library.resolve(), args.archive / "encoder-v4.pv", budget,
+    native.initialize(args.archive_library.resolve(), args.archive / f"encoder-v{manifest['schema']}.pv", budget,
                       True, manifest["teacher"], args.model.resolve(), manifest["schema"])
     dll = bind_replay(args.library.resolve())
     model = native.load_model(dll, args.model.resolve(), (manifest["schema"],))
@@ -169,7 +169,8 @@ def main():
         if action_log:
             action_log.write(json.dumps(dict(seed=args.seed, starter=starter, model=manifest["teacher_sha256"],
                                              archive_library=manifest["native"], budget=budget,
-                                             open_lists=manifest["open_lists"], matchup=args.matchup)) + "\n")
+                                             open_lists=manifest["open_lists"], matchup=args.matchup,
+                                             offer_mana=args.offer_mana)) + "\n")
 
         @_Observer
         def replay(_, pointer):

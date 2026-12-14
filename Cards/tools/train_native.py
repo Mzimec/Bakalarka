@@ -9,7 +9,7 @@ from importlib.metadata import version
 from io import BytesIO
 from itertools import combinations
 import json
-from math import isfinite
+from math import cos, isfinite, pi
 import os
 from pathlib import Path
 import random
@@ -50,7 +50,11 @@ from transition_training import STACK_CONTEXTS, RELATION_POOLING, VALUE_OBJECTIV
 COLORS = ("white", "blue", "black", "red", "green")
 TACTICAL_SCHEMAS = (4, 5)
 FIT_BACKENDS = ("numpy", "torch-cpu", "torch-cuda")
+FIT_PRECISIONS = ("float64", "float32")
+FIT_TRANSFER_MODES = ("separate", "packed")
 FIT_OPTIMIZER_DEFAULTS = dict(learning_rate_decay=1., value_loss_weight=1., clip_norm=5.)
+LR_SCHEDULES = ("exponential", "constant", "plateau", "cosine")
+LR_MIN_RATIO, LR_PLATEAU_PATIENCE = .1, 2
 PAIRINGS = tuple(combinations(COLORS, 2))
 LEARNED_TEACHERS = {"puct-neural": 0, "puct-greedy-32": 21, "puct-final-neural": 54, "puct-final-bounded": 55}
 BUILTIN_TEACHERS = {"heuristic": (0, 2, None), "uct-uniform": (27, 0, None),
@@ -1357,6 +1361,29 @@ def pack_order_batch(shard_indices, batch):
     return pack("<Q", len(batch)) + data.tobytes()
 
 
+def fitting_learning_rate(args, epoch, metrics):
+    schedule = args.learning_rate_schedule
+    if schedule == "exponential":
+        return args.learning_rate * args.learning_rate_decay ** (epoch - 1)
+    if schedule == "constant":
+        return args.learning_rate
+    if schedule == "cosine":
+        fraction = (epoch - 1) / max(1, args.epochs - 1)
+        ratio = args.learning_rate_min_ratio + (1 - args.learning_rate_min_ratio) * (1 + cos(pi * fraction)) / 2
+        return args.learning_rate * ratio
+    best, stale, reductions = float("inf"), 0, 0
+    for row in metrics[1:]:
+        loss = (row["policy_cross_entropy"] or 0.) + (row["value_mse"] or 0.)
+        if loss < best - args.min_delta:
+            best, stale = loss, 0
+        else:
+            stale += 1
+            if stale == args.learning_rate_plateau_patience:
+                stale = 0
+                reductions += 1
+    return args.learning_rate * max(args.learning_rate_min_ratio, args.learning_rate_decay ** reductions)
+
+
 def fit(args):
     wall_started, cpu_started = perf_counter_ns(), process_time_ns()
     directory = args.data.resolve()
@@ -1418,7 +1445,8 @@ def fit(args):
                 or args.fit_profile.resolve() in {path.resolve() for path in fit_outputs if path}):
             raise ValueError("Choose a new and separate fitting profile path")
         args.fit_profile.parent.mkdir(parents=True, exist_ok=True)
-    profile = (FitProfile(args.fit_profile, numpy=np.__version__, backend=args.fit_backend,
+    profile = (FitProfile(args.fit_profile, numpy=np.__version__, backend=args.fit_backend, precision=args.fit_precision,
+                          transfer=args.fit_transfer,
                           batch_size=args.batch_size, mix_shards=args.mix_shards,
                           schema=schema, stack_context=stack_context, dataset=str(directory), replay_capacity=args.replay_capacity)
                if args.fit_profile else None)
@@ -1477,7 +1505,15 @@ def fit(args):
             options.pop("fit_backend")
         else:
             options["torch_version"] = version("torch")
+        if args.fit_precision == "float64":
+            options.pop("fit_precision")
+        if args.fit_transfer == "separate":
+            options.pop("fit_transfer")
         for name, default in FIT_OPTIMIZER_DEFAULTS.items():
+            if options[name] == default:
+                options.pop(name)
+        for name, default in (("learning_rate_schedule", "exponential"), ("learning_rate_min_ratio", LR_MIN_RATIO),
+                              ("learning_rate_plateau_patience", LR_PLATEAU_PATIENCE)):
             if options[name] == default:
                 options.pop(name)
         if options["td_lambda"] == 1:
@@ -1523,7 +1559,7 @@ def fit(args):
     if args.fit_backend != "numpy":
         from torch_fitting import TorchFitting
 
-        backend = TorchFitting(model, args.fit_backend.removeprefix("torch-"))
+        backend = TorchFitting(model, args.fit_backend.removeprefix("torch-"), args.fit_precision, args.fit_transfer)
         model.loss_gradients = backend.loss_gradients
         if profile:
             profile.device_memory = backend.memory
@@ -1675,7 +1711,7 @@ def fit(args):
             break
         batch_order = sha256() if profile else None
         first_update = updates
-        learning_rate = args.learning_rate * args.learning_rate_decay ** (epoch - 1)
+        learning_rate = fitting_learning_rate(args, epoch, metrics)
         feature_rows = dict(entities=0, relations=0, arguments=0, actions=0)
         losses = dict(policy_loss=0.0, value_loss=0.0, gradient_norm=0.0)
         fitted = 0
@@ -1786,6 +1822,8 @@ def fit(args):
         replay_capacity=args.replay_capacity, fit_examples=sum(map(len, selected.values())) if selected is not None else examples,
         validation_examples=validation_examples, encoder=f"schema-{schema}", relation_pooling=args.relation_pooling,
         mix_shards=args.mix_shards, fit_kernels=args.fit_kernels, fit_storage=fit_storage, fit_backend=args.fit_backend,
+        fit_precision=args.fit_precision, fit_transfer=args.fit_transfer,
+        learning_rate_schedule=args.learning_rate_schedule,
         shard_cache_mib=args.shard_cache_mib,
         mean_entity_groups=args.mean_entity_groups, value_objective=args.value_objective, stack_context=stack_context,
         stopped_early=len(metrics) - 1 < args.epochs,
@@ -1878,11 +1916,19 @@ def main():
                           help="opt into packed tactical NumPy kernels or an ablation")
     fit_args.add_argument("--fit-backend", choices=FIT_BACKENDS, default="numpy",
                           help="use PyTorch autograd on packed batches with the original optimizer")
-    fit_args.add_argument("--mix-shards", type=int, choices=range(1, 33), default=1,
+    fit_args.add_argument("--fit-precision", choices=FIT_PRECISIONS, default="float64",
+                          help="floating precision for PyTorch forward and backward; NumPy Adam remains float64")
+    fit_args.add_argument("--fit-transfer", choices=FIT_TRANSFER_MODES, default="separate",
+                          help="stage PyTorch features in contiguous floating and index buffers")
+    fit_args.add_argument("--mix-shards", type=int, choices=range(1, 65), default=1,
                           help="shuffle batches across at most this many loaded shards")
     fit_args.add_argument("--hidden", type=count_arg, default=24)
     fit_args.add_argument("--seed", type=int, default=71)
     fit_args.add_argument("--learning-rate", type=float, default=0.001)
+    fit_args.add_argument("--learning-rate-schedule", choices=LR_SCHEDULES, default="exponential")
+    fit_args.add_argument("--learning-rate-min-ratio", type=float, default=LR_MIN_RATIO,
+                          help="fraction of the initial rate at the end of cosine or plateau decay")
+    fit_args.add_argument("--learning-rate-plateau-patience", type=count_arg, default=LR_PLATEAU_PATIENCE)
     for name, default in FIT_OPTIMIZER_DEFAULTS.items():
         fit_args.add_argument("--" + name.replace("_", "-"), type=float, default=default)
     fit_args.add_argument("--history", action=argparse.BooleanOptionalAction, default=True,
@@ -1955,6 +2001,8 @@ def main():
         if (not 0 < args.learning_rate_decay <= 1 or not isfinite(args.clip_norm) or args.clip_norm <= 0
                 or not isfinite(args.value_loss_weight) or args.value_loss_weight < 0):
             parser.error("invalid epoch decay, clipping norm or value loss weight")
+        if not 0 < args.learning_rate_min_ratio <= 1 or (args.learning_rate_schedule == "plateau" and args.learning_rate_decay == 1):
+            parser.error("plateau requires a decay factor below 1 and the learning-rate floor must be in (0,1]")
         if not (0 <= args.value_teacher_weight <= 1 and 0 <= args.policy_q_weight <= 1
                 and isfinite(args.q_temperature) and args.q_temperature > 0):
             parser.error("use target weights between 0 and 1 and a positive finite Q temperature")
@@ -1965,6 +2013,8 @@ def main():
             parser.error("transition weight must be between 0 and 1")
         if args.fit_backend != "numpy" and args.fit_kernels != "combined":
             parser.error("PyTorch autograd requires --fit-kernels combined")
+        if args.fit_backend == "numpy" and (args.fit_precision != "float64" or args.fit_transfer != "separate"):
+            parser.error("Float32 and packed transfers require a PyTorch backend")
         fit(args)
 
 

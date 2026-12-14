@@ -2708,7 +2708,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         UctReuseWork* reuse_work, const UctMastBucket* mast_prior, UctMastBucket* mast_output,
                         int random_candidates, const SelfPlayExploration* exploration, PriorityAction* policy_choice,
                         CandidateSearchOptions candidate_options, CandidateSearchWork* candidate_work,
-                        NeuralSearchWork* neural_work, int forward_options) {
+                        NeuralSearchWork* neural_work, int forward_options, double neural_leaf_weight,
+                        NativeLeafScoreObserver leaf_observer, void* leaf_context) {
     const bool terminal_uct = terminal_rollout_uct(backend, config);
     if ((experimental_uct_backend(backend) || backend == SearchBackend::ismcts_uct_terminal_greedy)
             && !terminal_uct) return false;
@@ -2998,7 +2999,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         advances += local_work.steps - steps;
         return result;
     };
-    const bool neural_value = config.model && backend != SearchBackend::ismcts_neural_prior
+    const bool neural_value = neural_leaf_weight > 0 && config.model && backend != SearchBackend::ismcts_neural_prior
         && backend != SearchBackend::ismcts_bounded_prior
         && backend != SearchBackend::ismcts_greedy_playout
         && (!final_only || backend == SearchBackend::ismcts_final_neural_value || bounded);
@@ -3013,6 +3014,15 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                     && std::isfinite(inference->value)) {
                 ++summary.neural_values;
                 score = inference->value;
+                if (leaf_observer || neural_leaf_weight != 1.0) {
+                    const auto material = world.material_value(observer);
+                    if (leaf_observer) {
+                        const NativeLeafScoreSample sample{world.fields[turn], world.fields[phase],
+                            code(world.current_decision()), observer, material, score};
+                        leaf_observer(leaf_context, &sample);
+                    }
+                    if (neural_leaf_weight != 1.0) score = std::lerp(material, score, neural_leaf_weight);
+                }
             } else {
                 ++summary.heuristic_values;
                 score = world.material_value(observer);

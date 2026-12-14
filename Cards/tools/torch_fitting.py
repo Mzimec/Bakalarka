@@ -9,7 +9,7 @@ from packed_fitting import FittingBatch, argument_depths, offsets, stack_message
 
 
 class TorchFitting:
-    def __init__(self, model, device):
+    def __init__(self, model, device, precision="float64", transfer_mode="separate"):
         # Deterministic CUDA matmul must be configured before opening a CUDA context.
         if device == "cuda":
             os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -20,12 +20,35 @@ class TorchFitting:
         if device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("This PyTorch installation cannot access CUDA")
         torch.use_deterministic_algorithms(True)
+        if precision == "float32":
+            torch.set_float32_matmul_precision("highest")
         self.torch = torch
         self.model = model
         self.device = torch.device(device)
+        self.dtype = {"float64": torch.float64, "float32": torch.float32}[precision]
+        self.host_float = np.dtype(precision)
+        self.transfer_mode = transfer_mode
 
     def tensor(self, values):
-        return self.torch.tensor(values, device=self.device)
+        dtype = self.dtype if np.asarray(values).dtype.kind == "f" else None
+        return self.torch.tensor(values, device=self.device, dtype=dtype)
+
+    def upload(self, arrays):
+        if self.transfer_mode == "separate":
+            return {key: self.tensor(array) for key, array in arrays.items()}
+        result = {}
+        for floating, dtype in ((True, self.host_float), (False, np.int64)):
+            rows = [(key, np.asarray(array)) for key, array in arrays.items() if (np.asarray(array).dtype.kind == "f") == floating]
+            if not rows:
+                continue
+            data = np.concatenate([array.reshape(-1) for _, array in rows], dtype=dtype)
+            packed = self.torch.from_numpy(data).to(self.device, non_blocking=True)
+            start = 0
+            for key, array in rows:
+                stop = start + array.size
+                result[key] = packed[start:stop].reshape(array.shape)
+                start = stop
+        return result
 
     def memory(self):
         if self.device.type != "cuda":
@@ -35,7 +58,6 @@ class TorchFitting:
 
     def forward(self, packed, weights):
         torch, model, h = self.torch, self.model, self.model.hidden
-        tensors = self.tensor
         cat = torch.cat
 
         def layer(inputs, name):
@@ -46,50 +68,71 @@ class TorchFitting:
 
         bundle_keys = ("ebundles", "abundles", "gbundles")
         sem, _, inverse, multiplicity = model.fit_semantics.prepare([packed[key] for key in bundle_keys], True)
-        hsem = layer(tensors(sem), "sem")
-        pooled = hsem if multiplicity is None else tensors(multiplicity) @ hsem
         split = np.cumsum([len(packed[key]) for key in bundle_keys[:-1]])
-        ei, ai, gi = map(tensors, np.split(inverse, split))
-        he = layer(cat((tensors(packed["entities"]), pooled[ei]), dim=1), "entity")
-        endpoints = cat((he, he.new_zeros((1, h))))
-        rs, rt, ro, eg, ao = (tensors(packed[key]) for key in ("rsource", "rtarget", "rowners", "egroups", "aowners"))
-        hr = layer(cat((tensors(packed["relations"]), endpoints[rs], endpoints[rt]), dim=1), "relation")
         places = len(packed["globals"])
         group_counts = np.bincount(packed["egroups"], minlength=places * model.groups)
         relation_counts = np.bincount(packed["rowners"], minlength=places)
-        groups = pool(he, eg, len(group_counts))
+        fields = ("entities", "relations", "globals", "arguments", "actions", "rsource", "rtarget", "rowners",
+                  "egroups", "aowners", "asource", "gsource", "gtarget")
+        host = {key: packed[key] for key in fields}
+        host.update(zip(bundle_keys, np.split(inverse, split)))
+        host["sem"] = sem
+        host["group_counts"] = np.log1p(group_counts.reshape(places, -1))
+        host["relation_counts"] = np.log1p(relation_counts)[:, None]
+        if multiplicity is not None:
+            host["multiplicity"] = multiplicity
         if model.mean_entity_groups:
-            groups = groups * tensors(1 / np.maximum(group_counts, 1))[:, None]
-        relations = pool(hr, ro, places)
+            host["group_scale"] = 1 / np.maximum(group_counts, 1)
         if model.relation_pooling != "sum":
-            relations = relations * tensors(model._relation_scale(relation_counts))[:, None]
-        hs = layer(cat((tensors(packed["globals"]), groups.reshape(places, -1),
-                        tensors(np.log1p(group_counts.reshape(places, -1))), relations,
-                        tensors(np.log1p(relation_counts))[:, None]), dim=1), "s")
+            host["relation_scale"] = model._relation_scale(relation_counts)
         if model.stack_context == "entity-mean":
             messages, spells, scales = stack_message_links(packed["relations"], packed["rsource"], packed["rtarget"],
                                                            packed["egroups"], model.groups)
             if len(messages):
-                endpoints = endpoints.index_add(0, tensors(spells), hr[tensors(messages)] * tensors(scales)[:, None])
-        gs, gt = (tensors(packed[key]) for key in ("gsource", "gtarget"))
-        arguments = cat((tensors(packed["arguments"]), endpoints[gs], endpoints[gt], pooled[gi]), dim=1)
-        base = arguments @ weights["wargument"] + weights["bargument"]
+                host.update(messages=messages, spells=spells, scales=scales)
         parents = packed["parents"]
         depths = argument_depths(parents)
-        hidden, children = torch.zeros_like(base), torch.zeros_like(base)
-        for depth in range(int(depths.max(initial=-1)), -1, -1):
+        levels = range(int(depths.max(initial=-1)), -1, -1)
+        for depth in levels:
             indices = np.flatnonzero(depths == depth)
-            rows = tensors(indices)
-            values = (base[rows] + children[rows] @ weights["wtree"]).tanh()
-            hidden = hidden.index_copy(0, rows, values)
             parent_rows = parents[indices]
             valid = np.flatnonzero(parent_rows >= 0)
+            host[depth, "indices"] = indices
             if len(valid):
-                children = children.index_add(0, tensors(parent_rows[valid]), values[tensors(valid)])
+                host[depth, "parents"] = parent_rows[valid]
+                host[depth, "valid"] = valid
         roots = np.flatnonzero(parents < 0)
-        pooled_arguments = pool(hidden[tensors(roots)], tensors(packed["gowners"][roots]), len(packed["actions"]))
-        action_sources = tensors(packed["asource"])
-        ha = layer(cat((tensors(packed["actions"]), endpoints[action_sources], pooled[ai], pooled_arguments), dim=1), "a")
+        host.update(roots=roots, root_owners=packed["gowners"][roots])
+        data = self.upload(host)
+
+        hsem = layer(data["sem"], "sem")
+        pooled = hsem if multiplicity is None else data["multiplicity"] @ hsem
+        he = layer(cat((data["entities"], pooled[data["ebundles"]]), dim=1), "entity")
+        endpoints = cat((he, he.new_zeros((1, h))))
+        hr = layer(cat((data["relations"], endpoints[data["rsource"]], endpoints[data["rtarget"]]), dim=1), "relation")
+        groups = pool(he, data["egroups"], len(group_counts))
+        if "group_scale" in data:
+            groups = groups * data["group_scale"][:, None]
+        relations = pool(hr, data["rowners"], places)
+        if "relation_scale" in data:
+            relations = relations * data["relation_scale"][:, None]
+        hs = layer(cat((data["globals"], groups.reshape(places, -1), data["group_counts"], relations,
+                        data["relation_counts"]), dim=1), "s")
+        if "messages" in data:
+            endpoints = endpoints.index_add(0, data["spells"], hr[data["messages"]] * data["scales"][:, None])
+        arguments = cat((data["arguments"], endpoints[data["gsource"]], endpoints[data["gtarget"]],
+                         pooled[data["gbundles"]]), dim=1)
+        base = arguments @ weights["wargument"] + weights["bargument"]
+        hidden, children = torch.zeros_like(base), torch.zeros_like(base)
+        for depth in levels:
+            rows = data[depth, "indices"]
+            values = (base[rows] + children[rows] @ weights["wtree"]).tanh()
+            hidden = hidden.index_copy(0, rows, values)
+            if (depth, "parents") in data:
+                children = children.index_add(0, data[depth, "parents"], values[data[depth, "valid"]])
+        pooled_arguments = pool(hidden[data["roots"]], data["root_owners"], len(data["actions"]))
+        ha = layer(cat((data["actions"], endpoints[data["asource"]], pooled[data["abundles"]], pooled_arguments), dim=1), "a")
+        ao = data["aowners"]
         state = hs[ao]
         logits = ha @ weights["wp"] + (ha * state).sum(dim=1) / sqrt(h)
         value_logits = hs @ weights["wv"] + weights["bv"][0]
@@ -99,12 +142,11 @@ class TorchFitting:
         torch, model = self.torch, self.model
         if not isinstance(batch, FittingBatch) or not len(batch) or any(not np.isfinite(v) or v < 0 for v in (weight_decay, value_weight)):
             raise ValueError("PyTorch fitting requires a nonempty packed batch and valid loss weights")
-        weights = {key: self.tensor(value).requires_grad_() for key, value in model.weights.items()}
+        weights = {key: value.requires_grad_() for key, value in self.upload(model.weights).items()}
         logits, value_logits, state, actions, owners = self.forward(batch.features, weights)
         expected = np.asarray([item.outcome for item in batch])
         if not np.isfinite(expected).all() or np.any(np.abs(expected) > 1):
             raise ValueError("Invalid value targets")
-        targets = self.tensor(expected)
         counts = batch.features["counts"]
         for item, count in zip(batch, counts):
             if not count and not item.policy_weight and item.policy.shape == (0,):
@@ -113,13 +155,15 @@ class TorchFitting:
                 raise ValueError("Invalid policy target")
         policy_weights = np.asarray([item.policy_weight for item in batch], dtype=np.float64)
         value_weights = np.asarray([item.value_weight for item in batch], dtype=np.float64)
-        policy_scale = self.tensor(policy_weights / max(1., policy_weights.sum()))[owners]
-        value_scale = self.tensor(value_weights / max(1., value_weights.sum()))
+        labels = self.upload(dict(outcomes=expected, policy_scale=policy_weights / max(1., policy_weights.sum()),
+                                  value_scale=value_weights / max(1., value_weights.sum()),
+                                  policies=np.concatenate([item.policy for item in batch])))
+        policy_scale = labels["policy_scale"][owners]
+        value_scale, targets = labels["value_scale"], labels["outcomes"]
         maximum = logits.new_full((len(batch),), -torch.inf).scatter_reduce(0, owners, logits.detach(), reduce="amax")
         centered = logits - maximum[owners]
         sums = logits.new_zeros(len(batch)).index_add(0, owners, centered.exp())
-        policies = self.tensor(np.concatenate([item.policy for item in batch]))
-        policy_loss = -(policies * (centered - sums[owners].log()) * policy_scale).sum()
+        policy_loss = -(labels["policies"] * (centered - sums[owners].log()) * policy_scale).sum()
         if model.value_objective == "bce":
             errors = torch.nn.functional.binary_cross_entropy_with_logits(2 * value_logits, (targets + 1) / 2, reduction="none")
         else:
@@ -143,7 +187,7 @@ class TorchFitting:
         metrics = (policy_loss, value_loss, transition_loss, regularization, loss)
         flattened = [(torch.zeros_like(weight) if grad is None else grad).reshape(-1)
                      for weight, grad in zip(weights.values(), grads)]
-        payload = torch.cat([torch.stack(metrics), *flattened]).detach().cpu().numpy()
+        payload = torch.cat([torch.stack(metrics), *flattened]).detach().cpu().numpy().astype(np.float64, copy=False)
         result = dict(zip(("policy_loss", "value_loss", "transition_loss", "regularization", "loss"), map(float, payload[:5])))
         gradients = np.split(payload[5:], np.cumsum([value.numel() for value in weights.values()])[:-1])
         return result, {key: grad.reshape(weight.shape) for (key, weight), grad in zip(weights.items(), gradients)}

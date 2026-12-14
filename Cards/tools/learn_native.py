@@ -260,6 +260,8 @@ def run_generation(args, work, number, incumbent, best, teacher, previous, refer
         fit_profile = ["--fit-profile", attempt / "fit-profile.json"] if args.profile_fitting else []
         fit_kernels = ["--fit-kernels", args.fit_kernels] if args.fit_kernels != "reference" else []
         fit_backend = ["--fit-backend", args.fit_backend] if args.fit_backend != "numpy" else []
+        fit_precision = ["--fit-precision", args.fit_precision] if args.fit_precision != "float64" else []
+        fit_transfer = ["--fit-transfer", args.fit_transfer] if args.fit_transfer != "separate" else []
         emit(f"Fitting the candidate in {attempt}")
         invoke(emit, "train_native.py", "train", "--library", args.library, "--data", fitting_dataset, "--checkpoint", weights,
                "--model", model, "--epochs", args.epochs, "--patience", args.patience, "--min-delta", args.min_delta,
@@ -268,7 +270,7 @@ def run_generation(args, work, number, incumbent, best, teacher, previous, refer
                "--hidden", args.hidden, "--seed", number + 70, "--replay-capacity", args.replay_capacity,
                "--relation-pooling", args.relation_pooling, "--value-objective", args.value_objective,
                *(("--mean-entity-groups",) if args.mean_entity_groups else ()), *transition_fit, *fit_profile,
-               *fit_kernels, *fit_backend, *replay, *warm_start, blas_threads=args.fit_threads)
+               *fit_kernels, *fit_backend, *fit_precision, *fit_transfer, *replay, *warm_start, blas_threads=args.fit_threads)
         publish(trained, checkpoint(model, weights))
     candidate = read(trained)
     if (native.digest(Path(candidate["model"])) != candidate["sha256"]
@@ -373,6 +375,10 @@ def run(args):
         options.pop("fit_kernels")
     if args.fit_backend == "numpy":
         options.pop("fit_backend")
+    if args.fit_precision == "float64":
+        options.pop("fit_precision")
+    if args.fit_transfer == "separate":
+        options.pop("fit_transfer")
     if args.fit_threads is None:
         options.pop("fit_threads")
     if args.fit_storage == "dense":
@@ -479,6 +485,8 @@ def main():
     parser.add_argument("--profile-fitting", action="store_true", help="archive time and memory telemetry for future fits")
     parser.add_argument("--fit-kernels", choices=native.FIT_KERNELS, default="reference")
     parser.add_argument("--fit-backend", choices=native.FIT_BACKENDS, default="numpy")
+    parser.add_argument("--fit-precision", choices=native.FIT_PRECISIONS, default="float64")
+    parser.add_argument("--fit-transfer", choices=native.FIT_TRANSFER_MODES, default="separate")
     parser.add_argument("--fit-threads", type=native.count_arg, help="BLAS threads for fitting only")
     parser.add_argument("--fit-storage", choices=("dense", *CODECS), default="dense",
                         help="prepare a separate lossless fitting archive for each newly collected generation")
@@ -499,6 +507,8 @@ def main():
     args = parser.parse_args()
     if args.fit_backend != "numpy" and args.fit_kernels != "combined":
         parser.error("PyTorch autograd requires --fit-kernels combined")
+    if args.fit_backend == "numpy" and (args.fit_precision != "float64" or args.fit_transfer != "separate"):
+        parser.error("Float32 and packed transfers require a PyTorch backend")
     if args.stack_context != "none" and (args.schema != 5 or args.relation_pooling != "mean" or not args.mean_entity_groups):
         parser.error("Stack context requires Schema 5 and dual mean pooling")
     if (args.relation_pooling != "sum" or args.mean_entity_groups or args.value_objective != "mse") and args.schema not in native.TACTICAL_SCHEMAS:

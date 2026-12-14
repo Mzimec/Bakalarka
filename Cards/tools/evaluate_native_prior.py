@@ -30,12 +30,14 @@ _baseline_model = None
 _clock_ns = 0
 _candidate_settings = None
 _heuristic_bounded_baseline = False
+_leaf_weights = None
 
 
 def initialize(library, model, budget, neural_value, baseline_model=None, clock_ms=0, final_neural_value=False,
                bounded_candidate=False, candidate_settings=None, baseline_candidate_settings=None, policy_only=False,
-               head_ablation=None, heuristic_bounded_baseline=False):
+               head_ablation=None, heuristic_bounded_baseline=False, baseline_head_ablation=None, leaf_weights=None):
     global _learner_backend, _baseline_backend, _baseline_model, _clock_ns, _candidate_settings, _heuristic_bounded_baseline
+    global _leaf_weights
     _baseline_backend = (FINAL_NEURAL_VALUE if final_neural_value else ISMCTS) if neural_value else NEURAL_PRIOR
     if candidate_settings is not None:
         _baseline_backend = BOUNDED_FINAL_NEURAL_VALUE
@@ -44,6 +46,8 @@ def initialize(library, model, budget, neural_value, baseline_model=None, clock_
         _learner_backend = _baseline_backend = DIRECT_POLICY
     elif head_ablation:
         _learner_backend = _baseline_backend = {"prior": BOUNDED_PRIOR, "value": BOUNDED_VALUE}[head_ablation]
+    if baseline_head_ablation:
+        _baseline_backend = {"prior": BOUNDED_PRIOR, "value": BOUNDED_VALUE}[baseline_head_ablation]
     _heuristic_bounded_baseline = heuristic_bounded_baseline
     if heuristic_bounded_baseline:
         _baseline_backend = BOUNDED_FINAL_NEURAL_VALUE
@@ -56,11 +60,16 @@ def initialize(library, model, budget, neural_value, baseline_model=None, clock_
                          c.POINTER(native._Report), _Observer, c.c_void_p, c.c_int)
     function.restype = c.c_int
     _clock_ns = int(clock_ms * 1_000_000)
+    _leaf_weights = leaf_weights
     _candidate_settings = (candidate_settings, baseline_candidate_settings or (0, 0, 0)) if candidate_settings else None
     if _candidate_settings is not None:
         experiment = native._library.cards_play_candidate_match
         experiment.argtypes = (*function.argtypes[:-1], c.c_int64, c.POINTER(native.CandidateSearchOptions))
         experiment.restype = c.c_int
+        if _leaf_weights is not None:
+            value_match = native._library.cards_play_candidate_value_match
+            value_match.argtypes = (*experiment.argtypes, native.DOUBLE)
+            value_match.restype = c.c_int
     if _clock_ns:
         timed = native._library.cards_play_timed_match
         timed.argtypes = (*function.argtypes[:-1], c.c_int64)
@@ -128,7 +137,12 @@ def play_pair(task):
             seat_options = (native.CandidateSearchOptions * 2)()
             for index, settings in zip((seat, 1 - seat), _candidate_settings):
                 seat_options[index] = native.CandidateSearchOptions(*settings)
-            ok = native._library.cards_play_candidate_match(*arguments, _clock_ns, seat_options)
+            if _leaf_weights is None:
+                ok = native._library.cards_play_candidate_match(*arguments, _clock_ns, seat_options)
+            else:
+                weights = (c.c_double * 2)()
+                weights[seat], weights[1 - seat] = _leaf_weights
+                ok = native._library.cards_play_candidate_value_match(*arguments, _clock_ns, seat_options, weights)
         else:
             ok = (native._library.cards_play_timed_match(*arguments, _clock_ns) if _clock_ns
                   else native._library.cards_play_match(*arguments, 0))
@@ -175,6 +189,8 @@ def summarize(games, pairs_by_matchup, start, args):
                 final_neural_value=args.final_neural_value and args.head_ablation != "prior",
                 policy_only=args.policy_only,
                 head_ablation=args.head_ablation,
+                baseline_head_ablation=args.baseline_head_ablation or (args.head_ablation if args.baseline_model else None),
+                neural_leaf_weight=args.neural_leaf_weight, baseline_neural_leaf_weight=args.baseline_neural_leaf_weight,
                 heuristic_bounded_baseline=args.heuristic_bounded_baseline,
                 bounded_candidate=args.bounded_candidate,
                 candidate_settings=args.candidate_settings,
@@ -232,6 +248,10 @@ def main():
     parser.add_argument("--policy-only", action="store_true", help="score the current menu directly for the neural model(s)")
     parser.add_argument("--head-ablation", choices=("prior", "value"),
                         help="keep ranked bounded menus and isolate the prior or leaf value")
+    parser.add_argument("--baseline-head-ablation", choices=("prior", "value"),
+                        help="override the neural heads used by the bounded baseline model")
+    parser.add_argument("--neural-leaf-weight", type=float, help="candidate's neural share when blending with material leaves")
+    parser.add_argument("--baseline-neural-leaf-weight", type=float, help="baseline's neural share of the leaf evaluation")
     parser.add_argument("--neural-value", action="store_true", help="use the neural value head at leaves as well")
     parser.add_argument("--final-neural-value", action="store_true", help="evaluate only the final nonterminal leaf")
     parser.add_argument("--bounded-candidate", action="store_true",
@@ -247,6 +267,8 @@ def main():
         parser.error("--policy-only requires a second model or the bounded heuristic baseline, with an untimed match")
     if args.head_ablation and not args.candidate_settings:
         parser.error("--head-ablation requires bounded candidate options for both models")
+    if args.baseline_head_ablation and (not args.baseline_model or not args.candidate_settings):
+        parser.error("--baseline-head-ablation requires a baseline checkpoint and bounded candidate options")
     if args.final_neural_value and not args.neural_value:
         parser.error("--final-neural-value requires --neural-value")
     if args.bounded_candidate and not args.final_neural_value:
@@ -256,6 +278,14 @@ def main():
             parser.error("--candidate-settings requires bounded search on both sides")
     if args.heuristic_bounded_baseline and not (args.policy_only or args.candidate_settings):
         parser.error("A bounded heuristic comparison requires matching --candidate-settings or --policy-only")
+    weights = (args.neural_leaf_weight, args.baseline_neural_leaf_weight)
+    leaf_weights = None
+    if any(weight is not None for weight in weights):
+        if (not args.candidate_settings or not args.final_neural_value or args.head_ablation
+                or args.baseline_head_ablation or args.baseline_neural_leaf_weight is not None and not args.baseline_model
+                or any(weight is not None and not 0 <= weight <= 1 for weight in weights)):
+            parser.error("Leaf blending requires bounded final-value search, weights in [0,1] and no head ablation")
+        leaf_weights = tuple(1.0 if weight is None else weight for weight in weights)
     if args.baseline_candidate_settings is not None and args.candidate_settings is None:
         parser.error("--baseline-candidate-settings requires --candidate-settings")
     for settings in (args.candidate_settings, args.baseline_candidate_settings):
@@ -279,6 +309,8 @@ def main():
     if not 0 <= args.clock_ms <= 60000 or 0 < args.clock_ms < 0.001:
         parser.error("clock must be zero or between 0.001 and 60000 ms")
     args.model, args.library = args.model.resolve(strict=True), args.library.resolve(strict=True)
+    if leaf_weights is not None and not hasattr(native.bind(args.library), "cards_play_candidate_value_match"):
+        parser.error("The requested native library predates the leaf-blending experiment")
     if args.baseline_model:
         args.baseline_model = args.baseline_model.resolve(strict=True)
     args.output.mkdir(parents=True, exist_ok=True)
@@ -300,7 +332,7 @@ def main():
         initargs=(args.library, args.model, (args.worlds, args.iterations, args.depth, 8), args.neural_value,
                   args.baseline_model, args.clock_ms, args.final_neural_value, args.bounded_candidate,
                   args.candidate_settings, args.baseline_candidate_settings, args.policy_only, args.head_ablation,
-                  args.heuristic_bounded_baseline)
+                  args.heuristic_bounded_baseline, args.baseline_head_ablation, leaf_weights)
     ) as pool:
         futures = [pool.submit(play_pair, task) for task in tasks]
         try:
@@ -322,7 +354,11 @@ def main():
                                  ("baseline", summary["baseline_priors"], summary["baseline_values"])):
         if role == "baseline" and not args.baseline_model:
             continue
-        if bool(priors) != expect_prior or bool(values) != expect_value:
+        mode = args.baseline_head_ablation if role == "baseline" else None
+        role_prior, role_value = (mode != "value", mode == "value") if mode else (expect_prior, expect_value)
+        if leaf_weights is not None:
+            role_value = leaf_weights[0 if role == "candidate" else 1] > 0
+        if bool(priors) != role_prior or bool(values) != role_value:
             raise RuntimeError(f"The {role} did not use the requested neural heads ({priors} priors, {values} values).")
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, indent=2), flush=True)
