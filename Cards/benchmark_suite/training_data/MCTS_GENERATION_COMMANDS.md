@@ -1,5 +1,9 @@
 # Contextual Schema 5 generation commands
 
+The [post-G6 experiments](MCTS_POST_G6_20261214.md) document the fixed heuristic
+reference, optional CUDA fitter and frozen training comparisons. The promoted
+checkpoint for deployment is G5.
+
 The saved console transcripts are in [Generation 1](../../training_logs/alpha_zero_gen1.txt)
 and [Generation 2](../../training_logs/alpha_zero_gen2.txt). For new runs,
 `learn_native.py` saves console output automatically to

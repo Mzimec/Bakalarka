@@ -6,7 +6,7 @@ from math import sqrt
 import numpy as np
 
 from game.ai.training.tactical_model import TacticalPolicyValueModel
-from packed_fitting import FIT_KERNELS, SemanticRows, batch_inputs, from_objects, project
+from packed_fitting import FIT_KERNELS, SemanticRows, batch_inputs, from_objects, project, stack_message_links
 
 
 TRANSITION_FIELDS = ("own_life", "opponent_life", "own_hand", "opponent_hand",
@@ -139,19 +139,9 @@ class TransitionPolicyValueModel(TacticalPolicyValueModel):
         # Relation types 3 and 4 connect a public stack entity to its
         # spell card and its targets respectively. Only spell cards get
         # a residual based on messages to their visible targets.
-        source, target = data["rsource"], data["rtarget"]
-        rows = data["Xr"]
-        stacks = np.full(len(data["he"]), -1, dtype=np.int64)
-        valid = (source >= 0) & (target >= 0)
-        links = np.flatnonzero((rows[:, 3] != 0) & valid)
-        links = links[np.isin(data["egroups"][target[links]] % self.groups, (2, 7))]
-        stacks[source[links]] = target[links]
-        messages = np.flatnonzero((rows[:, 4] != 0) & valid)
-        messages = messages[stacks[source[messages]] >= 0]
+        messages, spells, scales = stack_message_links(data["Xr"], data["rsource"], data["rtarget"], data["egroups"], self.groups)
         if not len(messages):
             return data["endpoints"]
-        spells = stacks[source[messages]]
-        scales = 1 / np.bincount(spells)[spells]
         endpoints = data["endpoints"].copy()
         np.add.at(endpoints, spells, data["hr"][messages] * scales[:, None])
         data.update(context_messages=messages, context_spells=spells, context_scales=scales)

@@ -106,6 +106,7 @@ class FitProfile:
         self.stages = defaultdict(lambda: [0, 0, 0, 0, 0])
         self.stack = []
         self.begin = perf_counter_ns(), process_time_ns()
+        self.device_memory = None
 
     def restore(self, completed_epoch):
         if not self.path.exists():
@@ -167,6 +168,7 @@ class FitProfile:
             cpu_core_equivalents=cpu / wall if wall else None,
             available_cpu_fraction=cpu / (wall * self.logical_cpus) if wall and self.logical_cpus else None,
             process_peak_rss_bytes=peak_rss_bytes(), training_positions=training_positions,
+            device_memory=self.device_memory() if self.device_memory else None,
             validation_positions=validation_positions, optimizer_updates=updates,
             training_positions_per_second=training_positions / seconds if seconds else None,
             feature_rows=feature_rows, shard_cache=shard_cache, stages=rows))

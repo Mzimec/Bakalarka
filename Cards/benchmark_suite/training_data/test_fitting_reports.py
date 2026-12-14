@@ -4,7 +4,7 @@ import pytest
 from fitting_batch_report import batch_throughput
 from fitting_dataset_report import array_shape, ragged_padding, semantic_usage
 from test_relation_pooling import tactical_example, native
-from packed_fitting import SemanticRows, from_shards
+from packed_fitting import FitTarget, FittingBatch, SemanticRows, from_objects, from_shards
 from fitting_storage import CODECS, EncodedRows, encode_rows
 
 
@@ -52,6 +52,39 @@ def test_semantic_projection_preserves_bundle_multiplicity():
     rows, _, inverse, multiplicity = catalog.prepare([np.asarray([0, 1, 0, 2])], True)
     np.testing.assert_array_equal((multiplicity @ rows)[inverse], [[2., 1.], [0., 0.], [2., 1.], [1., 1.]])
     assert len(rows) == 2
+
+
+def test_td_respects_same_seat_order_root_quality_and_value_masks():
+    data = dict(seeds=np.array([9, 9, 9, 9, 9, 9, 10, 10]), seats=np.array([0, 0, 1, 0, 0, 0, 0, 0]),
+                decision_id=np.array([4, 1, 3, 2, 6, -1, 1, 2]),
+                outcome=np.array([1., 1., -1., 1., 1., 1., 0., 0.]),
+                root_value=np.array([.6, .4, -.4, -.8, -.9, 0., .8, -.8]),
+                context_flags=np.array([0, 0, 0, native.TRAINING_CHEAP_SEARCH, 0, 0, 0, 0]),
+                value_weight=np.array([1, 1, 1, 1, 0, 1, 0, 0]))
+    np.testing.assert_array_equal(native.td_targets(data, 1., 0.), data["outcome"])
+    np.testing.assert_allclose(native.td_targets(data, .5, 0.), [1., .8, -1., .8, 1., 1., 0., 0.])
+    np.testing.assert_allclose(native.td_targets(data, .5, 1.), [1., 0., -1., .8, 1., 1., 0., 0.])
+    data["root_value"] = np.ones(8, dtype=np.float32)
+    np.testing.assert_array_equal(native.td_targets(data, .9, 1.), data["outcome"])
+
+
+def test_torch_gradients_keep_transition_labels_and_empty_policy_rows():
+    pytest.importorskip("torch")
+    from torch_fitting import TorchFitting
+
+    model = native.TransitionPolicyValueModel(hidden=8, seed=13, transition_weight=.2, relation_pooling="mean",
+                                              mean_entity_groups=True, stack_context="entity-mean", value_objective="bce")
+    row = tactical_example(model, (1.,), 1.)
+    model.configure_fitting("combined", row.state.semantics)
+    features = from_objects([(row.state, row.actions), (row.state, ())], model, model.fit_semantics)
+    row = FitTarget(row.policy, row.outcome, row.visit_policy, row.terminal, row.transition, np.float32(1.), np.float32(1.))
+    empty = FitTarget(np.empty(0), -1., np.empty(0), -1., None, np.float32(0.), np.float32(1.))
+    batch = FittingBatch(features, [row, empty])
+    expected, expected_grads = model.loss_gradients(batch)
+    actual, grads = TorchFitting(model, "cpu").loss_gradients(batch)
+    np.testing.assert_allclose(list(actual.values()), list(expected.values()), atol=1e-12, rtol=1e-10)
+    for key in grads:
+        np.testing.assert_allclose(grads[key], expected_grads[key], atol=1e-12, rtol=1e-10)
 
 
 def test_semantic_kernel_preserves_predictions_and_gradients():

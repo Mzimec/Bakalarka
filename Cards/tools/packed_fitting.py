@@ -162,10 +162,27 @@ def from_objects(items, model, semantics):
     return packed
 
 
-def argument_hidden(inputs, parents, weights):
+def argument_depths(parents):
     depths = np.zeros(len(parents), dtype=np.intp)
     for index in np.flatnonzero(parents >= 0):
         depths[index] = depths[parents[index]] + 1
+    return depths
+
+
+def stack_message_links(relations, source, target, egroups, groups):
+    stacks = np.full(len(egroups), -1, dtype=np.int64)
+    valid = (source >= 0) & (target >= 0)
+    links = np.flatnonzero((relations[:, 3] != 0) & valid)
+    links = links[np.isin(egroups[target[links]] % groups, (2, 7))]
+    stacks[source[links]] = target[links]
+    messages = np.flatnonzero((relations[:, 4] != 0) & valid)
+    messages = messages[stacks[source[messages]] >= 0]
+    spells = stacks[source[messages]]
+    return messages, spells, 1 / np.bincount(spells)[spells]
+
+
+def argument_hidden(inputs, parents, weights):
+    depths = argument_depths(parents)
     base = inputs @ weights["wargument"] + weights["bargument"]
     hidden, children = np.zeros_like(base), np.zeros_like(base)
     for depth in range(int(depths.max(initial=-1)), -1, -1):

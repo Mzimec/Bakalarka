@@ -29,12 +29,13 @@ _baseline_backend = NEURAL_PRIOR
 _baseline_model = None
 _clock_ns = 0
 _candidate_settings = None
+_heuristic_bounded_baseline = False
 
 
 def initialize(library, model, budget, neural_value, baseline_model=None, clock_ms=0, final_neural_value=False,
                bounded_candidate=False, candidate_settings=None, baseline_candidate_settings=None, policy_only=False,
-               head_ablation=None):
-    global _learner_backend, _baseline_backend, _baseline_model, _clock_ns, _candidate_settings
+               head_ablation=None, heuristic_bounded_baseline=False):
+    global _learner_backend, _baseline_backend, _baseline_model, _clock_ns, _candidate_settings, _heuristic_bounded_baseline
     _baseline_backend = (FINAL_NEURAL_VALUE if final_neural_value else ISMCTS) if neural_value else NEURAL_PRIOR
     if candidate_settings is not None:
         _baseline_backend = BOUNDED_FINAL_NEURAL_VALUE
@@ -43,6 +44,9 @@ def initialize(library, model, budget, neural_value, baseline_model=None, clock_
         _learner_backend = _baseline_backend = DIRECT_POLICY
     elif head_ablation:
         _learner_backend = _baseline_backend = {"prior": BOUNDED_PRIOR, "value": BOUNDED_VALUE}[head_ablation]
+    _heuristic_bounded_baseline = heuristic_bounded_baseline
+    if heuristic_bounded_baseline:
+        _baseline_backend = BOUNDED_FINAL_NEURAL_VALUE
     native.initialize(library, model, budget)
     _baseline_model = None
     if baseline_model:
@@ -71,7 +75,7 @@ def play_pair(task):
     results = []
     for seat in (repeat % 2, 1 - repeat % 2):
         baseline = (native._Agent(_baseline_backend, 3, *native._budget, _baseline_model) if _baseline_model
-                    else native._Agent(ISMCTS, 2, *native._budget))
+                    else native._Agent(_baseline_backend if _heuristic_bounded_baseline else ISMCTS, 2, *native._budget))
         learner = native._Agent(_learner_backend, 3, *native._budget, native._encoder)
         agents = (native._Agent * 2)(*[learner if index == seat else baseline for index in range(2)])
         report = native._Report()
@@ -171,6 +175,7 @@ def summarize(games, pairs_by_matchup, start, args):
                 final_neural_value=args.final_neural_value and args.head_ablation != "prior",
                 policy_only=args.policy_only,
                 head_ablation=args.head_ablation,
+                heuristic_bounded_baseline=args.heuristic_bounded_baseline,
                 bounded_candidate=args.bounded_candidate,
                 candidate_settings=args.candidate_settings,
                 baseline_candidate_settings=args.baseline_candidate_settings,
@@ -201,7 +206,9 @@ def summarize(games, pairs_by_matchup, start, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--baseline-model", type=Path, help="compare directly with a second checkpoint")
+    baseline = parser.add_mutually_exclusive_group()
+    baseline.add_argument("--baseline-model", type=Path, help="compare directly with a second checkpoint")
+    baseline.add_argument("--heuristic-bounded-baseline", action="store_true", help="compare with bounded PUCT without a neural model")
     holdout = parser.add_mutually_exclusive_group()
     holdout.add_argument("--holdout-deck", choices=native.COLORS, help="restrict matches to the named ANB deck")
     holdout.add_argument("--holdout-card", help="restrict matches to deck pairings containing this card")
@@ -222,7 +229,7 @@ def main():
     parser.add_argument("--seed", type=int, default=101_000_003)
     parser.add_argument("--open-lists", action="store_true", help="expose both deck profiles to schema 4")
     parser.add_argument("--jobs", type=native.count_arg, default=8)
-    parser.add_argument("--policy-only", action="store_true", help="score the current menu with both models without search")
+    parser.add_argument("--policy-only", action="store_true", help="score the current menu directly for the neural model(s)")
     parser.add_argument("--head-ablation", choices=("prior", "value"),
                         help="keep ranked bounded menus and isolate the prior or leaf value")
     parser.add_argument("--neural-value", action="store_true", help="use the neural value head at leaves as well")
@@ -235,8 +242,9 @@ def main():
                         metavar=("ROOT_WIDTH", "INTERNAL_WIDTH", "CACHE"),
                         help="override ranked, uncached baseline settings in a candidate experiment")
     args = parser.parse_args()
-    if args.policy_only and (not args.baseline_model or args.neural_value or args.clock_ms or args.candidate_settings):
-        parser.error("--policy-only requires two models and an untimed match without search options")
+    if args.policy_only and (not (args.baseline_model or args.heuristic_bounded_baseline) or args.neural_value
+                            or args.clock_ms or args.candidate_settings or args.head_ablation):
+        parser.error("--policy-only requires a second model or the bounded heuristic baseline, with an untimed match")
     if args.head_ablation and not args.candidate_settings:
         parser.error("--head-ablation requires bounded candidate options for both models")
     if args.final_neural_value and not args.neural_value:
@@ -244,8 +252,10 @@ def main():
     if args.bounded_candidate and not args.final_neural_value:
         parser.error("--bounded-candidate requires --final-neural-value")
     if args.candidate_settings is not None:
-        if not args.bounded_candidate or not args.baseline_model:
-            parser.error("--candidate-settings requires --bounded-candidate and --baseline-model")
+        if not args.bounded_candidate or not (args.baseline_model or args.heuristic_bounded_baseline):
+            parser.error("--candidate-settings requires bounded search on both sides")
+    if args.heuristic_bounded_baseline and not (args.policy_only or args.candidate_settings):
+        parser.error("A bounded heuristic comparison requires matching --candidate-settings or --policy-only")
     if args.baseline_candidate_settings is not None and args.candidate_settings is None:
         parser.error("--baseline-candidate-settings requires --candidate-settings")
     for settings in (args.candidate_settings, args.baseline_candidate_settings):
@@ -289,7 +299,8 @@ def main():
         max_workers=args.jobs, initializer=initialize,
         initargs=(args.library, args.model, (args.worlds, args.iterations, args.depth, 8), args.neural_value,
                   args.baseline_model, args.clock_ms, args.final_neural_value, args.bounded_candidate,
-                  args.candidate_settings, args.baseline_candidate_settings, args.policy_only, args.head_ablation)
+                  args.candidate_settings, args.baseline_candidate_settings, args.policy_only, args.head_ablation,
+                  args.heuristic_bounded_baseline)
     ) as pool:
         futures = [pool.submit(play_pair, task) for task in tasks]
         try:

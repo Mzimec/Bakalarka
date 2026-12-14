@@ -5,6 +5,7 @@ from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import ctypes as c
 from hashlib import sha256
+from importlib.metadata import version
 from io import BytesIO
 from itertools import combinations
 import json
@@ -48,6 +49,8 @@ from transition_training import STACK_CONTEXTS, RELATION_POOLING, VALUE_OBJECTIV
 
 COLORS = ("white", "blue", "black", "red", "green")
 TACTICAL_SCHEMAS = (4, 5)
+FIT_BACKENDS = ("numpy", "torch-cpu", "torch-cuda")
+FIT_OPTIMIZER_DEFAULTS = dict(learning_rate_decay=1., value_loss_weight=1., clip_norm=5.)
 PAIRINGS = tuple(combinations(COLORS, 2))
 LEARNED_TEACHERS = {"puct-neural": 0, "puct-greedy-32": 21, "puct-final-neural": 54, "puct-final-bounded": 55}
 BUILTIN_TEACHERS = {"heuristic": (0, 2, None), "uct-uniform": (27, 0, None),
@@ -1068,9 +1071,31 @@ class ShardCache:
                     hits=self.hits, misses=self.misses, evictions=self.evictions, uncached=self.uncached)
 
 
+def td_targets(data, trace_lambda, cheap_weight):
+    """Mix later recorded same-seat roots into terminal outcomes before sampling batches."""
+    values = data["outcome"].astype(np.float64, copy=True)
+    decision_ids = data["decision_id"]
+    eligible = (decision_ids > 0) & np.isin(values, (-1, 0, 1))
+    if "value_weight" in data:
+        eligible &= data["value_weight"] > 0
+    tracks = defaultdict(list)
+    for i in np.flatnonzero(eligible):
+        tracks[int(data["seeds"][i]), int(data["seats"][i])].append(i)
+    for track in tracks.values():
+        later = None
+        for i in sorted(track, key=decision_ids.__getitem__, reverse=True):
+            if later is not None:
+                confidence = cheap_weight if data["context_flags"][later] & TRAINING_CHEAP_SEARCH else 1.
+                mix = (1 - trace_lambda) * confidence
+                continuation = values[later]
+                values[i] = continuation + mix * (float(data["root_value"][later]) - continuation)
+            later = i
+    return np.clip(values, -1., 1., out=values)
+
+
 class Shard:
     def __init__(self, path, semantics, *, history=True, value_teacher_weight=0, policy_q_weight=0,
-                 q_temperature=0.25, min_q_visits=2, schema=2, measure=unmeasured):
+                 q_temperature=0.25, min_q_visits=2, schema=2, measure=unmeasured, td_lambda=1., td_cheap_weight=0.):
         self.semantics = semantics
         self.tactical = schema in TACTICAL_SCHEMAS
         self.value_teacher_weight = value_teacher_weight
@@ -1079,6 +1104,11 @@ class Shard:
         self.min_q_visits = min_q_visits
         self.data = measure("npz_decode", decoded_shard, path)
         measure("shard_validate", self.validate, path)
+        self.td_values = None
+        if td_lambda < 1 and len(self):
+            if "history" not in self.data:
+                raise ValueError(f"TD targets require saved decision order and root values: {path}")
+            self.td_values = measure("td_targets", td_targets, self.data, td_lambda, td_cheap_weight)
         if not history and "history" in self.data and len(self):
             player_rows = np.isin(self.data["entities_index"][:, 0], (10, 11))
             if isinstance(self.data["entities"], EncodedRows):
@@ -1212,8 +1242,8 @@ class Shard:
                 q_policy[eligible] = weights / weights.sum()
                 policy = (1 - self.policy_q_weight) * visit_policy + self.policy_q_weight * q_policy
         terminal = float(self.data["outcome"][i])
-        value = terminal
-        if len(visits) and self.value_teacher_weight and terminal in (-1, 0, 1):
+        value = terminal if self.td_values is None else float(self.td_values[i])
+        if self.td_values is None and len(visits) and self.value_teacher_weight and terminal in (-1, 0, 1):
             value = (1 - self.value_teacher_weight) * terminal + self.value_teacher_weight * float(self.data["root_value"][i])
         worlds = self.data.get("transition_worlds")
         transition = self.data["transitions"][low:high] if worlds is not None and worlds[i] else None
@@ -1388,7 +1418,8 @@ def fit(args):
                 or args.fit_profile.resolve() in {path.resolve() for path in fit_outputs if path}):
             raise ValueError("Choose a new and separate fitting profile path")
         args.fit_profile.parent.mkdir(parents=True, exist_ok=True)
-    profile = (FitProfile(args.fit_profile, numpy=np.__version__, batch_size=args.batch_size, mix_shards=args.mix_shards,
+    profile = (FitProfile(args.fit_profile, numpy=np.__version__, backend=args.fit_backend,
+                          batch_size=args.batch_size, mix_shards=args.mix_shards,
                           schema=schema, stack_context=stack_context, dataset=str(directory), replay_capacity=args.replay_capacity)
                if args.fit_profile else None)
     measure = profile.measure if profile else unmeasured
@@ -1441,7 +1472,18 @@ def fit(args):
         if journal.resolve() == args.model.resolve():
             raise ValueError("The fit journal and native model require separate paths.")
         # Refuse to pair recovered optimizer state with changed data or fit options.
-        settings = json.dumps(vars(args), sort_keys=True, default=str)
+        options = vars(args).copy()
+        if args.fit_backend == "numpy":
+            options.pop("fit_backend")
+        else:
+            options["torch_version"] = version("torch")
+        for name, default in FIT_OPTIMIZER_DEFAULTS.items():
+            if options[name] == default:
+                options.pop(name)
+        if options["td_lambda"] == 1:
+            options.pop("td_lambda")
+            options.pop("td_cheap_weight")
+        settings = json.dumps(options, sort_keys=True, default=str)
         files = []
         for path in (*training, *validation):
             stat = path.stat()
@@ -1478,11 +1520,23 @@ def fit(args):
         model.configure_fitting(args.fit_kernels, semantics, measure if profile else None)
     else:
         model = warm if warm else model_type(hidden=args.hidden, seed=args.seed)
+    if args.fit_backend != "numpy":
+        from torch_fitting import TorchFitting
+
+        backend = TorchFitting(model, args.fit_backend.removeprefix("torch-"))
+        model.loss_gradients = backend.loss_gradients
+        if profile:
+            profile.device_memory = backend.memory
+            profile.report["settings"]["torch"] = backend.torch.__version__
+            if backend.device.type == "cuda":
+                profile.report["settings"]["device"] = backend.torch.cuda.get_device_name(backend.device)
     if profile:
         profile.instrument_model(model)
     rng = np.random.default_rng(args.seed)
     options = dict(schema=schema, history=enable_history, value_teacher_weight=args.value_teacher_weight, policy_q_weight=args.policy_q_weight,
                    q_temperature=args.q_temperature, min_q_visits=args.min_q_visits)
+    if args.td_lambda < 1:
+        options.update(td_lambda=args.td_lambda, td_cheap_weight=args.td_cheap_weight)
     archives = [path for path in (args.archive_epochs, args.archive_weights) if path]
     if journal:
         if any(path.resolve() == epoch_files.resolve() for path in archives):
@@ -1621,6 +1675,7 @@ def fit(args):
             break
         batch_order = sha256() if profile else None
         first_update = updates
+        learning_rate = args.learning_rate * args.learning_rate_decay ** (epoch - 1)
         feature_rows = dict(entities=0, relations=0, arguments=0, actions=0)
         losses = dict(policy_loss=0.0, value_loss=0.0, gradient_norm=0.0)
         fitted = 0
@@ -1629,7 +1684,8 @@ def fit(args):
         for batch in training_batches(training, semantics, options, selected, args.batch_size, args.mix_shards, rng,
                                       load=load_shard if profile or shard_cache else None, measure=measure, pack=pack_arrays,
                                       batch_order=batch_order):
-            metrics_batch = measure("training_update", model.train_batch, batch, learning_rate=args.learning_rate)
+            metrics_batch = measure("training_update", model.train_batch, batch, learning_rate=learning_rate,
+                                    value_weight=args.value_loss_weight, clip_norm=args.clip_norm)
             if profile and isinstance(batch, FittingBatch):
                 for name in ROW_NAMES:
                     feature_rows[name] += len(batch.features[name])
@@ -1650,6 +1706,7 @@ def fit(args):
                 labeled_positions += labeled
                 transition_loss += labeled * metrics_batch["transition_loss"]
         training_metrics = {key: total / fitted for key, total in losses.items()}
+        training_metrics["learning_rate"] = learning_rate
         if batch_order:
             training_metrics["batch_order_sha256"] = batch_order.hexdigest()
         training_metrics["max_gradient_norm"] = max_gradient_norm
@@ -1728,7 +1785,8 @@ def fit(args):
         replay_datasets=replay_datasets, dataset_identity=dataset_identity(manifest),
         replay_capacity=args.replay_capacity, fit_examples=sum(map(len, selected.values())) if selected is not None else examples,
         validation_examples=validation_examples, encoder=f"schema-{schema}", relation_pooling=args.relation_pooling,
-        mix_shards=args.mix_shards, fit_kernels=args.fit_kernels, fit_storage=fit_storage, shard_cache_mib=args.shard_cache_mib,
+        mix_shards=args.mix_shards, fit_kernels=args.fit_kernels, fit_storage=fit_storage, fit_backend=args.fit_backend,
+        shard_cache_mib=args.shard_cache_mib,
         mean_entity_groups=args.mean_entity_groups, value_objective=args.value_objective, stack_context=stack_context,
         stopped_early=len(metrics) - 1 < args.epochs,
         dataset_sha256=digest(directory / "dataset.json"),
@@ -1818,15 +1876,21 @@ def main():
                           help="bounded decoded payload cache for losslessly encoded shards")
     fit_args.add_argument("--fit-kernels", choices=FIT_KERNELS, default="reference",
                           help="opt into packed tactical NumPy kernels or an ablation")
-    fit_args.add_argument("--mix-shards", type=int, choices=range(1, 9), default=1,
+    fit_args.add_argument("--fit-backend", choices=FIT_BACKENDS, default="numpy",
+                          help="use PyTorch autograd on packed batches with the original optimizer")
+    fit_args.add_argument("--mix-shards", type=int, choices=range(1, 33), default=1,
                           help="shuffle batches across at most this many loaded shards")
     fit_args.add_argument("--hidden", type=count_arg, default=24)
     fit_args.add_argument("--seed", type=int, default=71)
     fit_args.add_argument("--learning-rate", type=float, default=0.001)
+    for name, default in FIT_OPTIMIZER_DEFAULTS.items():
+        fit_args.add_argument("--" + name.replace("_", "-"), type=float, default=default)
     fit_args.add_argument("--history", action=argparse.BooleanOptionalAction, default=True,
                           help="enable public history for training and native inference")
     fit_args.add_argument("--value-teacher-weight", type=float, default=0,
                           help="mix this share of root teacher value into the terminal value target")
+    fit_args.add_argument("--td-lambda", type=float, default=1., help="retained same-seat root trace; 1 uses the terminal outcome")
+    fit_args.add_argument("--td-cheap-weight", type=float, default=0., help="relative bootstrap weight of reduced-budget roots")
     fit_args.add_argument("--policy-q-weight", type=float, default=0, help="mix this share of the softmax of action Q into policy")
     fit_args.add_argument("--q-temperature", type=float, default=0.25)
     fit_args.add_argument("--min-q-visits", type=count_arg, default=2)
@@ -1888,11 +1952,19 @@ def main():
             parser.error("patience, minimum delta and replay capacity must be nonnegative")
         if args.hidden > 1024 or not isfinite(args.learning_rate) or args.learning_rate <= 0:
             parser.error("use 1–1024 hidden units and a positive finite learning rate")
+        if (not 0 < args.learning_rate_decay <= 1 or not isfinite(args.clip_norm) or args.clip_norm <= 0
+                or not isfinite(args.value_loss_weight) or args.value_loss_weight < 0):
+            parser.error("invalid epoch decay, clipping norm or value loss weight")
         if not (0 <= args.value_teacher_weight <= 1 and 0 <= args.policy_q_weight <= 1
                 and isfinite(args.q_temperature) and args.q_temperature > 0):
             parser.error("use target weights between 0 and 1 and a positive finite Q temperature")
+        if (not 0 <= args.td_lambda <= 1 or not 0 <= args.td_cheap_weight <= 1
+                or args.td_lambda < 1 and args.value_teacher_weight):
+            parser.error("use TD settings in [0,1] and choose either the TD or current-root value target")
         if not 0 <= args.transition_weight <= 1:
             parser.error("transition weight must be between 0 and 1")
+        if args.fit_backend != "numpy" and args.fit_kernels != "combined":
+            parser.error("PyTorch autograd requires --fit-kernels combined")
         fit(args)
 
 
