@@ -677,6 +677,17 @@ enum class LeafInferenceStatus : std::int32_t {
     ok, projection_rejected, forward_rejected, nonfinite_value, unsupported_request,
     partial_discard, layer_change, draft_spell, extended_stack, temporary_effect, skipped_untap
 };
+// Fail-closed inference diagnostic. Zero kind means no rejected inference.
+// kind: 1 = policy, 2 = value. status reuses LeafInferenceStatus; nonfinite_value
+// denotes nonfinite outputs (including policy logits). Counts cover this root
+// only, before the rejected call. No move or training target is committed for it.
+struct NativeNeuralFailure {
+    std::int32_t kind;
+    LeafInferenceStatus status;
+    std::int32_t turn, phase, decision, viewer, actor;
+    std::int32_t root_id, root_turn, root_phase, root_decision;
+    std::int32_t menu_size, neural_priors, neural_values;
+};
 // Diagnostic ABI, separate from the original score-only callback.
 // embedding is borrowed until the callback returns; null on failed inference.
 struct NativeLeafEmbeddingSample {
@@ -1002,6 +1013,11 @@ CARDS_API int cards_play_candidate_scaling_match(const GameConfig* game, const M
     NativeMatchReport* output, NativeDecisionObserver observer, void* context,
     const CandidateSearchOptions* seat_options, const double* value_scales,
     const double* puct_multipliers, int report_roots) noexcept;
+// P1.2: reject failed post-pregame neural inference before any fallback or backup.
+// Ranked candidate generation and the legacy pregame policy are unchanged.
+CARDS_API int cards_play_strict_neural_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+    const CandidateSearchOptions* seat_options, NativeNeuralFailure* failure) noexcept;
 // Score a diagnostic position with the same evaluator used for material leaves.
 CARDS_API int cards_priority_material_score(const PriorityPosition* position, int perspective, double* score) noexcept;
 // Diagnostic only. Observe both scores at nonterminal sampled leaves while still backing up the neural value.
@@ -1029,6 +1045,11 @@ CARDS_API int cards_play_belief_training_match(const GameConfig* game, const Mat
 CARDS_API int cards_play_cached_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
     int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
     const SelfPlayExploration* exploration, std::uint32_t seat_mask, int tiered_budget) noexcept;
+// Both seats must use Schema 5 bounded neural PUCT. The caller must discard
+// all observations from an aborted game, including earlier successful roots.
+CARDS_API int cards_play_strict_neural_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
+    const SelfPlayExploration* exploration, int tiered_budget, int cache_menus, NativeNeuralFailure* failure) noexcept;
 /*! @brief Substitute a chooser for one seat while retaining native rules and search history. */
 CARDS_API int cards_play_external_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, std::int32_t external_seat, NativeExternalChooser chooser, void* context) noexcept;

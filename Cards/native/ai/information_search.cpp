@@ -2713,7 +2713,13 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         NeuralSearchWork* neural_work, int forward_options, double neural_leaf_weight,
                         NativeLeafScoreObserver leaf_observer, void* leaf_context,
                         NativeLeafEmbeddingObserver embedding_observer, int diagnostic_root_id,
-                        double value_scale, double puct_multiplier) {
+                        double value_scale, double puct_multiplier, bool strict_neural) {
+    // Strict mode deliberately supports only final neural bounded PUCT. In
+    // particular, it cannot mix material leaves or call rollout evaluators.
+    if (strict_neural && (backend != SearchBackend::ismcts_final_neural_bounded
+            || !config.model || cards_native_model_schema(config.model) != 5
+            || config.selection != SearchSelection::neural_puct || neural_leaf_weight != 1.0
+            || leaf_observer || embedding_observer || rollout_options(backend).steps)) return false;
     const bool terminal_uct = terminal_rollout_uct(backend, config);
     if ((experimental_uct_backend(backend) || backend == SearchBackend::ismcts_uct_terminal_greedy)
             && !terminal_uct) return false;
@@ -2905,6 +2911,16 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     auto* forward_work = neural_work ? &neural_work->forward : nullptr;
     InformationSearchResult result{};
     auto& summary = result.summary;
+    // Unwind only this sampled search; all its worlds and edges are local.
+    // The match runner catches the typed failure before committing a move.
+    const auto reject_neural = [&](int kind, LeafInferenceStatus status,
+                                   const PriorityPosition& world, int viewer, int menu_size) {
+        if (status == LeafInferenceStatus::ok) status = LeafInferenceStatus::forward_rejected;
+        throw NativeNeuralFailure{kind, status, world.fields[turn], world.fields[phase],
+            code(world.current_decision()), viewer, world.actor(), diagnostic_root_id,
+            position.fields[turn], position.fields[phase], code(position.current_decision()),
+            menu_size, summary.neural_priors, summary.neural_values};
+    };
     const auto priors = [&](std::vector<Candidate>& candidates, const PriorityPosition& world, const InformationView& view) {
         if (value_only) return;
         if ((!weighted && !widening) || candidates.size() <= 1) return;
@@ -2946,6 +2962,15 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 add_subtrees(neural_work->subtrees_by_request[code(world.current_decision())]);
                 add_subtrees(neural_work->subtrees_by_turn[turn_number <= 8 ? 0 : turn_number < 30 ? 1 : 2]);
             }
+            if (strict_neural && predicted && inference->logits.size() != inference_menu.size()) {
+                reject_neural(1, LeafInferenceStatus::forward_rejected, world, world.actor(),
+                              static_cast<int>(inference_menu.size()));
+            }
+            if (strict_neural && predicted && !std::ranges::all_of(inference->logits,
+                    [](double value) { return std::isfinite(value); })) {
+                reject_neural(1, LeafInferenceStatus::nonfinite_value, world, world.actor(),
+                              static_cast<int>(inference_menu.size()));
+            }
             if (predicted) {
                 if (grouped) {
                     std::vector<double> logits;
@@ -2969,6 +2994,11 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         inference->logits[i] -= std::log(double(duplicates.at(view.action(world, inference_menu[i]))));
                     }
                 }
+                if (strict_neural && !std::ranges::all_of(inference->logits,
+                        [](double value) { return std::isfinite(value); })) {
+                    reject_neural(1, LeafInferenceStatus::nonfinite_value, world, world.actor(),
+                                  static_cast<int>(inference_menu.size()));
+                }
                 const double maximum = *std::max_element(inference->logits.begin(), inference->logits.end());
                 double total = 0.;
                 for (double& logit : inference->logits) {
@@ -2982,6 +3012,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                     ++summary.neural_priors;
                     return;
                 }
+            }
+            if (strict_neural) {
+                reject_neural(1, predicted ? LeafInferenceStatus::nonfinite_value : inference->failure_stage(),
+                              world, world.actor(), static_cast<int>(inference_menu.size()));
             }
         }
         if (config.model) ++summary.heuristic_priors;
@@ -3045,12 +3079,18 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 // Diagnostic scaling never changes terminal rewards or inference failures.
                 score *= value_scale;
             } else {
+                if (strict_neural) {
+                    reject_neural(2, !supported ? LeafInferenceStatus::unsupported_request
+                        : !predicted ? inference->failure_stage() : LeafInferenceStatus::nonfinite_value,
+                        world, observer, 0);
+                }
                 ++summary.heuristic_values;
                 score = world.material_value(observer);
             }
             if (!rollout.steps) return score;
             return 0.5 * (score + simulate(world, previous_choice));
         }
+        if (strict_neural) reject_neural(2, LeafInferenceStatus::forward_rejected, world, observer, 0);
         return rollout.steps ? simulate(world, previous_choice) : world.material_value(observer);
     };
     // Use the root identity and canonical menu as separate checks on sample admission.

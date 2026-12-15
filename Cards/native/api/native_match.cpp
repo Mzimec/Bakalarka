@@ -383,7 +383,7 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                       NativeLeafScoreObserver leaf_observer = nullptr,
                       NativeLeafEmbeddingObserver embedding_observer = nullptr,
                       const double* value_scales = nullptr, const double* puct_multipliers = nullptr,
-                      bool scaling_roots = false) noexcept {
+                      bool scaling_roots = false, NativeNeuralFailure* strict_failure = nullptr) noexcept {
     if (!game || !agents || !output || max_turns < 1 || max_decisions < 1
             || (report_roots != 0 && (report_roots != 1 || !(observer || training || history_training)))
             || (external_seat != 0 && !supported_agent(agents[0]))
@@ -616,7 +616,8 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                                             neural_leaf_weights ? neural_leaf_weights[actor] : 1.0, leaf_observer, context,
                                             embedding_observer, report.decisions[0] + report.decisions[1],
                                             value_scales ? value_scales[actor] : 1.0,
-                                            puct_multipliers ? puct_multipliers[actor] : 1.0)) break;
+                                            puct_multipliers ? puct_multipliers[actor] : 1.0,
+                                            strict_failure != nullptr)) break;
                     bounded_plan_actor = bounded ? actor : no_target;
                     search = result.summary;
                     if (choice_match) {
@@ -712,6 +713,15 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
         if (image->closed == code(Stop::loss) && report.status != MatchStatus::aborted) {
             report.status = report.lost_players == 3 ? MatchStatus::draw : MatchStatus::win;
         }
+        *output = report;
+        return 1;
+    } catch (const NativeNeuralFailure& failure) {
+        // No move from the failed search was committed. Do not retry with a
+        // heuristic, substitute a value, or emit a partial root target.
+        if (strict_failure) *strict_failure = failure;
+        report.turn = position->fields[turn];
+        report.lost_players = position->fields[lost_players];
+        report.status = MatchStatus::aborted;
         *output = report;
         return 1;
     } catch (...) {
@@ -862,6 +872,27 @@ int cards_play_candidate_scaling_match(const GameConfig* game, const MatchAgent*
                       nullptr, nullptr, nullptr, value_scales, puct_multipliers, report_roots != 0);
 }
 
+static bool valid_strict_agents(const MatchAgent* agents) noexcept {
+    return agents && std::ranges::all_of(std::span(agents, 2), [](const auto& agent) {
+        return agent.backend == SearchBackend::ismcts_final_neural_bounded
+            && agent.selection == SearchSelection::neural_puct && agent.model
+            && cards_native_model_schema(agent.model) == 5;
+    });
+}
+
+int cards_play_strict_neural_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+        const CandidateSearchOptions* seat_options, NativeNeuralFailure* failure) noexcept {
+    if (!failure) return 0;
+    *failure = {};
+    if (!valid_strict_agents(agents) || !seat_options || !valid_candidate_options(seat_options[0])
+            || !valid_candidate_options(seat_options[1])) return 0;
+    return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
+                      no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                      no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, seat_options,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, false, failure);
+}
+
 int cards_priority_material_score(const PriorityPosition* position, int perspective, double* score) noexcept {
     if (!position || perspective < 0 || perspective > 1 || !score) return 0;
     *score = position->material_value(perspective);
@@ -910,7 +941,7 @@ int cards_play_training_match_with_history(const GameConfig* game, const MatchAg
 static int play_exploratory_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
         int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
         const SelfPlayExploration* exploration, std::uint32_t seat_mask, bool tiered_budget,
-        const CandidateSearchOptions* candidate_options = nullptr) noexcept {
+        const CandidateSearchOptions* candidate_options = nullptr, NativeNeuralFailure* strict_failure = nullptr) noexcept {
     if (!observer || !agents || !exploration || seat_mask < 1 || seat_mask > 3
             || !(exploration->noise_fraction >= 0 && exploration->noise_fraction <= 1)
             || !(exploration->total_concentration > 0 && std::isfinite(exploration->total_concentration))
@@ -926,7 +957,7 @@ static int play_exploratory_training_match(const GameConfig* game, const MatchAg
     return play_match(game, agents, max_turns, max_decisions, output, nullptr, nullptr, context, 1,
                       no_target, nullptr, 0, observer, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
                       no_target, default_ranked_random_candidates, nullptr, exploration, seat_mask, tiered_budget,
-                      candidate_options);
+                      candidate_options, nullptr, nullptr, nullptr, nullptr, nullptr, false, strict_failure);
 }
 
 int cards_play_exploratory_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
@@ -964,6 +995,19 @@ int cards_play_cached_training_match(const GameConfig* game, const MatchAgent* a
     }
     return play_exploratory_training_match(game, agents, max_turns, max_decisions, output, observer, context,
                                            exploration, seat_mask, tiered_budget != 0, options.data());
+}
+
+int cards_play_strict_neural_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
+        const SelfPlayExploration* exploration, int tiered_budget, int cache_menus, NativeNeuralFailure* failure) noexcept {
+    if (!failure) return 0;
+    *failure = {};
+    if (!valid_strict_agents(agents) || (tiered_budget != 0 && tiered_budget != 1)
+            || (cache_menus != 0 && cache_menus != 1)
+            || (tiered_budget && !valid_tiered_agents(agents, 3))) return 0;
+    const std::array<CandidateSearchOptions, 2> options{{{0, 0, cache_menus}, {0, 0, cache_menus}}};
+    return play_exploratory_training_match(game, agents, max_turns, max_decisions, output, observer, context,
+                                            exploration, 3, tiered_budget != 0, options.data(), failure);
 }
 
 int cards_play_belief_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,

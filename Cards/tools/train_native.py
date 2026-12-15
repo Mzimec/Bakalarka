@@ -105,6 +105,7 @@ ROW_WIDTHS = dict(entities=ENTITY_SIZE, relations=RELATION_SIZE, actions=ACTION_
 _library = _encoder = _rosters = _budget = None
 _teacher = (0, 2, None)
 _opponents = {}
+_strict_neural = False
 
 
 def opponent_spec(text):
@@ -203,8 +204,9 @@ def exploration_options(args, parser):
 
 
 def initialize(library, scaffold, budget, extended=False, teacher="heuristic", teacher_model=None, schema=2,
-               opponent_model=None):
-    global _library, _encoder, _rosters, _budget, _teacher, _opponents
+               opponent_model=None, strict_neural=False):
+    global _library, _encoder, _rosters, _budget, _teacher, _opponents, _strict_neural
+    _strict_neural = strict_neural
     _library = bind(library)
     _encoder = None
     if scaffold is not None:
@@ -227,6 +229,12 @@ def initialize(library, scaffold, budget, extended=False, teacher="heuristic", t
             cached.argtypes = (*_library.cards_play_training_match_with_history.argtypes,
                                c.POINTER(SelfPlayExploration), c.c_uint32, c.c_int)
             cached.restype = c.c_int
+        if strict_neural:
+            from strict_neural import NativeNeuralFailure
+            strict = _library.cards_play_strict_neural_training_match
+            strict.argtypes = (*_library.cards_play_training_match_with_history.argtypes,
+                               c.POINTER(SelfPlayExploration), c.c_int, c.c_int, c.POINTER(NativeNeuralFailure))
+            strict.restype = c.c_int
         _library.cards_visit_entity_features_with_history.argtypes = (c.c_void_p, c.c_void_p, c.POINTER(Knowledge),
             c.POINTER(PUBLIC_HISTORY), c.POINTER(_Action), c.c_size_t, FEATURE_VISITOR, c.c_void_p)
         _library.cards_visit_entity_features_with_history.restype = c.c_int
@@ -405,6 +413,19 @@ def match_agents(opponent, teacher_seat):
 def play_training_match(game, agents, report, observer, exploration=None, seat_mask=3, limits=COLLECTION_LIMITS,
                         tiered=False, cache_menus=False):
     args = (c.byref(game), agents, *limits, c.byref(report), observer, None)
+    if _strict_neural:
+        from strict_neural import NativeNeuralFailure, failure_details
+        if seat_mask != 3:
+            raise ValueError("Strict collection requires neural self-play in both seats")
+        options = SelfPlayExploration(**(exploration or EXPLORATION_DEFAULTS))
+        failure = NativeNeuralFailure()
+        ok = _library.cards_play_strict_neural_training_match(*args, c.byref(options), int(tiered),
+                                                               int(cache_menus), c.byref(failure))
+        if failure.kind:
+            # Abort collection rather than train on a biased subset of games.
+            # play_stratified has not emitted the buffered samples of this game.
+            raise RuntimeError(f"Strict neural collection rejected a search: {failure_details(failure)}")
+        return ok
     if exploration or tiered or cache_menus:
         options = SelfPlayExploration(**(exploration or EXPLORATION_DEFAULTS))
         if cache_menus:
@@ -537,8 +558,11 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat,
 
     started = process_time_ns() if attempts is not None else 0
     wall_started = perf_counter_ns() if game_timings else 0
-    ok = play_training_match(game, agents, report, observe, exploration,
-                             3 if opponent == "teacher" else 1 << teacher_seat, limits, tiered, cache_menus)
+    try:
+        ok = play_training_match(game, agents, report, observe, exploration,
+                                 3 if opponent == "teacher" else 1 << teacher_seat, limits, tiered, cache_menus)
+    except RuntimeError as error:
+        raise RuntimeError(f"Native match failed on {colors}, seed {seed}, starter {starter}: {error}") from error
     if attempts is not None:
         row = (seed, report.status if ok else 6, report.turn, sum(report.searches), sum(report.trajectories),
                sum(report.advances), observed, neural_values, material_fallbacks, process_time_ns() - started)
@@ -908,6 +932,10 @@ def collect(args):
     budget = (args.worlds, args.iterations, args.depth, 8)
     config = dict(games=args.games_per_matchup, validation_games=args.validation_games, examples=args.examples_per_seat,
                   budget=list(budget), native=digest(args.library), schema=args.schema, games_per_shard=args.shard_size)
+    if getattr(args, "strict_neural", False):
+        if not hasattr(bind(args.library.resolve()), "cards_play_strict_neural_training_match"):
+            raise ValueError("Rebuild the DLL for strict neural collection.")
+        config["strict_neural"] = True
     retain_cutoffs = args.mask_cutoffs or args.cutoff_value is not None
     diagnostics = args.collection_diagnostics or args.game_timings or retain_cutoffs
     attempt_fields = (*ATTEMPT_FIELDS, "wall_ns") if args.game_timings else ATTEMPT_FIELDS
@@ -1009,7 +1037,8 @@ def collect(args):
     with ProcessPoolExecutor(max_workers=args.jobs, initializer=initialize,
                              initargs=(args.library.resolve(), scaffold, budget, extended, args.teacher,
                                        args.teacher_model.resolve() if args.teacher_model else None, args.schema,
-                                       args.opponent_model.resolve() if args.opponent_model else None)) as pool:
+                                       args.opponent_model.resolve() if args.opponent_model else None,
+                                       getattr(args, "strict_neural", False))) as pool:
         pending = tasks[:args.max_shards] if args.max_shards else tasks
         futures = [pool.submit(collect_shard, task) for task in pending]
         try:
@@ -1466,7 +1495,7 @@ def fit(args):
         weighted |= any(field in replay for field in weighted_fields)
         matching = ("native", "schema", "format", "holdout_deck", "holdout_card", "generalization_deck",
                     "generalization_card", "train_matchups", "validation_matchups", "feature_flags", "open_lists",
-                    "stack_context", "mask_cutoffs", "cutoff_value")
+                    "stack_context", "mask_cutoffs", "cutoff_value", "strict_neural")
         if any(replay.get(field) != manifest.get(field) for field in matching):
             raise ValueError(f"Replay dataset uses different rules, features or holdout split: {previous}")
         previous_shards = sorted(previous.glob("train-*.npz"))
@@ -1869,6 +1898,8 @@ def main():
     collect_args.add_argument("--opponent-model", type=Path, help="native model for the puct-checkpoint opponent")
     collect_args.add_argument("--opponent-features", action="store_true", help="encode a public behavior profile")
     collect_args.add_argument("--skip-untap-features", action="store_true", help="encode pending skipped untaps (Schema 5)")
+    collect_args.add_argument("--strict-neural", action="store_true",
+                              help="abort Schema 5 bounded self-play on post-pregame neural inference failure")
     collect_args.add_argument("--schema", type=int, choices=(2, *TACTICAL_SCHEMAS), default=2)
     collect_args.add_argument("--stack-context", choices=STACK_CONTEXTS, default="none")
     collect_args.add_argument("--seed", type=int, default=62_000_000, help="base seed for a dataset")
@@ -1969,6 +2000,9 @@ def main():
             parser.error("Use Schema 4 or 5 and 0–64 value-only samples per seat")
         if args.skip_untap_features and (args.schema != 5 or args.legacy):
             parser.error("--skip-untap-features requires non-legacy Schema 5")
+        if args.strict_neural and (args.schema != 5 or args.legacy or args.teacher != "puct-final-bounded"
+                or not args.teacher_model or args.opponent):
+            parser.error("--strict-neural requires Schema 5 puct-final-bounded self-play without opponent mixing")
         args.feature_flags = (2 * (not args.deck_features) + 4 * (not args.live_features)
                               + 8 * args.opponent_features + 16 * args.skip_untap_features)
         if args.stack_context != "none" and (args.schema != 5 or args.legacy):
