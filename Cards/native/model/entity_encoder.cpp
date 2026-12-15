@@ -586,6 +586,13 @@ struct EntityEncoder {
             return false;
         }
         const auto boundary = p.current_decision();
+        const bool effect_move = boundary == Decision::choose_move;
+        const bool partial_discard = boundary == Decision::discard
+            && (p.fields[decision_remaining] != 1 || p.next_in_mask(p.layout.discarded, no_target) >= 0);
+        // Preserve the original feature contract on ordinary single-card cleanup.
+        const bool compound_move = model.compound_move_features && (effect_move || partial_discard);
+        const bool sacrifice = effect_move && !p.fields[program_counter];
+        const int move_actor = compound_move ? p.actor() : -1;
         int request = -1;
         switch (boundary) {
         case Decision::priority: request = 0; break;
@@ -596,11 +603,15 @@ struct EntityEncoder {
         case Decision::trigger_order: if (model.extended_entities) request = 14; break;
         case Decision::trigger_target: if (model.extended_entities) request = 16; break;
         case Decision::discard:
-            if (p.fields[decision_remaining] != 1 || p.next_in_mask(p.layout.discarded, no_target) >= 0) {
+            if (partial_discard && !compound_move) {
                 workspace.failure = LeafInferenceStatus::partial_discard;
                 return false;
             }
             request = 6;
+            break;
+        case Decision::choose_move:
+            // Same selection request family, distinguished by typed player context below.
+            if (compound_move) request = 6;
             break;
         default:
             workspace.failure = LeafInferenceStatus::unsupported_request;
@@ -641,12 +652,38 @@ struct EntityEncoder {
                 if (row[entity_base_width - 1] != 0.) return false;
                 row[entity_base_width - 1] = one;
             }
+            if (compound_move) {
+                // Physical card rows do not use player-stat columns 54–67.
+                // Do not expose the other player's uncommitted selections to a value viewer.
+                row[54] = viewer == move_actor && p.has_bit(p.layout.discarded, slot) ? one : 0.;
+                // A suspended source is encoded only if already visible in this view.
+                row[56] = effect_move && f[resolving_card] == slot + 1 ? one : 0.;
+            }
             if (model.schema >= 3 && model.live_features) insert_live(slot, zone + code(Zone::hand), granted);
             ability_entities(entity(slot), group, definition, granted ? 5 : zone);
+        }
+        if (compound_move && viewer == move_actor) {
+            // The simulator's exact staged menu captures both the cursor and the
+            // requirement to leave enough later cards. Never encode a raw slot ID.
+            p.enumerate([&](PriorityAction move) {
+                if (move.kind != code(ActionKind::discard) && move.kind != code(ActionKind::sacrifice)) return;
+                const int index = entity(move.card);
+                if (index >= 0) entities.values[static_cast<std::size_t>(index) * entities.width + 55] = one;
+            });
         }
         for (int relative = 0; relative < 2; ++relative) {
             const int seat = relative == 0 ? viewer : 1 - viewer;
             fill_entity(first_player_target + seat, 10 + relative, 0);
+            if (compound_move) {
+                // Player rows do not use the card-stat columns 2–53.
+                auto row = std::span(entities.values).last(entities.width);
+                if (seat == move_actor) {
+                    row[2] = norm(f[decision_remaining]);
+                    row[effect_move ? (sacrifice ? 5 : 4) : 3] = one;
+                    if (effect_move && !sacrifice) row[6] = norm(f[program_counter]);
+                }
+                if (effect_move && (f[failed_draw_players] & (1 << seat))) row[7] = one;
+            }
             // Card subtype columns are unused for player entities.
             if (model.encode_history && history) {
                 constexpr auto history_column = std::tuple_size_v<PooledEncoder::Node>;
@@ -1449,6 +1486,19 @@ struct EntityEncoder {
             const int top = kind == ActionKind::scry_keep ? 1 : kind == ActionKind::scry_bottom ? 0 : move.target % (count + 1);
             for (int i = 0; i < top; ++i) argument(owner, 3, 2, 1, i);
             for (int i = 0; i < count - top; ++i) argument(owner, 3, 2, 2, i);
+            if (model.schema == 4 && model.live_features) action_tactics(owner, move, nullptr);
+            return true;
+        }
+        if (model.compound_move_features && p.current_decision() == Decision::choose_move
+                && (kind == ActionKind::discard || kind == ActionKind::sacrifice)) {
+            const bool sacrifice = !p.fields[program_counter];
+            if (sacrifice != (kind == ActionKind::sacrifice) || entity(move.card) < 0) return false;
+            auto row = actions.append(0, entity(p.fields[resolving_card] - 1));
+            row[9] = one;  // Card selection; typed request context distinguishes the operation.
+            row[32] = norm(p.fields[decision_remaining]);
+            row[33] = sacrifice ? one : 0.;
+            argument(owner, 0, 2, 0, 0, entity(move.card));
+            argument(owner, 3, 2, 0, 0, entity(move.card));
             if (model.schema == 4 && model.live_features) action_tactics(owner, move, nullptr);
             return true;
         }

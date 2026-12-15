@@ -426,7 +426,7 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
             std::uint32_t flags = 0;
             model->dynamic_decks = model->schema >= 6;
             model->factorized_requirements = model->schema == 7;
-            if (!file.read(reinterpret_cast<char*>(&flags), sizeof(flags)) || flags > (model->dynamic_decks ? 31u : 1u)
+            if (!file.read(reinterpret_cast<char*>(&flags), sizeof(flags)) || flags > (model->dynamic_decks ? 63u : 1u)
                     || ((flags & 8u) && !(flags & 1u))) return nullptr;
             if (model->schema >= 8) {
                 std::uint32_t schema = 0, pooling = 0;
@@ -445,8 +445,9 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
                     model->mean_entity_groups = true;
                 }
             }
-            if ((flags & 16u) && !model->factorized_requirements) return nullptr;
+            if ((flags & 48u) && !model->factorized_requirements) return nullptr;
             model->skip_untap_features = (flags & 16u) != 0;
+            model->compound_move_features = (flags & 32u) != 0;
             model->schema = model->dynamic_decks ? 4 : 2;
             model->extended_entities = true;
             model->encode_history = (flags & 1u) != 0;

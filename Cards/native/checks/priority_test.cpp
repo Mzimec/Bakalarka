@@ -2212,6 +2212,173 @@ void test_bound_provider_in_information_search() {
  * Run the native checks and report the first failed invariant to the test runner.
  */
 int main(int argc, char** argv) {
+    if (argc == 4 && std::strcmp(argv[1], "--check-compound-move-model") == 0) {
+        std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> coverage(
+            cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);
+        std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> compound(
+            cards_pooled_model_load(argv[3]), &cards_pooled_model_destroy);
+        require(coverage && compound && cards_native_model_schema(coverage.get()) == 5
+                && cards_native_model_schema(compound.get()) == 5, "expected two Schema 5 models");
+        require(coverage->skip_untap_features && compound->skip_untap_features
+                && !coverage->compound_move_features && compound->compound_move_features,
+                "expected the P1.1 and P1.2b feature flags");
+        struct Features {
+            std::vector<double> state, entities, actions, other;
+            std::vector<std::int64_t> owners;
+            std::size_t width = 0;
+        };
+        const auto collect = [](void* context, const PolicyValueBatch* batch, const double*, std::size_t) {
+            auto& out = *static_cast<Features*>(context);
+            const auto append = [](auto& v, const PolicyValueRows& rows) {
+                if (rows.count) v.insert(v.end(), rows.values, rows.values + rows.count * rows.width);
+            };
+            append(out.state, batch->states);
+            append(out.entities, batch->entities);
+            append(out.actions, batch->actions);
+            for (const auto& rows : {batch->relations, batch->arguments}) append(out.other, rows);
+            out.width = batch->entities.width;
+            out.owners.assign(batch->entities.owner, batch->entities.owner + batch->entities.count);
+        };
+        const auto menu = [](const PriorityPosition* position) {
+            std::vector<PriorityAction> moves(cards_priority_actions(position, nullptr, 0));
+            require(!moves.empty() && cards_priority_actions(position, moves.data(), moves.size()) == moves.size(),
+                    "expected a legal atomic menu");
+            return moves;
+        };
+        const auto encode = [&](const PooledModel* model, const PriorityPosition* position,
+                                const std::vector<PriorityAction>& moves, Features& features) {
+            return cards_visit_entity_features(model, position, nullptr, moves.data(), moves.size(), collect, &features);
+        };
+        const auto predict = [&](const PooledModel* model, const PriorityPosition* position,
+                                 const std::vector<PriorityAction>& moves) {
+            std::vector<double> logits(moves.size());
+            double value = 0.;
+            require(cards_native_predict(model, position, nullptr, moves.data(), moves.size(), logits.data(), &value)
+                    && std::isfinite(value) && std::ranges::all_of(logits, [](double x) { return std::isfinite(x); }),
+                    "new request must support policy and value inference");
+            return std::pair{logits, value};
+        };
+        const auto parity = [&](const PriorityPosition* position) {
+            const auto moves = menu(position);
+            Features before, after;
+            require(encode(coverage.get(), position, moves, before) && encode(compound.get(), position, moves, after),
+                    "ordinary request should encode with both models");
+            require(before.state == after.state && before.entities == after.entities && before.actions == after.actions
+                    && before.other == after.other && before.owners == after.owners && before.width == after.width
+                    && predict(coverage.get(), position, moves) == predict(compound.get(), position, moves),
+                    "unrelated features or predictions changed");
+        };
+        const auto check_context = [&](const PriorityPosition* position, int mode, int remaining,
+                                       int selected, int sources, ActionKind kind) {
+            const auto moves = menu(position);
+            require(std::ranges::all_of(moves, [&](const auto& move) { return move.kind == static_cast<int>(kind); }),
+                    "unexpected request menu");
+            Features old, features;
+            require(!encode(coverage.get(), position, moves, old) && encode(compound.get(), position, moves, features),
+                    "old rejection/new encoding mismatch");
+            require(features.width >= 122, "unexpected entity width");
+            int selected_count = 0, offered_count = 0, source_count = 0, actor_rows = 0;
+            constexpr auto one = 0.69314718055994530942;
+            for (std::size_t i = 0; i < features.owners.size(); ++i) {
+                const auto* row = features.entities.data() + i * features.width;
+                if (row[0] != 0.) {
+                    selected_count += row[54] == one;
+                    offered_count += row[55] == one;
+                    source_count += row[56] == one;
+                    require(!(row[54] && row[55]), "selected card cannot also be offered");
+                }
+                if (row[1] != 0. && features.owners[i] == 10) {
+                    ++actor_rows;
+                    require(std::abs(row[2] - std::log1p(double(remaining))) < 1e-12 && row[mode] == one,
+                            "incorrect relative actor or remaining selection count");
+                    for (int j : {3, 4, 5}) if (j != mode) require(row[j] == 0., "ambiguous move operation");
+                }
+            }
+            require(actor_rows == 1 && selected_count == selected && source_count == sources
+                    && offered_count == static_cast<int>(moves.size()), "incorrect staged card context");
+            predict(compound.get(), position, moves);
+            double value = 0.;
+            require(cards_native_predict(compound.get(), position, nullptr, nullptr, 0, nullptr, &value)
+                    && std::isfinite(value), "empty-menu value prediction failed");
+        };
+        // A normal priority window and an ordinary one-card cleanup retain exact parity.
+        auto ordinary = position_image(false);
+        Position normal(cards_priority_create(&ordinary), &cards_priority_destroy);
+        require(static_cast<bool>(normal), "ordinary position rejected");
+        parity(normal.get());
+        const auto cleanup = [](int hand_size) {
+            PositionImage image{};
+            image.life[0] = image.life[1] = 20;
+            image.library_top[0] = image.library_top[1] = no_target;
+            image.turn = 2;
+            image.phase = static_cast<int>(Phase::end_step);
+            image.card_count = hand_size;
+            for (int slot = 0; slot < hand_size; ++slot) {
+                image.cards[slot] = {static_cast<int>(CardKind::plains), 0, static_cast<int>(Zone::hand),
+                                     0, 1, 0, no_target, no_target};
+            }
+            image.cards[1].kind = static_cast<int>(CardKind::tactical_advantage);
+            Position position(cards_priority_create(&image), &cards_priority_destroy);
+            require(static_cast<bool>(position), "cleanup fixture rejected");
+            apply(position.get(), pass);
+            apply(position.get(), pass);
+            require(view(position.get()).decision == static_cast<int>(Decision::discard), "expected cleanup discard");
+            return position;
+        };
+        auto single = cleanup(8);
+        parity(single.get());
+        auto multiple = cleanup(9);
+        check_context(multiple.get(), 3, 2, 0, 0, ActionKind::discard);
+        const auto initial = view(multiple.get());
+        Position alternative(cards_priority_create(&initial), &cards_priority_destroy);
+        require(static_cast<bool>(alternative), "alternative cleanup rejected");
+        apply(multiple.get(), {static_cast<int>(ActionKind::discard), 0, no_target});
+        apply(alternative.get(), {static_cast<int>(ActionKind::discard), 1, no_target});
+        check_context(multiple.get(), 3, 1, 1, 0, ActionKind::discard);
+        check_context(alternative.get(), 3, 1, 1, 0, ActionKind::discard);
+        // Both worlds have the same opponent-visible facts, but different private choices.
+        double hidden_a = 0., hidden_b = 0.;
+        require(cards_predict_neural_menu(compound.get(), multiple.get(), 1, nullptr, nullptr, nullptr, 0,
+                                          neural_default_forward, nullptr, &hidden_a)
+                && cards_predict_neural_menu(compound.get(), alternative.get(), 1, nullptr, nullptr, nullptr, 0,
+                                             neural_default_forward, nullptr, &hidden_b)
+                && std::isfinite(hidden_a) && hidden_a == hidden_b,
+                "private staged discard leaked into opponent value");
+        // Suspended effects use exactly the snapshot fields that begin_move_choice writes.
+        for (const bool sacrifice : {false, true}) {
+            PositionImage image{};
+            image.life[0] = image.life[1] = 20;
+            image.library_top[0] = image.library_top[1] = no_target;
+            image.turn = 3;
+            image.phase = static_cast<int>(Phase::precombat_main);
+            image.main_phase = 1;
+            image.passes = 3;
+            image.card_count = 4;
+            image.decision = static_cast<int>(Decision::choose_move);
+            image.resolving_card = 1;
+            image.resolving_target = first_player_target + 2;
+            image.program_counter = sacrifice ? 0 : 2; // Bad Deal: draw, discard, life loss.
+            image.decision_remaining = sacrifice ? 1 : 2;
+            image.cards[0] = {static_cast<int>(sacrifice ? CardKind::demon_of_loathing : CardKind::bad_deal),
+                              0, static_cast<int>(sacrifice ? Zone::battlefield : Zone::stack),
+                              0, 1, 0, no_target, no_target};
+            for (int slot = 1; slot < image.card_count; ++slot) {
+                image.cards[slot] = {static_cast<int>(CardKind::sworn_guardian), 1,
+                                     static_cast<int>(sacrifice ? Zone::battlefield : Zone::hand),
+                                     0, 1, 0, no_target, no_target};
+            }
+            Position position(cards_priority_create(&image), &cards_priority_destroy);
+            require(static_cast<bool>(position), "suspended move fixture rejected");
+            check_context(position.get(), sacrifice ? 5 : 4, image.decision_remaining, 0, 1,
+                          sacrifice ? ActionKind::sacrifice : ActionKind::discard);
+            if (!sacrifice) {
+                apply(position.get(), {static_cast<int>(ActionKind::discard), 1, no_target});
+                check_context(position.get(), 4, 1, 1, 1, ActionKind::discard);
+            }
+        }
+        std::cout << "Compound move coverage, ordinary parity and hidden-choice checks passed\n";
+        return EXIT_SUCCESS;
+    }
     if (argc == 4 && std::strcmp(argv[1], "--check-coverage-model") == 0) {
         std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> legacy(
             cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);

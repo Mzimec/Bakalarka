@@ -61,6 +61,7 @@ struct PooledModel {
     bool deck_features = true, live_features = true, opponent_features = false;
     bool factorized_requirements = false;
     bool skip_untap_features = false; // Opt-in Schema 5 feature flag 16.
+    bool compound_move_features = false; // Opt-in Schema 5 feature flag 32.
     cards::detail::RelationPooling relation_pooling = cards::detail::RelationPooling::sum;
     bool mean_entity_groups = false;
     cards::detail::StackContext stack_context = cards::detail::StackContext::none;

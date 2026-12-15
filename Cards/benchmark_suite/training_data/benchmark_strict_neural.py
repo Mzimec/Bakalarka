@@ -15,6 +15,7 @@ from time import perf_counter
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from strict_neural import NativeNeuralFailure, failure_details
 from benchmark_encoder_coverage import coverage_export
+from benchmark_compound_move_coverage import compound_export
 
 COUNTERS = ("neural_priors", "heuristic_priors", "neural_values", "heuristic_values")
 
@@ -135,6 +136,9 @@ def main():
         parser.add_argument(f"--{name}", type=int, default=default)
     parser.add_argument("--open-lists", action="store_true")
     parser.add_argument("--require-legacy-failure", action="store_true")
+    parser.add_argument("--compound-model", type=Path, help="optional exact P1.2b export of the coverage model")
+    parser.add_argument("--require-compound-clean", action="store_true", help="fail after reporting any rejection in the new lane")
+    parser.add_argument("--compound-only", action="store_true", help="only rerun the new lane; old controls were measured in P1.2")
     args = parser.parse_args()
     if not (1 <= args.worlds <= min(args.iterations, 64) and 1 <= args.iterations <= 1_000_000
             and 1 <= args.depth <= 128 and 0 <= args.settlement <= 128 and 1 <= args.threads <= 64
@@ -144,6 +148,13 @@ def main():
     original, coverage = args.model.read_bytes(), args.coverage_model.read_bytes()
     if coverage_export(original) != coverage:
         parser.error("Use the exact P1.1 one-bit coverage export of the original model")
+    compound = args.compound_model.read_bytes() if args.compound_model else None
+    if compound is not None and compound_export(coverage) != compound:
+        parser.error("Use the exact P1.2b one-bit export of the coverage model")
+    if (args.require_compound_clean or args.compound_only) and compound is None:
+        parser.error("Compound experiment options require --compound-model")
+    if args.compound_only and args.require_legacy_failure:
+        parser.error("--compound-only cannot require a legacy rejection")
     import os
     from benchmark_fitting import set_threads
     set_threads(os.environ, args.threads)
@@ -152,7 +163,12 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     budget = (args.worlds, args.iterations, args.depth, args.settlement)
     summary = {}
-    for lane, path in (("legacy", args.model), ("coverage", args.coverage_model)):
+    lanes = [("legacy", args.model), ("coverage", args.coverage_model)]
+    if args.compound_model:
+        lanes.append(("compound", args.compound_model))
+    if args.compound_only:
+        lanes = lanes[-1:]
+    for lane, path in lanes:
         native.initialize(args.library, path, budget, True, schema=5)
         try:
             dll = native._library
@@ -198,13 +214,19 @@ def main():
                   budget=budget, seed=args.seed, pairs_per_matchup=args.pairs_per_matchup,
                   open_lists=args.open_lists, limits=[args.turn_limit, args.decision_limit], lanes=summary,
                   scope="post-pregame bounded neural evaluations; legacy candidate generation remains",
-                  coverage_has_rejection=bool(summary["coverage"]["failures"]))
+                  coverage_has_rejection=(bool(summary["coverage"]["failures"]) if "coverage" in summary else None))
+    if compound is not None:
+        report.update(compound_model_sha256=sha256(compound).hexdigest(),
+                      compound_has_rejection=bool(summary["compound"]["failures"]),
+                      identical_weights=True, trained_for_compound_features=False)
     (args.output / "summary.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2), flush=True)
     if any(lane["comparisons"].get("mismatch", 0) for lane in summary.values()):
         raise RuntimeError("Strict parity mismatch; see JSONL records")
     if args.require_legacy_failure and not summary["legacy"]["failures"]:
         raise RuntimeError("No legacy rejection exercised; choose more seeds")
+    if args.require_compound_clean and summary["compound"]["failures"]:
+        raise RuntimeError("Compound coverage still has rejected inference; inspect summary.json")
 
 
 if __name__ == "__main__":

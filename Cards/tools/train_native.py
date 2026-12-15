@@ -733,7 +733,7 @@ def export_extended(checkpoint, output, history):
 def export_tactical(model, output, flags, schema=4, relation_pooling=None):
     if schema not in TACTICAL_SCHEMAS:
         raise ValueError(f"Unknown tactical export schema {schema}")
-    if not 0 <= flags <= (31 if schema == 5 else 15) or (flags & 8 and not flags & 1):
+    if not 0 <= flags <= (63 if schema == 5 else 15) or (flags & 8 and not flags & 1):
         raise ValueError("Invalid tactical feature flags for the export schema")
     layers = ("ws", "bs", "wa", "ba", "wsem", "bsem", "wentity", "bentity", "wrelation", "brelation",
               "wargument", "bargument", "wp", "wv", "bv", "wtree")
@@ -1898,6 +1898,8 @@ def main():
     collect_args.add_argument("--opponent-model", type=Path, help="native model for the puct-checkpoint opponent")
     collect_args.add_argument("--opponent-features", action="store_true", help="encode a public behavior profile")
     collect_args.add_argument("--skip-untap-features", action="store_true", help="encode pending skipped untaps (Schema 5)")
+    collect_args.add_argument("--compound-move-features", action="store_true",
+                              help="encode effect-driven move and staged discard requests (Schema 5)")
     collect_args.add_argument("--strict-neural", action="store_true",
                               help="abort Schema 5 bounded self-play on post-pregame neural inference failure")
     collect_args.add_argument("--schema", type=int, choices=(2, *TACTICAL_SCHEMAS), default=2)
@@ -2000,11 +2002,20 @@ def main():
             parser.error("Use Schema 4 or 5 and 0–64 value-only samples per seat")
         if args.skip_untap_features and (args.schema != 5 or args.legacy):
             parser.error("--skip-untap-features requires non-legacy Schema 5")
+        if args.compound_move_features and (args.schema != 5 or args.legacy):
+            parser.error("--compound-move-features requires non-legacy Schema 5")
         if args.strict_neural and (args.schema != 5 or args.legacy or args.teacher != "puct-final-bounded"
                 or not args.teacher_model or args.opponent):
             parser.error("--strict-neural requires Schema 5 puct-final-bounded self-play without opponent mixing")
         args.feature_flags = (2 * (not args.deck_features) + 4 * (not args.live_features)
-                              + 8 * args.opponent_features + 16 * args.skip_untap_features)
+                              + 8 * args.opponent_features + 16 * args.skip_untap_features
+                              + 32 * args.compound_move_features)
+        # A learned teacher and the collection encoder must agree on the new opt-in fields.
+        if args.teacher_model and args.schema == 5:
+            with args.teacher_model.open("rb") as stream:
+                header = stream.read(16)
+            if len(header) < 16 or (int.from_bytes(header[12:16], "little") & 48) != (args.feature_flags & 48):
+                parser.error("Teacher model must match --skip-untap-features and --compound-move-features")
         if args.stack_context != "none" and (args.schema != 5 or args.legacy):
             parser.error("Stack context requires Schema 5 collection")
         if not 0 <= args.seed <= 0xFFFFFFFF - 20_000_000:
