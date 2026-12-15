@@ -531,7 +531,8 @@ struct EntityEncoder {
     EntityEncoder(const PooledModel& model, const PriorityPosition& position, int actor,
                   const SearchKnowledge& knowledge, EntityWorkspace& workspace, bool dense = false,
                   RequirementPredictionProfile* profile = nullptr, bool sparse = false, NeuralForwardWork* detail = nullptr)
-        : model(model), p(position), viewer(actor), view(position, actor, knowledge, -1, false, model.extended_entities),
+        : model(model), p(position), viewer(actor), view(position, actor, knowledge, -1, false,
+              model.extended_entities, model.skip_untap_features),
           workspace(workspace),
           state(workspace.state), entities(workspace.entities), relations(workspace.relations), actions(workspace.actions),
           arguments(workspace.arguments), relation_requirements(workspace.requirements), visible(workspace.visible),
@@ -633,6 +634,13 @@ struct EntityEncoder {
                 row[node.size() + std::countr_zero(flags)] = one;
             }
             row[entity_base_width - 6] = norm(f[p.layout.counters + slot]);
+            // Type-dependent base column: unused on physical cards, "resolves next"
+            // on stack-item entities. Card identity/type and stack markers distinguish them.
+            if (model.skip_untap_features && p.zone_of(slot) == Zone::battlefield
+                    && p.layout.untap_storage && p.has_bit(p.layout.skip_untap, slot)) {
+                if (row[entity_base_width - 1] != 0.) return false;
+                row[entity_base_width - 1] = one;
+            }
             if (model.schema >= 3 && model.live_features) insert_live(slot, zone + code(Zone::hand), granted);
             ability_entities(entity(slot), group, definition, granted ? 5 : zone);
         }

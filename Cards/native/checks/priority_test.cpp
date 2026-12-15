@@ -2212,6 +2212,75 @@ void test_bound_provider_in_information_search() {
  * Run the native checks and report the first failed invariant to the test runner.
  */
 int main(int argc, char** argv) {
+    if (argc == 4 && std::strcmp(argv[1], "--check-coverage-model") == 0) {
+        std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> legacy(
+            cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);
+        std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> coverage(
+            cards_pooled_model_load(argv[3]), &cards_pooled_model_destroy);
+        require(legacy && coverage && cards_native_model_schema(legacy.get()) == 5
+                && cards_native_model_schema(coverage.get()) == 5, "expected two Schema 5 models");
+        // Sleep in the roster enables the engine's optional skip-untap storage.
+        for (int actor : {0, 1}) {
+            auto image = position_image(false);
+            image.life[1] = 20;
+            image.priority = actor;
+            image.card_count = 3;
+            image.cards[0].kind = static_cast<int>(CardKind::serra_angel);
+            image.cards[0].tapped = 1;
+            image.cards[2] = {static_cast<int>(CardKind::sleep), 1, static_cast<int>(Zone::hand),
+                              0, 1, 0, no_target, no_target};
+            Position normal(cards_priority_create(&image), &cards_priority_destroy);
+            image.cards[0].skip_untap = 1;
+            Position frozen(cards_priority_create(&image), &cards_priority_destroy);
+            require(normal && frozen && view(frozen.get()).cards[0].skip_untap == 1,
+                    "expected imported pending skipped untap");
+            struct Features { std::vector<double> state, entities, other; std::vector<std::int64_t> owners;
+                              std::size_t width = 0; };
+            const auto collect = [](void* context, const PolicyValueBatch* batch, const double*, std::size_t) {
+                auto& out = *static_cast<Features*>(context);
+                const auto append = [](auto& v, const PolicyValueRows& rows) {
+                    if (rows.count) v.insert(v.end(), rows.values, rows.values + rows.count * rows.width);
+                };
+                append(out.state, batch->states);
+                append(out.entities, batch->entities);
+                for (const auto& rows : {batch->actions, batch->relations, batch->arguments}) append(out.other, rows);
+                out.width = batch->entities.width;
+                out.owners.assign(batch->entities.owner, batch->entities.owner + batch->entities.count);
+            };
+            Features before, same, after;
+            require(cards_visit_entity_features(legacy.get(), normal.get(), nullptr, &pass, 1, collect, &before)
+                    && cards_visit_entity_features(coverage.get(), normal.get(), nullptr, &pass, 1, collect, &same)
+                    && !cards_visit_entity_features(legacy.get(), frozen.get(), nullptr, nullptr, 0, collect, &after)
+                    && cards_visit_entity_features(coverage.get(), frozen.get(), nullptr, &pass, 1, collect, &after),
+                    "normal/skip-untap encoding compatibility failed");
+            require(before.width == same.width && same.width == after.width && same.width > 0
+                    && before.owners == same.owners && same.owners == after.owners
+                    && before.state == same.state && same.state == after.state
+                    && before.other == same.other && same.other == after.other
+                    && before.entities == same.entities && same.entities.size() == after.entities.size(),
+                    "unrelated features changed");
+            std::size_t changed = 0;
+            for (std::size_t i = 0; i < same.entities.size(); ++i) {
+                if (same.entities[i] == after.entities[i]) continue;
+                ++changed;
+                require(same.entities[i] == 0. && std::abs(after.entities[i] - std::log(2.)) < 1e-12
+                        && after.owners[i / after.width] == (actor == 0 ? 1 : 6),
+                        "skip-untap flag must belong to the correct visible permanent");
+            }
+            require(changed == 1, "skip-untap must change exactly one physical-card feature");
+            double v0 = 0., v1 = 0., v2 = 0., l0 = 0., l1 = 0., l2 = 0.;
+            require(cards_native_predict(legacy.get(), normal.get(), nullptr, &pass, 1, &l0, &v0)
+                    && cards_native_predict(coverage.get(), normal.get(), nullptr, &pass, 1, &l1, &v1)
+                    && v0 == v1 && l0 == l1
+                    && !cards_native_predict(legacy.get(), frozen.get(), nullptr, nullptr, 0, nullptr, &v2)
+                    && cards_native_predict(coverage.get(), frozen.get(), nullptr, &pass, 1, &l2, &v2)
+                    && std::isfinite(v2) && std::isfinite(l2)
+                    && cards_native_predict(coverage.get(), frozen.get(), nullptr, nullptr, 0, nullptr, &v2)
+                    && std::isfinite(v2), "normal prediction parity or new inference coverage failed");
+        }
+        std::cout << "Skip-untap coverage and legacy parity passed\n";
+        return EXIT_SUCCESS;
+    }
     if (argc != 1) {
         require(argc == 3 && std::strcmp(argv[1], "--check-hidden-model") == 0,
                 "usage: cards_priority_test [--check-hidden-model MODEL]");

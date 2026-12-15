@@ -92,7 +92,7 @@ void edge(double* relation, const PooledEncoder::Node& from, const PooledEncoder
  * Reads position facts relative to the viewer and prepares rows used by action encoding.
  */
 PooledEncoder::PooledEncoder(const PriorityPosition& p, int actor, const SearchKnowledge& knowledge,
-                             int known_locations, bool pool, bool allow_temporary)
+                             int known_locations, bool pool, bool allow_temporary, bool allow_skip_untap)
     : position(p), viewer(actor) {
     const auto& f = p.fields;
     bool extended_stack = false;
@@ -171,12 +171,14 @@ PooledEncoder::PooledEncoder(const PriorityPosition& p, int actor, const SearchK
         state[5] += entry.continuous[zone_index];
         state[6] += entry.replacements[zone_index];
         if (zone == Zone::battlefield) {
+            // Only the opt-in entity encoder can represent a pending skipped untap.
+            const bool rejected_untap = !allow_skip_untap && p.layout.untap_storage
+                && p.has_bit(p.layout.skip_untap, card);
             // The flat state combines temporary stats and cannot recover effect-instance counts.
             if ((!allow_temporary && (f[p.layout.temporary + card] || p.temporary_toughness(card)
-                    || p.temporary_keywords(card))) || (p.layout.untap_storage && p.has_bit(p.layout.skip_untap, card))) {
+                    || p.temporary_keywords(card))) || rejected_untap) {
                 supported = false;
-                failure = p.layout.untap_storage && p.has_bit(p.layout.skip_untap, card)
-                    ? LeafInferenceStatus::skipped_untap : LeafInferenceStatus::temporary_effect;
+                failure = rejected_untap ? LeafInferenceStatus::skipped_untap : LeafInferenceStatus::temporary_effect;
                 return;
             }
             if (stats[power_known] && stats[toughness_known]) {
@@ -424,7 +426,7 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
             std::uint32_t flags = 0;
             model->dynamic_decks = model->schema >= 6;
             model->factorized_requirements = model->schema == 7;
-            if (!file.read(reinterpret_cast<char*>(&flags), sizeof(flags)) || flags > (model->dynamic_decks ? 15u : 1u)
+            if (!file.read(reinterpret_cast<char*>(&flags), sizeof(flags)) || flags > (model->dynamic_decks ? 31u : 1u)
                     || ((flags & 8u) && !(flags & 1u))) return nullptr;
             if (model->schema >= 8) {
                 std::uint32_t schema = 0, pooling = 0;
@@ -443,6 +445,8 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
                     model->mean_entity_groups = true;
                 }
             }
+            if ((flags & 16u) && !model->factorized_requirements) return nullptr;
+            model->skip_untap_features = (flags & 16u) != 0;
             model->schema = model->dynamic_decks ? 4 : 2;
             model->extended_entities = true;
             model->encode_history = (flags & 1u) != 0;

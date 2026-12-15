@@ -60,6 +60,7 @@ struct PooledModel {
     bool extended_entities = false, encode_history = false, dynamic_decks = false;
     bool deck_features = true, live_features = true, opponent_features = false;
     bool factorized_requirements = false;
+    bool skip_untap_features = false; // Opt-in Schema 5 feature flag 16.
     cards::detail::RelationPooling relation_pooling = cards::detail::RelationPooling::sum;
     bool mean_entity_groups = false;
     cards::detail::StackContext stack_context = cards::detail::StackContext::none;
@@ -140,7 +141,8 @@ namespace cards::detail {
 struct PooledEncoder {
     using Node = std::array<int, 68>;
     PooledEncoder(const PriorityPosition& position, int viewer, const SearchKnowledge& knowledge,
-                  int known_locations = -1, bool pool = true, bool allow_temporary = false);
+                  int known_locations = -1, bool pool = true, bool allow_temporary = false,
+                  bool allow_skip_untap = false);
     bool encode_action(PriorityAction action, std::span<double, pooled_action_width> output) const;
 
     std::array<double, pooled_state_width> state{};

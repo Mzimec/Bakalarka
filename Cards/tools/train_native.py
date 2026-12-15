@@ -709,6 +709,8 @@ def export_extended(checkpoint, output, history):
 def export_tactical(model, output, flags, schema=4, relation_pooling=None):
     if schema not in TACTICAL_SCHEMAS:
         raise ValueError(f"Unknown tactical export schema {schema}")
+    if not 0 <= flags <= (31 if schema == 5 else 15) or (flags & 8 and not flags & 1):
+        raise ValueError("Invalid tactical feature flags for the export schema")
     layers = ("ws", "bs", "wa", "ba", "wsem", "bsem", "wentity", "bentity", "wrelation", "brelation",
               "wargument", "bargument", "wp", "wv", "bv", "wtree")
     declared_pooling = getattr(model, "relation_pooling", None)
@@ -1866,6 +1868,7 @@ def main():
     collect_args.add_argument("--opponent", action="append", type=opponent_spec, default=[], metavar="NAME:WEIGHT")
     collect_args.add_argument("--opponent-model", type=Path, help="native model for the puct-checkpoint opponent")
     collect_args.add_argument("--opponent-features", action="store_true", help="encode a public behavior profile")
+    collect_args.add_argument("--skip-untap-features", action="store_true", help="encode pending skipped untaps (Schema 5)")
     collect_args.add_argument("--schema", type=int, choices=(2, *TACTICAL_SCHEMAS), default=2)
     collect_args.add_argument("--stack-context", choices=STACK_CONTEXTS, default="none")
     collect_args.add_argument("--seed", type=int, default=62_000_000, help="base seed for a dataset")
@@ -1964,7 +1967,10 @@ def main():
         if (not 0 <= args.value_only_per_seat <= 64
                 or (args.mask_cutoffs or args.value_only_per_seat) and (args.legacy or args.schema not in TACTICAL_SCHEMAS)):
             parser.error("Use Schema 4 or 5 and 0–64 value-only samples per seat")
-        args.feature_flags = 2 * (not args.deck_features) + 4 * (not args.live_features) + 8 * args.opponent_features
+        if args.skip_untap_features and (args.schema != 5 or args.legacy):
+            parser.error("--skip-untap-features requires non-legacy Schema 5")
+        args.feature_flags = (2 * (not args.deck_features) + 4 * (not args.live_features)
+                              + 8 * args.opponent_features + 16 * args.skip_untap_features)
         if args.stack_context != "none" and (args.schema != 5 or args.legacy):
             parser.error("Stack context requires Schema 5 collection")
         if not 0 <= args.seed <= 0xFFFFFFFF - 20_000_000:

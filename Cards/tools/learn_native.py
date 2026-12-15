@@ -101,13 +101,19 @@ def initial_teacher(args, root):
             with TemporaryDirectory(dir=root) as directory:
                 temporary = Path(directory) / "initial.pv"
                 if args.schema in native.TACTICAL_SCHEMAS:
-                    native.export_tactical(native.load_training_model(weights), temporary, 1 | (8 * args.opponent_features),
+                    flags = 1 | (8 * args.opponent_features) | (16 * args.skip_untap_features)
+                    native.export_tactical(native.load_training_model(weights), temporary, flags,
                                            args.schema, native.checkpoint_pooling(weights))
                 else:
                     native.export_extended(weights, temporary, history=True)
                 temporary.replace(model)
         args.initial_model, args.initial_checkpoint = model, weights
     initial = checkpoint(args.initial_model, args.initial_checkpoint)
+    if args.schema == 5:
+        with args.initial_model.open("rb") as stream:
+            header = stream.read(16)
+        if len(header) < 16 or bool(int.from_bytes(header[12:16], "little") & 16) != args.skip_untap_features:
+            raise ValueError("Initial model must match --skip-untap-features; use an explicit coverage export")
     if not args.initial_checkpoint:
         return initial
     model = native.load_training_model(args.initial_checkpoint)
@@ -213,6 +219,8 @@ def run_generation(args, work, number, incumbent, best, teacher, previous, refer
     if any(name == "puct-checkpoint" for name, _ in args.opponent):
         opponents.extend(("--opponent-model", incumbent["model"]))
     encoder_options = ["--opponent-features"] if args.opponent_features else []
+    if args.skip_untap_features:
+        encoder_options.append("--skip-untap-features")
     exploration = [value for key, setting in args.exploration.items() for value in ("--" + key.replace("_", "-"), setting)]
     games = args.initial_games if number == 1 and args.initial_games else args.games
     collect_progress = ["--collection-diagnostics"] if args.collection_diagnostics else []
@@ -349,7 +357,7 @@ def run(args):
             options["replay_data"].append(dict(path=str(path), sha256=native.digest(replay_path)))
     for key in native.EXPLORATION_DEFAULTS:
         options.pop(key)
-    for key in ("opponent", "opponent_features", "latest_self_play", "exploration", "replay_capacity", "random_start",
+    for key in ("opponent", "opponent_features", "skip_untap_features", "latest_self_play", "exploration", "replay_capacity", "random_start",
                 "initial_games", "initial_training_games", "collection_diagnostics", "game_timings", "tiered_budgets",
                 "validation_tiered_budgets", "replay_data", "cache_menus",
                 "transition_worlds", "transition_weight", "cutoff_value", "mask_cutoffs", "value_only_per_seat",
@@ -462,6 +470,7 @@ def main():
     parser.add_argument("--opponent", action="append", type=native.opponent_spec, default=[], metavar="NAME:WEIGHT",
                         help="puct-checkpoint uses the generation's incumbent")
     parser.add_argument("--opponent-features", action="store_true", help="encode a public behavior profile")
+    parser.add_argument("--skip-untap-features", action="store_true", help="encode pending skipped untaps (Schema 5)")
     parser.add_argument("--open-lists", action="store_true")
     for name, default in (("generations", 5), ("stop-after", 2), ("games", 50), ("validation-games", 10),
                           ("worlds", 4), ("depth", 16), ("teacher-iterations", 512), ("arena-iterations", 128),
@@ -528,6 +537,8 @@ def main():
         _, matchups = native.matchup_splits(args.holdout_deck, args.holdout_card)
     except ValueError as error:
         parser.error(str(error))
+    if args.skip_untap_features and args.schema != 5:
+        parser.error("--skip-untap-features requires Schema 5")
     if ((args.initial_checkpoint or args.initial_training_games) and not args.initial_model
             or args.opponent_features and args.schema not in native.TACTICAL_SCHEMAS
             or args.latest_self_play and args.teacher not in native.LEARNED_TEACHERS
