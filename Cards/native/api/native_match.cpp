@@ -251,6 +251,47 @@ int cards_priority_candidate_search(const PriorityPosition* position, const Samp
     return candidate_search(position, config, options, output, plan, capacity, count, work, nullptr, neural_default_forward);
 }
 
+int cards_priority_root_calibration(const PriorityPosition* position, const SampledSearchConfig* config,
+        const CandidateSearchOptions* options, int mode, const RootCalibrationOptions* calibration,
+        SampledSearchResult* output, PriorityAction* plan, std::size_t capacity, std::size_t* count,
+        RootCalibrationRow* rows, std::size_t row_capacity, std::size_t* row_count,
+        NativeNeuralFailure* failure) noexcept {
+    if (!failure || !count || !row_count) return 0;
+    *failure = {};
+    *count = *row_count = 0;
+    if (!position || !config || !options || !calibration || !output || !plan || !capacity || !rows || !row_capacity
+            || !valid_sampled_search_config(*config) || !valid_candidate_options(*options)
+            || (mode != 0 && mode != 4 && mode != 5 && mode != 6)
+            || calibration->top_k < 1 || calibration->top_k > 64
+            || (calibration->world_aware != 0 && calibration->world_aware != 1)
+            || !(calibration->q_scale >= 0 && calibration->q_scale <= 100)
+            || !(calibration->noise_scale >= 0 && calibration->noise_scale <= 10)
+            || !(calibration->visit_offset == 0 || (calibration->visit_offset >= 1 && calibration->visit_offset <= 10000))) return 0;
+    try {
+        InformationSearchResult result{};
+        std::vector<PriorityAction> sequence;
+        std::vector<RootCalibrationRow> diagnostics;
+        if (!information_search(*position, *config, result, nullptr, SearchBackend::ismcts_final_neural_bounded,
+                &sequence, nullptr, 0, nullptr, nullptr, nullptr, nullptr, true,
+                nullptr, nullptr, nullptr, 0, 1, nullptr, nullptr, nullptr,
+                default_ranked_random_candidates, nullptr, nullptr, *options, nullptr,
+                nullptr, neural_default_forward, 1.0, nullptr, nullptr, nullptr, -1, 1.0, 1.0,
+                true, mode, calibration, &diagnostics)
+                || sequence.size() > capacity || diagnostics.size() > row_capacity) return 0;
+        *output = result.summary;
+        *count = sequence.size();
+        *row_count = diagnostics.size();
+        std::copy(sequence.begin(), sequence.end(), plan);
+        std::copy(diagnostics.begin(), diagnostics.end(), rows);
+        return 1;
+    } catch (const NativeNeuralFailure& error) {
+        *failure = error;
+        return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
 int cards_priority_neural_search_v2(const PriorityPosition* position, const SampledSearchConfig* config,
         const CandidateSearchOptions* options, int forward_options, SampledSearchResult* output, PriorityAction* plan,
         std::size_t capacity, std::size_t* count, NeuralSearchWork* work) noexcept {

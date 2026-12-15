@@ -50,6 +50,11 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(cards_priority_test checks/priority_test.cpp)
     target_link_libraries(cards_priority_test PRIVATE cards_priority)
+    # Native regression fixtures keep several large PositionImage snapshots on
+    # the stack. MSVC's default 1 MiB reserve is insufficient for these tests.
+    if(MSVC)
+        target_link_options(cards_priority_test PRIVATE /STACK:33554432)
+    endif()
     add_test(NAME cards_priority_test COMMAND cards_priority_test)
     add_test(NAME cards_native_demo COMMAND cards_native --auto)
     add_executable(cards_console_test checks/console_test.cpp)

@@ -35,4 +35,37 @@ inline void test_root_gumbel() {
     check(one.next() == 0);
     one.record(-1);
     check(one.winner() == 0);
+    // Calibration: complete paired world cycles before elimination whenever
+    // there is more than one eligible arm. Exact budgets, including odd widths.
+    for (int worlds : {1, 2, 4, 8}) {
+        for (int width = 1; width <= 40; ++width) {
+            for (int budget = 1; budget <= 128; ++budget) {
+                const std::vector<double> p(width, 1.0 / width);
+                RootGumbel a(p, budget, 7, {16, 5.0, 0.5, 50.0, worlds});
+                std::vector<int> visits(width);
+                while (!a.done()) {
+                    const auto arm = a.next();
+                    check(a.next_world(worlds) == visits[arm] % worlds);
+                    ++visits[arm];
+                    a.record(static_cast<double>(arm) / width);
+                }
+                check(a.used() == budget && a.arm(a.winner()).visits > 0);
+                for (int i = 0; i < width; ++i) {
+                    const auto& arm = a.arm(i);
+                    check(arm.visits == visits[i]);
+                    if (!arm.visits) { check(!arm.decision_visits); continue; }
+                    check(arm.decision_visits > 0 && arm.decision_visits <= arm.visits);
+                    if (a.initial_width() > 1) check(arm.decision_visits % worlds == 0);
+                    check(arm.decision_scale >= 5.0);
+                    check(std::abs(arm.decision_score - (arm.log_prior + 0.5 * arm.noise
+                        + arm.decision_scale * arm.decision_q)) < 1e-10);
+                }
+            }
+        }
+    }
+    // No noise, equal priors, deterministic superior Q wins.
+    const std::vector<double> equal{0.25, 0.25, 0.25, 0.25};
+    RootGumbel calibrated(equal, 32, 99, {4, 10.0, 0.0, 50.0, 4});
+    while (!calibrated.done()) calibrated.record(calibrated.next() == 3 ? 1.0 : -1.0);
+    check(calibrated.winner() == 3);
 }

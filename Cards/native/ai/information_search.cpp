@@ -2760,7 +2760,9 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         NeuralSearchWork* neural_work, int forward_options, double neural_leaf_weight,
                         NativeLeafScoreObserver leaf_observer, void* leaf_context,
                         NativeLeafEmbeddingObserver embedding_observer, int diagnostic_root_id,
-                        double value_scale, double puct_multiplier, bool strict_neural, int candidate_mode) {
+                        double value_scale, double puct_multiplier, bool strict_neural, int candidate_mode,
+                        const RootCalibrationOptions* calibration,
+                        std::vector<RootCalibrationRow>* calibration_rows) {
     // 0: legacy ranked; 1: atomic; 2: sampled; 3: neural compound slate;
     // 4: same neural slate with an explicit basic-land mana abstraction.
     // 5/6: root-only Gumbel over the identical mode 0/4 candidate construction.
@@ -3456,7 +3458,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         std::vector<double> probabilities;
         probabilities.reserve(root_menu.size());
         for (const auto& candidate : root_menu) probabilities.push_back(candidate.prior);
-        root_scheduler.emplace(probabilities, config.iterations, config.seed);
+        RootGumbelSettings settings;
+        if (calibration) settings = {static_cast<std::size_t>(calibration->top_k), calibration->q_scale,
+            calibration->noise_scale, calibration->visit_offset, calibration->world_aware ? world_count : 1};
+        root_scheduler.emplace(probabilities, config.iterations, config.seed, settings);
     }
     for (int index = 0; !ranked_menu && index < world_count; ++index) {
         auto& candidates = initial_menus[index];
@@ -4120,6 +4125,56 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             && best->visits >= supported_visits && pass_edge->total / pass_edge->visits >= best_supported_mean - delay_tolerance) {
         best = pass_edge;
         best_index = pass_index;
+    }
+    if (calibration_rows) {
+        calibration_rows->clear();
+        calibration_rows->reserve(root_menu.size());
+        Digest world_digest;
+        for (const auto& world : worlds) world_digest.add(Digest{world->key, 0});
+        const auto world_fingerprint = world_digest.first ^ std::rotl(world_digest.second, 31);
+        for (std::size_t i = 0; i < root_menu.size(); ++i) {
+            const auto& move = root_menu[i];
+            RootCalibrationRow row{};
+            std::copy(move.key.begin(), move.key.end(), row.key);
+            auto policy_key = move.key;
+            if (grouped) {
+                policy_key = group_payments ? move.key : root_view.action(position, move.policy_action());
+                policy_key[6] = 0;
+            }
+            std::copy(policy_key.begin(), policy_key.end(), row.policy_key);
+            Digest plan_digest;
+            const auto add_move = [&](const PriorityAction& action) {
+                for (const auto word : {action.kind, action.card, action.target, action.ability,
+                                        action.second_target, action.cost_card}) plan_digest.add(word);
+            };
+            add_move(move.move);
+            for (const auto& action : move.continuation) add_move(action);
+            row.plan_fingerprint = plan_digest.first ^ std::rotl(plan_digest.second, 31);
+            row.world_fingerprint = world_fingerprint;
+            const auto found = edge_directory.find({0, move.key});
+            if (found != edge_directory.end()) {
+                const auto& edge = edges[found->second];
+                row.visits = edge.visits;
+                if (edge.visits) row.mean_value = edge.total / edge.visits;
+            }
+            row.selected = i == best_index;
+            row.prior = move.prior;
+            row.log_prior = std::log(std::max(static_cast<double>(move.prior), 1e-30));
+            row.decision_visits = row.visits;
+            row.decision_worlds = -1; // PUCT does not track distinct worlds per edge.
+            row.decision_q = row.mean_value;
+            if (root_scheduler) {
+                const auto& arm = root_scheduler->arm(i);
+                row.log_prior = arm.log_prior;
+                row.gumbel_noise = arm.noise;
+                row.decision_visits = arm.decision_visits;
+                row.decision_worlds = std::min(arm.decision_visits, world_count);
+                row.decision_q = arm.decision_q;
+                row.decision_scale = arm.decision_scale;
+                row.decision_score = arm.decision_score;
+            }
+            calibration_rows->push_back(row);
+        }
     }
     const auto& chosen = root_menu[best_index];
     summary.search.choice = chosen.move;

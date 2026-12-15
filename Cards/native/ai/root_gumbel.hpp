@@ -13,16 +13,35 @@
 
 namespace cards::detail {
 
+struct RootGumbelSettings {
+    std::size_t top_k = 16;
+    double q_scale = 2.0, noise_scale = 1.0, visit_offset = 0.0;
+    // One means the legacy scheduler; otherwise every elimination round uses
+    // complete world cycles, shrinking the initial slate to fit the budget.
+    int world_cycle = 1;
+};
+
 // Root-only Gumbel Top-K + Sequential Halving. No completed-Q or policy-target
 // transformation: compare only visited arms using their empirical root reward.
 class RootGumbel {
 public:
     static constexpr std::size_t max_candidates = 16;
-    static constexpr double q_scale = 2.0; // rewards in [-1, 1]; fixed experiment parameter
+    static constexpr double q_scale = 2.0;
+    struct Arm {
+        double base = 0, total = 0, log_prior = 0, noise = 0;
+        int visits = 0, decision_visits = 0;
+        double decision_q = 0, decision_score = 0, decision_scale = 0;
+    };
 
-    RootGumbel(std::span<const double> priors, int budget, std::uint32_t seed)
-        : budget_(budget), arms_(priors.size()) {
-        if (priors.empty() || budget < 1) throw std::invalid_argument("empty Gumbel search");
+    RootGumbel(std::span<const double> priors, int budget, std::uint32_t seed,
+               RootGumbelSettings settings = {})
+        : budget_(budget), settings_(settings), arms_(priors.size()) {
+        if (priors.empty() || budget < 1 || settings.top_k < 1 || settings.top_k > 64
+                || settings.world_cycle < 1 || settings.world_cycle > 64
+                || !std::isfinite(settings.q_scale) || settings.q_scale < 0
+                || !std::isfinite(settings.noise_scale) || settings.noise_scale < 0
+                || !std::isfinite(settings.visit_offset) || settings.visit_offset < 0)
+            throw std::invalid_argument("invalid Gumbel search");
         std::mt19937 rng(seed ^ 0xb47c7391U);
         active_.resize(priors.size());
         std::iota(active_.begin(), active_.end(), std::size_t{0});
@@ -31,11 +50,13 @@ public:
                 throw std::invalid_argument("invalid Gumbel prior");
             // Open interval (0, 1); fixed one draw per candidate, independent of world RNG.
             const double u = (static_cast<double>(rng()) + 0.5) / 4294967296.0;
-            arms_[i].base = std::log(std::max(priors[i], 1e-30)) - std::log(-std::log(u));
+            auto& arm = arms_[i];
+            arm.log_prior = std::log(std::max(priors[i], 1e-30));
+            arm.noise = -std::log(-std::log(u));
+            arm.base = arm.log_prior + settings.noise_scale * arm.noise;
         }
-        auto k = std::min({max_candidates, priors.size(), static_cast<std::size_t>(budget)});
-        // Reserve at least one traversal per arm per elimination round.
-        while (minimum_cost(k) > budget) --k;
+        auto k = std::min({settings.top_k, priors.size(), static_cast<std::size_t>(budget)});
+        while (minimum_cost(k) * settings_.world_cycle > budget) --k;
         std::partial_sort(active_.begin(), active_.begin() + k, active_.end(),
             [&](auto a, auto b) { return better(a, b); });
         active_.resize(k);
@@ -48,6 +69,7 @@ public:
     std::size_t initial_width() const { return initial_width_; }
     int used() const { return used_; }
     bool done() const { return used_ == budget_; }
+    const Arm& arm(std::size_t i) const { return arms_.at(i); }
     std::size_t winner() const {
         if (!done() || active_.size() != 1) throw std::logic_error("unfinished Gumbel search");
         return active_.front();
@@ -58,20 +80,25 @@ public:
         auto& arm = arms_[next()];
         ++arm.visits;
         arm.total += reward;
+        max_visits_ = std::max(max_visits_, arm.visits);
         ++used_;
         if (++cursor_ != active_.size()) return;
         cursor_ = 0;
         if (--sweeps_ != 0) return;
         if (active_.size() > 1) {
             std::sort(active_.begin(), active_.end(), [&](auto a, auto b) { return better(a, b); });
-            active_.resize((active_.size() + 1) / 2);
+            const auto survivors = (active_.size() + 1) / 2;
+            for (std::size_t i = survivors; i < active_.size(); ++i) snapshot(active_[i]);
+            active_.resize(survivors);
+            if (survivors == 1) snapshot(active_.front());
         }
+        if (done() && !arms_[active_.front()].decision_visits) snapshot(active_.front());
         if (!done()) begin_round();
     }
 
 private:
-    struct Arm { double base = 0, total = 0; int visits = 0; };
-    int budget_, used_ = 0, sweeps_ = 0;
+    int budget_, used_ = 0, sweeps_ = 0, max_visits_ = 0;
+    RootGumbelSettings settings_;
     std::size_t cursor_ = 0, initial_width_ = 0;
     std::vector<Arm> arms_;
     std::vector<std::size_t> active_;
@@ -86,9 +113,20 @@ private:
         while (n > 1) { ++result; n = (n + 1) / 2; }
         return result;
     }
+    double scale() const {
+        return settings_.q_scale * (settings_.visit_offset > 0
+            ? 1.0 + max_visits_ / settings_.visit_offset : 1.0);
+    }
     double score(std::size_t i) const {
         const auto& a = arms_[i];
-        return a.base + (a.visits ? q_scale * a.total / a.visits : 0.0);
+        return a.base + (a.visits ? scale() * a.total / a.visits : 0.0);
+    }
+    void snapshot(std::size_t i) {
+        auto& a = arms_[i];
+        a.decision_visits = a.visits;
+        a.decision_q = a.total / a.visits;
+        a.decision_scale = scale();
+        a.decision_score = score(i);
     }
     bool better(std::size_t a, std::size_t b) const {
         return score(a) != score(b) ? score(a) > score(b) : a < b;
@@ -97,9 +135,11 @@ private:
         const int remaining = budget_ - used_;
         const int n = static_cast<int>(active_.size());
         if (n == 1) { sweeps_ = remaining; return; }
-        const int reserve = minimum_cost((active_.size() + 1) / 2);
-        sweeps_ = std::max(1, std::min(remaining / (n * rounds(active_.size())),
-                                      (remaining - reserve) / n));
+        const int cycle = settings_.world_cycle;
+        const int reserve = minimum_cost((active_.size() + 1) / 2) * cycle;
+        const int affordable = std::min(remaining / (n * rounds(active_.size())),
+                                        (remaining - reserve) / n);
+        sweeps_ = std::max(cycle, affordable / cycle * cycle);
     }
 };
 

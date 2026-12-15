@@ -469,6 +469,19 @@ struct CandidateSearchOptions {
     std::int32_t cache_menus = 0;
 };
 
+// Evaluation-only configuration and ungrouped canonical root diagnostics.
+// visit_offset == 0: fixed q_scale; otherwise q_scale*(1+max_visits/visit_offset).
+struct RootCalibrationOptions {
+    std::int32_t top_k = 16, world_aware = 0;
+    double q_scale = 2.0, noise_scale = 1.0, visit_offset = 0.0;
+};
+struct RootCalibrationRow {
+    std::int32_t key[8], policy_key[8];
+    std::int32_t visits, selected, decision_visits, decision_worlds;
+    std::uint64_t plan_fingerprint, world_fingerprint;
+    double prior, mean_value, log_prior, gumbel_noise, decision_q, decision_scale, decision_score;
+};
+
 struct SearchStageWork {
     std::uint64_t calls, wall_ns;
 };
@@ -912,6 +925,12 @@ CARDS_API int cards_priority_choose_plan(PriorityPosition* position, const Sampl
 CARDS_API int cards_priority_candidate_search(const PriorityPosition* position, const SampledSearchConfig* config,
     const CandidateSearchOptions* options, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
     std::size_t* count, CandidateSearchWork* work) noexcept;
+// Strict fixed-position diagnostic. Modes 0/4 are controls, 5/6 are Gumbel.
+// No training target or live action is committed. Rows identify full compound arms.
+CARDS_API int cards_priority_root_calibration(const PriorityPosition* position, const SampledSearchConfig* config,
+    const CandidateSearchOptions* options, int mode, const RootCalibrationOptions* calibration,
+    SampledSearchResult* output, PriorityAction* plan, std::size_t capacity, std::size_t* count,
+    RootCalibrationRow* rows, std::size_t row_capacity, std::size_t* row_count, NativeNeuralFailure* failure) noexcept;
 // Compare or profile bounded inference with explicit NeuralForwardOption flags.
 CARDS_API int cards_priority_neural_search(const PriorityPosition* position, const SampledSearchConfig* config,
     const CandidateSearchOptions* options, int forward_options, SampledSearchResult* output, PriorityAction* plan,
