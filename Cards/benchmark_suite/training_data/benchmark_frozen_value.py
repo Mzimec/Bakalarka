@@ -52,6 +52,8 @@ def archive_rows(args, native, semantics, model, directories, split):
     selected = native.fair_replay_rows(paths, args.capacity, args.seed) if split == "train" and args.capacity else None
     states, outcomes, phases, matchups = [], [], [], []
     parity_groups = {}
+    target_reports = []
+    seen_tracks = set()
     for index, path in enumerate(paths):
         if selected is not None and index not in selected:
             continue
@@ -59,6 +61,7 @@ def archive_rows(args, native, semantics, model, directories, split):
         rows = np.asarray(selected[index]) if selected is not None else np.arange(len(shard))
         if "value_weight" in shard.data:
             rows = rows[shard.data["value_weight"][rows] > 0]
+        shard_states = []
         for start in range(0, len(rows), args.batch_size):
             batch_rows = rows[start:start + args.batch_size]
             batch = native.from_shards([(shard, i) for i in batch_rows], model.groups)
@@ -77,11 +80,34 @@ def archive_rows(args, native, semantics, model, directories, split):
             for name in ("actions", "arguments", "asource", "aowners", "abundles", "gowners", "gsource", "gtarget", "gbundles", "parents"):
                 features[name] = features[name][:0]
             features["counts"] = np.zeros_like(features["counts"])
-            states.append(model._forward(features)["hs"])
+            embedding = model._forward(features)["hs"]
+            states.append(embedding)
+            shard_states.append(embedding)
             outcomes.append(shard.data["outcome"][batch_rows])
             if split == "validation":
                 phases.extend(np.digitize(shard.data["turn"][batch_rows], [11, 26]))
                 matchups.extend([path.stem.rsplit("-", 1)[0].removeprefix("validation-")] * len(batch_rows))
+        if split == "train" and getattr(args, "target_lane", None) and len(rows):
+            from value_targets import LANES, make_targets
+            mode, amount, cheap = LANES[args.target_lane]
+            frozen = np.zeros(len(shard))
+            frozen[rows] = np.tanh(np.concatenate(shard_states) @ model.weights["wv"] + model.weights["bv"][0])
+            tracks = {(path.parent, path.stem.rsplit("-", 1)[0], int(shard.data["seeds"][i]),
+                       int(shard.data["seats"][i])) for i in rows}
+            if seen_tracks & tracks:
+                raise ValueError("A retained game/seat spans shards; cannot construct shard-local TD targets")
+            seen_tracks.update(tracks)
+            labels, report = make_targets(shard.data, frozen, mode, amount, cheap)
+            terminal = shard.data["outcome"][rows]
+            for band, mask in enumerate((shard.data["turn"][rows] <= 10,
+                                         (shard.data["turn"][rows] > 10) & (shard.data["turn"][rows] <= 25),
+                                         shard.data["turn"][rows] > 25)):
+                report[f"stage_{band}_count"] = int(mask.sum())
+                report[f"stage_{band}_squared_shift"] = float(np.sum((labels[rows][mask] - terminal[mask]) ** 2))
+            outcomes[-len(shard_states):] = [labels[rows]]
+            target_reports.append(report)
+    if split == "train" and getattr(args, "target_lane", None):
+        args.target_reports = target_reports
     if not states:
         raise ValueError(f"No usable positions in the {split} split")
     parity_batch = [example for group in parity_groups.values() for example in group]
@@ -175,7 +201,7 @@ def run(args):
             model.train_batch((states[batch], labels[batch]), learning_rate=args.learning_rate)
         result = score()
         history.append(result)
-        if result["terminal_mse"] < best:
+        if getattr(args, "target_lane", None) or result["terminal_mse"] < best:
             best, best_epoch = result["terminal_mse"], epoch
             native.atomic_bytes(checkpoint, native.training_checkpoint(model, 5))
         native.atomic_json(args.output / "validation.json", history)
@@ -211,6 +237,10 @@ def run(args):
                   parity_positions=len(parity_items), parity_logits=len(expected_logits),
                   policy_logits_unchanged_python=True, policy_logits_unchanged_native=True,
                   original_model_sha256=native.digest(args.model), selected_model_sha256=native.digest(export))
+    if getattr(args, "target_lane", None):
+        report.update(target_lane=args.target_lane, selection="fixed_final_epoch",
+                      target_counts={key: sum(row[key] for row in args.target_reports)
+                                     for key in args.target_reports[0]})
     write_report(args.output / "fit-summary.json", report)
     if args.arena_pairs:
         report["arena"] = arena(args, export)
@@ -233,7 +263,11 @@ def main():
     parser.add_argument("--capacity", type=int, default=0)
     parser.add_argument("--learning-rate", type=float, default=.00025)
     parser.add_argument("--arena-pairs", type=int, default=0)
+    from value_targets import LANES
+    parser.add_argument("--target-lane", choices=LANES)
     args = parser.parse_args()
+    if args.target_lane and (args.capacity or args.gradient_probe):
+        parser.error("Target lanes require complete retained trajectories and no gradient probe")
     if args.capacity < 0 or args.arena_pairs < 0:
         parser.error("capacity and arena pairs must be nonnegative")
     if not args.gradient_probe and not args.model:
