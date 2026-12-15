@@ -351,7 +351,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         double neural_leaf_weight = 1.0, NativeLeafScoreObserver leaf_observer = nullptr,
                         void* leaf_context = nullptr, NativeLeafEmbeddingObserver embedding_observer = nullptr,
                         int diagnostic_root_id = -1, double value_scale = 1.0, double puct_multiplier = 1.0,
-                        bool strict_neural = false);
+                        bool strict_neural = false, int candidate_mode = 0);
 struct InformationView;
 class CombatOrdering;
 struct PooledEncoder;

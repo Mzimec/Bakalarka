@@ -1018,6 +1018,11 @@ CARDS_API int cards_play_candidate_scaling_match(const GameConfig* game, const M
 CARDS_API int cards_play_strict_neural_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
     int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
     const CandidateSearchOptions* seat_options, NativeNeuralFailure* failure) noexcept;
+// P1.3a, match-only strict search: seat modes 0 ranked, 1 full atomic, 2 neutral combat/payment proposals.
+// Both seats use strict neural evaluation. Pregame remains legacy; no training ABI change.
+CARDS_API int cards_play_neutral_candidate_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+    const CandidateSearchOptions* seat_options, const int* seat_modes, NativeNeuralFailure* failure) noexcept;
 // Score a diagnostic position with the same evaluator used for material leaves.
 CARDS_API int cards_priority_material_score(const PriorityPosition* position, int perspective, double* score) noexcept;
 // Diagnostic only. Observe both scores at nonterminal sampled leaves while still backing up the neural value.

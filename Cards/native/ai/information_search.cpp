@@ -2713,7 +2713,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         NeuralSearchWork* neural_work, int forward_options, double neural_leaf_weight,
                         NativeLeafScoreObserver leaf_observer, void* leaf_context,
                         NativeLeafEmbeddingObserver embedding_observer, int diagnostic_root_id,
-                        double value_scale, double puct_multiplier, bool strict_neural) {
+                        double value_scale, double puct_multiplier, bool strict_neural, int candidate_mode) {
+    // 0: existing ranked plans; 1: complete legal atomic menu; 2: legal atomic
+    // menu plus neutral complete combat/payment proposals. No ranked scoring.
+    if (candidate_mode < 0 || candidate_mode > 2 || (candidate_mode && !strict_neural)) return false;
     // Strict mode deliberately supports only final neural bounded PUCT. In
     // particular, it cannot mix material leaves or call rollout evaluators.
     if (strict_neural && (backend != SearchBackend::ismcts_final_neural_bounded
@@ -2748,16 +2751,22 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     const bool staged_combat = backend == SearchBackend::ismcts_uct_staged || amaf;
     const auto random_count = static_cast<std::size_t>(random_candidates);
     const auto combat_budget = combat_menu_budget(backend, random_count);
-    const auto root_combat_budget = random_combat_budget(candidate_options.root_random_width, combat_budget);
-    const auto internal_combat_budget = random_combat_budget(candidate_options.internal_random_width, combat_budget);
+    const auto neutral_combat = CombatMenuBudget{64, 64, true, true};
+    const auto root_combat_budget = random_combat_budget(candidate_options.root_random_width,
+        candidate_mode == 2 ? neutral_combat : combat_budget);
+    const auto internal_combat_budget = random_combat_budget(candidate_options.internal_random_width,
+        candidate_mode == 2 ? neutral_combat : combat_budget);
     const bool uniform_mana = backend == SearchBackend::ismcts_uct_uniform_mana;
     const bool bounded = bounded_backend(backend);
     const bool value_only = backend == SearchBackend::ismcts_bounded_value;
-    const bool mana_requests = bounded || backend == SearchBackend::ismcts_uct_mana_requests;
-    const bool ranked_requests = mana_requests || backend == SearchBackend::ismcts_uct_ranked_requests;
+    const bool mana_requests = !candidate_mode && (bounded || backend == SearchBackend::ismcts_uct_mana_requests);
+    const bool ranked_requests = !candidate_mode && (mana_requests || backend == SearchBackend::ismcts_uct_ranked_requests);
     const bool compound_root = ranked_requests && plan && (!rows || bounded);
     const bool solved = backend == SearchBackend::ismcts_uct_solved;
-    const bool full_menu = backend == SearchBackend::ismcts_uct_legal || solved || clean_amaf;
+    // Full rules enumeration (concede excluded) also restores ordinary mana
+    // activations suppressed by enumerate_sampled_search. Canonical folding
+    // remains unchanged. Do not rank/truncate wide noncombat menus.
+    const bool full_menu = candidate_mode || backend == SearchBackend::ismcts_uct_legal || solved || clean_amaf;
     const auto total_choices = [&] {
         return choice_work ? choice_work->tree_choices + choice_work->forced_tree_choices + choice_work->rollout_choices : 0;
     };
@@ -2776,8 +2785,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     PlanDirectory plans;
     std::vector<Candidate> menu, root_menu;
     WideningMenu root_widening, widening_menu;
-    const auto groups_combat = [combat_plans, staged_combat](const PriorityPosition& state) {
-        return combat_plans && !staged_combat && combat_declaration(state.current_decision());
+    const auto groups_combat = [combat_plans, staged_combat, candidate_mode](const PriorityPosition& state) {
+        return candidate_mode != 1 && combat_plans && !staged_combat && combat_declaration(state.current_decision());
     };
     const auto prepare_ranked_menu = [&](WideningMenu& choices, const PriorityPosition& state,
                                          const InformationView& view, PriorityPosition* writable) {
@@ -2805,8 +2814,15 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     } else {
         collect_request_menu(root_menu, position, root_view, full_menu, ranked_requests, config.seed, candidate_work);
         if (groups_combat(position)) {
-            collect_combat_plans(root_menu, position, root_view, plans, weighted || widening, config.seed,
+            collect_combat_plans(root_menu, position, root_view, plans, !candidate_mode && (weighted || widening), config.seed,
                                  root_combat_budget, candidate_work);
+        } else if (candidate_mode == 2) {
+            // Add rule-valid payment prefixes without material penalties. Keep
+            // every canonical atomic action, even when the proposal cap is hit.
+            if (plan && position.current_decision() == Decision::priority) {
+                auto scratch = position;
+                add_mana_plans(root_menu, scratch, root_view, plans, config.seed, random_count, false, candidate_work);
+            }
         } else if (uniform_mana) {
             const bool may_pay = plan && std::ranges::any_of(root_menu, [&](const auto& candidate) {
                 cards::ManaCost cost{};
@@ -3115,8 +3131,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         } else {
             collect_request_menu(menu, *world, view, full_menu, ranked_requests, config.seed, candidate_work);
             if (groups_combat(*world)) {
-                collect_combat_plans(menu, *world, view, plans, weighted || widening, config.seed,
+                collect_combat_plans(menu, *world, view, plans, !candidate_mode && (weighted || widening), config.seed,
                                      root_combat_budget, candidate_work);
+            } else if (candidate_mode == 2) {
+                if (plan) add_mana_plans(menu, *world, view, plans, config.seed, random_count, false, candidate_work);
             } else if (uniform_mana) {
                 if (plan) add_mana_plans(menu, *world, view, plans, config.seed, random_count, false);
                 limit_uniform_request_menu(menu, config.seed);
@@ -3437,8 +3455,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                     collect_request_menu(menu, world, view, full_menu, true, config.seed, candidate_work);
                 } else identify_menu(menu, world, view);
                 if (groups_combat(world)) {
-                    collect_combat_plans(menu, world, view, plans, weighted || widening, config.seed,
+                    collect_combat_plans(menu, world, view, plans, !candidate_mode && (weighted || widening), config.seed,
                                          internal_combat_budget, candidate_work);
+                } else if (candidate_mode == 2) {
+                    add_mana_plans(menu, world, view, plans, config.seed, random_count, false, candidate_work);
                 } else if (uniform_mana) {
                     add_mana_plans(menu, world, view, plans, config.seed, random_count, false);
                     limit_uniform_request_menu(menu, config.seed);

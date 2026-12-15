@@ -383,7 +383,8 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                       NativeLeafScoreObserver leaf_observer = nullptr,
                       NativeLeafEmbeddingObserver embedding_observer = nullptr,
                       const double* value_scales = nullptr, const double* puct_multipliers = nullptr,
-                      bool scaling_roots = false, NativeNeuralFailure* strict_failure = nullptr) noexcept {
+                      bool scaling_roots = false, NativeNeuralFailure* strict_failure = nullptr,
+                      const int* candidate_modes = nullptr) noexcept {
     if (!game || !agents || !output || max_turns < 1 || max_decisions < 1
             || (report_roots != 0 && (report_roots != 1 || !(observer || training || history_training)))
             || (external_seat != 0 && !supported_agent(agents[0]))
@@ -485,7 +486,9 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
             PriorityAction action{};
             external_menu.clear();
             bool mana_only = true, offers_mana = false;
-            const bool full_menu = actor == external_seat || (!policies[actor]
+            const int candidate_mode = candidate_modes && image->phase != code(Phase::pregame)
+                ? candidate_modes[actor] : 0;
+            const bool full_menu = candidate_mode || actor == external_seat || (!policies[actor]
                 && (agents[actor].backend == SearchBackend::ismcts_uct_legal
                     || agents[actor].backend == SearchBackend::ismcts_uct_solved
                     || agents[actor].backend == SearchBackend::ismcts_uct_staged_amaf_legal));
@@ -617,7 +620,7 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                                             embedding_observer, report.decisions[0] + report.decisions[1],
                                             value_scales ? value_scales[actor] : 1.0,
                                             puct_multipliers ? puct_multipliers[actor] : 1.0,
-                                            strict_failure != nullptr)) break;
+                                            strict_failure != nullptr, candidate_mode)) break;
                     bounded_plan_actor = bounded ? actor : no_target;
                     search = result.summary;
                     if (choice_match) {
@@ -891,6 +894,22 @@ int cards_play_strict_neural_match(const GameConfig* game, const MatchAgent* age
                       no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
                       no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, seat_options,
                       nullptr, nullptr, nullptr, nullptr, nullptr, false, failure);
+}
+
+int cards_play_neutral_candidate_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+        const CandidateSearchOptions* seat_options, const int* seat_modes, NativeNeuralFailure* failure) noexcept {
+    if (!failure) return 0;
+    *failure = {};
+    if (!valid_strict_agents(agents) || !seat_options || !seat_modes || !observer) return 0;
+    for (int seat = 0; seat < 2; ++seat) {
+        if (!valid_candidate_options(seat_options[seat]) || seat_modes[seat] < 0 || seat_modes[seat] > 2) return 0;
+        if (seat_modes[seat] == 1 && (seat_options[seat].root_random_width || seat_options[seat].internal_random_width)) return 0;
+    }
+    return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
+                      no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                      no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, seat_options,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, false, failure, seat_modes);
 }
 
 int cards_priority_material_score(const PriorityPosition* position, int perspective, double* score) noexcept {
