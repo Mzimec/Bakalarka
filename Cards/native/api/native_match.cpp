@@ -490,7 +490,8 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                 && agents[actor].model && agents[actor].model->pregame_features;
             const int candidate_mode = candidate_modes && (image->phase != code(Phase::pregame) || neural_opening)
                 ? candidate_modes[actor] : 0;
-            const bool full_menu = candidate_mode || actor == external_seat || (!policies[actor]
+            // Mode 5 must keep exactly the same enumeration as ranked mode 0.
+            const bool full_menu = (candidate_mode && candidate_mode != 5) || actor == external_seat || (!policies[actor]
                 && (agents[actor].backend == SearchBackend::ismcts_uct_legal
                     || agents[actor].backend == SearchBackend::ismcts_uct_solved
                     || agents[actor].backend == SearchBackend::ismcts_uct_staged_amaf_legal));
@@ -915,7 +916,7 @@ int cards_play_neutral_candidate_match(const GameConfig* game, const MatchAgent*
     *failure = {};
     if (!valid_strict_agents(agents) || !seat_options || !seat_modes || !observer) return 0;
     for (int seat = 0; seat < 2; ++seat) {
-        if (!valid_candidate_options(seat_options[seat]) || seat_modes[seat] < 0 || seat_modes[seat] > 4) return 0;
+        if (!valid_candidate_options(seat_options[seat]) || seat_modes[seat] < 0 || seat_modes[seat] > 6) return 0;
         if (seat_modes[seat] == 1 && (seat_options[seat].root_random_width || seat_options[seat].internal_random_width)) return 0;
     }
     return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,

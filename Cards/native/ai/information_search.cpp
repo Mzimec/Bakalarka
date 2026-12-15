@@ -10,6 +10,7 @@
 #include "../model/encoder.hpp"
 #include "combat_ordering.hpp"
 #include "neural_candidate_product.hpp"
+#include "root_gumbel.hpp"
 
 #include <cmath>
 #include <map>
@@ -2762,7 +2763,14 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         double value_scale, double puct_multiplier, bool strict_neural, int candidate_mode) {
     // 0: legacy ranked; 1: atomic; 2: sampled; 3: neural compound slate;
     // 4: same neural slate with an explicit basic-land mana abstraction.
-    if (candidate_mode < 0 || candidate_mode > 4 || (candidate_mode && !strict_neural)) return false;
+    // 5/6: root-only Gumbel over the identical mode 0/4 candidate construction.
+    if (candidate_mode < 0 || candidate_mode > 6 || (candidate_mode && !strict_neural)) return false;
+    const bool gumbel_root = candidate_mode >= 5;
+    if (gumbel_root) {
+        // P2.1b is a fixed-iteration, evaluation-only experiment.
+        if (deadline || choice_budget || exploration || paired) return false;
+        candidate_mode = candidate_mode == 5 ? 0 : 4;
+    }
     const bool neural_proposals = candidate_mode >= 3;
     // Strict mode deliberately supports only final neural bounded PUCT. In
     // particular, it cannot mix material leaves or call rollout evaluators.
@@ -3442,6 +3450,14 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             }
         }
     }
+    std::optional<RootGumbel> root_scheduler;
+    if (gumbel_root) {
+        if (ranked_menu || root_menu.empty()) return false;
+        std::vector<double> probabilities;
+        probabilities.reserve(root_menu.size());
+        for (const auto& candidate : root_menu) probabilities.push_back(candidate.prior);
+        root_scheduler.emplace(probabilities, config.iterations, config.seed);
+    }
     for (int index = 0; !ranked_menu && index < world_count; ++index) {
         auto& candidates = initial_menus[index];
         if (config.model) {
@@ -3549,7 +3565,9 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         }
         if (fresh_world && iteration && !sample_fresh_world()) return false;
         if (combat_work) combat_work->played.clear();
-        const int ordinal = (paired ? iteration / 2 : iteration) % world_count;
+        // The nth evaluation of every Gumbel arm starts in the same sampled world.
+        const int ordinal = root_scheduler ? root_scheduler->next_world(world_count)
+            : (paired ? iteration / 2 : iteration) % world_count;
         // Both arms start from the same world and its restored chance cursor.
         // Alternate which arm goes first between successive traversals of that world.
         const int arm = paired ? (iteration % 2) ^ ((iteration / 2 / world_count + ordinal) % 2) : 0;
@@ -3709,6 +3727,12 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 auto& node = nodes[entry->second];
                 node.observe_sample(fresh_world ? iteration : sample);
                 auto visible = choices ? choices->prefix(widening ? widening_width(node.visits) : count) : active_menu;
+                if (root_scheduler && step == 0) {
+                    const auto arm = root_scheduler->next();
+                    if (entry->second != 0 || arm >= visible.size() || visible[arm].key != root_menu[arm].key)
+                        return false;
+                    visible = visible.subspan(arm, 1);
+                }
                 if (paired && step == 0) {
                     const auto forced = std::ranges::find(visible, paired_keys[arm], &Candidate::key);
                     if (forced == visible.end()) return false;
@@ -3846,6 +3870,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             if (selection_options.tuned) selection_options.squares[chosen] += score * score;
             if (selection_options.fpu) selection_options.parent_totals[parent] += score;
         }
+        if (root_scheduler) root_scheduler->record(score);
         if (robust) {
             backups.resize(edges.size());
             for (int i = path_size - 1; i >= 0; --i) {
@@ -3971,6 +3996,13 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 rows->push_back(row);
             }
         }
+    }
+    if (root_scheduler) {
+        // Do not replace the surviving compound arm with a visit-count/payment
+        // group winner. Root rows, when requested, remain raw visit statistics.
+        if (!root_scheduler->done()) return false;
+        best_index = root_scheduler->winner();
+        best = &edges[edge_directory.at({0, root_menu[best_index].key})];
     }
     if (bounded && rows && exploration && exploration->move_temperature > 0
             && position.fields[turn] <= exploration->temperature_turns && rows->size() > 1) {

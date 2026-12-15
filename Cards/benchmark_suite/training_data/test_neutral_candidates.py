@@ -1,7 +1,19 @@
 """Pure-Python regressions for the paired neutral candidate benchmark."""
 from copy import deepcopy
 import pytest
-from benchmark_neutral_candidates import audit_errors, game_score, parity_signature, schedule, summarize
+from benchmark_neutral_candidates import audit_errors, game_score, lane_configuration, parity_signature, schedule, summarize
+
+
+@pytest.mark.parametrize("lane,seat,modes,widths", [
+    ("gumbel-ranked", 0, [5,0], [0,0]),
+    ("gumbel-ranked", 1, [0,5], [0,0]),
+    ("gumbel-macro", 0, [6,4], [64,64]),
+    ("gumbel-macro", 1, [4,6], [64,64]),
+    ("neural-macro", 0, [4,0], [64,0]),
+    ("atomic", 1, [0,1], [0,0]),
+])
+def test_lane_configuration(lane, seat, modes, widths):
+    assert lane_configuration(lane, seat, 64) == (modes, widths)
 
 
 def row(seat=0, status=0, lost=2, seed=10):

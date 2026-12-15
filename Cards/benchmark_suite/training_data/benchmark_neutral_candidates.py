@@ -1,6 +1,6 @@
-"""Strict ranked vs atomic, sampled and neural compound candidate slates.
+"""Strict candidate-slate and root-only Gumbel comparisons.
 
-All seats share the exact same model. Only candidate construction changes.
+All seats share the exact same model. Gumbel lanes change only root selection.
 Without flag 64, opening decisions are legacy; with it, both seats search the
 opening using their respective candidate mode. This is a fixed-iteration
 screen, not a promotion gate. Raw JSONL includes rejected/capped games.
@@ -20,10 +20,21 @@ from time import perf_counter
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from strict_neural import NativeNeuralFailure, failure_details
 
-MODES = {"ranked": 0, "atomic": 1, "sampled": 2, "neural": 3, "neural-macro": 4}
+MODES = {"ranked": 0, "atomic": 1, "sampled": 2, "neural": 3, "neural-macro": 4,
+         "gumbel-ranked": 5, "gumbel-macro": 6}
+CONTROLS = {"gumbel-ranked": "ranked", "gumbel-macro": "neural-macro"}
 COUNTERS = ("neural_priors", "heuristic_priors", "neural_values", "heuristic_values")
 WORK = ("trajectories", "advances", "nodes", "root_actions", "covered_actions", "elapsed_ns")
 STATUS = {0: "win", 1: "draw", 2: "turn_limit", 3: "decision_limit", 4: "aborted", 5: "unsupported", 6: "error"}
+
+
+def lane_configuration(lane, seat, combat_width):
+    """Return mode IDs and symmetric slate widths for matched Gumbel controls."""
+    control = CONTROLS.get(lane, "ranked")
+    names = [control, control]
+    names[seat] = lane
+    wide = {"sampled", "neural", "neural-macro", "gumbel-macro"}
+    return [MODES[name] for name in names], [combat_width if name in wide else 0 for name in names]
 
 
 def schedule(pairings, seed, pairs):
@@ -197,7 +208,8 @@ def main():
                           ("depth", 12), ("settlement", 8), ("turn-limit", 50),
                           ("decision-limit", 8000), ("pairs-per-matchup", 1), ("combat-width", 64)):
         parser.add_argument(f"--{name}", type=int, default=default)
-    parser.add_argument("--lanes", choices=("atomic", "sampled", "neural", "neural-macro"), nargs="+", default=["atomic", "sampled"])
+    parser.add_argument("--lanes", choices=tuple(name for name in MODES if name != "ranked"),
+                        nargs="+", default=["atomic", "sampled"])
     parser.add_argument("--open-lists", action="store_true")
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--require-clean", action="store_true")
@@ -244,19 +256,20 @@ def main():
         plan = dict(library_sha256=sha256(args.library.read_bytes()).hexdigest(),model_sha256=sha256(payload).hexdigest(),budget=budget,
                     limits=limits,seed=args.seed,pairs_per_matchup=args.pairs_per_matchup,open_lists=args.open_lists,cache_menus=bool(cache),
                     combat_width=args.combat_width,lanes=args.lanes,neural_opening=neural_opening,
+                    controls={lane: CONTROLS.get(lane, "ranked") for lane in args.lanes},
+                    gumbel=dict(max_candidates=16,q_scale=2.0,world_schedule="per-arm cyclic",completed_q=False),
                     scope=("all searched phases" if neural_opening else "post-pregame") + ", identical neural weights, fixed iterations per search")
         (args.output/"plan.json").write_text(json.dumps(plan,indent=2)+"\n",encoding="utf-8")
         for lane in args.lanes:
             rows = rows_by_lane[lane] = []
             with (args.output/f"{lane}.jsonl").open("x",encoding="utf-8") as stream:
                 for colors,seed,starter,seat in schedule(native.PAIRINGS,args.seed,args.pairs_per_matchup):
-                    modes = [0,0]; modes[seat] = MODES[lane]
-                    settings = [base,base]
-                    if lane in ("sampled", "neural", "neural-macro"):
-                        settings[seat] = native.CandidateSearchOptions(args.combat_width,args.combat_width,cache)
+                    modes, widths = lane_configuration(lane, seat, args.combat_width)
+                    settings = [native.CandidateSearchOptions(width,width,cache) for width in widths]
                     game = native.create_game(colors,seed,starter,args.open_lists)
                     result = play(native,_Observer,agents,(native.CandidateSearchOptions*2)(*settings),game,modes,limits)
-                    row = dict(matchup="/".join(colors),seed=seed,starter=starter,neutral_seat=seat,modes=modes,**result)
+                    row = dict(matchup="/".join(colors),seed=seed,starter=starter,neutral_seat=seat,modes=modes,
+                               control=CONTROLS.get(lane, "ranked"),widths=widths,**result)
                     row["audit_errors"] = audit_errors(row)
                     stream.write(json.dumps(row,allow_nan=False)+"\n"); stream.flush()
                     rows.append(row)

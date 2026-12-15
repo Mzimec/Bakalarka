@@ -1018,8 +1018,9 @@ CARDS_API int cards_play_candidate_scaling_match(const GameConfig* game, const M
 CARDS_API int cards_play_strict_neural_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
     int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
     const CandidateSearchOptions* seat_options, NativeNeuralFailure* failure) noexcept;
-// P1.3a, match-only strict search: seat modes 0 ranked, 1 full atomic, 2 neutral combat/payment proposals.
-// Both seats use strict neural evaluation. Pregame remains legacy; no training ABI change.
+// Match-only strict search: 0 ranked, 1 atomic, 2 sampled, 3 neural, 4 neural-macro.
+// 5 Gumbel-ranked, 6 Gumbel-macro. Both use the corresponding 0/4 slate and PUCT internally.
+// No training ABI change; neural pregame remains controlled by the model feature flag.
 CARDS_API int cards_play_neutral_candidate_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
     int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
     const CandidateSearchOptions* seat_options, const int* seat_modes, NativeNeuralFailure* failure) noexcept;
