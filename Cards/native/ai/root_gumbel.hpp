@@ -21,6 +21,17 @@ struct RootGumbelSettings {
     int world_cycle = 1;
 };
 
+// Match-only modes: paired ranked/macro slates for each calibrated root preset.
+// Keep IDs 5/6 identical to the original experiment. Training stays at 0..4.
+inline constexpr int gumbel_base_mode(int mode) noexcept {
+    return mode == 5 || mode == 7 || mode == 9 ? 0 : 4;
+}
+inline constexpr RootGumbelSettings match_gumbel_settings(int mode, int admitted_worlds) noexcept {
+    if (mode == 7 || mode == 8) return {16, 20.0, 1.0, 0.0, 1};
+    if (mode == 9 || mode == 10) return {8, 10.0, 0.0, 50.0, admitted_worlds};
+    return {};
+}
+
 // Root-only Gumbel Top-K + Sequential Halving. No completed-Q or policy-target
 // transformation: compare only visited arms using their empirical root reward.
 class RootGumbel {

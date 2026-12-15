@@ -1038,7 +1038,8 @@ CARDS_API int cards_play_strict_neural_match(const GameConfig* game, const Match
     int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
     const CandidateSearchOptions* seat_options, NativeNeuralFailure* failure) noexcept;
 // Match-only strict search: 0 ranked, 1 atomic, 2 sampled, 3 neural, 4 neural-macro.
-// 5 Gumbel-ranked, 6 Gumbel-macro. Both use the corresponding 0/4 slate and PUCT internally.
+// Gumbel ranked/macro pairs: 5/6 legacy, 7/8 Q20, 9/10 combined-zero.
+// Each pair uses the corresponding 0/4 slate and PUCT internally.
 // No training ABI change; neural pregame remains controlled by the model feature flag.
 CARDS_API int cards_play_neutral_candidate_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
     int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,

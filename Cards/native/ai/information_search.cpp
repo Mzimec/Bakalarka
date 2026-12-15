@@ -2765,13 +2765,14 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         std::vector<RootCalibrationRow>* calibration_rows) {
     // 0: legacy ranked; 1: atomic; 2: sampled; 3: neural compound slate;
     // 4: same neural slate with an explicit basic-land mana abstraction.
-    // 5/6: root-only Gumbel over the identical mode 0/4 candidate construction.
-    if (candidate_mode < 0 || candidate_mode > 6 || (candidate_mode && !strict_neural)) return false;
-    const bool gumbel_root = candidate_mode >= 5;
+    // 5/6 legacy, 7/8 Q20, 9/10 combined-zero: root-only over mode 0/4.
+    if (candidate_mode < 0 || candidate_mode > 10 || (candidate_mode && !strict_neural)) return false;
+    const int root_mode = candidate_mode;
+    const bool gumbel_root = root_mode >= 5;
     if (gumbel_root) {
-        // P2.1b is a fixed-iteration, evaluation-only experiment.
-        if (deadline || choice_budget || exploration || paired) return false;
-        candidate_mode = candidate_mode == 5 ? 0 : 4;
+        // Fixed-iteration, evaluation-only; do not combine match presets with overrides.
+        if (deadline || choice_budget || exploration || paired || (root_mode > 6 && calibration)) return false;
+        candidate_mode = gumbel_base_mode(root_mode);
     }
     const bool neural_proposals = candidate_mode >= 3;
     // Strict mode deliberately supports only final neural bounded PUCT. In
@@ -3458,7 +3459,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         std::vector<double> probabilities;
         probabilities.reserve(root_menu.size());
         for (const auto& candidate : root_menu) probabilities.push_back(candidate.prior);
-        RootGumbelSettings settings;
+        auto settings = match_gumbel_settings(root_mode, world_count);
         if (calibration) settings = {static_cast<std::size_t>(calibration->top_k), calibration->q_scale,
             calibration->noise_scale, calibration->visit_offset, calibration->world_aware ? world_count : 1};
         root_scheduler.emplace(probabilities, config.iterations, config.seed, settings);

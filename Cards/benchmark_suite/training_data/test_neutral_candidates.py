@@ -1,7 +1,8 @@
 """Pure-Python regressions for the paired neutral candidate benchmark."""
 from copy import deepcopy
 import pytest
-from benchmark_neutral_candidates import audit_errors, game_score, lane_configuration, parity_signature, schedule, summarize
+from benchmark_neutral_candidates import (audit_errors, game_score, gumbel_lane_settings,
+                                         lane_configuration, parity_signature, schedule, summarize)
 
 
 @pytest.mark.parametrize("lane,seat,modes,widths", [
@@ -9,11 +10,32 @@ from benchmark_neutral_candidates import audit_errors, game_score, lane_configur
     ("gumbel-ranked", 1, [0,5], [0,0]),
     ("gumbel-macro", 0, [6,4], [64,64]),
     ("gumbel-macro", 1, [4,6], [64,64]),
+    ("q20-ranked", 0, [7,0], [0,0]),
+    ("q20-ranked", 1, [0,7], [0,0]),
+    ("q20-macro", 0, [8,4], [64,64]),
+    ("q20-macro", 1, [4,8], [64,64]),
+    ("combined-zero-ranked", 0, [9,0], [0,0]),
+    ("combined-zero-ranked", 1, [0,9], [0,0]),
+    ("combined-zero-macro", 0, [10,4], [64,64]),
+    ("combined-zero-macro", 1, [4,10], [64,64]),
     ("neural-macro", 0, [4,0], [64,0]),
     ("atomic", 1, [0,1], [0,0]),
 ])
 def test_lane_configuration(lane, seat, modes, widths):
     assert lane_configuration(lane, seat, 64) == (modes, widths)
+
+
+@pytest.mark.parametrize("preset,expected", [
+    ("gumbel", (16, 2., 1., 0., False)),
+    ("q20", (16, 20., 1., 0., False)),
+    ("combined-zero", (8, 10., 0., 50., True)),
+])
+def test_match_preset_metadata(preset, expected):
+    ranked = gumbel_lane_settings(preset + "-ranked")
+    assert ranked == gumbel_lane_settings(preset + "-macro")
+    assert tuple(ranked[k] for k in ("max_candidates", "q_scale", "noise_scale", "visit_offset", "world_aware")) == expected
+    assert not ranked["completed_q"]
+    assert gumbel_lane_settings("neural-macro") is None
 
 
 def row(seat=0, status=0, lost=2, seed=10):

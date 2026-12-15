@@ -21,8 +21,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from strict_neural import NativeNeuralFailure, failure_details
 
 MODES = {"ranked": 0, "atomic": 1, "sampled": 2, "neural": 3, "neural-macro": 4,
-         "gumbel-ranked": 5, "gumbel-macro": 6}
-CONTROLS = {"gumbel-ranked": "ranked", "gumbel-macro": "neural-macro"}
+         "gumbel-ranked": 5, "gumbel-macro": 6,
+         "q20-ranked": 7, "q20-macro": 8,
+         "combined-zero-ranked": 9, "combined-zero-macro": 10}
+GUMBEL_PRESETS = {
+    "gumbel": dict(max_candidates=16, q_scale=2., noise_scale=1., visit_offset=0., world_aware=False),
+    "q20": dict(max_candidates=16, q_scale=20., noise_scale=1., visit_offset=0., world_aware=False),
+    "combined-zero": dict(max_candidates=8, q_scale=10., noise_scale=0., visit_offset=50., world_aware=True),
+}
+CONTROLS = {f"{preset}-{slate}": control for preset in GUMBEL_PRESETS
+            for slate, control in (("ranked", "ranked"), ("macro", "neural-macro"))}
+
+
+def gumbel_lane_settings(lane):
+    preset = lane.rsplit("-", 1)[0]
+    if lane not in CONTROLS:
+        return None
+    return dict(preset=preset, **GUMBEL_PRESETS[preset], world_schedule="per-arm cyclic", completed_q=False)
+
+
 COUNTERS = ("neural_priors", "heuristic_priors", "neural_values", "heuristic_values")
 WORK = ("trajectories", "advances", "nodes", "root_actions", "covered_actions", "elapsed_ns")
 STATUS = {0: "win", 1: "draw", 2: "turn_limit", 3: "decision_limit", 4: "aborted", 5: "unsupported", 6: "error"}
@@ -33,7 +50,7 @@ def lane_configuration(lane, seat, combat_width):
     control = CONTROLS.get(lane, "ranked")
     names = [control, control]
     names[seat] = lane
-    wide = {"sampled", "neural", "neural-macro", "gumbel-macro"}
+    wide = {"sampled", "neural", "neural-macro"} | {name for name, base in CONTROLS.items() if base == "neural-macro"}
     return [MODES[name] for name in names], [combat_width if name in wide else 0 for name in names]
 
 
@@ -257,7 +274,7 @@ def main():
                     limits=limits,seed=args.seed,pairs_per_matchup=args.pairs_per_matchup,open_lists=args.open_lists,cache_menus=bool(cache),
                     combat_width=args.combat_width,lanes=args.lanes,neural_opening=neural_opening,
                     controls={lane: CONTROLS.get(lane, "ranked") for lane in args.lanes},
-                    gumbel=dict(max_candidates=16,q_scale=2.0,world_schedule="per-arm cyclic",completed_q=False),
+                    gumbel_by_lane={lane: gumbel_lane_settings(lane) for lane in args.lanes if lane in CONTROLS},
                     scope=("all searched phases" if neural_opening else "post-pregame") + ", identical neural weights, fixed iterations per search")
         (args.output/"plan.json").write_text(json.dumps(plan,indent=2)+"\n",encoding="utf-8")
         for lane in args.lanes:

@@ -8,6 +8,32 @@ inline void test_root_gumbel() {
     const auto check = [](bool ok) {
         if (!ok) { std::cerr << "root Gumbel invariant failed\n"; std::abort(); }
     };
+    // Match presets must reproduce the fixed-position calibration settings.
+    for (int mode = 5; mode <= 10; ++mode) {
+        check(cards::detail::gumbel_base_mode(mode) == (mode % 2 ? 0 : 4));
+        for (int worlds : {1, 4}) {
+            const auto settings = cards::detail::match_gumbel_settings(mode, worlds);
+            check(settings.top_k == (mode >= 9 ? 8u : 16u));
+            check(settings.q_scale == (mode >= 9 ? 10.0 : mode >= 7 ? 20.0 : 2.0));
+            check(settings.noise_scale == (mode >= 9 ? 0.0 : 1.0));
+            check(settings.visit_offset == (mode >= 9 ? 50.0 : 0.0));
+            check(settings.world_cycle == (mode >= 9 ? worlds : 1));
+            const std::vector<double> p(16, 1.0 / 16);
+            const cards::detail::RootGumbelSettings expected = mode >= 9
+                ? cards::detail::RootGumbelSettings{8, 10., 0., 50., worlds}
+                : mode >= 7 ? cards::detail::RootGumbelSettings{16, 20., 1., 0., 1}
+                            : cards::detail::RootGumbelSettings{};
+            for (int budget : {32, 128}) {
+                RootGumbel a(p, budget, 123, settings), b(p, budget, 123, expected);
+                while (!a.done()) {
+                    check(a.next() == b.next() && a.next_world(worlds) == b.next_world(worlds));
+                    const double reward = static_cast<double>(a.next()) / 16;
+                    a.record(reward); b.record(reward);
+                }
+                check(a.winner() == b.winner() && a.used() == budget);
+            }
+        }
+    }
     // 2,560 width/budget combinations, including tiny and non-power-of-two budgets.
     for (int width = 1; width <= 40; ++width) {
         for (int budget = 1; budget <= 64; ++budget) {
