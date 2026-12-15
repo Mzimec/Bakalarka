@@ -1055,6 +1055,12 @@ CARDS_API int cards_play_cached_training_match(const GameConfig* game, const Mat
 CARDS_API int cards_play_strict_neural_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
     int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
     const SelfPlayExploration* exploration, int tiered_budget, int cache_menus, NativeNeuralFailure* failure) noexcept;
+// Strict collection with a shared candidate mode (0 ranked, 1 atomic, 2 sampled).
+// Flag 64 on the model also activates searched opening decisions.
+CARDS_API int cards_play_neutral_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+    int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
+    const SelfPlayExploration* exploration, int tiered_budget, int cache_menus, int candidate_mode,
+    NativeNeuralFailure* failure) noexcept;
 /*! @brief Substitute a chooser for one seat while retaining native rules and search history. */
 CARDS_API int cards_play_external_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, std::int32_t external_seat, NativeExternalChooser chooser, void* context) noexcept;

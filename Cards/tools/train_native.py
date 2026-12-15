@@ -106,6 +106,8 @@ _library = _encoder = _rosters = _budget = None
 _teacher = (0, 2, None)
 _opponents = {}
 _strict_neural = False
+CANDIDATE_MODES = {"ranked": 0, "atomic": 1, "sampled": 2}
+_candidate_mode = "ranked"
 
 
 def opponent_spec(text):
@@ -204,9 +206,12 @@ def exploration_options(args, parser):
 
 
 def initialize(library, scaffold, budget, extended=False, teacher="heuristic", teacher_model=None, schema=2,
-               opponent_model=None, strict_neural=False):
-    global _library, _encoder, _rosters, _budget, _teacher, _opponents, _strict_neural
+               opponent_model=None, strict_neural=False, candidate_mode="ranked"):
+    global _library, _encoder, _rosters, _budget, _teacher, _opponents, _strict_neural, _candidate_mode
+    if candidate_mode not in CANDIDATE_MODES or (candidate_mode != "ranked" and not strict_neural):
+        raise ValueError("Neutral candidates require strict neural collection")
     _strict_neural = strict_neural
+    _candidate_mode = candidate_mode
     _library = bind(library)
     _encoder = None
     if scaffold is not None:
@@ -235,6 +240,10 @@ def initialize(library, scaffold, budget, extended=False, teacher="heuristic", t
             strict.argtypes = (*_library.cards_play_training_match_with_history.argtypes,
                                c.POINTER(SelfPlayExploration), c.c_int, c.c_int, c.POINTER(NativeNeuralFailure))
             strict.restype = c.c_int
+            if candidate_mode != "ranked":
+                neutral = _library.cards_play_neutral_training_match
+                neutral.argtypes = (*strict.argtypes[:-1], c.c_int, strict.argtypes[-1])
+                neutral.restype = c.c_int
         _library.cards_visit_entity_features_with_history.argtypes = (c.c_void_p, c.c_void_p, c.POINTER(Knowledge),
             c.POINTER(PUBLIC_HISTORY), c.POINTER(_Action), c.c_size_t, FEATURE_VISITOR, c.c_void_p)
         _library.cards_visit_entity_features_with_history.restype = c.c_int
@@ -419,8 +428,12 @@ def play_training_match(game, agents, report, observer, exploration=None, seat_m
             raise ValueError("Strict collection requires neural self-play in both seats")
         options = SelfPlayExploration(**(exploration or EXPLORATION_DEFAULTS))
         failure = NativeNeuralFailure()
-        ok = _library.cards_play_strict_neural_training_match(*args, c.byref(options), int(tiered),
-                                                               int(cache_menus), c.byref(failure))
+        if _candidate_mode == "ranked":
+            ok = _library.cards_play_strict_neural_training_match(*args, c.byref(options), int(tiered),
+                                                                   int(cache_menus), c.byref(failure))
+        else:
+            ok = _library.cards_play_neutral_training_match(*args, c.byref(options), int(tiered),
+                        int(cache_menus), CANDIDATE_MODES[_candidate_mode], c.byref(failure))
         if failure.kind:
             # Abort collection rather than train on a biased subset of games.
             # play_stratified has not emitted the buffered samples of this game.
@@ -449,6 +462,10 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat,
     value_only = ([], [])
     value_seen = [0, 0]
     slots = (tuple([] for _ in range(7)), tuple([] for _ in range(7)))
+    # Pregame roots have their own capped reservoir. They should not vanish
+    # among the much more numerous postgame priority decisions.
+    opening = ([], [])
+    opening_rng = random.Random(seed ^ 0xD5C8A22D)
     earlier = ({}, {})
     timing_pairs = ([], [])
     paired_turns = (set(), set())
@@ -509,6 +526,15 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat,
                     weakest = min(range(len(reservoir)), key=lambda index: reservoir[index][0])
                     if priority > reservoir[weakest][0]:
                         updates.append((reservoir, weakest, priority))
+            if event.phase == 16:
+                reservoir = opening[event.actor]
+                priority = opening_rng.random()
+                if len(reservoir) < 4:
+                    updates.append((reservoir, len(reservoir), priority))
+                else:
+                    weakest = min(range(len(reservoir)), key=lambda index: reservoir[index][0])
+                    if priority > reservoir[weakest][0]:
+                        updates.append((reservoir, weakest, priority))
             keep_earlier = tactical_per_seat and precombat and event.turn not in earlier[event.actor]
             make_pair = (tactical_per_seat and postcombat and event.turn in earlier[event.actor]
                          and event.turn not in paired_turns[event.actor])
@@ -519,6 +545,8 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat,
             actions = (_Action * count)(*(row.action for row in rows))
             item = encode_root(position, knowledge, actions, history=history, extended=True)
             if item is None:
+                if event.phase == 16 or _strict_neural:
+                    raise RuntimeError(f"Strict collection could not encode retained root: {event.decision}/{event.turn}")
                 return 1
             visits = np.asarray([row.visits for row in rows], dtype=np.int32)
             q = np.asarray([row.mean_value if row.visits else 0 for row in rows], dtype=np.float32)
@@ -584,6 +612,9 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat,
             for _, decision_id, item in reservoir:
                 selected[decision_id] = item
                 masks[decision_id] = masks.get(decision_id, 0) | (1 << bucket)
+        for _, decision_id, item in opening[seat]:
+            selected[decision_id] = item
+            masks[decision_id] = masks.get(decision_id, 0) | (1 << 9)
         pair_ids = {}
         for _, before, after in timing_pairs[seat]:
             for item in (before, after):
@@ -733,7 +764,7 @@ def export_extended(checkpoint, output, history):
 def export_tactical(model, output, flags, schema=4, relation_pooling=None):
     if schema not in TACTICAL_SCHEMAS:
         raise ValueError(f"Unknown tactical export schema {schema}")
-    if not 0 <= flags <= (63 if schema == 5 else 15) or (flags & 8 and not flags & 1):
+    if not 0 <= flags <= (127 if schema == 5 else 15) or (flags & 8 and not flags & 1):
         raise ValueError("Invalid tactical feature flags for the export schema")
     layers = ("ws", "bs", "wa", "ba", "wsem", "bsem", "wentity", "bentity", "wrelation", "brelation",
               "wargument", "bargument", "wp", "wv", "bv", "wtree")
@@ -933,9 +964,13 @@ def collect(args):
     config = dict(games=args.games_per_matchup, validation_games=args.validation_games, examples=args.examples_per_seat,
                   budget=list(budget), native=digest(args.library), schema=args.schema, games_per_shard=args.shard_size)
     if getattr(args, "strict_neural", False):
-        if not hasattr(bind(args.library.resolve()), "cards_play_strict_neural_training_match"):
+        symbol = ("cards_play_strict_neural_training_match" if getattr(args, "candidate_mode", "ranked") == "ranked"
+                  else "cards_play_neutral_training_match")
+        if not hasattr(bind(args.library.resolve()), symbol):
             raise ValueError("Rebuild the DLL for strict neural collection.")
         config["strict_neural"] = True
+    if getattr(args, "candidate_mode", "ranked") != "ranked":
+        config["candidate_mode"] = args.candidate_mode
     retain_cutoffs = args.mask_cutoffs or args.cutoff_value is not None
     diagnostics = args.collection_diagnostics or args.game_timings or retain_cutoffs
     attempt_fields = (*ATTEMPT_FIELDS, "wall_ns") if args.game_timings else ATTEMPT_FIELDS
@@ -1038,7 +1073,7 @@ def collect(args):
                              initargs=(args.library.resolve(), scaffold, budget, extended, args.teacher,
                                        args.teacher_model.resolve() if args.teacher_model else None, args.schema,
                                        args.opponent_model.resolve() if args.opponent_model else None,
-                                       getattr(args, "strict_neural", False))) as pool:
+                                       getattr(args, "strict_neural", False), getattr(args, "candidate_mode", "ranked"))) as pool:
         pending = tasks[:args.max_shards] if args.max_shards else tasks
         futures = [pool.submit(collect_shard, task) for task in pending]
         try:
@@ -1495,7 +1530,7 @@ def fit(args):
         weighted |= any(field in replay for field in weighted_fields)
         matching = ("native", "schema", "format", "holdout_deck", "holdout_card", "generalization_deck",
                     "generalization_card", "train_matchups", "validation_matchups", "feature_flags", "open_lists",
-                    "stack_context", "mask_cutoffs", "cutoff_value", "strict_neural")
+                    "stack_context", "mask_cutoffs", "cutoff_value", "strict_neural", "candidate_mode")
         if any(replay.get(field) != manifest.get(field) for field in matching):
             raise ValueError(f"Replay dataset uses different rules, features or holdout split: {previous}")
         previous_shards = sorted(previous.glob("train-*.npz"))
@@ -1900,8 +1935,11 @@ def main():
     collect_args.add_argument("--skip-untap-features", action="store_true", help="encode pending skipped untaps (Schema 5)")
     collect_args.add_argument("--compound-move-features", action="store_true",
                               help="encode effect-driven move and staged discard requests (Schema 5)")
+    collect_args.add_argument("--pregame-features", action="store_true", help="searched opening decisions (Schema 5 strict)")
+    collect_args.add_argument("--candidate-mode", choices=CANDIDATE_MODES, default="ranked",
+                              help="candidate generation for strict neural self-play")
     collect_args.add_argument("--strict-neural", action="store_true",
-                              help="abort Schema 5 bounded self-play on post-pregame neural inference failure")
+                              help="abort Schema 5 bounded self-play on neural inference failure")
     collect_args.add_argument("--schema", type=int, choices=(2, *TACTICAL_SCHEMAS), default=2)
     collect_args.add_argument("--stack-context", choices=STACK_CONTEXTS, default="none")
     collect_args.add_argument("--seed", type=int, default=62_000_000, help="base seed for a dataset")
@@ -2007,15 +2045,17 @@ def main():
         if args.strict_neural and (args.schema != 5 or args.legacy or args.teacher != "puct-final-bounded"
                 or not args.teacher_model or args.opponent):
             parser.error("--strict-neural requires Schema 5 puct-final-bounded self-play without opponent mixing")
+        if (args.pregame_features or args.candidate_mode != "ranked") and not args.strict_neural:
+            parser.error("Pregame features and neutral candidate modes require --strict-neural")
         args.feature_flags = (2 * (not args.deck_features) + 4 * (not args.live_features)
                               + 8 * args.opponent_features + 16 * args.skip_untap_features
-                              + 32 * args.compound_move_features)
+                              + 32 * args.compound_move_features + 64 * args.pregame_features)
         # A learned teacher and the collection encoder must agree on the new opt-in fields.
         if args.teacher_model and args.schema == 5:
             with args.teacher_model.open("rb") as stream:
                 header = stream.read(16)
-            if len(header) < 16 or (int.from_bytes(header[12:16], "little") & 48) != (args.feature_flags & 48):
-                parser.error("Teacher model must match --skip-untap-features and --compound-move-features")
+            if len(header) < 16 or (int.from_bytes(header[12:16], "little") & 112) != (args.feature_flags & 112):
+                parser.error("Teacher model must match all three coverage feature switches")
         if args.stack_context != "none" and (args.schema != 5 or args.legacy):
             parser.error("Stack context requires Schema 5 collection")
         if not 0 <= args.seed <= 0xFFFFFFFF - 20_000_000:

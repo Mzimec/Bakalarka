@@ -486,7 +486,9 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
             PriorityAction action{};
             external_menu.clear();
             bool mana_only = true, offers_mana = false;
-            const int candidate_mode = candidate_modes && image->phase != code(Phase::pregame)
+            const bool neural_opening = strict_failure && image->phase == code(Phase::pregame)
+                && agents[actor].model && agents[actor].model->pregame_features;
+            const int candidate_mode = candidate_modes && (image->phase != code(Phase::pregame) || neural_opening)
                 ? candidate_modes[actor] : 0;
             const bool full_menu = candidate_mode || actor == external_seat || (!policies[actor]
                 && (agents[actor].backend == SearchBackend::ismcts_uct_legal
@@ -498,6 +500,14 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                     if (!count) action = candidate;
                     ++count;
                     if (actor == external_seat) external_menu.push_back(candidate);
+                    if (tiered_budget && actor != external_seat) {
+                        const bool mana_action = candidate.kind == code(ActionKind::tap_mana)
+                            || (candidate.kind == code(ActionKind::activate)
+                                && cards::definition(position->catalog_id(candidate.card)).activations[
+                                    cards::activation_index(candidate.ability)].mana);
+                        offers_mana |= mana_action;
+                        mana_only &= mana_action || candidate.kind == code(ActionKind::pass);
+                    }
                 });
             } else {
                 position->enumerate_sampled_search([&](PriorityAction candidate) {
@@ -587,17 +597,18 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                 }
                 const auto backend = agents[actor].backend;
                 const bool bounded = bounded_backend(backend);
-                const auto* root_exploration = image->phase != code(Phase::pregame)
+                const auto* root_exploration = (image->phase != code(Phase::pregame) || neural_opening)
                     && (exploration_seats & (1u << actor)) && !(budget_flags & training_cheap_search)
                     ? exploration : nullptr;
-                if (budget_ns && image->phase == code(Phase::pregame)) {
+                if (budget_ns && image->phase == code(Phase::pregame) && !neural_opening) {
                     auto opening = config;
                     opening.model = nullptr;
                     opening.selection = SearchSelection::uct;
                     opening.iterations = std::max(32, config.worlds);
                     const auto opening_backend = terminal_rollout_uct(backend, config) ? backend : SearchBackend::pimc;
                     if (!cards_priority_choose_search(position.get(), &opening, opening_backend, &search)) break;
-                } else if ((!report_roots && information_backend(backend) && !uses_sampled_search(*position, config, backend))
+                } else if (neural_opening
+                           || (!report_roots && information_backend(backend) && !uses_sampled_search(*position, config, backend))
                            || backend == SearchBackend::ismcts_uct_uniform_mana
                            || ((flat_backend(backend) || bounded) && image->phase != code(Phase::pregame))) {
                     InformationSearchResult result{};
@@ -666,7 +677,8 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                     search.history_attempts, search.history_advances, search.history_worlds,
                     search.history_candidates, search.history_draws};
             };
-            if ((training || history_training) && root_count > 1 && image->phase != code(Phase::pregame)) {
+            if ((training || history_training) && root_count > 1
+                    && (image->phase != code(Phase::pregame) || neural_opening)) {
                 auto before_move = event();
                 if (agents[actor].backend == SearchBackend::ismcts_uct_uniform_mana && plan.size() > 1) {
                     // The learner's action vocabulary has one row per cast or
@@ -960,7 +972,8 @@ int cards_play_training_match_with_history(const GameConfig* game, const MatchAg
 static int play_exploratory_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
         int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
         const SelfPlayExploration* exploration, std::uint32_t seat_mask, bool tiered_budget,
-        const CandidateSearchOptions* candidate_options = nullptr, NativeNeuralFailure* strict_failure = nullptr) noexcept {
+        const CandidateSearchOptions* candidate_options = nullptr, NativeNeuralFailure* strict_failure = nullptr,
+        const int* candidate_modes = nullptr) noexcept {
     if (!observer || !agents || !exploration || seat_mask < 1 || seat_mask > 3
             || !(exploration->noise_fraction >= 0 && exploration->noise_fraction <= 1)
             || !(exploration->total_concentration > 0 && std::isfinite(exploration->total_concentration))
@@ -976,7 +989,7 @@ static int play_exploratory_training_match(const GameConfig* game, const MatchAg
     return play_match(game, agents, max_turns, max_decisions, output, nullptr, nullptr, context, 1,
                       no_target, nullptr, 0, observer, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
                       no_target, default_ranked_random_candidates, nullptr, exploration, seat_mask, tiered_budget,
-                      candidate_options, nullptr, nullptr, nullptr, nullptr, nullptr, false, strict_failure);
+                      candidate_options, nullptr, nullptr, nullptr, nullptr, nullptr, false, strict_failure, candidate_modes);
 }
 
 int cards_play_exploratory_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
@@ -1027,6 +1040,21 @@ int cards_play_strict_neural_training_match(const GameConfig* game, const MatchA
     const std::array<CandidateSearchOptions, 2> options{{{0, 0, cache_menus}, {0, 0, cache_menus}}};
     return play_exploratory_training_match(game, agents, max_turns, max_decisions, output, observer, context,
                                             exploration, 3, tiered_budget != 0, options.data(), failure);
+}
+
+int cards_play_neutral_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
+        const SelfPlayExploration* exploration, int tiered_budget, int cache_menus, int candidate_mode,
+        NativeNeuralFailure* failure) noexcept {
+    if (!failure) return 0;
+    *failure = {};
+    if (!valid_strict_agents(agents) || (tiered_budget != 0 && tiered_budget != 1)
+            || (cache_menus != 0 && cache_menus != 1) || candidate_mode < 0 || candidate_mode > 2
+            || (tiered_budget && !valid_tiered_agents(agents, 3))) return 0;
+    const std::array<CandidateSearchOptions, 2> options{{{0, 0, cache_menus}, {0, 0, cache_menus}}};
+    const std::array<int, 2> modes{candidate_mode, candidate_mode};
+    return play_exploratory_training_match(game, agents, max_turns, max_decisions, output, observer, context,
+                                            exploration, 3, tiered_budget != 0, options.data(), failure, modes.data());
 }
 
 int cards_play_belief_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,

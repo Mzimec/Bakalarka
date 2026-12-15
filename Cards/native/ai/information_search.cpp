@@ -187,6 +187,12 @@ struct InformationView {
         }
 
         Digest visible;
+        if (track_setup && f[phase] == code(Phase::pregame)) {
+            visible.add(f[setup_actor]);
+            visible.add(f[setup_pending]);
+            visible.add(f[setup_redraw]);
+            visible.add(f[opening_hand_size]);
+        }
         // Include rule state needed to distinguish current public transitions.
         for (const auto offset : {active, priority, passes, phase, turn, decision, decision_remaining, had_attackers,
                                   trigger_player, cast_resume_player, life_lost_this_turn, failed_draw_players,
@@ -385,6 +391,16 @@ struct InformationView {
             auto& top = known.library_top[owner];
             auto& bottom = known.library_bottom[owner];
             const Word size = next_libraries[owner];
+            if (track_setup) {
+                // A redraw shuffles away previous bottom knowledge. When a
+                // staged bottom request commits, its owner's ordered suffix is known.
+                if (setup_mulligans[owner] >= 0 && setup_mulligans[owner] != f[mulligans + owner]) {
+                    top = bottom = 0;
+                } else if (setup_was_bottom && choice != Decision::bottom) {
+                    bottom += new_library_top[owner];
+                }
+                setup_mulligans[owner] = f[mulligans + owner];
+            }
             if (new_library_top[owner]) top = 0;
             else if (library_count[owner] >= 0) top = std::max(0, top - std::max(0, library_count[owner] - size));
             top = std::clamp(top, Word{0}, size);
@@ -411,6 +427,13 @@ struct InformationView {
                     slot = f[position.layout.library_next + slot] - 1;
                 }
             }
+            if (track_setup && choice == Decision::bottom) {
+                const auto start = position.layout.bottom + owner * f[opening_hand_size];
+                for (Word i = 0; i < f[mulligans + owner]; ++i) {
+                    // Each player's private digest includes only their own ordered draft.
+                    if (const Word slot = f[start + i] - 1; slot >= 0) personal.add(ref(slot));
+                }
+            }
             if ((choice == Decision::discard || choice == Decision::choose_move) && position.actor() == owner) {
                 personal.add(ref(f[decision_card] - 1));
                 std::array<Word, cards_capacity> drafted{};
@@ -423,6 +446,7 @@ struct InformationView {
             }
             private_history[owner].observe(personal);
         }
+        if (track_setup) setup_was_bottom = choice == Decision::bottom;
     }
 
     /*!
@@ -526,6 +550,9 @@ struct InformationView {
 
     const SearchKnowledge& encoder_knowledge() const noexcept { return known; }
     bool track_public_features = false;
+    bool track_setup = false;
+    std::array<Word, 2> setup_mulligans{-1, -1};
+    bool setup_was_bottom = false;
     PublicHistorySummary public_features{};
     Word public_target(Word slot) const noexcept { return public_ref(slot); }
 
@@ -2728,13 +2755,16 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             && !terminal_uct) return false;
     const bool frozen_mast = backend == SearchBackend::ismcts_uct_mast_frozen;
     if (frozen_mast && !mast_prior) return false;
+    const bool neural_opening = strict_neural && config.model && config.model->pregame_features
+        && position.fields[phase] == code(Phase::pregame);
     if (position.fields[closed] || position.fields[phase] == code(Phase::isolated)
-            || (position.fields[phase] == code(Phase::pregame) && !terminal_uct)) return false;
+            || (position.fields[phase] == code(Phase::pregame) && !terminal_uct && !neural_opening)) return false;
     PositionImage original;
     position.export_image(original);
     const Word observer = position.actor();
     const auto* history = config.history && config.history->matches(position) ? config.history : nullptr;
     InformationView root_view(config.knowledge, observer);
+    root_view.track_setup = neural_opening;
     if (history && config.model && config.model->encode_history) root_view.public_features = history->view.public_features;
     const auto prefix = history ? history->view.prefix() : RecallPrefix{};
     root_view.inherit(prefix, observer);
@@ -3118,6 +3148,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             std::copy_n(replayed->encoder_knowledge().public_hand, cards_capacity / 32, knowledge.public_hand);
         }
         InformationView view(knowledge, observer);
+        view.track_setup = neural_opening;
         view.track_public_features = config.model && config.model->encode_history;
         if (view.track_public_features && history) view.public_features = history->view.public_features;
         view.inherit(prefix, observer);

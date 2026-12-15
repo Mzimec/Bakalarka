@@ -102,7 +102,7 @@ def initial_teacher(args, root):
                 temporary = Path(directory) / "initial.pv"
                 if args.schema in native.TACTICAL_SCHEMAS:
                     flags = (1 | (8 * args.opponent_features) | (16 * args.skip_untap_features)
-                             | (32 * args.compound_move_features))
+                             | (32 * args.compound_move_features) | (64 * args.pregame_features))
                     native.export_tactical(native.load_training_model(weights), temporary, flags,
                                            args.schema, native.checkpoint_pooling(weights))
                 else:
@@ -113,9 +113,9 @@ def initial_teacher(args, root):
     if args.schema == 5:
         with args.initial_model.open("rb") as stream:
             header = stream.read(16)
-        expected = 16 * args.skip_untap_features + 32 * args.compound_move_features
-        if len(header) < 16 or (int.from_bytes(header[12:16], "little") & 48) != expected:
-            raise ValueError("Initial model must match both coverage feature switches; use an explicit coverage export")
+        expected = 16 * args.skip_untap_features + 32 * args.compound_move_features + 64 * args.pregame_features
+        if len(header) < 16 or (int.from_bytes(header[12:16], "little") & 112) != expected:
+            raise ValueError("Initial model must match all coverage feature switches; use an explicit coverage export")
     if not args.initial_checkpoint:
         return initial
     model = native.load_training_model(args.initial_checkpoint)
@@ -225,6 +225,12 @@ def run_generation(args, work, number, incumbent, best, teacher, previous, refer
         encoder_options.append("--skip-untap-features")
     if args.compound_move_features:
         encoder_options.append("--compound-move-features")
+    if args.pregame_features:
+        encoder_options.append("--pregame-features")
+    if args.strict_neural:
+        encoder_options.append("--strict-neural")
+    if args.candidate_mode != "ranked":
+        encoder_options.extend(("--candidate-mode", args.candidate_mode))
     exploration = [value for key, setting in args.exploration.items() for value in ("--" + key.replace("_", "-"), setting)]
     games = args.initial_games if number == 1 and args.initial_games else args.games
     collect_progress = ["--collection-diagnostics"] if args.collection_diagnostics else []
@@ -314,6 +320,10 @@ def run_generation(args, work, number, incumbent, best, teacher, previous, refer
             decision = "reference-gate"
     if decision == "promoted" and args.random_start and not reference:
         decision = "reference-required"
+    if decision == "promoted" and (args.pregame_features or args.candidate_mode != "ranked"):
+        # The existing arena dispatch still uses the legacy opening/candidate
+        # contract. It is a useful diagnostic but not a promotion gate yet.
+        decision = "experimental-search-arena"
     emit(f"Generation {number} {decision} (paired score {summary['paired_score']}, "
          f"95% interval {summary['paired_bootstrap_95']}, sign-test p={p_value:.4g})")
     prepared = {"fitting_dataset": str(fitting_dataset), "fit_storage": args.fit_storage} if fitting_dataset != dataset else {}
@@ -361,8 +371,10 @@ def run(args):
             options["replay_data"].append(dict(path=str(path), sha256=native.digest(replay_path)))
     for key in native.EXPLORATION_DEFAULTS:
         options.pop(key)
+    if args.candidate_mode == "ranked":
+        options.pop("candidate_mode")
     for key in ("opponent", "opponent_features", "skip_untap_features", "compound_move_features",
-                "latest_self_play", "exploration", "replay_capacity", "random_start",
+                "pregame_features", "strict_neural", "latest_self_play", "exploration", "replay_capacity", "random_start",
                 "initial_games", "initial_training_games", "collection_diagnostics", "game_timings", "tiered_budgets",
                 "validation_tiered_budgets", "replay_data", "cache_menus",
                 "transition_worlds", "transition_weight", "cutoff_value", "mask_cutoffs", "value_only_per_seat",
@@ -477,6 +489,9 @@ def main():
     parser.add_argument("--opponent-features", action="store_true", help="encode a public behavior profile")
     parser.add_argument("--skip-untap-features", action="store_true", help="encode pending skipped untaps (Schema 5)")
     parser.add_argument("--compound-move-features", action="store_true", help="encode staged card selections (Schema 5)")
+    parser.add_argument("--pregame-features", action="store_true", help="searched opening decisions (Schema 5 strict)")
+    parser.add_argument("--strict-neural", action="store_true", help="reject unsupported neural self-play decisions")
+    parser.add_argument("--candidate-mode", choices=native.CANDIDATE_MODES, default="ranked")
     parser.add_argument("--open-lists", action="store_true")
     for name, default in (("generations", 5), ("stop-after", 2), ("games", 50), ("validation-games", 10),
                           ("worlds", 4), ("depth", 16), ("teacher-iterations", 512), ("arena-iterations", 128),
@@ -543,8 +558,12 @@ def main():
         _, matchups = native.matchup_splits(args.holdout_deck, args.holdout_card)
     except ValueError as error:
         parser.error(str(error))
-    if (args.skip_untap_features or args.compound_move_features) and args.schema != 5:
+    if (args.skip_untap_features or args.compound_move_features or args.pregame_features) and args.schema != 5:
         parser.error("Coverage feature switches require Schema 5")
+    if args.strict_neural and (args.schema != 5 or args.teacher != "puct-final-bounded" or args.opponent):
+        parser.error("Strict self-play requires Schema 5 puct-final-bounded without opponent mixing")
+    if (args.pregame_features or args.candidate_mode != "ranked") and (not args.strict_neural or not args.latest_self_play):
+        parser.error("Experimental search collection requires --strict-neural and --latest-self-play; legacy arenas cannot promote it")
     if ((args.initial_checkpoint or args.initial_training_games) and not args.initial_model
             or args.opponent_features and args.schema not in native.TACTICAL_SCHEMAS
             or args.latest_self_play and args.teacher not in native.LEARNED_TEACHERS

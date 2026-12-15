@@ -586,6 +586,7 @@ struct EntityEncoder {
             return false;
         }
         const auto boundary = p.current_decision();
+        const bool opening = model.pregame_features && p.fields[phase] == code(Phase::pregame);
         const bool effect_move = boundary == Decision::choose_move;
         const bool partial_discard = boundary == Decision::discard
             && (p.fields[decision_remaining] != 1 || p.next_in_mask(p.layout.discarded, no_target) >= 0);
@@ -595,6 +596,9 @@ struct EntityEncoder {
         const int move_actor = compound_move ? p.actor() : -1;
         int request = -1;
         switch (boundary) {
+        case Decision::starter: if (opening) request = 13; break;
+        case Decision::mulligan: if (opening) request = 4; break;
+        case Decision::bottom: if (opening) request = 5; break;
         case Decision::priority: request = 0; break;
         case Decision::attackers: case Decision::blockers: request = 17; break; // CombatNextRequest
         case Decision::scry: request = 7; break;
@@ -625,6 +629,11 @@ struct EntityEncoder {
         std::copy_n(view.state.begin(), base_globals, globals.begin());
         globals[base_globals + request] = one;
         const auto& f = p.fields;
+        if (opening) {
+            // Setup has its own actor; ordinary priority is not meaningful here.
+            globals[2] = p.actor() == viewer ? one : 0.;
+            if (boundary == Decision::starter) globals[1] = 0.;
+        }
         for (int slot = 0; slot < f[card_count]; ++slot) {
             const auto& node = view.node(slot);
             if (!node[0]) continue;
@@ -652,6 +661,15 @@ struct EntityEncoder {
                 if (row[entity_base_width - 1] != 0.) return false;
                 row[entity_base_width - 1] = one;
             }
+            if (opening && boundary == Decision::bottom && p.owner_of(slot) == viewer
+                    && p.zone_of(slot) == Zone::hand) {
+                // The ordered draft remains in the hand until every bottom choice
+                // in the round is committed. Never reveal the opponent's draft.
+                const auto start = p.layout.bottom + viewer * f[opening_hand_size];
+                for (int i = 0; i < f[mulligans + viewer]; ++i) {
+                    if (f[start + i] == slot + 1) row[54] = norm(i + 1);
+                }
+            }
             if (compound_move) {
                 // Physical card rows do not use player-stat columns 54–67.
                 // Do not expose the other player's uncommitted selections to a value viewer.
@@ -674,6 +692,18 @@ struct EntityEncoder {
         for (int relative = 0; relative < 2; ++relative) {
             const int seat = relative == 0 ? viewer : 1 - viewer;
             fill_entity(first_player_target + seat, 10 + relative, 0);
+            if (opening) {
+                // These player-row columns belong to card stats and are unused
+                // on player entities. All counts and setup flags are public.
+                auto row = std::span(entities.values).last(entities.width);
+                row[8] = norm(f[mulligans + seat]);
+                row[9] = (f[setup_pending] & (1 << seat)) ? one : 0.;
+                row[10] = (f[setup_redraw] & (1 << seat)) ? one : 0.;
+                row[11] = norm(f[opening_hand_size]);
+                row[12] = boundary == Decision::bottom && p.actor() == seat
+                    ? norm(f[decision_remaining]) : 0.;
+                row[13] = p.actor() == seat ? one : 0.;
+            }
             if (compound_move) {
                 // Player rows do not use the card-stat columns 2–53.
                 auto row = std::span(entities.values).last(entities.width);
@@ -1446,6 +1476,31 @@ struct EntityEncoder {
     bool action(PriorityAction move) {
         const int owner = static_cast<int>(actions.owner.size());
         const auto kind = static_cast<ActionKind>(move.kind);
+        if (model.pregame_features && p.fields[phase] == code(Phase::pregame)) {
+            if (kind == ActionKind::choose_starter && p.current_decision() == Decision::starter) {
+                if (entity(move.target) < 0) return false;
+                auto row = actions.append();
+                row[11] = row[33] = one;
+                row[32] = move.target == first_player_target + viewer ? one : 0.;
+                argument(owner, 0, 2, 0, 0, entity(move.target));
+                return true;
+            }
+            if ((kind == ActionKind::keep || kind == ActionKind::mulligan)
+                    && p.current_decision() == Decision::mulligan) {
+                auto row = actions.append();
+                row[7] = row[35] = one;
+                row[34] = kind == ActionKind::mulligan ? one : 0.;
+                return true;
+            }
+            if (kind == ActionKind::put_on_bottom && p.current_decision() == Decision::bottom) {
+                if (entity(move.card) < 0) return false;
+                actions.append()[8] = one;
+                argument(owner, 0, 2, 0, 0, entity(move.card));
+                argument(owner, 3, 2, 0, 0, entity(move.card));
+                return true;
+            }
+            return false;
+        }
         if (kind == ActionKind::attack || kind == ActionKind::block || kind == ActionKind::skip_combat_card) {
             actions.append(0, model.extended_entities ? entity(move.card) : -1)[20] = one;
             if (kind != ActionKind::skip_combat_card) argument(owner, 0, 2, 0, 0, entity(move.target));

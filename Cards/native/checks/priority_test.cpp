@@ -2212,6 +2212,92 @@ void test_bound_provider_in_information_search() {
  * Run the native checks and report the first failed invariant to the test runner.
  */
 int main(int argc, char** argv) {
+    if (argc == 4 && std::strcmp(argv[1], "--check-pregame-model") == 0) {
+        std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> legacy(
+            cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);
+        std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> opening(
+            cards_pooled_model_load(argv[3]), &cards_pooled_model_destroy);
+        require(legacy && opening && cards_native_model_schema(legacy.get()) == 5
+                && cards_native_model_schema(opening.get()) == 5 && !legacy->pregame_features
+                && opening->pregame_features, "expected compound and pregame models");
+        const auto menu = [](const PriorityPosition* position) {
+            std::vector<PriorityAction> moves(cards_priority_actions(position, nullptr, 0));
+            require(!moves.empty() && cards_priority_actions(position, moves.data(), moves.size()) == moves.size(),
+                    "expected legal opening menu");
+            return moves;
+        };
+        const auto predict = [&](const PriorityPosition* position, Decision request) {
+            const auto image = view(position);
+            require(image.decision == static_cast<int>(request), "wrong opening request");
+            const auto moves = menu(position);
+            std::vector<double> logits(moves.size());
+            double value = 0.;
+            require(cards_predict_neural_menu(opening.get(), position, image.setup_actor, nullptr, nullptr,
+                    moves.data(), moves.size(), neural_default_forward, logits.data(), &value)
+                    && std::isfinite(value) && std::all_of(logits.begin(), logits.end(), [](double v) { return std::isfinite(v); }),
+                    "opening policy inference rejected");
+            for (int seat : {0, 1}) {
+                require(cards_predict_neural_menu(opening.get(), position, seat, nullptr, nullptr, nullptr, 0,
+                        neural_default_forward, nullptr, &value) && std::isfinite(value), "opening value inference rejected");
+            }
+            return moves;
+        };
+        GameConfig decks{98, no_target, 20, 7, 60, 4, {60, 60}, {}, 0};
+        for (int i = 0; i < 120; ++i) {
+            decks.definitions[i] = static_cast<int>(i % 2 ? CardKind::mountain : CardKind::island);
+        }
+        Position position(cards_start_game(&decks), &cards_priority_destroy);
+        require(static_cast<bool>(position), "opening fixture rejected");
+        predict(position.get(), Decision::starter);
+        apply(position.get(), {static_cast<int>(ActionKind::choose_starter), 0, first_player_target});
+        const auto first = predict(position.get(), Decision::mulligan);
+        std::vector<double> logits(first.size());
+        double value = 0.;
+        require(!cards_native_predict(legacy.get(), position.get(), nullptr, first.data(), first.size(), logits.data(), &value),
+                "legacy encoder unexpectedly accepts opening");
+        const PriorityAction mulligan{static_cast<int>(ActionKind::mulligan), 0, no_target};
+        const PriorityAction keep{static_cast<int>(ActionKind::keep), 0, no_target};
+        apply(position.get(), mulligan);
+        predict(position.get(), Decision::mulligan);
+        apply(position.get(), mulligan);
+        const auto bottom = predict(position.get(), Decision::bottom);
+        require(bottom.size() == 7, "expected seven opening cards");
+        const auto before = view(position.get());
+        const auto mark = cards_priority_mark(position.get());
+        const auto hash = cards_priority_hash(position.get());
+        apply(position.get(), bottom.front());
+        const auto after_a = predict(position.get(), Decision::bottom);
+        double private_a = 0., private_b = 0.;
+        require(cards_predict_neural_menu(opening.get(), position.get(), 1, nullptr, nullptr, nullptr, 0,
+                neural_default_forward, nullptr, &private_a), "opponent value failed");
+        check_undo(position.get(), mark, before, hash);
+        apply(position.get(), bottom.back());
+        const auto after_b = predict(position.get(), Decision::bottom);
+        require(after_a == after_b && cards_predict_neural_menu(opening.get(), position.get(), 1, nullptr, nullptr, nullptr, 0,
+                neural_default_forward, nullptr, &private_b) && private_a == private_b,
+                "opponent-private bottom draft leaked");
+        apply(position.get(), after_b.front());
+        apply(position.get(), mulligan);
+        apply(position.get(), mulligan);
+        const auto second = predict(position.get(), Decision::bottom);
+        apply(position.get(), second.front());
+        require(predict(position.get(), Decision::bottom).size() == second.size() - 1,
+                "partial bottom must exclude the drafted card");
+        while (view(position.get()).decision == static_cast<int>(Decision::bottom)) {
+            apply(position.get(), menu(position.get()).front());
+        }
+        apply(position.get(), keep);
+        apply(position.get(), keep);
+        require(view(position.get()).phase != static_cast<int>(Phase::pregame), "setup did not finish");
+        const auto ordinary = menu(position.get());
+        std::vector<double> old_scores(ordinary.size()), new_scores(ordinary.size());
+        double old_value = 0., new_value = 0.;
+        require(cards_native_predict(legacy.get(), position.get(), nullptr, ordinary.data(), ordinary.size(), old_scores.data(), &old_value)
+                && cards_native_predict(opening.get(), position.get(), nullptr, ordinary.data(), ordinary.size(), new_scores.data(), &new_value)
+                && old_scores == new_scores && old_value == new_value, "postgame inference changed");
+        std::cout << "Pregame encoder, staged bottom privacy and ordinary parity passed\n";
+        return EXIT_SUCCESS;
+    }
     if (argc == 4 && std::strcmp(argv[1], "--check-compound-move-model") == 0) {
         std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> coverage(
             cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);
