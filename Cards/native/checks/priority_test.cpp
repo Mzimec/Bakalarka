@@ -8,6 +8,7 @@
 #include "priority.hpp"
 #include "../model/encoder.hpp"
 
+#include "neural_candidate_product_test.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -2212,6 +2213,7 @@ void test_bound_provider_in_information_search() {
  * Run the native checks and report the first failed invariant to the test runner.
  */
 int main(int argc, char** argv) {
+    test_neural_candidate_product();
     if (argc == 4 && std::strcmp(argv[1], "--check-pregame-model") == 0) {
         std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> legacy(
             cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);

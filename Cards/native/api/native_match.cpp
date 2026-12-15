@@ -915,7 +915,7 @@ int cards_play_neutral_candidate_match(const GameConfig* game, const MatchAgent*
     *failure = {};
     if (!valid_strict_agents(agents) || !seat_options || !seat_modes || !observer) return 0;
     for (int seat = 0; seat < 2; ++seat) {
-        if (!valid_candidate_options(seat_options[seat]) || seat_modes[seat] < 0 || seat_modes[seat] > 2) return 0;
+        if (!valid_candidate_options(seat_options[seat]) || seat_modes[seat] < 0 || seat_modes[seat] > 4) return 0;
         if (seat_modes[seat] == 1 && (seat_options[seat].root_random_width || seat_options[seat].internal_random_width)) return 0;
     }
     return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
@@ -1049,7 +1049,7 @@ int cards_play_neutral_training_match(const GameConfig* game, const MatchAgent* 
     if (!failure) return 0;
     *failure = {};
     if (!valid_strict_agents(agents) || (tiered_budget != 0 && tiered_budget != 1)
-            || (cache_menus != 0 && cache_menus != 1) || candidate_mode < 0 || candidate_mode > 2
+            || (cache_menus != 0 && cache_menus != 1) || candidate_mode < 0 || candidate_mode > 4
             || (tiered_budget && !valid_tiered_agents(agents, 3))) return 0;
     const std::array<CandidateSearchOptions, 2> options{{{0, 0, cache_menus}, {0, 0, cache_menus}}};
     const std::array<int, 2> modes{candidate_mode, candidate_mode};

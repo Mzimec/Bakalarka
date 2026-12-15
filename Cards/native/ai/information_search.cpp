@@ -9,6 +9,7 @@
 #include "../engine/priority_state.hpp"
 #include "../model/encoder.hpp"
 #include "combat_ordering.hpp"
+#include "neural_candidate_product.hpp"
 
 #include <cmath>
 #include <map>
@@ -1522,9 +1523,10 @@ std::vector<std::vector<std::size_t>> rank_combat_declarations(const PriorityPos
  */
 void collect_combat_plans(std::vector<Candidate>& menu, const PriorityPosition& world,
                           const InformationView& view, PlanDirectory& plans, bool score_options,
-                          std::uint32_t seed, CombatMenuBudget budget, CandidateSearchWork* work = nullptr) {
+                          std::uint32_t seed, CombatMenuBudget budget, CandidateSearchWork* work = nullptr,
+                          const std::map<ActionKey, double>* neural_scores = nullptr) {
     SearchStageTimer timing(work, &CandidateSearchWork::combat);
-    score_options &= !budget.random_only;
+    score_options &= !budget.random_only && !neural_scores;
     const bool rank_candidates = budget.exploration != 0;
     constexpr auto proposal_limit = ranked_combat_proposals;
     std::vector<std::vector<Candidate>> groups;
@@ -1533,7 +1535,8 @@ void collect_combat_plans(std::vector<Candidate>& menu, const PriorityPosition& 
         Candidate& option = groups.back().emplace_back();
         option.move = action;
         option.key = view.action(world, action);
-        if (score_options) option.compound_score = world.prior_score(action);
+        if (neural_scores) option.compound_score = neural_scores->at(option.key);
+        else if (score_options) option.compound_score = world.prior_score(action);
     });
     if (groups.empty()) return;
     if (groups.size() == 1) return; // The existing menu is already a complete declaration.
@@ -1575,6 +1578,22 @@ void collect_combat_plans(std::vector<Candidate>& menu, const PriorityPosition& 
         menu.push_back(std::move(declaration));
         if (work) ++work->combat_plans;
     };
+    if (neural_scores && !exhaustive) {
+        // Independent per-card logits define an additive proposal distribution.
+        // Exact top-K for that factorization, without enumerating the product.
+        std::vector<std::vector<double>> logits;
+        for (const auto i : order) {
+            auto& row = logits.emplace_back();
+            for (const auto& option : groups[i]) row.push_back(option.compound_score);
+        }
+        std::vector<std::size_t> indices(groups.size());
+        for (const auto& proposal : neural_candidates::top_product(logits, limit)) {
+            for (std::size_t i = 0; i < order.size(); ++i) indices[order[i]] = proposal.indices[i];
+            add_plan(indices);
+        }
+        std::ranges::sort(menu, {}, &Candidate::key);
+        return;
+    }
     if (rank_candidates && !exhaustive) {
         if (!budget.random_only && !score_options && combinations > proposal_limit) {
             for (auto& group : groups) {
@@ -1956,11 +1975,11 @@ bool validates_mana_plan(PriorityPosition& world, const Candidate& base, std::sp
 
 void add_mana_plans(std::vector<Candidate>& menu, PriorityPosition& world, const InformationView& view,
                     PlanDirectory& plans, std::uint32_t seed, std::size_t random_count, bool score_sources = true,
-                    CandidateSearchWork* work = nullptr) {
+                    CandidateSearchWork* work = nullptr, std::size_t proposal_cap = request_proposals) {
     if (world.current_decision() != Decision::priority) return;
     SearchStageTimer timing(work, &CandidateSearchWork::mana);
     const auto count = menu.size();
-    if (count < request_proposals) {
+    if (count < proposal_cap) {
         std::map<std::tuple<Word, Word, Word>, std::vector<PriorityPosition::SearchManaPayment>> payments;
         struct PendingBase {
             std::size_t index;
@@ -1982,10 +2001,10 @@ void add_mana_plans(std::vector<Candidate>& menu, PriorityPosition& world, const
             }
             if (!found->second.empty()) pending.push_back({i, &found->second});
         }
-        for (bool progress = true; progress && menu.size() < request_proposals;) {
+        for (bool progress = true; progress && menu.size() < proposal_cap;) {
             progress = false;
             for (auto& entry : pending) {
-                if (menu.size() == request_proposals) break;
+                if (menu.size() == proposal_cap) break;
                 while (entry.next < entry.list->size()) {
                     const auto& payment = (*entry.list)[entry.next++];
                     const auto& base = menu[entry.index];
@@ -2741,9 +2760,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         NativeLeafScoreObserver leaf_observer, void* leaf_context,
                         NativeLeafEmbeddingObserver embedding_observer, int diagnostic_root_id,
                         double value_scale, double puct_multiplier, bool strict_neural, int candidate_mode) {
-    // 0: existing ranked plans; 1: complete legal atomic menu; 2: legal atomic
-    // menu plus neutral complete combat/payment proposals. No ranked scoring.
-    if (candidate_mode < 0 || candidate_mode > 2 || (candidate_mode && !strict_neural)) return false;
+    // 0: legacy ranked; 1: atomic; 2: sampled; 3: neural compound slate;
+    // 4: same neural slate with an explicit basic-land mana abstraction.
+    if (candidate_mode < 0 || candidate_mode > 4 || (candidate_mode && !strict_neural)) return false;
+    const bool neural_proposals = candidate_mode >= 3;
     // Strict mode deliberately supports only final neural bounded PUCT. In
     // particular, it cannot mix material leaves or call rollout evaluators.
     if (strict_neural && (backend != SearchBackend::ismcts_final_neural_bounded
@@ -2783,9 +2803,9 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     const auto combat_budget = combat_menu_budget(backend, random_count);
     const auto neutral_combat = CombatMenuBudget{64, 64, true, true};
     const auto root_combat_budget = random_combat_budget(candidate_options.root_random_width,
-        candidate_mode == 2 ? neutral_combat : combat_budget);
+        candidate_mode >= 2 ? neutral_combat : combat_budget);
     const auto internal_combat_budget = random_combat_budget(candidate_options.internal_random_width,
-        candidate_mode == 2 ? neutral_combat : combat_budget);
+        candidate_mode >= 2 ? neutral_combat : combat_budget);
     const bool uniform_mana = backend == SearchBackend::ismcts_uct_uniform_mana;
     const bool bounded = bounded_backend(backend);
     const bool value_only = backend == SearchBackend::ismcts_bounded_value;
@@ -2818,6 +2838,127 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     const auto groups_combat = [combat_plans, staged_combat, candidate_mode](const PriorityPosition& state) {
         return candidate_mode != 1 && combat_plans && !staged_combat && combat_declaration(state.current_decision());
     };
+    const auto inference = config.model ? std::make_unique<PooledInference>() : nullptr;
+    auto* forward_work = neural_work ? &neural_work->forward : nullptr;
+    InformationSearchResult result{};
+    auto& summary = result.summary;
+    // Unwind only this sampled search; all its worlds and edges are local.
+    // The match runner catches the typed failure before committing a move.
+    const auto reject_neural = [&](int kind, LeafInferenceStatus status,
+                                   const PriorityPosition& world, int viewer, int menu_size) {
+        if (status == LeafInferenceStatus::ok) status = LeafInferenceStatus::forward_rejected;
+        throw NativeNeuralFailure{kind, status, world.fields[turn], world.fields[phase],
+            code(world.current_decision()), viewer, world.actor(), diagnostic_root_id,
+            position.fields[turn], position.fields[phase], code(position.current_decision()),
+            menu_size, summary.neural_priors, summary.neural_values};
+    };
+    using ProposalScores = std::map<ActionKey, double>;
+    ProposalScores root_proposal_scores;
+    const auto predict_proposals = [&](const PriorityPosition& world, const InformationView& view,
+                                       const std::vector<Candidate>& candidates) {
+        ProposalScores logits;
+        std::map<ActionKey, PriorityAction> atomic;
+        const auto add = [&](PriorityAction move) { atomic.try_emplace(view.action(world, move), move); };
+        if (groups_combat(world)) world.enumerate_declaration(add);
+        else for (const auto& candidate : candidates) add(candidate.move);
+        if (atomic.size() <= 1) {
+            for (const auto& [key, move] : atomic) logits.emplace(key, 0.0);
+            return logits;
+        }
+        std::vector<PriorityAction> actions;
+        actions.reserve(atomic.size());
+        for (const auto& [key, move] : atomic) actions.push_back(move);
+        SearchStageTimer timing(candidate_work, &CandidateSearchWork::policy);
+        if (!inference->predict(*config.model, world, world.actor(), view.encoder_knowledge(), actions,
+                                &view.public_features, candidate_work, forward_work, forward_options)) {
+            reject_neural(1, inference->failure_stage(), world, world.actor(), static_cast<int>(actions.size()));
+        }
+        if (inference->logits.size() != actions.size()) {
+            reject_neural(1, LeafInferenceStatus::forward_rejected, world, world.actor(), static_cast<int>(actions.size()));
+        }
+        std::size_t index = 0;
+        for (const auto& [key, move] : atomic) {
+            const auto logit = inference->logits[index++];
+            if (!std::isfinite(logit)) {
+                reject_neural(1, LeafInferenceStatus::nonfinite_value, world, world.actor(), static_cast<int>(actions.size()));
+            }
+            logits.emplace(key, logit);
+        }
+        ++summary.neural_priors;
+        return logits;
+    };
+    const auto build_neural_menu = [&](std::vector<Candidate>& candidates, PriorityPosition& world,
+                                       const InformationView& view, const ProposalScores& logits,
+                                       CombatMenuBudget combat, bool add_payments) {
+        if (candidates.empty()) return;
+        const bool declaration = groups_combat(world);
+        if (declaration) {
+            collect_combat_plans(candidates, world, view, plans, false, config.seed, combat, candidate_work, &logits);
+            // Single-card declarations keep the original atomic menu.
+            for (auto& row : candidates) {
+                row.compound_score = logits.at(view.action(world, row.move));
+                for (const auto move : row.continuation) row.compound_score += logits.at(view.action(world, move));
+            }
+        } else {
+            // This is an experimental abstraction, NOT a proof of action equivalence.
+            // Keep mana creatures, nonbasic lands and all reactive mana actions.
+            // Only suppress standalone basic-land taps in an empty-stack window
+            // when a rule-valid priced strategic action can use the normal payer.
+            if (candidate_mode == 4 && world.current_decision() == Decision::priority && !world.fields[stack_size]
+                    && std::ranges::any_of(candidates, [&](const auto& row) {
+                        cards::ManaCost cost{};
+                        Word reserved;
+                        return world.search_payment_request(row.move, cost, reserved);
+                    })) {
+                std::erase_if(candidates, [&](const auto& row) {
+                    if (row.move.kind != code(ActionKind::tap_mana)) return false;
+                    const auto kind = static_cast<CardKind>(world.catalog_id(row.move.card));
+                    return kind == CardKind::plains || kind == CardKind::island || kind == CardKind::swamp
+                        || kind == CardKind::mountain || kind == CardKind::forest;
+                });
+            }
+            if (candidates.empty()) return;
+            for (auto& row : candidates) row.compound_score = logits.at(row.key);
+            // Canonical tie break. Cap before constructing payment proposals so
+            // no strategic heuristic or unbounded Cartesian product is needed.
+            std::ranges::sort(candidates, [](const auto& a, const auto& b) {
+                if (a.compound_score != b.compound_score) return a.compound_score > b.compound_score;
+                return a.key < b.key;
+            });
+            if (candidates.size() > request_width) {
+                if (candidate_work) candidate_work->discarded_candidates += candidates.size() - request_width;
+                candidates.resize(request_width);
+            }
+            if (add_payments && world.current_decision() == Decision::priority) {
+                add_mana_plans(candidates, world, view, plans, config.seed, random_count, false, candidate_work, request_width);
+            }
+            // Canonical payment keys can coincide after equivalent-source folding.
+            std::ranges::sort(candidates, {}, &Candidate::key);
+            candidates.erase(std::unique(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+                return a.key == b.key;
+            }), candidates.end());
+            // Retain the canonical auto-payment and share the base action's
+            // probability mass equally among retained payment alternatives.
+            // No learned conditional payment policy is claimed by this mode.
+            std::map<ActionKey, std::size_t> multiplicity;
+            for (const auto& row : candidates) ++multiplicity[view.action(world, row.policy_action())];
+            for (auto& row : candidates) {
+                const auto base = view.action(world, row.policy_action());
+                row.compound_score = logits.at(base) - std::log(double(multiplicity.at(base)));
+            }
+        }
+        if (!std::ranges::all_of(candidates, [](const auto& row) { return std::isfinite(row.compound_score); })) {
+            reject_neural(1, LeafInferenceStatus::nonfinite_value, world, world.actor(), static_cast<int>(candidates.size()));
+        }
+        const double maximum = std::ranges::max_element(candidates, {}, &Candidate::compound_score)->compound_score;
+        double total = 0.;
+        for (auto& row : candidates) {
+            row.compound_score = std::exp(row.compound_score - maximum);
+            total += row.compound_score;
+        }
+        for (auto& row : candidates) row.prior = static_cast<float>(row.compound_score / total);
+        std::ranges::sort(candidates, {}, &Candidate::key);
+    };
     const auto prepare_ranked_menu = [&](WideningMenu& choices, const PriorityPosition& state,
                                          const InformationView& view, PriorityPosition* writable) {
         if (symmetry) choices.fold_symmetric_targets(state, view);
@@ -2843,7 +2984,13 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         prepare_ranked_menu(root_widening, position, root_view, nullptr);
     } else {
         collect_request_menu(root_menu, position, root_view, full_menu, ranked_requests, config.seed, candidate_work);
-        if (groups_combat(position)) {
+        if (neural_proposals) {
+            // Infer only on the observer's real information set. Reuse these
+            // logits for all admitted worlds, never re-rank from hidden cards.
+            root_proposal_scores = predict_proposals(position, root_view, root_menu);
+            auto scratch = position;
+            build_neural_menu(root_menu, scratch, root_view, root_proposal_scores, root_combat_budget, plan != nullptr);
+        } else if (groups_combat(position)) {
             collect_combat_plans(root_menu, position, root_view, plans, !candidate_mode && (weighted || widening), config.seed,
                                  root_combat_budget, candidate_work);
         } else if (candidate_mode == 2) {
@@ -2953,22 +3100,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     else initial_menus.reserve(config.worlds);
     std::vector<float> scores;
     std::vector<PriorityAction> inference_menu;
-    const auto inference = config.model ? std::make_unique<PooledInference>() : nullptr;
-    auto* forward_work = neural_work ? &neural_work->forward : nullptr;
-    InformationSearchResult result{};
-    auto& summary = result.summary;
-    // Unwind only this sampled search; all its worlds and edges are local.
-    // The match runner catches the typed failure before committing a move.
-    const auto reject_neural = [&](int kind, LeafInferenceStatus status,
-                                   const PriorityPosition& world, int viewer, int menu_size) {
-        if (status == LeafInferenceStatus::ok) status = LeafInferenceStatus::forward_rejected;
-        throw NativeNeuralFailure{kind, status, world.fields[turn], world.fields[phase],
-            code(world.current_decision()), viewer, world.actor(), diagnostic_root_id,
-            position.fields[turn], position.fields[phase], code(position.current_decision()),
-            menu_size, summary.neural_priors, summary.neural_values};
-    };
     const auto priors = [&](std::vector<Candidate>& candidates, const PriorityPosition& world, const InformationView& view) {
-        if (value_only) return;
+        if (value_only || neural_proposals) return; // Mode 3/4 priors were assigned during proposal construction.
         if ((!weighted && !widening) || candidates.size() <= 1) return;
         SearchStageTimer timing(candidate_work, &CandidateSearchWork::policy);
         if (config.model) {
@@ -3161,7 +3294,17 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             initial_widening.push_back(std::move(widening_menu));
         } else {
             collect_request_menu(menu, *world, view, full_menu, ranked_requests, config.seed, candidate_work);
-            if (groups_combat(*world)) {
+            if (neural_proposals) {
+                // Reject a sample whose legal canonical menu disagrees with
+                // the observed root. Never fill an absent logit from a sampled hand.
+                std::set<ActionKey> keys;
+                if (groups_combat(*world)) {
+                    world->enumerate_declaration([&](PriorityAction move) { keys.insert(view.action(*world, move)); });
+                } else for (const auto& row : menu) keys.insert(row.key);
+                if (keys.size() != root_proposal_scores.size() || !std::ranges::all_of(keys,
+                        [&](const auto& key) { return root_proposal_scores.contains(key); })) return false;
+                build_neural_menu(menu, *world, view, root_proposal_scores, root_combat_budget, plan != nullptr);
+            } else if (groups_combat(*world)) {
                 collect_combat_plans(menu, *world, view, plans, !candidate_mode && (weighted || widening), config.seed,
                                      root_combat_budget, candidate_work);
             } else if (candidate_mode == 2) {
@@ -3485,7 +3628,11 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 if (ranked_requests && world.current_decision() == Decision::combat_damage) {
                     collect_request_menu(menu, world, view, full_menu, true, config.seed, candidate_work);
                 } else identify_menu(menu, world, view);
-                if (groups_combat(world)) {
+                const auto prior_predictions = summary.neural_priors;
+                if (neural_proposals) {
+                    const auto logits = predict_proposals(world, view, menu);
+                    build_neural_menu(menu, world, view, logits, internal_combat_budget, true);
+                } else if (groups_combat(world)) {
                     collect_combat_plans(menu, world, view, plans, !candidate_mode && (weighted || widening), config.seed,
                                          internal_combat_budget, candidate_work);
                 } else if (candidate_mode == 2) {
@@ -3497,7 +3644,6 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                     prepare_search_request(menu, world, view, plans, config.seed, true, random_count, candidate_work);
                     if (mana_requests) add_mana_plans(menu, world, view, plans, config.seed, random_count, true, candidate_work);
                 } else if (flat) flatten_menu(menu, world, view, plans, weighted || widening);
-                const auto prior_predictions = summary.neural_priors;
                 priors(menu, world, view);
                 if (neural_inputs && world.actor() == observer
                         && summary.neural_priors > prior_predictions && std::isfinite(inference->value)) {

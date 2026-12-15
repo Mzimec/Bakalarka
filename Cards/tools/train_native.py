@@ -106,7 +106,7 @@ _library = _encoder = _rosters = _budget = None
 _teacher = (0, 2, None)
 _opponents = {}
 _strict_neural = False
-CANDIDATE_MODES = {"ranked": 0, "atomic": 1, "sampled": 2}
+CANDIDATE_MODES = {"ranked": 0, "atomic": 1, "sampled": 2, "neural": 3, "neural-macro": 4}
 _candidate_mode = "ranked"
 
 

@@ -97,7 +97,10 @@ def probe(args):
                 row["opening_errors"] = opening_errors(row, {seat})
                 errors.update(row["opening_errors"])
                 for name, ix in (("neural", seat), ("legacy", 1-seat)):
-                    totals[name].update(row["opening"][ix])
+                    work = row["opening"][ix]
+                    maximum = max(totals[name]["max_root_actions"], work.get("max_root_actions", 0))
+                    totals[name].update(work)
+                    totals[name]["max_root_actions"] = maximum
                 stream.write(json.dumps(row, allow_nan=False) + "\n")
                 stream.flush()
                 rows.append(row)

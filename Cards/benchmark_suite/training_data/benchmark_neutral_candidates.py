@@ -1,8 +1,9 @@
-"""P1.3a: strict ranked vs full atomic and neutral compound candidate menus.
+"""Strict ranked vs atomic, sampled and neural compound candidate slates.
 
-All seats share the exact same model. Only candidate construction changes;
-opening decisions are still legacy. This is a fixed-iteration screen, not an
-attempt to retrain or promote a model. Raw JSONL includes rejected/capped games.
+All seats share the exact same model. Only candidate construction changes.
+Without flag 64, opening decisions are legacy; with it, both seats search the
+opening using their respective candidate mode. This is a fixed-iteration
+screen, not a promotion gate. Raw JSONL includes rejected/capped games.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -19,7 +20,7 @@ from time import perf_counter
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from strict_neural import NativeNeuralFailure, failure_details
 
-MODES = {"ranked": 0, "atomic": 1, "sampled": 2}
+MODES = {"ranked": 0, "atomic": 1, "sampled": 2, "neural": 3, "neural-macro": 4}
 COUNTERS = ("neural_priors", "heuristic_priors", "neural_values", "heuristic_values")
 WORK = ("trajectories", "advances", "nodes", "root_actions", "covered_actions", "elapsed_ns")
 STATUS = {0: "win", 1: "draw", 2: "turn_limit", 3: "decision_limit", 4: "aborted", 5: "unsupported", 6: "error"}
@@ -196,7 +197,7 @@ def main():
                           ("depth", 12), ("settlement", 8), ("turn-limit", 50),
                           ("decision-limit", 8000), ("pairs-per-matchup", 1), ("combat-width", 64)):
         parser.add_argument(f"--{name}", type=int, default=default)
-    parser.add_argument("--lanes", choices=("atomic", "sampled"), nargs="+", default=["atomic", "sampled"])
+    parser.add_argument("--lanes", choices=("atomic", "sampled", "neural", "neural-macro"), nargs="+", default=["atomic", "sampled"])
     parser.add_argument("--open-lists", action="store_true")
     parser.add_argument("--no-cache", action="store_true")
     parser.add_argument("--require-clean", action="store_true")
@@ -211,6 +212,7 @@ def main():
     payload = args.model.read_bytes()
     if len(payload) < 16 or payload[:8] not in (b"CARDPV07", b"CARDPV08", b"CARDPV09", b"CARDPV10") or struct.unpack_from("<I",payload,12)[0] & 48 != 48:
         parser.error("Use the P1.2b compound coverage model with both coverage feature flags")
+    neural_opening = bool(struct.unpack_from("<I", payload, 12)[0] & 64)
     from benchmark_fitting import set_threads
     set_threads(os.environ, args.threads)
     import train_native as native
@@ -241,7 +243,8 @@ def main():
             raise RuntimeError("Mode zero changed the legacy strict trace; inspect parity.json")
         plan = dict(library_sha256=sha256(args.library.read_bytes()).hexdigest(),model_sha256=sha256(payload).hexdigest(),budget=budget,
                     limits=limits,seed=args.seed,pairs_per_matchup=args.pairs_per_matchup,open_lists=args.open_lists,cache_menus=bool(cache),
-                    combat_width=args.combat_width,lanes=args.lanes,scope="post-pregame, identical neural weights, fixed iterations per search")
+                    combat_width=args.combat_width,lanes=args.lanes,neural_opening=neural_opening,
+                    scope=("all searched phases" if neural_opening else "post-pregame") + ", identical neural weights, fixed iterations per search")
         (args.output/"plan.json").write_text(json.dumps(plan,indent=2)+"\n",encoding="utf-8")
         for lane in args.lanes:
             rows = rows_by_lane[lane] = []
@@ -249,7 +252,7 @@ def main():
                 for colors,seed,starter,seat in schedule(native.PAIRINGS,args.seed,args.pairs_per_matchup):
                     modes = [0,0]; modes[seat] = MODES[lane]
                     settings = [base,base]
-                    if lane == "sampled":
+                    if lane in ("sampled", "neural", "neural-macro"):
                         settings[seat] = native.CandidateSearchOptions(args.combat_width,args.combat_width,cache)
                     game = native.create_game(colors,seed,starter,args.open_lists)
                     result = play(native,_Observer,agents,(native.CandidateSearchOptions*2)(*settings),game,modes,limits)
@@ -260,11 +263,21 @@ def main():
                     print(lane,row["matchup"],seed,starter,seat,STATUS.get(row["report"]["status"],"unknown"),
                           f'{row["wall_seconds"]:.2f}s',row["audit_errors"],flush=True)
             (args.output/f"{lane}-summary.json").write_text(json.dumps(summarize(rows),indent=2)+"\n",encoding="utf-8")
+        opening_failures = Counter()
+        if neural_opening:
+            for rows in rows_by_lane.values():
+                for row in rows:
+                    for seat in row["opening"]:
+                        if seat.get("heuristic_priors", 0) or seat.get("heuristic_values", 0):
+                            opening_failures["opening_fallback"] += 1
+                        if row["report"]["status"] in (0, 1) and not seat.get("neural_priors", 0):
+                            opening_failures["missing_neural_opening"] += 1
         report = dict(**plan,legacy_mode_parity=parity,results={lane:summarize(rows) for lane,rows in rows_by_lane.items()},
-                      trained_for_new_features=False,opening_policy_unchanged=True)
+                      trained_for_new_features=False,opening_policy_unchanged=not neural_opening,
+                      opening_errors=dict(opening_failures))
         (args.output/"summary.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n",encoding="utf-8")
         print(json.dumps(report,indent=2),flush=True)
-        if args.require_clean and any(summary["errors"] for summary in report["results"].values()):
+        if args.require_clean and (opening_failures or any(summary["errors"] for summary in report["results"].values())):
             raise RuntimeError("Neutral search failures detected; see summary and raw JSONL")
     finally:
         dll.cards_pooled_model_destroy(native._encoder)
