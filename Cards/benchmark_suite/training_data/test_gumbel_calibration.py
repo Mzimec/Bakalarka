@@ -63,3 +63,29 @@ def test_mismatched_compound_plan_rejected():
     probe[0]['plan_fingerprint'] = 999
     with pytest.raises(ValueError, match='Compound plan'):
         reference_metrics(probe, ref, 4)
+
+
+@pytest.mark.parametrize("budget, expected", [(32, 1.), (128, 1.), (512, .5), (2048, .25), (4096, 2 ** -.5 / 4)])
+def test_budget_noise_changes_only_noise(budget, expected):
+    from benchmark_gumbel_calibration import preset_for_budget
+    settings = preset_for_budget("q20-budget", budget)
+    assert settings == pytest.approx((16, 0, 20., expected, 0.))
+    assert PRESETS["q20-budget"] == PRESETS["q20"]
+
+
+def test_adaptive_presets_isolate_visit_scaling():
+    from benchmark_gumbel_calibration import preset_for_budget
+    for budget in (128, 512, 2048):
+        for scale in (10, 20):
+            base = preset_for_budget(f"q{scale}", budget)
+            adaptive = preset_for_budget(f"q{scale}-adaptive", budget)
+            assert adaptive == (*base[:4], 50.)
+        assert preset_for_budget("q20-noise-zero", budget) == (16, 0, 20., 0., 0.)
+        for name in DEFAULT_PRESETS:
+            assert preset_for_budget(name, budget) == PRESETS[name]
+
+
+def test_budget_preset_rejects_nonpositive_budget():
+    from benchmark_gumbel_calibration import preset_for_budget
+    with pytest.raises(ValueError, match="positive"):
+        preset_for_budget("q20-budget", 0)

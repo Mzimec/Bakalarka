@@ -33,6 +33,12 @@ PRESETS = {
     "q5": (16, 0, 5., 1., 0.),
     "q10": (16, 0, 10., 1., 0.),
     "q20": (16, 0, 20., 1., 0.),
+    # Isolate visit scaling and noise; keep the candidate slate and world
+    # schedule identical to q20. The budget preset is resolved per search.
+    "q10-adaptive": (16, 0, 10., 1., 50.),
+    "q20-adaptive": (16, 0, 20., 1., 50.),
+    "q20-noise-zero": (16, 0, 20., 0., 0.),
+    "q20-budget": (16, 0, 20., 1., 0.),
     "noise-half": (16, 0, 2., .5, 0.),
     "noise-zero": (16, 0, 2., 0., 0.),
     "k4": (4, 0, 2., 1., 0.),
@@ -44,6 +50,16 @@ PRESETS = {
 }
 DEFAULT_PRESETS = ("legacy", "q10", "noise-zero", "worlds", "visit", "combined", "combined-zero")
 SLATES = {"ranked": (0, 5), "macro": (4, 6)}
+
+
+def preset_for_budget(name, budget):
+    """Resolve the actual native settings; only q20-budget varies with B."""
+    if budget < 1:
+        raise ValueError("Search budget must be positive")
+    top_k, world_aware, q_scale, noise_scale, visit_offset = PRESETS[name]
+    if name == "q20-budget":
+        noise_scale *= min(1., (128. / budget) ** .5)
+    return top_k, world_aware, q_scale, noise_scale, visit_offset
 
 
 def row_dict(row):
@@ -219,6 +235,8 @@ def main():
     plan = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
     plan.update(library_sha256=sha256(args.library.read_bytes()).hexdigest(),
                 model_sha256=sha256(args.model.read_bytes()).hexdigest(), preset_settings={p: PRESETS[p] for p in args.presets},
+                preset_settings_by_budget={str(b): {p: preset_for_budget(p, b) for p in args.presets}
+                                           for b in args.budgets},
                 completed_q=False, reference="same-slate high-budget strict PUCT; empirical Q proxy")
     (args.output / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     scratch = (native._Action * 4096)(), (RootRow * 65536)()
@@ -279,7 +297,7 @@ def main():
                                         for preset in ["puct", *args.presets]:
                                             result = probe(dll, native, Result, NativeNeuralFailure, failure_details, position, config,
                                                     options[slate], control if preset == "puct" else gumbel,
-                                                    PRESETS["legacy" if preset == "puct" else preset], scratch)
+                                                    preset_for_budget("legacy" if preset == "puct" else preset, budget), scratch)
                                             if (result["worlds"] != reference["worlds"]
                                                     or result["world_fingerprint"] != reference["world_fingerprint"]):
                                                 raise RuntimeError("Different admitted world pool on matched searches")
