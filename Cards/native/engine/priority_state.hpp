@@ -353,7 +353,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         int diagnostic_root_id = -1, double value_scale = 1.0, double puct_multiplier = 1.0,
                         bool strict_neural = false, int candidate_mode = 0,
                         const RootCalibrationOptions* calibration = nullptr,
-                        std::vector<RootCalibrationRow>* calibration_rows = nullptr);
+                        std::vector<RootCalibrationRow>* calibration_rows = nullptr,
+                        std::vector<double>* improved_policy = nullptr);
 struct InformationView;
 class CombatOrdering;
 struct PooledEncoder;

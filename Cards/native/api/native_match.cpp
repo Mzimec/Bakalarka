@@ -490,6 +490,7 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
         configs[1].seed = game->seed ^ 0x85a308d3U;
         std::array<PositionImage, 2> frames{};
         std::vector<RootActionStatistics> root_rows;
+        std::vector<double> improved_policy;
         std::vector<PriorityAction> plan;
         std::vector<PriorityAction> external_menu;
         std::unique_ptr<PooledInference> direct_policy;
@@ -530,8 +531,10 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
             bool mana_only = true, offers_mana = false;
             const bool neural_opening = strict_failure && image->phase == code(Phase::pregame)
                 && agents[actor].model && agents[actor].model->pregame_features;
-            const int candidate_mode = candidate_modes && (image->phase != code(Phase::pregame) || neural_opening)
+            const int collection_mode = candidate_modes && (image->phase != code(Phase::pregame) || neural_opening)
                 ? candidate_modes[actor] : 0;
+            const bool completed_target = collection_mode == 11 || collection_mode == 12;
+            const int candidate_mode = collection_mode == 11 ? 4 : collection_mode == 12 ? 8 : collection_mode;
             // Every Gumbel preset must use exactly its matched PUCT enumeration.
             const int slate_mode = candidate_mode >= 5 ? gumbel_base_mode(candidate_mode) : candidate_mode;
             const bool full_menu = slate_mode || actor == external_seat || (!policies[actor]
@@ -641,7 +644,8 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                 }
                 const auto backend = agents[actor].backend;
                 const bool bounded = bounded_backend(backend);
-                const auto* root_exploration = (image->phase != code(Phase::pregame) || neural_opening)
+                const auto* root_exploration = collection_mode != 12
+                    && (image->phase != code(Phase::pregame) || neural_opening)
                     && (exploration_seats & (1u << actor)) && !(budget_flags & training_cheap_search)
                     ? exploration : nullptr;
                 if (budget_ns && image->phase == code(Phase::pregame) && !neural_opening) {
@@ -657,6 +661,7 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                            || ((flat_backend(backend) || bounded) && image->phase != code(Phase::pregame))) {
                     InformationSearchResult result{};
                     root_rows.clear();
+                    improved_policy.clear();
                     const auto deadline = started + std::chrono::nanoseconds(budget_ns);
                     SimulatorChoiceWork choices{};
                     // Diagnostic rows do not switch the match's pregame dispatch to training mode.
@@ -675,7 +680,8 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                                             embedding_observer, report.decisions[0] + report.decisions[1],
                                             value_scales ? value_scales[actor] : 1.0,
                                             puct_multipliers ? puct_multipliers[actor] : 1.0,
-                                            strict_failure != nullptr, candidate_mode)) break;
+                                            strict_failure != nullptr, candidate_mode, nullptr, nullptr,
+                                            completed_target ? &improved_policy : nullptr)) break;
                     bounded_plan_actor = bounded ? actor : no_target;
                     search = result.summary;
                     if (choice_match) {
@@ -732,8 +738,12 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                 if (agents[actor].backend == SearchBackend::ismcts_final_neural_bounded) before_move.action = policy_choice;
                 const auto flags = (image->active == actor ? 0u : static_cast<unsigned>(training_opponent_turn))
                     | (image->stack_size ? static_cast<unsigned>(training_stack) : 0u) | budget_flags;
+                if (completed_target && (!history_training || improved_policy.size() != root_count))
+                    throw std::logic_error("missing completed-Q training policy");
+                const NativeCompletedQEvent completed{before_move, improved_policy.data()};
+                const auto* payload = completed_target ? &completed.event : &before_move;
                 const int keep = history_training
-                    ? history_training(context, position.get(), &knowledge, &before_move,
+                    ? history_training(context, position.get(), &knowledge, payload,
                                        cards_priority_public_history(history.get(), position.get()), flags)
                     : training(context, position.get(), &knowledge, &before_move);
                 if (!keep) {
@@ -1086,16 +1096,26 @@ int cards_play_strict_neural_training_match(const GameConfig* game, const MatchA
                                             exploration, 3, tiered_budget != 0, options.data(), failure);
 }
 
+std::size_t cards_completed_q_policy_offset() noexcept {
+    return offsetof(NativeCompletedQEvent, policy);
+}
+
 int cards_play_neutral_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
         int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
         const SelfPlayExploration* exploration, int tiered_budget, int cache_menus, int candidate_mode,
         NativeNeuralFailure* failure) noexcept {
     if (!failure) return 0;
     *failure = {};
+    // 11: macro PUCT + completed-Q target; 12: Q20 macro + completed-Q target.
+    const bool completed_target = candidate_mode == 11 || candidate_mode == 12;
     if (!valid_strict_agents(agents) || (tiered_budget != 0 && tiered_budget != 1)
-            || (cache_menus != 0 && cache_menus != 1) || candidate_mode < 0 || candidate_mode > 4
+            || (cache_menus != 0 && cache_menus != 1) || candidate_mode < 0
+            || (candidate_mode > 4 && !completed_target)
+            || (candidate_mode == 12 && (!exploration || exploration->noise_fraction != 0
+                    || exploration->move_temperature != 0))
             || (tiered_budget && !valid_tiered_agents(agents, 3))) return 0;
-    const std::array<CandidateSearchOptions, 2> options{{{0, 0, cache_menus}, {0, 0, cache_menus}}};
+    const int width = completed_target ? 64 : 0;
+    const std::array<CandidateSearchOptions, 2> options{{{width, width, cache_menus}, {width, width, cache_menus}}};
     const std::array<int, 2> modes{candidate_mode, candidate_mode};
     return play_exploratory_training_match(game, agents, max_turns, max_decisions, output, observer, context,
                                             exploration, 3, tiered_budget != 0, options.data(), failure, modes.data());

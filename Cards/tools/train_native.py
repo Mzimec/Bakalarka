@@ -88,6 +88,14 @@ ATTEMPT_FIELDS = ("seed", "status", "turns", "searches", "trajectories", "advanc
 MATCH_OUTCOMES = ("win", "draw", "turn_limit", "decision_limit", "aborted", "unsupported", "error")
 HISTORY_OBSERVER = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.POINTER(Knowledge), c.POINTER(_Event),
                               c.POINTER(PUBLIC_HISTORY), c.c_uint32)
+
+
+class CompletedQEvent(c.Structure):
+    # Opt-in collection modes only; native NativeCompletedQEvent has the
+    # unchanged NativeDecisionEvent as its first member.
+    _fields_ = [("event", _Event), ("policy", DOUBLE)]
+
+
 FEATURE_VISITOR = c.CFUNCTYPE(None, c.c_void_p, c.POINTER(_Batch), DOUBLE, c.c_size_t)
 
 
@@ -106,7 +114,8 @@ _library = _encoder = _rosters = _budget = None
 _teacher = (0, 2, None)
 _opponents = {}
 _strict_neural = False
-CANDIDATE_MODES = {"ranked": 0, "atomic": 1, "sampled": 2, "neural": 3, "neural-macro": 4}
+COMPLETED_Q_MODES = {"neural-macro-completed-q": 11, "q20-macro-completed-q": 12}
+CANDIDATE_MODES = {"ranked": 0, "atomic": 1, "sampled": 2, "neural": 3, "neural-macro": 4, **COMPLETED_Q_MODES}
 _candidate_mode = "ranked"
 
 
@@ -244,6 +253,11 @@ def initialize(library, scaffold, budget, extended=False, teacher="heuristic", t
                 neutral = _library.cards_play_neutral_training_match
                 neutral.argtypes = (*strict.argtypes[:-1], c.c_int, strict.argtypes[-1])
                 neutral.restype = c.c_int
+            if candidate_mode in COMPLETED_Q_MODES:
+                offset = _library.cards_completed_q_policy_offset
+                offset.argtypes, offset.restype = (), c.c_size_t
+                if offset() != CompletedQEvent.policy.offset:
+                    raise RuntimeError("Native completed-Q event ABI differs from Python reference branch")
         _library.cards_visit_entity_features_with_history.argtypes = (c.c_void_p, c.c_void_p, c.POINTER(Knowledge),
             c.POINTER(PUBLIC_HISTORY), c.POINTER(_Action), c.c_size_t, FEATURE_VISITOR, c.c_void_p)
         _library.cards_visit_entity_features_with_history.restype = c.c_int
@@ -550,6 +564,14 @@ def play_stratified(colors, seed, starter, examples_per_seat, tactical_per_seat,
                 return 1
             visits = np.asarray([row.visits for row in rows], dtype=np.int32)
             q = np.asarray([row.mean_value if row.visits else 0 for row in rows], dtype=np.float32)
+            if _candidate_mode in COMPLETED_Q_MODES:
+                payload = c.cast(pointer, c.POINTER(CompletedQEvent)).contents
+                if not payload.policy:
+                    raise RuntimeError("Native completed-Q target missing")
+                target = np.ctypeslib.as_array(payload.policy, shape=(count,)).astype(np.float32)
+                if not np.isfinite(target).all() or (target < 0).any() or not np.isclose(target.sum(), 1., atol=1e-6):
+                    raise RuntimeError("Invalid native completed-Q target")
+                item["completed_policy"] = target
             public = np.ctypeslib.as_array(history.contents).copy() if history else np.zeros((2, HISTORY_WIDTH), dtype=np.int32)
             item.update(visits=visits, q=q, root_value=float(q @ (visits / visits.sum())), history=public,
                         turn=event.turn, phase=event.phase, decision=event.decision, decision_id=serial, context_flags=flags)
@@ -670,6 +692,11 @@ def save_shard(path, rows, games, skipped_limits, extended=False, matchups=None,
                  for item in items]
         arrays["transitions"] = (np.concatenate(parts).astype(np.float32) if parts
                                  else np.empty((0, len(TRANSITION_FIELDS)), dtype=np.float32))
+    if _candidate_mode in COMPLETED_Q_MODES:
+        # Value-only items have no actions; never fabricate a policy for them.
+        targets = [item["completed_policy"] if len(item["visits"]) else np.empty(0, dtype=np.float32)
+                   for _, _, _, item in rows]
+        arrays["completed_policy"] = np.concatenate(targets) if targets else np.empty(0, dtype=np.float32)
     if rows:
         arrays["visits"] = np.concatenate([item["visits"] for _, _, _, item in rows])
         for name in ROW_INDEXES:
@@ -971,6 +998,9 @@ def collect(args):
         config["strict_neural"] = True
     if getattr(args, "candidate_mode", "ranked") != "ranked":
         config["candidate_mode"] = args.candidate_mode
+    if getattr(args, "candidate_mode", "ranked") in COMPLETED_Q_MODES:
+        config["completed_q"] = dict(version=1, scale=10., completion="prior-weighted-mixed-value",
+                                     policy="compound-marginal", clean_prior=True, combat_width=64)
     retain_cutoffs = args.mask_cutoffs or args.cutoff_value is not None
     diagnostics = args.collection_diagnostics or args.game_timings or retain_cutoffs
     attempt_fields = (*ATTEMPT_FIELDS, "wall_ns") if args.game_timings else ATTEMPT_FIELDS
@@ -1165,7 +1195,11 @@ def td_targets(data, trace_lambda, cheap_weight):
 
 class Shard:
     def __init__(self, path, semantics, *, history=True, value_teacher_weight=0, policy_q_weight=0,
-                 q_temperature=0.25, min_q_visits=2, schema=2, measure=unmeasured, td_lambda=1., td_cheap_weight=0.):
+                 q_temperature=0.25, min_q_visits=2, schema=2, measure=unmeasured, td_lambda=1., td_cheap_weight=0.,
+                 policy_target="visits"):
+        if policy_target not in ("visits", "completed-q") or (policy_target == "completed-q" and policy_q_weight):
+            raise ValueError("Invalid policy target combination")
+        self.policy_target = policy_target
         self.semantics = semantics
         self.tactical = schema in TACTICAL_SCHEMAS
         self.value_teacher_weight = value_teacher_weight
@@ -1264,6 +1298,14 @@ class Shard:
         offsets = data["actions_offsets"]
         totals = np.concatenate(([0], np.cumsum(visits, dtype=np.int64)))
         check((np.diff(totals[offsets])[has_policy_menu] > 0).all())
+        if getattr(self, "policy_target", "visits") == "completed-q":
+            check("completed_policy" in data)
+        if "completed_policy" in data:
+            target = data["completed_policy"]
+            check(target.shape == visits.shape and target.dtype.kind == "f" and np.isfinite(target).all()
+                  and (target >= 0).all())
+            sums = np.diff(np.concatenate(([0.], np.cumsum(target, dtype=np.float64)))[offsets])
+            check(np.allclose(sums[has_policy_menu], 1., atol=1e-6, rtol=0))
         if "history" in data:
             check(data["history"].shape == (len(self), 2, HISTORY_WIDTH) and (data["history"] >= 0).all())
             check(data["q"].shape == visits.shape and np.isfinite(data["q"]).all() and (np.abs(data["q"]) <= 1).all())
@@ -1303,6 +1345,10 @@ class Shard:
         visits = self.data["visits"][low:high]
         visit_policy = visits / visits.sum() if len(visits) else visits.astype(np.float64)
         policy = visit_policy
+        if getattr(self, "policy_target", "visits") == "completed-q":
+            policy = self.data["completed_policy"][low:high].astype(np.float64)
+            if len(policy):
+                policy /= policy.sum()
         if self.policy_q_weight:
             eligible = visits >= self.min_q_visits
             if eligible.sum() >= 2:
@@ -1530,7 +1576,7 @@ def fit(args):
         weighted |= any(field in replay for field in weighted_fields)
         matching = ("native", "schema", "format", "holdout_deck", "holdout_card", "generalization_deck",
                     "generalization_card", "train_matchups", "validation_matchups", "feature_flags", "open_lists",
-                    "stack_context", "mask_cutoffs", "cutoff_value", "strict_neural", "candidate_mode")
+                    "stack_context", "mask_cutoffs", "cutoff_value", "strict_neural", "candidate_mode", "completed_q")
         if any(replay.get(field) != manifest.get(field) for field in matching):
             raise ValueError(f"Replay dataset uses different rules, features or holdout split: {previous}")
         previous_shards = sorted(previous.glob("train-*.npz"))
@@ -1585,6 +1631,8 @@ def fit(args):
         if options["td_lambda"] == 1:
             options.pop("td_lambda")
             options.pop("td_cheap_weight")
+        if options.get("policy_target") == "visits":
+            options.pop("policy_target")
         settings = json.dumps(options, sort_keys=True, default=str)
         files = []
         for path in (*training, *validation):
@@ -1637,6 +1685,10 @@ def fit(args):
     rng = np.random.default_rng(args.seed)
     options = dict(schema=schema, history=enable_history, value_teacher_weight=args.value_teacher_weight, policy_q_weight=args.policy_q_weight,
                    q_temperature=args.q_temperature, min_q_visits=args.min_q_visits)
+    if getattr(args, "policy_target", "visits") == "completed-q":
+        if not manifest.get("completed_q"):
+            raise ValueError("Dataset was not collected with completed-Q targets")
+        options["policy_target"] = "completed-q"
     if args.td_lambda < 1:
         options.update(td_lambda=args.td_lambda, td_cheap_weight=args.td_cheap_weight)
     archives = [path for path in (args.archive_epochs, args.archive_weights) if path]
@@ -2012,6 +2064,8 @@ def main():
     fit_args.add_argument("--td-lambda", type=float, default=1., help="retained same-seat root trace; 1 uses the terminal outcome")
     fit_args.add_argument("--td-cheap-weight", type=float, default=0., help="relative bootstrap weight of reduced-budget roots")
     fit_args.add_argument("--policy-q-weight", type=float, default=0, help="mix this share of the softmax of action Q into policy")
+    fit_args.add_argument("--policy-target", choices=("visits", "completed-q"), default="visits",
+                          help="select saved completed-Q probabilities instead of normalized visits")
     fit_args.add_argument("--q-temperature", type=float, default=0.25)
     fit_args.add_argument("--min-q-visits", type=count_arg, default=2)
     fit_args.add_argument("--transition-weight", type=float, default=0, help="weight for the auxiliary combat transition loss")
@@ -2047,6 +2101,8 @@ def main():
             parser.error("--strict-neural requires Schema 5 puct-final-bounded self-play without opponent mixing")
         if (args.pregame_features or args.candidate_mode != "ranked") and not args.strict_neural:
             parser.error("Pregame features and neutral candidate modes require --strict-neural")
+        if args.candidate_mode == "q20-macro-completed-q" and (args.root_noise or args.move_temperature):
+            parser.error("Q20 already explores with Gumbel; do not add Dirichlet or visit-temperature sampling")
         args.feature_flags = (2 * (not args.deck_features) + 4 * (not args.live_features)
                               + 8 * args.opponent_features + 16 * args.skip_untap_features
                               + 32 * args.compound_move_features + 64 * args.pregame_features)
@@ -2097,6 +2153,8 @@ def main():
         if not (0 <= args.value_teacher_weight <= 1 and 0 <= args.policy_q_weight <= 1
                 and isfinite(args.q_temperature) and args.q_temperature > 0):
             parser.error("use target weights between 0 and 1 and a positive finite Q temperature")
+        if args.policy_target == "completed-q" and args.policy_q_weight:
+            parser.error("Completed-Q and the legacy Q blend are alternative policy targets")
         if (not 0 <= args.td_lambda <= 1 or not 0 <= args.td_cheap_weight <= 1
                 or args.td_lambda < 1 and args.value_teacher_weight):
             parser.error("use TD settings in [0,1] and choose either the TD or current-root value target")

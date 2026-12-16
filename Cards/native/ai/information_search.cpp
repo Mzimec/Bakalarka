@@ -11,6 +11,7 @@
 #include "combat_ordering.hpp"
 #include "neural_candidate_product.hpp"
 #include "root_gumbel.hpp"
+#include "completed_q.hpp"
 
 #include <cmath>
 #include <map>
@@ -2762,7 +2763,12 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         NativeLeafEmbeddingObserver embedding_observer, int diagnostic_root_id,
                         double value_scale, double puct_multiplier, bool strict_neural, int candidate_mode,
                         const RootCalibrationOptions* calibration,
-                        std::vector<RootCalibrationRow>* calibration_rows) {
+                        std::vector<RootCalibrationRow>* calibration_rows,
+                        std::vector<double>* improved_policy) {
+    if (improved_policy) {
+        improved_policy->clear();
+        if (!strict_neural || !rows || !plan) return false;
+    }
     // 0: legacy ranked; 1: atomic; 2: sampled; 3: neural compound slate;
     // 4: same neural slate with an explicit basic-land mana abstraction.
     // 5/6 legacy, 7/8 Q20, 9/10 combined-zero: root-only over mode 0/4.
@@ -3437,6 +3443,24 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         }
     }
     if (config.model) priors(root_menu, position, root_view);
+    // Freeze the clean compound prior before any Dirichlet exploration.
+    std::vector<double> clean_prior;
+    double raw_root_value = 0.;
+    if (improved_policy) {
+        if (ranked_menu || root_menu.empty()) return false;
+        clean_prior.reserve(root_menu.size());
+        for (const auto& candidate : root_menu)
+            clean_prior.push_back(root_menu.size() == 1 ? 1. : candidate.prior);
+        auto value_inference = std::make_unique<PooledInference>();
+        const bool predicted = value_inference->predict(*config.model, position, observer,
+            root_view.encoder_knowledge(), {}, &root_view.public_features, candidate_work,
+            forward_work, forward_options);
+        if (!predicted || !std::isfinite(value_inference->value) || std::abs(value_inference->value) > 1.)
+            reject_neural(2, predicted ? LeafInferenceStatus::nonfinite_value : value_inference->failure_stage(),
+                          position, observer, 0);
+        raw_root_value = value_inference->value;
+        ++summary.neural_values;
+    }
     if (exploration && exploration->noise_fraction > 0 && root_menu.size() > 1) {
         std::mt19937 noise_rng(config.seed ^ 0x913be655U);
         std::gamma_distribution<double> gamma(exploration->total_concentration / root_menu.size(), 1.0);
@@ -4001,6 +4025,30 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 }
                 rows->push_back(row);
             }
+        }
+    }
+    if (improved_policy) {
+        // Calculate at the ungrouped compound-arm level, then marginalize to
+        // exactly the existing training rows. No Gumbel/Dirichlet noise in target.
+        std::vector<CompletedQArm> arms;
+        arms.reserve(root_menu.size());
+        for (std::size_t i = 0; i < root_menu.size(); ++i) {
+            const auto found = edge_directory.find({0, root_menu[i].key});
+            const auto* edge = found == edge_directory.end() ? nullptr : &edges[found->second];
+            const int visits = edge ? edge->visits : 0;
+            arms.push_back({clean_prior[i], visits ? edge->total / visits : 0., visits});
+        }
+        const auto probabilities = completed_q_policy(arms, raw_root_value);
+        improved_policy->assign(rows->size(), 0.);
+        for (std::size_t i = 0; i < root_menu.size(); ++i) {
+            const auto& move = root_menu[i];
+            std::size_t index = i;
+            if (grouped) {
+                auto base = group_payments ? move.key : root_view.action(position, move.policy_action());
+                base[6] = 0;
+                index = payment_rows.at(base);
+            }
+            improved_policy->at(index) += probabilities[i];
         }
     }
     if (root_scheduler) {

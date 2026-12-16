@@ -679,6 +679,14 @@ struct NativeDecisionEvent {
     std::int32_t history_candidates, history_draws;
 };
 
+// Only collection modes 11/12 pass this extended payload to their history
+// observer. The existing event remains its first member; old ABIs are unchanged.
+// The probability buffer follows root_statistics order and lifetime.
+struct NativeCompletedQEvent {
+    NativeDecisionEvent event;
+    const double* policy;
+};
+
 using NativeDecisionObserver = int (*)(void*, const NativeDecisionEvent*);
 struct NativeLeafScoreSample {
     std::int32_t turn, phase, decision, viewer;
@@ -1082,6 +1090,8 @@ CARDS_API int cards_play_neutral_training_match(const GameConfig* game, const Ma
     int max_decisions, NativeMatchReport* output, NativeHistoryTrainingObserver observer, void* context,
     const SelfPlayExploration* exploration, int tiered_budget, int cache_menus, int candidate_mode,
     NativeNeuralFailure* failure) noexcept;
+// Offset of the optional tail in NativeCompletedQEvent; reject mismatched ctypes layouts.
+CARDS_API std::size_t cards_completed_q_policy_offset() noexcept;
 /*! @brief Substitute a chooser for one seat while retaining native rules and search history. */
 CARDS_API int cards_play_external_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, std::int32_t external_seat, NativeExternalChooser chooser, void* context) noexcept;

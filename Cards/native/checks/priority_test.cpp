@@ -10,6 +10,7 @@
 
 #include "neural_candidate_product_test.hpp"
 #include "root_gumbel_test.hpp"
+#include "completed_q_test.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -2216,6 +2217,7 @@ void test_bound_provider_in_information_search() {
 int main(int argc, char** argv) {
     test_neural_candidate_product();
     test_root_gumbel();
+    test_completed_q();
     if (argc == 4 && std::strcmp(argv[1], "--check-pregame-model") == 0) {
         std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> legacy(
             cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);
