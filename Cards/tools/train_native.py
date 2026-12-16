@@ -1376,7 +1376,35 @@ class Example:
         self.policy_weight, self.value_weight = policy_weight, value_weight
 
 
-def evaluate(model, batch):
+def policy_audit_row(target, visits, log_probabilities):
+    """Score the fitted target and the original visit policy on the same row."""
+    def entropy(distribution):
+        positive = distribution[distribution > 0]
+        return -float(positive @ np.log(positive))
+
+    choice = int(np.argmax(log_probabilities))
+    target_entropy = entropy(target)
+    visit_entropy = entropy(visits)
+    target_ce = -float(target @ log_probabilities)
+    visit_ce = -float(visits @ log_probabilities)
+    return dict(target_ce=target_ce, target_entropy=target_entropy,
+                target_kl=target_ce - target_entropy,
+                target_top1=float(target[choice] == target.max()),
+                visit_ce=visit_ce, visit_entropy=visit_entropy,
+                visit_kl=visit_ce - visit_entropy,
+                visit_top1=float(visits[choice] == visits.max()),
+                uniform_target_kl=float(np.log(len(target))) - target_entropy,
+                uniform_target_top1=float(np.count_nonzero(target == target.max()) / len(target)),
+                target_mass_at_choice=float(target[choice]))
+
+
+def summarize_policy_audit(rows):
+    if not rows:
+        raise ValueError("Policy fitting audit requires policy labels in both splits")
+    return dict(positions=len(rows), **{key: mean(row[key] for row in rows) for key in rows[0]})
+
+
+def evaluate(model, batch, policy_audit=None):
     rows = []
     for row, (logits, value) in zip(batch, model.predict_batch(batch_inputs(batch))):
         ce = target_ce = hit = policy_entropy = visit_entropy = None
@@ -1389,6 +1417,8 @@ def evaluate(model, batch):
             visit_entropy = -float(positive @ np.log(positive))
             policy_entropy = -float(np.exp(log_probabilities) @ log_probabilities)
             ce, target_ce = -float(row.visit_policy @ log_probabilities), -float(row.policy @ log_probabilities)
+            if policy_audit is not None:
+                policy_audit.append(policy_audit_row(row.policy, row.visit_policy, log_probabilities))
         mse = target_mse = decisive_hit = predicted = actual = None
         if row.value_weight:
             mse, target_mse = (value - row.terminal) ** 2, (value - row.outcome) ** 2
@@ -1484,8 +1514,11 @@ def fitting_learning_rate(args, epoch, metrics):
         ratio = args.learning_rate_min_ratio + (1 - args.learning_rate_min_ratio) * (1 + cos(pi * fraction)) / 2
         return args.learning_rate * ratio
     best, stale, reductions = float("inf"), 0, 0
+    if getattr(args, "policy_fit_audit", False) and metrics:
+        best = metrics[0]["policy_target_cross_entropy"]
     for row in metrics[1:]:
-        loss = (row["policy_cross_entropy"] or 0.) + (row["value_mse"] or 0.)
+        loss = (row["policy_target_cross_entropy"] if getattr(args, "policy_fit_audit", False) else
+                (row["policy_cross_entropy"] or 0.) + (row["value_mse"] or 0.))
         if loss < best - args.min_delta:
             best, stale = loss, 0
         else:
@@ -1527,6 +1560,11 @@ def fit(args):
         raise ValueError("The native library differs from the build that generated this dataset.")
     training = sorted(directory.glob("train-*.npz"))
     validation = sorted(directory.glob("validation-*.npz"))
+
+    policy_fit_audit = getattr(args, "policy_fit_audit", False)
+    if policy_fit_audit and (args.value_loss_weight != 0 or args.transition_weight or args.replay_data
+                             or args.replay_capacity or args.resume_fit):
+        raise ValueError("Policy fitting audit requires policy-only, non-replay, non-resumed fitting")
 
     def count(paths):
         games = examples = 0
@@ -1613,6 +1651,8 @@ def fit(args):
             raise ValueError("The fit journal and native model require separate paths.")
         # Refuse to pair recovered optimizer state with changed data or fit options.
         options = vars(args).copy()
+        if not policy_fit_audit:
+            options.pop("policy_fit_audit", None)
         if args.fit_backend == "numpy":
             options.pop("fit_backend")
         else:
@@ -1725,6 +1765,7 @@ def fit(args):
 
     def validate(epoch, training_metrics=None):
         metrics = []
+        validation_policy = [] if policy_fit_audit else None
         slices = defaultdict(list)
         transition_errors, transition_targets = [], []
         for path in validation:
@@ -1732,7 +1773,7 @@ def fit(args):
             for start in range(0, len(shard), args.batch_size):
                 stop = min(start + args.batch_size, len(shard))
                 batch = read_batch(shard, start, stop) if pack_arrays else measure("batch_reconstruction", read_batch, shard, start, stop)
-                scored = evaluate(model, batch)
+                scored = evaluate(model, batch, validation_policy) if policy_fit_audit else evaluate(model, batch)
                 metrics.extend(scored)
                 if args.transition_weight:
                     labeled = [item for item in batch if item.transition is not None]
@@ -1774,6 +1815,20 @@ def fit(args):
                       root_visit_policy_kl=policy_ce - root_entropy if policy_ce is not None else None,
                       policy_positions=sum(value is not None for value in ce),
                       value_positions=sum(value is not None for value in mse))
+        if policy_fit_audit:
+            if result["value_positions"]:
+                raise ValueError("Policy fitting audit requires masked validation value labels")
+            train_policy = []
+            for path in training:
+                shard = load_shard(path)
+                for start in range(0, len(shard), args.batch_size):
+                    stop = min(start + args.batch_size, len(shard))
+                    scored = evaluate(model, read_batch(shard, start, stop), train_policy)
+                    if any(row[1] is not None for row in scored):
+                        raise ValueError("Policy fitting audit requires masked training value labels")
+            result["policy_audit"] = dict(train=summarize_policy_audit(train_policy),
+                                          validation=summarize_policy_audit(validation_policy))
+            result["checkpoint_objective"] = "policy_target_cross_entropy"
         calibration = defaultdict(list)
         for prediction, actual in zip(predicted_scores, actual_scores):
             if actual is not None:
@@ -1819,6 +1874,11 @@ def fit(args):
     best_loss = progress.get("best_loss", float("inf")) if progress else float("inf")
     best_epoch = progress.get("best_epoch", 0) if progress else 0
     significant_loss = progress.get("significant_loss", float("inf")) if progress else float("inf")
+    if policy_fit_audit:
+        # The untrained initialization is a valid candidate in a capacity experiment.
+        best_loss = significant_loss = metrics[0]["policy_target_cross_entropy"]
+        best_epoch = 0
+        write_checkpoint(args.checkpoint)
     stalled = progress.get("stalled", 0) if progress else 0
     updates = progress.get("updates", 0) if progress else 0
     if completed_epoch:
@@ -1873,7 +1933,8 @@ def fit(args):
             flags = (manifest["feature_flags"] | 1) if enable_history else (manifest["feature_flags"] & ~8)
             measure("native_export", export_tactical, model, args.archive_epochs / f"epoch-{epoch:03}.pv", flags, schema,
                     args.relation_pooling)
-        loss = (result["policy_cross_entropy"] or 0.) + (result["value_mse"] or 0.)
+        loss = (result["policy_target_cross_entropy"] if policy_fit_audit else
+                (result["policy_cross_entropy"] or 0.) + (result["value_mse"] or 0.))
         if loss < best_loss:
             best_loss, best_epoch = loss, epoch
             model.training_games_seen = games
@@ -2022,6 +2083,8 @@ def main():
     fit_args.add_argument("--checkpoint", type=Path, required=True)
     fit_args.add_argument("--model", type=Path, required=True)
     fit_args.add_argument("--epochs", type=count_arg, default=3)
+    fit_args.add_argument("--policy-fit-audit", action="store_true",
+                          help="audit both fixed policy splits and select checkpoints by fitted target CE, including epoch zero")
     fit_args.add_argument("--patience", type=int, default=0, help="stop after this many stale validation epochs (0 disables)")
     fit_args.add_argument("--min-delta", type=float, default=0.0)
     fit_args.add_argument("--replay-data", type=Path, action="append", default=[])
