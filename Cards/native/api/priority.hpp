@@ -939,6 +939,13 @@ CARDS_API int cards_priority_root_calibration(const PriorityPosition* position, 
     const CandidateSearchOptions* options, int mode, const RootCalibrationOptions* calibration,
     SampledSearchResult* output, PriorityAction* plan, std::size_t capacity, std::size_t* count,
     RootCalibrationRow* rows, std::size_t row_capacity, std::size_t* row_count, NativeNeuralFailure* failure) noexcept;
+// High-budget strict PUCT labels on a borrowed, unchanged position. Rows use
+// the existing training vocabulary (compound plans marginalized to policy actions).
+// The probability array is the clean Completed Q target in exactly row order.
+CARDS_API int cards_priority_fixed_teacher(const PriorityPosition* position, const SampledSearchConfig* config,
+    const CandidateSearchOptions* options, SampledSearchResult* output, RootActionStatistics* rows,
+    double* probabilities, std::size_t capacity, std::size_t* count,
+    std::uint64_t* world_fingerprint, NativeNeuralFailure* failure) noexcept;
 // Compare or profile bounded inference with explicit NeuralForwardOption flags.
 CARDS_API int cards_priority_neural_search(const PriorityPosition* position, const SampledSearchConfig* config,
     const CandidateSearchOptions* options, int forward_options, SampledSearchResult* output, PriorityAction* plan,

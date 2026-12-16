@@ -293,6 +293,48 @@ int cards_priority_root_calibration(const PriorityPosition* position, const Samp
     }
 }
 
+int cards_priority_fixed_teacher(const PriorityPosition* position, const SampledSearchConfig* config,
+        const CandidateSearchOptions* options, SampledSearchResult* output, RootActionStatistics* rows,
+        double* probabilities, std::size_t capacity, std::size_t* count,
+        std::uint64_t* world_fingerprint, NativeNeuralFailure* failure) noexcept {
+    if (!failure || !count || !world_fingerprint) return 0;
+    *failure = {};
+    *count = 0;
+    *world_fingerprint = 0;
+    if (!position || !config || !options || !output || !rows || !probabilities || !capacity
+            || !valid_sampled_search_config(*config) || !valid_candidate_options(*options)) return 0;
+    try {
+        InformationSearchResult result{};
+        std::vector<PriorityAction> sequence;
+        std::vector<RootActionStatistics> statistics;
+        std::vector<RootCalibrationRow> diagnostics;
+        std::vector<double> policy;
+        // Same compound slate and clean target construction as collection mode 11.
+        if (!information_search(*position, *config, result, &statistics,
+                SearchBackend::ismcts_final_neural_bounded,
+                &sequence, nullptr, 0, nullptr, nullptr, nullptr, nullptr, true,
+                nullptr, nullptr, nullptr, 0, 1, nullptr, nullptr, nullptr,
+                default_ranked_random_candidates, nullptr, nullptr, *options, nullptr,
+                nullptr, neural_default_forward, 1.0, nullptr, nullptr, nullptr, -1, 1.0, 1.0,
+                true, 4, nullptr, &diagnostics, &policy)
+                || statistics.empty() || statistics.size() > capacity || policy.size() != statistics.size()
+                || diagnostics.empty() || sequence.empty()
+                || result.summary.search.trajectories != config->iterations
+                || result.summary.heuristic_priors || result.summary.heuristic_values) return 0;
+        *output = result.summary;
+        *world_fingerprint = diagnostics.front().world_fingerprint;
+        std::copy(statistics.begin(), statistics.end(), rows);
+        std::copy(policy.begin(), policy.end(), probabilities);
+        *count = statistics.size();
+        return 1;
+    } catch (const NativeNeuralFailure& error) {
+        *failure = error;
+        return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
 int cards_priority_neural_search_v2(const PriorityPosition* position, const SampledSearchConfig* config,
         const CandidateSearchOptions* options, int forward_options, SampledSearchResult* output, PriorityAction* plan,
         std::size_t capacity, std::size_t* count, NeuralSearchWork* work) noexcept {
