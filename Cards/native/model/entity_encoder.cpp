@@ -14,6 +14,7 @@
 #include <tuple>
 #include <bit>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -2350,6 +2351,31 @@ bool PooledInference::predict_information(const PooledModel& model, const Priori
     if (!model.information_cache || model.expansion_leaf_mode<3 || menu.empty()
             || cards_native_model_schema(&model)!=5 || model.external_forward || model.sparse_forward
             || model.replay_visitor || model.incremental_measure || model.feature_cache_measure) return false;
+    // Experimental: exact verification remains the default and overrides fast hits.
+    const char* fast = std::getenv("CARDS_INFORMATION_CACHE_FAST");
+    if (fast && std::strcmp(fast, "1") == 0 && !model.information_cache_verify
+            && entity_workspace) {
+        const auto found = cache.entries.find(key);
+        if (found != cache.entries.end()) {
+            const auto& entry = found->second;
+            // Compare the exact serialized prefix: viewer and ordered action keys.
+            // Do not require complete(): the remaining bytes encode the board.
+            ExactInferenceInput prefix;
+            prefix.compare(entry.input);
+            prefix.add(viewer);
+            prefix.add(canonical_actions.size());
+            for (auto k : canonical_actions) prefix.i32(k);
+            if (prefix.equal() && entry.logits.size() == menu.size()) {
+                logits = entry.logits;
+                value = entry.value;
+                entity_workspace->prediction.states.clear();
+                entity_workspace->failure = LeafInferenceStatus::ok;
+                model.information_cache_stats[0].fetch_add(1, std::memory_order_relaxed);
+                model.information_cache_stats[1].fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+    }
     return predict_entities_impl(model,position,viewer,knowledge,menu,logits,value,history,entity_workspace,
         false,nullptr,false,nullptr,nullptr,neural_default_forward,&cache,key,canonical_actions);
 }
