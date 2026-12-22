@@ -5,6 +5,8 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <span>
 #include <vector>
@@ -16,10 +18,10 @@ namespace cards::detail {
 class ExactInferenceInput {
 public:
     void capture(std::vector<std::uint8_t>& output) {
-        output_ = &output; input_ = {}; cursor_ = 0; equal_ = true;
+        output_ = &output; input_ = {}; cursor_ = 0; equal_ = true; field_ = 0;
     }
     void compare(std::span<const std::uint8_t> input) {
-        output_ = nullptr; input_ = input; cursor_ = 0; equal_ = true;
+        output_ = nullptr; input_ = input; cursor_ = 0; equal_ = true; field_ = 0;
     }
     bool equal() const { return equal_; }
     bool complete() const { return equal_ && (output_ || cursor_ == input_.size()); }
@@ -31,6 +33,7 @@ public:
     void i32(std::int32_t value) { scalar(value); }
 
     void doubles(std::span<const double> values) {
+        const DiagnosticScope diagnostic(*this, "doubles", values.size());
         add(values.size());
         // One 64-bit occupancy mask per 64 values, followed by their exact
         // nonzero bit patterns. Negative zero and NaN payloads are preserved.
@@ -65,6 +68,7 @@ public:
     }
 
     void column(std::span<const std::int64_t> values) {
+        const DiagnosticScope diagnostic(*this, "column", values.size());
         add(values.size());
         if (!equal_ || values.empty()) return;
         std::uint8_t mode=0;
@@ -96,6 +100,26 @@ public:
     }
 
 private:
+    // Opt-in diagnostic only: no change to cache admission or equality.
+    struct DiagnosticScope {
+        ExactInferenceInput& owner;
+        const char* kind;
+        std::size_t count, start, field;
+        bool was_equal;
+        DiagnosticScope(ExactInferenceInput& o, const char* k, std::size_t n)
+            : owner(o), kind(k), count(n), start(o.cursor_), field(++o.field_),
+              was_equal(o.equal_) {}
+        ~DiagnosticScope() {
+            if (!was_equal || owner.equal_ || owner.output_) return;
+            static const bool enabled = std::getenv("CARDS_EXACT_INPUT_DIAGNOSTICS") != nullptr;
+            if (enabled)
+                std::fprintf(stderr,
+                    "exact-input mismatch field=%zu kind=%s count=%zu start=%zu cursor=%zu\n",
+                    field, kind, count, start, owner.cursor_);
+        }
+    };
+    std::size_t field_=0;
+
     static bool zero(const double* values,std::size_t count) {
         static constexpr std::array<std::uint64_t,64> zeros{};
         return !count || !std::memcmp(values,zeros.data(),count*sizeof(double));
