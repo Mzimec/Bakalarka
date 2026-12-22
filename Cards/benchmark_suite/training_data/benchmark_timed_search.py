@@ -220,7 +220,10 @@ def run_game(dll, candidate, opponent, rosters, spec, args, clock_ms, ceiling=No
             raise RuntimeError("Invalid frontier model")
         postgame_limit = frontier_limit or args.depth + args.settlement
         if any(w[k] != result[k][i] for k in ("decisions", "searches", "trajectories", "advances")):
-            raise RuntimeError("Native observer accounting differs")
+            delta = {k: (w[k],result[k][i]) for k in ("decisions","searches","trajectories","advances")
+                     if w[k] != result[k][i]}
+            raise RuntimeError(f"Native observer accounting differs: {spec}, seat={i}, "
+                               f"status={result['status']}, turn={result['turn']}, observed/reported={delta}")
         for phase in ("opening", "postgame"):
             pw = phase_work[phase][i]
             validate_exposure(world_work[phase][i], pw["searches"], pw["trajectories"], args.worlds)

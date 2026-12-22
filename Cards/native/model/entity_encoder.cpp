@@ -1,3 +1,4 @@
+#include "../ai/frontier_profile.hpp"
 /*!
  * @file entity_encoder.cpp
  * @brief Encode visible cards, relationships and action arguments for the entity models.
@@ -542,6 +543,11 @@ struct FeatureCache {
     std::vector<NormalizedNode> nodes;
 };
 struct EntityWorkspace {
+    struct Producer { int card, ability, signal; };
+    // Per-inference scratch. Retain capacity across boards and preserve
+    // producer insertion order within each event.
+    std::array<std::vector<Producer>, live_event_count> producers;
+
     Rows state{0}, entities{0}, relations{0}, actions{0}, arguments{0};
     LeafInferenceStatus failure = LeafInferenceStatus::projection_rejected;
     RequirementRelations requirements;
@@ -679,6 +685,7 @@ struct EntityEncoder {
     }
 
     void fill_entity(int slot, int group, int semantics) {
+        P57_SCOPE(entity);
         indices[slot] = static_cast<int>(entities.owner.size());
         auto row = entities.append(group, -1, -1, semantics);
         const auto& node = view.node(slot);
@@ -706,6 +713,7 @@ struct EntityEncoder {
     }
 
     void relation(int kind, int from, int to, int order = 0) {
+        P57_SCOPE(relation);
         if (from < 0 || to < 0) return;
         auto row = relations.append(0, from, to);
         row[kind] = row[6] = row[7] = one;
@@ -722,6 +730,7 @@ struct EntityEncoder {
      * Build state features and index visible entities before adding any action rows.
      */
     bool board(const PublicHistorySummary* history, bool reuse_decks = false) {
+        P57_SCOPE(board);
         if (!view.supported) {
             workspace.failure = view.failure;
             return false;
@@ -777,19 +786,27 @@ struct EntityEncoder {
         }
         // Order visible cards by observable features, not determinization slots.
         // Equal keys retain slot order; exact input verification remains mandatory.
-        std::array<int, cards_capacity> ordered_slots{};
+        std::array<int, cards_capacity> ordered_slots;
+        std::array<bool, cards_capacity> grants_trigger{};
         std::size_t ordered_count = 0;
         for (int slot = 0; slot < f[card_count]; ++slot) {
             if (view.node(slot)[0]) ordered_slots[ordered_count++] = slot;
+            const int target = f[p.layout.attached + slot] - 1;
+            if (target >= 0 && target < f[card_count] && p.definition(slot).aura.grant != GrantedTrigger::none)
+                grants_trigger[target] = true;
         }
-        const auto key = [&](int slot) {
-            return std::tuple{code(p.zone_of(slot)), p.controller_of(slot),
-                p.definition_id(slot), view.node(slot), f[p.layout.counters + slot]};
+        // Compare cheap scalar fields before accessing the feature arrays.
+        // Leave the feature arrays in place, including when two cards tie.
+        const auto prefix = [&](int slot) {
+            return std::tuple{code(p.zone_of(slot)), p.controller_of(slot), p.definition_id(slot)};
         };
         std::sort(ordered_slots.begin(), ordered_slots.begin() + ordered_count,
             [&](int lhs, int rhs) {
-                const auto left = key(lhs), right = key(rhs);
-                return left == right ? lhs < rhs : left < right;
+                if (auto order = prefix(lhs) <=> prefix(rhs); order != 0) return order < 0;
+                const auto& left = view.node(lhs);
+                const auto& right = view.node(rhs);
+                if (left != right) return left < right;
+                return std::tie(f[p.layout.counters + lhs], lhs) < std::tie(f[p.layout.counters + rhs], rhs);
             });
         for (std::size_t order = 0; order < ordered_count; ++order) {
             const int slot = ordered_slots[order];
@@ -797,13 +814,8 @@ struct EntityEncoder {
             const auto zone = code(p.zone_of(slot)) - code(Zone::hand);
             const auto definition = p.definition_id(slot);
             const auto& entry = card_entities[model.schema - 2][definition];
-            bool granted = false;
-            if (zone == 1 && (model.schema >= 3 || entry.granted_trigger != entry.semantics[zone])) {
-                for (int attachment = 0; attachment < f[card_count] && !granted; ++attachment) {
-                    granted = f[p.layout.attached + attachment] == slot + 1
-                              && p.definition(attachment).aura.grant != GrantedTrigger::none;
-                }
-            }
+            const bool granted = zone == 1 && grants_trigger[slot]
+                && (model.schema >= 3 || entry.granted_trigger != entry.semantics[zone]);
             const auto group = (p.controller_of(slot) == viewer ? 0 : 5) + zone;
             fill_entity(slot, group, card_bundle(model, definition, granted ? entry.granted_trigger : entry.semantics[zone]));
             auto row = std::span(entities.values).last(entities.width);
@@ -1075,8 +1087,8 @@ struct EntityEncoder {
     // Structural inputs only. All resource-dependent checks stay in
     // add_opportunities(), so a topology hit can safely reassess them.
     void build_live_topology(const auto& encode_link, bool tactical) {
-        struct Producer { int card, ability, signal; };
-        std::array<std::vector<Producer>, live_event_count> producers;
+        auto& producers = workspace.producers;
+        for (auto& bucket : producers) bucket.clear();
         for (int card = 0; card < static_cast<int>(visible.size()); ++card) {
             const auto range = visible[card].profile->abilities;
             if (detailed_work) detailed_work->graph_abilities += range.end - range.begin;
@@ -1707,6 +1719,7 @@ struct EntityEncoder {
      * Append the action and its argument rows with references to the shared board.
      */
     bool action(PriorityAction move) {
+        P57_SCOPE(action);
         const int owner = static_cast<int>(actions.owner.size());
         const auto kind = static_cast<ActionKind>(move.kind);
         if (model.pregame_features && p.fields[phase] == code(Phase::pregame)) {
@@ -1998,6 +2011,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         ? std::span<const double>(model.argument_semantic_projections) : std::span<const double>{};
     const auto forward = [&](PredictionWorkspace& prediction, double* scores, double& v,
                              bool reuse_state, int mode, NeuralForwardWork* work, bool incremental = false) {
+        P57_SCOPE(forward);
         MixedProjectionScope precision(model.storage.data(), model.packed_weights.data(), mode);
         return predict_embedded(model.weights, encoder.batch(), model.semantic_embeddings, scores, &v,
                                 prediction, decks, encoder.deck_relation_offset, requirements,
@@ -2359,7 +2373,7 @@ bool PooledInference::predict_information(const PooledModel& model, const Priori
             model.information_cache_stats[field].fetch_add(1, std::memory_order_relaxed);
         };
         record(0);
-        const auto found = cache.entries.find(key);
+        const auto found = [&]{ P57_SCOPE(cache_lookup); return cache.entries.find(key); }();
         const bool existing = found != cache.entries.end();
         if (existing && entity_workspace) {
             const auto& entry = found->second;
@@ -2409,7 +2423,7 @@ bool PooledInference::predict_information(const PooledModel& model, const Priori
     const char* fast = std::getenv("CARDS_INFORMATION_CACHE_FAST");
     if (fast && std::strcmp(fast, "1") == 0 && !model.information_cache_verify
             && entity_workspace) {
-        const auto found = cache.entries.find(key);
+        const auto found = [&]{ P57_SCOPE(cache_lookup); return cache.entries.find(key); }();
         if (found != cache.entries.end()) {
             const auto& entry = found->second;
             // Compare the exact serialized prefix: viewer and ordered action keys.

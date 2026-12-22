@@ -20,6 +20,42 @@
 
 using namespace cards::detail;
 
+#ifdef CARDS_P57_PROFILE
+#include "../ai/frontier_profile.hpp"
+// Borrowed roots live only for the synchronous callback. The probe uses its own model.
+using FrontierProbe = void(*)(const PriorityPosition*, const SampledSearchConfig*, int, int, int, int, int, int);
+static thread_local FrontierProbe frontier_probe{};
+extern "C" CARDS_API std::size_t cards_frontier_probe_size() { return sizeof(p57::Work); }
+extern "C" CARDS_API void cards_frontier_probe_install(FrontierProbe fn) { frontier_probe=fn; }
+extern "C" CARDS_API int cards_frontier_probe_run(const PriorityPosition* pos, const SampledSearchConfig* driver,
+        const PooledModel* model, int iterations, int ms, int instrument, p57::Work* work,
+        NativeTimedDepthWork* depth, std::uint64_t* elapsed, int* visits, int capacity) noexcept {
+    if (!pos || !driver || !model || !work || !depth || !elapsed || !visits || capacity<1
+        || iterations<driver->worlds || iterations>65536 || ms<0 || ms>1000 || driver->worlds>64) return 0;
+    try {
+        auto cfg=*driver;
+        cfg.model=model; cfg.iterations=iterations;
+        InformationSearchResult result{};
+        std::vector<PriorityAction> sequence;
+        std::vector<RootActionStatistics> rows;
+        NativeRootWorldWork exposure{};
+        *depth={}; *work={};
+        const auto start=p57::Clock::now(), deadline=start+std::chrono::milliseconds(ms);
+        p57::active=instrument ? work : nullptr;
+        const bool ok=information_search(*pos,cfg,result,&rows,SearchBackend::ismcts_final_neural_bounded,
+            &sequence,nullptr,0,nullptr,nullptr,nullptr,ms ? &deadline : nullptr,true,nullptr,nullptr,nullptr,0,1,
+            nullptr,nullptr,nullptr,default_ranked_random_candidates,nullptr,nullptr,{0,0,1},nullptr,nullptr,
+            neural_default_forward,1.,nullptr,nullptr,nullptr,-1,1.,1.,true,4,nullptr,nullptr,nullptr,nullptr,
+            1,nullptr,nullptr,nullptr,&exposure,nullptr,0,nullptr,depth);
+        p57::active=nullptr;
+        *elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(p57::Clock::now()-start).count();
+        if (!ok || rows.empty() || rows.size()>static_cast<std::size_t>(capacity)) return 0;
+        for (std::size_t i=0;i<rows.size();++i) visits[i]=rows[i].visits;
+        return static_cast<int>(rows.size());
+    } catch (...) { p57::active=nullptr; return 0; }
+}
+#endif
+
 namespace {
 bool valid_candidate_options(const CandidateSearchOptions& options) noexcept {
     const auto valid_width = [](int width) { return !width || (width >= 2 && width <= 64); };
@@ -957,6 +993,13 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                     report.status = MatchStatus::aborted;
                     break;
                 }
+#ifdef CARDS_P57_PROFILE
+                if (frontier_probe && image->phase!=code(Phase::pregame) && search.search.trajectories) {
+                    int battlefield=0;
+                    for (int i=0;i<image->card_count;++i) battlefield+=image->cards[i].zone==code(Zone::battlefield);
+                    frontier_probe(position.get(),&config,image->turn,image->phase,decision_kind,count,battlefield,image->stack_size);
+                }
+#endif
                 ++config.seed;
                 if (backend == SearchBackend::ismcts_scheduled) {
                     action = schedulers[actor].schedule(position.get(), *image, knowledge, action);

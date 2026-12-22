@@ -1,3 +1,4 @@
+#include "frontier_profile.hpp"
 /*!
  * @file information_search.cpp
  * @brief Run information-set search across reversible sampled positions.
@@ -148,6 +149,7 @@ struct InformationView {
      * Refresh both seats' visible facts and references from the current rules state.
      */
     void observe(const PriorityPosition& position) {
+        P57_SCOPE(observe_view);
         const auto& f = position.fields;
         const Word count = f[card_count];
         std::array<Word, 2> next_libraries{}, new_library_top{}, hands{};
@@ -181,12 +183,17 @@ struct InformationView {
         for (Word i = 0; i < revealed_count; ++i) public_id[revealed[i]] = ++last_public;
 
         std::array<std::array<Word, catalog.size()>, 2> anonymous{};
+        std::array<std::array<std::uint64_t, (catalog.size()+63)/64>, 2> hand_kinds{};
+        std::array<Word, cards_capacity> public_slots;
+        Word public_count = 0;
         for (Word slot = 0; slot < count; ++slot) {
             if (zones[slot] == Zone::hand && !known_hand(slot)) {
                 const Word owner = position.owner_of(slot), kind = position.definition_id(slot);
+                hand_kinds[owner][(kind-1)/64] |= std::uint64_t{1} << ((kind-1)%64);
                 address[slot] = private_hand + kind * (cards_capacity + 1) + anonymous[owner][kind - 1]++;
             } else if (public_zone(zones[slot]) || known_hand(slot)) {
                 address[slot] = public_id[slot];
+                public_slots[public_count++] = slot;
             }
         }
 
@@ -378,11 +385,6 @@ struct InformationView {
         }
 
         // Traverse public cards by their visible address, independent of hidden slot assignment.
-        std::array<Word, cards_capacity> public_slots{};
-        Word public_count = 0;
-        for (Word slot = 0; slot < count; ++slot) {
-            if (public_zone(zones[slot]) || known_hand(slot)) public_slots[public_count++] = slot;
-        }
         std::sort(public_slots.begin(), public_slots.begin() + public_count, [&](Word a, Word b) {
             return public_id[a] < public_id[b];
         });
@@ -412,10 +414,13 @@ struct InformationView {
             library_count[owner] = size;
 
             Digest personal;
-            for (Word kind = 0; kind < static_cast<Word>(catalog.size()); ++kind) {
-                if (!anonymous[owner][kind]) continue;
-                personal.add(kind);
-                personal.add(anonymous[owner][kind]);
+            // Preserve catalog order while visiting only kinds present in this hand.
+            for (std::size_t block = 0; block < hand_kinds[owner].size(); ++block) {
+                for (auto bits = hand_kinds[owner][block]; bits; bits &= bits-1) {
+                    const auto kind = static_cast<Word>(64*block + std::countr_zero(bits));
+                    personal.add(kind);
+                    personal.add(anonymous[owner][kind]);
+                }
             }
             personal.add(-1);
             const bool scrying = choice == Decision::scry && position.actor() == owner;
@@ -539,6 +544,7 @@ struct InformationView {
      * `observe` has already folded the latest changed observation into those histories.
      */
     Digest identity(Word actor) const noexcept {
+        P57_SCOPE(key);
         Digest key = public_history.recall;
         key.add(actor);
         key.add(private_history[actor].recall);
@@ -927,6 +933,7 @@ void enumerate_uct_menu(const PriorityPosition& position, bool full_menu, Emit e
 }
 
 void collect_menu(std::vector<Candidate>& menu, const PriorityPosition& position, bool full_menu = false) {
+    P57_SCOPE(legal);
     menu.clear();
     enumerate_uct_menu(position, full_menu, [&](PriorityAction action) {
         menu.push_back({{}, action});
@@ -2294,12 +2301,12 @@ std::unique_ptr<PriorityPosition> replay_history(const SearchHistory& history, W
         const SampledSearchConfig& config, std::uint32_t& cursor, InformationView& view,
         std::vector<Candidate>& menu, std::vector<float>& scores, SampledSearchResult& summary,
         std::span<const Word> observed_draws, bool uniform_private_choices) {
-    auto image = history.anchor;
+    auto image = [&]{ P57_SCOPE(image_copy); return history.anchor; }();
     auto proposal = config;
     proposal.knowledge = history.anchor_knowledge;
     ++summary.history_attempts;
-    if (!sample_hidden_cards(image, observer, proposal, cursor, observed_draws)) return {};
-    auto world = std::make_unique<PriorityPosition>(image);
+    if (![&]{ P57_SCOPE(determinize); return sample_hidden_cards(image, observer, proposal, cursor, observed_draws); }()) return {};
+    auto world = [&]{ P57_SCOPE(world_init); return std::make_unique<PriorityPosition>(image); }();
     view = InformationView(proposal.knowledge, observer);
     view.inherit(history.anchor_prefix, observer);
     view.observe(*world);
@@ -3010,7 +3017,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         ProposalScores logits;
         std::map<ActionKey, PriorityAction> atomic;
         const auto add = [&](PriorityAction move) { atomic.try_emplace(view.action(world, move), move); };
-        if (groups_combat(world)) world.enumerate_declaration(add);
+        if (groups_combat(world)) { P57_SCOPE(legal); world.enumerate_declaration(add); }
         else for (const auto& candidate : candidates) add(candidate.move);
         const bool declaration = groups_combat(world);
         const auto before = atomic.size();
@@ -3091,7 +3098,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             ++prefilter_work->policy_calls;
             prefilter_work->policy_rows += actions.size();
         }
-        SearchStageTimer timing(candidate_work, &CandidateSearchWork::policy);
+        SearchStageTimer timing(candidate_work, &CandidateSearchWork::policy); P57_SCOPE(policy);
         bool predicted;
         if (information_cache) {
             std::vector<Word> canonical;
@@ -3345,7 +3352,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     const auto priors = [&](std::vector<Candidate>& candidates, const PriorityPosition& world, const InformationView& view) {
         if (value_only || neural_proposals) return; // Mode 3/4 priors were assigned during proposal construction.
         if ((!weighted && !widening) || candidates.size() <= 1) return;
-        SearchStageTimer timing(candidate_work, &CandidateSearchWork::policy);
+        SearchStageTimer timing(candidate_work, &CandidateSearchWork::policy); P57_SCOPE(policy);
         if (config.model) {
             inference_menu.clear();
             const bool grouped = groups_combat(world) && !candidates.front().continuation.empty();
@@ -3670,7 +3677,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     const auto observed_draws = std::span{draws}.first(summary.history_draws);
     std::uint32_t history_cursor = 0, direct_cursor = 0;
     const auto sample_history_pool = [&](int count) {
-        SearchStageTimer timing(candidate_work, &CandidateSearchWork::sampling);
+        SearchStageTimer timing(candidate_work, &CandidateSearchWork::sampling); P57_SCOPE(sampling);
         InformationView replayed({}, observer);
         const int attempts = history_attempts_per_world * count;
         for (int i = 0; i < attempts && worlds.size() < static_cast<std::size_t>(count); ++i) {
@@ -3686,7 +3693,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         initial_widening.clear();
     };
     const auto sample_direct_pool = [&](int count) {
-        SearchStageTimer timing(candidate_work, &CandidateSearchWork::sampling);
+        SearchStageTimer timing(candidate_work, &CandidateSearchWork::sampling); P57_SCOPE(sampling);
         auto sampling = sampling_config;
         if (backend == SearchBackend::ismcts_oracle_hand) {
             // Freeze the opponent's current hand in the proposal only.
@@ -3698,9 +3705,9 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             }
         }
         for (int index = 0; index < count; ++index) {
-            auto image = original;
-            if (!sample_hidden_cards(image, observer, sampling, direct_cursor)
-                    || !admit_world(std::make_unique<PriorityPosition>(image), nullptr)) return false;
+            auto image = [&]{ P57_SCOPE(image_copy); return original; }();
+            if (![&]{ P57_SCOPE(determinize); return sample_hidden_cards(image, observer, sampling, direct_cursor); }()
+                    || !admit_world([&]{ P57_SCOPE(world_init); return std::make_unique<PriorityPosition>(image); }(), nullptr)) return false;
         }
         return true;
     };
@@ -4001,6 +4008,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 frontier_deadline = true;
                 break;
             }
+            P57_SCOPE(forced_step);
             const auto prior_predictions = summary.neural_priors;
             WideningMenu* choices = nullptr;
             std::span<Candidate> active_menu;
@@ -4130,8 +4138,12 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 SearchStageTimer timing(candidate_work, &CandidateSearchWork::tree);
                 if (candidate_work) ++candidate_work->node_visits;
                 const auto key = view.identity(actor);
-                const auto [entry, inserted] = lookup.try_emplace(key, static_cast<Index>(nodes.size()));
+                const auto [entry, inserted] = [&]{ P57_SCOPE(lookup); return lookup.try_emplace(key, static_cast<Index>(nodes.size())); }();
+#ifdef CARDS_P57_PROFILE
+                p57_scope_forced_step.stage=inserted ? p57::novel_step : p57::known_step;
+#endif
                 if (inserted) {
+                    P57_SCOPE(expansion);
                     nodes.push_back({actor});
                     if (selection_options.fpu) selection_options.parent_totals.push_back(0);
                 }
@@ -4152,6 +4164,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 auto visible = choices ? choices->prefix(widening ? widening_width(node.visits) : count) : active_menu;
                 if (information_expansion && step) {
                     if (inserted) {
+                        P57_SCOPE(expansion);
                         if (!path_size) return false;
                         ++information_expansion_stats[2];
                         information_expansion_stats[3] += fresh_policy;
@@ -4188,8 +4201,9 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                     visible = visible.subspan(forced - visible.begin(), 1);
                 }
                 const auto selection = value_only ? SearchSelection::uct : config.selection;
+                { P57_SCOPE(selection);
                 selected = &pick(entry->second, node, edges, edge_directory, visible, selection, observer,
-                                 widening && !choices, selection_options, backups, world, combat_work);
+                                 widening && !choices, selection_options, backups, world, combat_work); }
                 if (choices && entry->second == 0 && !edges[selected->edge].visits) selected_root_keys.push_back(selected->key);
                 if (!edges[selected->edge].visits) ++expanded_edges;
                 path[path_size++] = {entry->second, selected->edge};
@@ -4231,7 +4245,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 else ++choice_work->forced_tree_choices;
             }
             {
-                SearchStageTimer timing(candidate_work, &CandidateSearchWork::apply);
+                SearchStageTimer timing(candidate_work, &CandidateSearchWork::apply); P57_SCOPE(advance);
                 world.apply_legal(move.move);
             }
             ++transitions;
@@ -4260,7 +4274,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                     }
                 }
                 {
-                    SearchStageTimer timing(candidate_work, &CandidateSearchWork::apply);
+                    SearchStageTimer timing(candidate_work, &CandidateSearchWork::apply); P57_SCOPE(advance);
                     world.apply_legal(action);
                 }
                 ++advances;
@@ -4364,6 +4378,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             row.losses += lost == (1 << observer);
             row.draws += lost == 3;
         }
+        { P57_SCOPE(backup);
         for (int i = 0; i < path_size; ++i) {
             const auto [parent, chosen] = path[i];
             ++nodes[parent].visits;
@@ -4372,6 +4387,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             if (selection_options.tuned) selection_options.squares[chosen] += score * score;
             if (selection_options.fpu) selection_options.parent_totals[parent] += score;
         }
+        }
+#ifdef CARDS_P57_PROFILE
+        if (p57::active) ++p57::active->loads[sample];
+#endif
         if (timed_depth) {
             ++timed_depth->trajectories;
             timed_depth->transition_sum += transitions;
@@ -4398,7 +4417,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         summary.search.max_undo = std::max(summary.search.max_undo, static_cast<Word>(world.changes.size()));
         // Reuse this world at its sampled root for its next trajectory.
         {
-            SearchStageTimer timing(candidate_work, &CandidateSearchWork::rollback);
+            SearchStageTimer timing(candidate_work, &CandidateSearchWork::rollback); P57_SCOPE(undo);
             world.restore(0, saved_key);
         }
         if (expansion_cache_limited && iteration + 1 >= world_count) {
@@ -4798,6 +4817,9 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             world_work->gumbel_selected_full += selected_visits >= world_count;
         }
     }
+#ifdef CARDS_P57_PROFILE
+    if (p57::active) p57::active->tree_bytes = nodes.capacity()*sizeof(Node)+edges.capacity()*sizeof(Edge);
+#endif
     if (expansion_leaf) {
         for (std::size_t i=0;i<expansion_stats.size();++i)
             if (expansion_stats[i]) config.model->expansion_leaf_stats[i].fetch_add(expansion_stats[i],std::memory_order_relaxed);
