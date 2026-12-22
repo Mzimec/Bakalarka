@@ -2351,6 +2351,60 @@ bool PooledInference::predict_information(const PooledModel& model, const Priori
     if (!model.information_cache || model.expansion_leaf_mode<3 || menu.empty()
             || cards_native_model_schema(&model)!=5 || model.external_forward || model.sparse_forward
             || model.replay_visitor || model.incremental_measure || model.feature_cache_measure) return false;
+    // Lightweight entries are local to this search and contain only the exact
+    // viewer/action prefix. Full verification always uses the original path.
+    const char* light = std::getenv("CARDS_INFORMATION_CACHE_LIGHT");
+    if (light && std::strcmp(light, "1") == 0 && !model.information_cache_verify) {
+        const auto record = [&](std::size_t field) {
+            model.information_cache_stats[field].fetch_add(1, std::memory_order_relaxed);
+        };
+        record(0);
+        const auto found = cache.entries.find(key);
+        const bool existing = found != cache.entries.end();
+        if (existing && entity_workspace) {
+            const auto& entry = found->second;
+            ExactInferenceInput prefix;
+            prefix.compare(entry.input);
+            prefix.add(viewer);
+            prefix.add(canonical_actions.size());
+            for (auto k : canonical_actions) prefix.i32(k);
+            if (prefix.complete() && entry.logits.size() == menu.size()) {
+                logits = entry.logits;
+                value = entry.value;
+                entity_workspace->prediction.states.clear();
+                entity_workspace->failure = LeafInferenceStatus::ok;
+                record(1);
+                return true;
+            }
+            record(2);
+            model.information_cache_mismatches[0].fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!predict_entities_impl(model,position,viewer,knowledge,menu,logits,value,history,entity_workspace,
+                false,nullptr,false,nullptr,nullptr,neural_default_forward)) return false;
+        if (existing) return true;
+        if (cache.saturated) { record(4); return true; }
+        if (!std::isfinite(value) || std::abs(value)>1.
+                || !std::ranges::all_of(logits,[](double x) { return std::isfinite(x); })) return false;
+        ExactInferenceInput prefix;
+        prefix.capture(cache.scratch);
+        prefix.add(viewer);
+        prefix.add(canonical_actions.size());
+        for (auto k : canonical_actions) prefix.i32(k);
+        const auto captured = prefix.captured();
+        const auto bytes = captured.size() + logits.size()*sizeof(double)
+            + sizeof(InformationInferenceCache::Entry) + 128;
+        if (bytes <= InformationInferenceCache::byte_limit-cache.bytes) {
+            cache.entries.emplace(key, InformationInferenceCache::Entry{
+                {captured.begin(),captured.end()},logits,value,{}});
+            cache.bytes += bytes;
+            record(3);
+            model.information_cache_stats[7].fetch_add(bytes,std::memory_order_relaxed);
+        } else {
+            cache.saturated = true;
+            record(4);
+        }
+        return true;
+    }
     // Experimental: exact verification remains the default and overrides fast hits.
     const char* fast = std::getenv("CARDS_INFORMATION_CACHE_FAST");
     if (fast && std::strcmp(fast, "1") == 0 && !model.information_cache_verify
