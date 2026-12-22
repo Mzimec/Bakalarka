@@ -34,6 +34,7 @@ public:
 
     void doubles(std::span<const double> values) {
         const DiagnosticScope diagnostic(*this, "doubles", values.size());
+        if (equal_ && !output_ && diagnostic.field == 7) diagnose_doubles(values);
         add(values.size());
         // One 64-bit occupancy mask per 64 values, followed by their exact
         // nonzero bit patterns. Negative zero and NaN payloads are preserved.
@@ -100,6 +101,40 @@ public:
     }
 
 private:
+    // Independent read-only decoder: never changes the equality cursor.
+    void diagnose_doubles(std::span<const double> values) const {
+        static const bool enabled = std::getenv("CARDS_EXACT_INPUT_DIAGNOSTICS") != nullptr;
+        if (!enabled) return;
+        auto pos = cursor_;
+        auto read_word = [&](std::uint64_t& word) {
+            if (pos > input_.size() || input_.size()-pos < sizeof(word)) return false;
+            std::memcpy(&word, input_.data()+pos, sizeof(word));
+            pos += sizeof(word);
+            return true;
+        };
+        std::uint64_t count=0;
+        if (!read_word(count) || count != values.size()) return;
+        std::size_t differences=0;
+        for (std::size_t start=0; start<values.size(); start+=64) {
+            std::uint64_t mask=0;
+            if (!read_word(mask)) return;
+            const auto n=std::min<std::size_t>(64,values.size()-start);
+            if (n<64 && mask>>n) return;
+            for (std::size_t i=0; i<n; ++i) {
+                std::uint64_t saved=0;
+                if ((mask & (std::uint64_t{1}<<i)) && !read_word(saved)) return;
+                const auto current=std::bit_cast<std::uint64_t>(values[start+i]);
+                if (saved==current) continue;
+                if (++differences<=32)
+                    std::fprintf(stderr,"exact-feature index=%zu row139=%zu col139=%zu cached=%.17g current=%.17g\n",
+                        start+i,(start+i)/139,(start+i)%139,
+                        std::bit_cast<double>(saved),values[start+i]);
+            }
+        }
+        if (differences)
+            std::fprintf(stderr,"exact-feature total=%zu count=%zu\n",differences,values.size());
+    }
+
     // Opt-in diagnostic only: no change to cache admission or equality.
     struct DiagnosticScope {
         ExactInferenceInput& owner;
