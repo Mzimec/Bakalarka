@@ -10,6 +10,8 @@
 #include "../engine/priority_state.hpp"
 
 #include <cmath>
+#include <algorithm>
+#include <tuple>
 #include <bit>
 #include <cstring>
 #include <limits>
@@ -772,9 +774,25 @@ struct EntityEncoder {
             globals[2] = p.actor() == viewer ? one : 0.;
             if (boundary == Decision::starter) globals[1] = 0.;
         }
+        // Order visible cards by observable features, not determinization slots.
+        // Equal keys retain slot order; exact input verification remains mandatory.
+        std::array<int, cards_capacity> ordered_slots{};
+        std::size_t ordered_count = 0;
         for (int slot = 0; slot < f[card_count]; ++slot) {
+            if (view.node(slot)[0]) ordered_slots[ordered_count++] = slot;
+        }
+        const auto key = [&](int slot) {
+            return std::tuple{code(p.zone_of(slot)), p.controller_of(slot),
+                p.definition_id(slot), view.node(slot), f[p.layout.counters + slot]};
+        };
+        std::sort(ordered_slots.begin(), ordered_slots.begin() + ordered_count,
+            [&](int lhs, int rhs) {
+                const auto left = key(lhs), right = key(rhs);
+                return left == right ? lhs < rhs : left < right;
+            });
+        for (std::size_t order = 0; order < ordered_count; ++order) {
+            const int slot = ordered_slots[order];
             const auto& node = view.node(slot);
-            if (!node[0]) continue;
             const auto zone = code(p.zone_of(slot)) - code(Zone::hand);
             const auto definition = p.definition_id(slot);
             const auto& entry = card_entities[model.schema - 2][definition];
@@ -877,7 +895,8 @@ struct EntityEncoder {
                 }
             }
         }
-        for (int slot = 0; slot < f[card_count]; ++slot) {
+        for (std::size_t order = 0; order < ordered_count; ++order) {
+            const int slot = ordered_slots[order];
             if (const int from = entity(slot); from >= 0) {
                 relation(0, from, entity(f[p.layout.attached + slot] - 1));
                 if (boundary != Decision::blockers) relation(1, from, entity(f[p.layout.blocking + slot] - 1));
