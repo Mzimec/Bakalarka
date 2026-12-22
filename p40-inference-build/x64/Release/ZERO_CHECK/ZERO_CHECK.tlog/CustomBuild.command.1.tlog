@@ -1,0 +1,10 @@
+^C:\USERS\STEPA\DOCUMENTS\BAKALARKA\BAKALARKA\P40-INFERENCE-BUILD\CMAKEFILES\05ADB06608894CA7B4635C58F70A40D0\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SC:/Users/stepa/Documents/Bakalarka/Bakalarka/Cards/native -BC:/Users/stepa/Documents/Bakalarka/Bakalarka/p40-inference-build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file C:/Users/stepa/Documents/Bakalarka/Bakalarka/p40-inference-build/CardsNative.sln
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

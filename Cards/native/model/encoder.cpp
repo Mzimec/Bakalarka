@@ -426,7 +426,7 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
             std::uint32_t flags = 0;
             model->dynamic_decks = model->schema >= 6;
             model->factorized_requirements = model->schema == 7;
-            if (!file.read(reinterpret_cast<char*>(&flags), sizeof(flags)) || flags > (model->dynamic_decks ? 127u : 1u)
+            if (!file.read(reinterpret_cast<char*>(&flags), sizeof(flags)) || flags > (model->dynamic_decks ? 255u : 1u)
                     || ((flags & 8u) && !(flags & 1u))) return nullptr;
             if (model->schema >= 8) {
                 std::uint32_t schema = 0, pooling = 0;
@@ -445,7 +445,10 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
                     model->mean_entity_groups = true;
                 }
             }
-            if ((flags & 112u) && !model->factorized_requirements) return nullptr;
+            if ((flags & 240u) && !model->factorized_requirements) return nullptr;
+            // Keep the ID control free of derived deck/live mechanical semantics.
+            if ((flags & 128u) && (flags & 6u) != 6u) return nullptr;
+            model->identity_semantics = (flags & 128u) != 0;
             model->skip_untap_features = (flags & 16u) != 0;
             model->compound_move_features = (flags & 32u) != 0;
             model->pregame_features = (flags & 64u) != 0;
@@ -534,6 +537,14 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
         w.value_bias = *consume(1);
         if (model->schema == 4) w.argument_tree = consume(hidden * hidden);
         if (model->schema != 1) cards::detail::prepare_entity_model(*model);
+#if defined(CARDS_INFERENCE_MIXED_MODE) && CARDS_INFERENCE_MIXED_MODE != 0
+        if (cards_native_model_schema(model.get()) == 5 && hidden == 32
+                && !cards_native_model_set_mixed_projection(model.get(), CARDS_INFERENCE_MIXED_MODE)) return nullptr;
+#endif
+#if defined(CARDS_INFERENCE_REUSE) && CARDS_INFERENCE_REUSE
+        if (cards_native_model_schema(model.get()) == 5
+                && !cards_native_model_configure_reuse(model.get(),CARDS_INFERENCE_REUSE,0,0)) return nullptr;
+#endif
         return model.release();
     } catch (...) {
         return nullptr;

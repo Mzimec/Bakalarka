@@ -14,6 +14,7 @@
 #include "completed_q.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <new>
@@ -1526,17 +1527,19 @@ std::vector<std::vector<std::size_t>> rank_combat_declarations(const PriorityPos
 void collect_combat_plans(std::vector<Candidate>& menu, const PriorityPosition& world,
                           const InformationView& view, PlanDirectory& plans, bool score_options,
                           std::uint32_t seed, CombatMenuBudget budget, CandidateSearchWork* work = nullptr,
-                          const std::map<ActionKey, double>* neural_scores = nullptr) {
+                          const std::map<ActionKey, double>* neural_scores = nullptr, bool subset = false) {
     SearchStageTimer timing(work, &CandidateSearchWork::combat);
     score_options &= !budget.random_only && !neural_scores;
     const bool rank_candidates = budget.exploration != 0;
     constexpr auto proposal_limit = ranked_combat_proposals;
     std::vector<std::vector<Candidate>> groups;
     world.enumerate_declaration([&](PriorityAction action) {
+        const auto key = view.action(world, action);
+        if (subset && neural_scores && !neural_scores->contains(key)) return;
         if (groups.empty() || groups.back().front().move.card != action.card) groups.emplace_back();
         Candidate& option = groups.back().emplace_back();
         option.move = action;
-        option.key = view.action(world, action);
+        option.key = key;
         if (neural_scores) option.compound_score = neural_scores->at(option.key);
         else if (score_options) option.compound_score = world.prior_score(action);
     });
@@ -2764,7 +2767,27 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         double value_scale, double puct_multiplier, bool strict_neural, int candidate_mode,
                         const RootCalibrationOptions* calibration,
                         std::vector<RootCalibrationRow>* calibration_rows,
-                        std::vector<double>* improved_policy) {
+                        std::vector<double>* improved_policy, NativeValuePathObserver path_observer, int path_stride,
+                        const PooledModel* path_model, const PooledModel* label_model,
+                        NativeValueDistillationObserver label_observer, NativeRootWorldWork* world_work,
+                        NativeMenuWidthWork* menu_width_work, int prefilter_cap, NativePrefilterWork* prefilter_work,
+                        NativeTimedDepthWork* timed_depth) {
+    const auto record_width = [](auto& buckets, std::size_t width) {
+        const auto i = width <= 1 ? 0 : width <= 4 ? 1 : width <= 8 ? 2 : width <= 16 ? 3
+            : width <= 32 ? 4 : width <= 64 ? 5 : width <= 128 ? 6 : 7;
+        ++buckets[i].menus;
+        buckets[i].candidates += width;
+    };
+    if (menu_width_work) *menu_width_work = {};
+    if (prefilter_work) *prefilter_work = {};
+    if ((prefilter_cap || prefilter_work) && (!strict_neural || (candidate_mode != 4 && candidate_mode != 6)
+            || (prefilter_cap && (prefilter_cap < 2 || prefilter_cap > 64)))) return false;
+    const auto* diagnostic_model = path_model ? path_model : config.model;
+    const bool observe_values = path_observer || label_observer;
+    if (label_observer && (!label_model || !path_model || path_observer)) return false;
+    if (observe_values && (path_stride < 1 || !config.model || strict_neural || deadline
+            || (backend != SearchBackend::ismcts_final_neural_bounded
+                && !(label_observer && backend == SearchBackend::ismcts_bounded_value)))) return false;
     if (improved_policy) {
         improved_policy->clear();
         if (!strict_neural || !rows || !plan) return false;
@@ -2772,12 +2795,19 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     // 0: legacy ranked; 1: atomic; 2: sampled; 3: neural compound slate;
     // 4: same neural slate with an explicit basic-land mana abstraction.
     // 5/6 legacy, 7/8 Q20, 9/10 combined-zero: root-only over mode 0/4.
-    if (candidate_mode < 0 || candidate_mode > 10 || (candidate_mode && !strict_neural)) return false;
+    if (!valid_root_mode(candidate_mode) || (candidate_mode && !strict_neural)) return false;
     const int root_mode = candidate_mode;
-    const bool gumbel_root = root_mode >= 5;
+    const bool gumbel_root = gumbel_root_mode(root_mode);
+    const bool cap_atomic_root = capped_atomic_root(root_mode);
+    if (atomic_root_mode(root_mode)) {
+        if (deadline || choice_budget || exploration || paired || improved_policy
+                || candidate_options.internal_random_width
+                || (!cap_atomic_root && candidate_options.root_random_width)) return false;
+        candidate_mode = 1; // identical full atomic internal policy in all P38 lanes
+    }
     if (gumbel_root) {
         // Fixed-iteration, evaluation-only; do not combine match presets with overrides.
-        if (deadline || choice_budget || exploration || paired || (root_mode > 6 && calibration)) return false;
+        if (deadline || choice_budget || exploration || paired || (root_mode > 6 && !atomic_root_mode(root_mode) && calibration)) return false;
         candidate_mode = gumbel_base_mode(root_mode);
     }
     const bool neural_proposals = candidate_mode >= 3;
@@ -2869,25 +2899,212 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             position.fields[turn], position.fields[phase], code(position.current_decision()),
             menu_size, summary.neural_priors, summary.neural_values};
     };
+    // Do not change the leaf definition to share a forward. A policy evaluation
+    // sees the actor *before* moving; the evaluator sees the observer *after*
+    // moving/settling. Admit a memo hit only for the exact same world + input.
+    struct ValueMemo {
+        struct Entry {
+            const PriorityPosition* world = nullptr;
+            const GameDeckProfiles* decks = nullptr;
+            std::uint64_t key = 0;
+            Word viewer = no_target;
+            std::vector<Word> fields;
+            SearchKnowledge knowledge{};
+            PublicHistorySummary history{};
+            double value = 0.;
+            bool policy = false;
+        };
+        explicit ValueMemo(const PooledModel& m) : model(m) {}
+        ~ValueMemo() {
+            for (std::size_t i=0;i<stats.size();++i)
+                if (stats[i]) model.value_memo_stats[i].fetch_add(stats[i],std::memory_order_relaxed);
+        }
+        Entry& slot(const PriorityPosition& world, Word viewer) {
+            const auto stride = std::max<std::size_t>(1,world.fields.size()*sizeof(Word));
+            // 64 slots or fewer, at most 4MiB of dynamic-field payload.
+            const auto count = std::max<std::size_t>(1,std::min<std::size_t>(64, (4u<<20)/stride));
+            return entries[(world.key ^ (world.key>>32) ^ (std::uintptr_t(&world)>>4) ^ viewer)%count];
+        }
+        std::optional<double> find(const PriorityPosition& world, Word viewer, const InformationView& view) {
+            ++stats[0];
+            const auto& e=slot(world,viewer);
+            if (e.world!=&world || e.decks!=world.deck_profiles.get() || e.key!=world.key || e.viewer!=viewer
+                    || e.fields!=world.fields || std::memcmp(&e.knowledge,&view.encoder_knowledge(),sizeof(SearchKnowledge))
+                    || std::memcmp(&e.history,&view.public_features,sizeof(PublicHistorySummary))) return {};
+            ++stats[1];
+            stats[2]+=e.policy;
+            return e.value;
+        }
+        void put(const PriorityPosition& world, Word viewer, const InformationView& view, double v, bool policy) {
+            if (!std::isfinite(v) || std::abs(v)>1. || world.fields.size()*sizeof(Word)>(4u<<20)/64) return;
+            auto& e=slot(world,viewer);
+            e.world=&world; e.decks=world.deck_profiles.get(); e.key=world.key; e.viewer=viewer;
+            e.fields=world.fields; e.knowledge=view.encoder_knowledge(); e.history=view.public_features;
+            e.value=v; e.policy=policy;
+            ++stats[policy ? 4 : 3];
+        }
+        const PooledModel& model;
+        std::array<Entry,64> entries{};
+        // requests, hits, policy hits, value stores, policy stores, verified, failures
+        std::array<std::uint64_t,7> stats{};
+    };
+    const bool scope = strict_neural && candidate_mode == 4;
+    // This is a different search frontier, not an exact inference-cache shortcut.
+    // Modes 1/2 retain the physical menu frontier. Modes 3/4 stop on the
+    // first globally novel decision information set, independent of menu caching.
+    const int expansion_leaf = config.model ? config.model->expansion_leaf_mode : 0;
+    const bool information_expansion = expansion_leaf >= 3;
+    const int frontier_limit = config.model ? config.model->information_frontier_steps : 0;
+    if (frontier_limit && (!information_expansion || frontier_limit<1 || frontier_limit>1024)) return false;
+    std::array<std::uint64_t,10> frontier_stats{};
+    const bool expansion_root_view = expansion_leaf == 2 || expansion_leaf == 4;
+    if (expansion_leaf && (!scope || root_mode != 4 || !candidate_options.cache_menus
+            || config.model->policy_depth != -1 || config.model->internal_policy_width
+            || config.model->value_memo_mode == 2 || config.model->external_forward
+            || config.model->sparse_forward || config.model->replay_visitor
+            || config.model->incremental_measure || config.model->feature_cache_measure
+            || candidate_work || neural_work || observe_values || leaf_observer || embedding_observer
+            || forward_options != neural_default_forward || prefilter_cap || prefilter_work
+            || paired || choice_budget)) return false;
+    std::array<std::uint64_t,7> expansion_stats{};
+    // searches, nodes (including roots), novel nodes, novel with policy,
+    // same-actor separate, policy on known nodes, policy on forced menus, root policy
+    std::array<std::uint64_t,8> information_expansion_stats{};
+    if (config.model && config.model->information_cache && !information_expansion) return false;
+    auto information_cache = information_expansion && config.model->information_cache
+        ? std::make_unique<InformationInferenceCache>() : nullptr;
+    const int internal_width = scope ? config.model->internal_policy_width : 0;
+    const int policy_depth = scope ? config.model->policy_depth : -1;
+    if (prefilter_cap && (internal_width || policy_depth>=0)) return false;
+    // No observer must read stale borrowed state embeddings on cache hits.
+    const bool memo_enabled = scope && config.model->value_memo_mode && !candidate_work && !neural_work
+        && !leaf_observer && !embedding_observer && !observe_values && !config.model->external_forward
+        && !config.model->sparse_forward && !config.model->replay_visitor
+        && !config.model->incremental_measure && !config.model->feature_cache_measure
+        && forward_options == neural_default_forward;
+    auto memo = memo_enabled ? std::make_unique<ValueMemo>(*config.model) : nullptr;
+    const auto predict_value = [&](PooledInference& target, const PriorityPosition& world,
+                                    Word viewer, const InformationView& view) {
+        const auto hit = memo ? memo->find(world,viewer,view) : std::optional<double>{};
+        if (hit && !config.model->value_memo_verify) {
+            target.value=*hit;
+            return true;
+        }
+        const bool ok=target.predict(*config.model,world,viewer,view.encoder_knowledge(),{},
+                                    &view.public_features,candidate_work,forward_work,forward_options);
+        if (hit) {
+            ++memo->stats[5];
+            if (!ok || std::memcmp(&target.value,&*hit,sizeof(double))) {
+                ++memo->stats[6];
+                reject_neural(2,LeafInferenceStatus::forward_rejected,world,viewer,0);
+            }
+        } else if (ok && memo) memo->put(world,viewer,view,target.value,false);
+        return ok;
+    };
     using ProposalScores = std::map<ActionKey, double>;
     ProposalScores root_proposal_scores;
+    std::set<ActionKey> root_full_proposal_keys;
     const auto predict_proposals = [&](const PriorityPosition& world, const InformationView& view,
-                                       const std::vector<Candidate>& candidates) {
+                                       const std::vector<Candidate>& candidates, bool root = false, int step = 0) {
+        const int cap = root ? prefilter_cap : (prefilter_cap ? prefilter_cap : internal_width);
         ProposalScores logits;
         std::map<ActionKey, PriorityAction> atomic;
         const auto add = [&](PriorityAction move) { atomic.try_emplace(view.action(world, move), move); };
         if (groups_combat(world)) world.enumerate_declaration(add);
         else for (const auto& candidate : candidates) add(candidate.move);
-        if (atomic.size() <= 1) {
+        const bool declaration = groups_combat(world);
+        const auto before = atomic.size();
+        if (root && cap) {
+            for (const auto& [key, move] : atomic) root_full_proposal_keys.insert(key);
+        }
+        std::size_t required = 0;
+        if (cap && before > static_cast<std::size_t>(cap)) {
+            SearchStageTimer timing(candidate_work, &CandidateSearchWork::filtering);
+            // Rank by seeded random priority on observable coordinates. Equal
+            // information sets/seed give the same order, independent of hidden
+            // cards and the requested cap. No material or card strength score.
+            const auto context = view.identity(world.actor());
+            std::vector<std::pair<std::uint64_t, ActionKey>> order;
+            order.reserve(before);
+            for (const auto& [key, move] : atomic) {
+                Digest random = context;
+                random.add(std::bit_cast<Word>(config.seed ^ 0x7d36fbd1U));
+                for (Word w : key) random.add(w);
+                const auto bits = random.first ^ std::rotl(random.second, 31);
+                order.emplace_back(random_word(bits >> 32, std::bit_cast<Word>(static_cast<std::uint32_t>(bits))), key);
+            }
+            std::ranges::sort(order);
+            std::set<ActionKey> keep;
+            std::set<Word> represented;
+            for (const auto& [priority, key] : order) {
+                const auto move = atomic.at(key);
+                if (declaration && move.kind == code(ActionKind::skip_combat_card)) {
+                    keep.insert(key);
+                    represented.insert(key[1]);
+                } else if (!declaration && move.kind == code(ActionKind::pass)) keep.insert(key);
+            }
+            if (declaration) {
+                // A forced blocker may have no legal skip. Keep one uniform
+                // option for that card. Never construct an incomplete macro.
+                for (const auto& [priority, key] : order) {
+                    if (represented.insert(key[1]).second) keep.insert(key);
+                }
+            }
+            required = keep.size();
+            // Do not turn a nontrivial declaration into a forced all-skip
+            // plan just because mandatory per-card choices exhaust the cap.
+            // Retain at least one randomly ordered additional component.
+            if (declaration && required < before) ++required;
+            const auto limit = std::max(required, static_cast<std::size_t>(cap));
+            for (const auto& [priority, key] : order) {
+                if (keep.size() >= limit) break;
+                keep.insert(key);
+            }
+            if (candidate_work) candidate_work->discarded_candidates += before - keep.size();
+            std::erase_if(atomic, [&](const auto& row) { return !keep.contains(row.first); });
+        }
+        if (prefilter_work) {
+            auto& w = *prefilter_work;
+            if (root) { w.root_before = before; w.root_after = atomic.size(); w.root_required = required; }
+            ++w.menus;
+            w.before += before;
+            w.after += atomic.size();
+            w.required += required;
+            w.binding_menus += atomic.size() < before;
+            const bool overflow = cap && atomic.size() > static_cast<std::size_t>(cap);
+            w.overflow_menus += overflow;
+            if (declaration) {
+                ++w.combat_menus;
+                w.combat_before += before;
+                w.combat_after += atomic.size();
+                w.combat_overflow_menus += overflow;
+            }
+        }
+        if (atomic.size() <= 1 || (!root && policy_depth >= 0 && step > policy_depth)) {
             for (const auto& [key, move] : atomic) logits.emplace(key, 0.0);
             return logits;
         }
         std::vector<PriorityAction> actions;
         actions.reserve(atomic.size());
         for (const auto& [key, move] : atomic) actions.push_back(move);
+        if (prefilter_work) {
+            ++prefilter_work->policy_calls;
+            prefilter_work->policy_rows += actions.size();
+        }
         SearchStageTimer timing(candidate_work, &CandidateSearchWork::policy);
-        if (!inference->predict(*config.model, world, world.actor(), view.encoder_knowledge(), actions,
-                                &view.public_features, candidate_work, forward_work, forward_options)) {
+        bool predicted;
+        if (information_cache) {
+            std::vector<Word> canonical;
+            canonical.reserve(atomic.size()*ActionKey{}.size());
+            for (const auto& [key, move] : atomic) canonical.insert(canonical.end(),key.begin(),key.end());
+            const auto key=view.identity(world.actor());
+            predicted=inference->predict_information(*config.model,world,world.actor(),view.encoder_knowledge(),
+                actions,&view.public_features,*information_cache,{key.first,key.second},canonical);
+        } else {
+            predicted=inference->predict(*config.model, world, world.actor(), view.encoder_knowledge(), actions,
+                                &view.public_features, candidate_work, forward_work, forward_options);
+        }
+        if (!predicted) {
             reject_neural(1, inference->failure_stage(), world, world.actor(), static_cast<int>(actions.size()));
         }
         if (inference->logits.size() != actions.size()) {
@@ -2902,15 +3119,22 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             logits.emplace(key, logit);
         }
         ++summary.neural_priors;
+        if (memo && config.model->value_memo_mode==2 && world.actor()==observer)
+            memo->put(world,observer,view,inference->value,true);
         return logits;
     };
     const auto build_neural_menu = [&](std::vector<Candidate>& candidates, PriorityPosition& world,
                                        const InformationView& view, const ProposalScores& logits,
-                                       CombatMenuBudget combat, bool add_payments) {
+                                       CombatMenuBudget combat, bool add_payments, bool internal = false) {
+        const bool reduced = prefilter_cap || (internal && internal_width);
+        if (reduced) {
+            std::erase_if(candidates, [&](const auto& row) { return !logits.contains(row.key); });
+        }
         if (candidates.empty()) return;
         const bool declaration = groups_combat(world);
         if (declaration) {
-            collect_combat_plans(candidates, world, view, plans, false, config.seed, combat, candidate_work, &logits);
+            collect_combat_plans(candidates, world, view, plans, false, config.seed, combat, candidate_work, &logits,
+                                 reduced);
             // Single-card declarations keep the original atomic menu.
             for (auto& row : candidates) {
                 row.compound_score = logits.at(view.action(world, row.move));
@@ -3001,10 +3225,11 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         prepare_ranked_menu(root_widening, position, root_view, nullptr);
     } else {
         collect_request_menu(root_menu, position, root_view, full_menu, ranked_requests, config.seed, candidate_work);
+        if (menu_width_work) menu_width_work->root_atomic_width = root_menu.size();
         if (neural_proposals) {
             // Infer only on the observer's real information set. Reuse these
             // logits for all admitted worlds, never re-rank from hidden cards.
-            root_proposal_scores = predict_proposals(position, root_view, root_menu);
+            root_proposal_scores = predict_proposals(position, root_view, root_menu, true);
             auto scratch = position;
             build_neural_menu(root_menu, scratch, root_view, root_proposal_scores, root_combat_budget, plan != nullptr);
         } else if (groups_combat(position)) {
@@ -3219,7 +3444,9 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     };
     const auto rollout = rollout_options(backend);
     const bool final_only = final_leaf_backend(backend);
-    if (final_only && static_cast<std::int64_t>(config.iterations) * (config.depth + config.settlement_steps
+    if (frontier_limit && !final_only) return false;
+    const int traversal_limit = frontier_limit ? frontier_limit : config.depth + config.settlement_steps;
+    if (final_only && static_cast<std::int64_t>(config.iterations) * (traversal_limit
             + rollout.steps * rollout.samples) > std::numeric_limits<std::int32_t>::max()) return false;
     RolloutStatistics local_work{};
     std::int64_t advances = proof_advances;
@@ -3237,16 +3464,81 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         && backend != SearchBackend::ismcts_bounded_prior
         && backend != SearchBackend::ismcts_greedy_playout
         && (!final_only || backend == SearchBackend::ismcts_final_neural_value || bounded);
+    // Extra predictions use private scratch, never the active search inference or
+    // its counters. A different diagnostic model also re-encodes final leaves;
+    // only the behavior model's prediction is backed up.
+    const auto path_inference = observe_values ? std::make_unique<PooledInference>() : nullptr;
+    const auto label_inference = label_observer ? std::make_unique<PooledInference>() : nullptr;
+    std::vector<double> path_inputs;
+    const auto emit_path = [&](ValuePathStage stage, const PriorityPosition& world, const PooledInference& pred,
+                               LeafInferenceStatus status, int iteration, int sample, int depth, int edge,
+                               int action_kind, int atomic_advances, const InformationView* label_view = nullptr) {
+        if (status == LeafInferenceStatus::ok && !std::isfinite(pred.value))
+            status = LeafInferenceStatus::nonfinite_value;
+        auto embedding = status == LeafInferenceStatus::ok ? pred.state_embedding() : std::span<const double>{};
+        auto global_width = status == LeafInferenceStatus::ok ? pred.copy_state_inputs(path_inputs) : 0;
+        if (status == LeafInferenceStatus::ok && (embedding.empty() || !global_width)) {
+            status = LeafInferenceStatus::forward_rejected;
+            embedding = {};
+        }
+        const bool ok = status == LeafInferenceStatus::ok;
+        const NativeValuePathSample row{{world.fields[turn], world.fields[phase], code(world.current_decision()),
+            observer, world.actor(), diagnostic_root_id, position.fields[turn], position.fields[phase],
+            code(position.current_decision()), iteration, sample, depth, edge, status,
+            world.material_value(observer), ok ? pred.value : 0., embedding.data(), embedding.size()},
+            stage, action_kind, atomic_advances, ok ? path_inputs.data() : nullptr,
+            ok ? path_inputs.size() : 0, ok ? global_width : 0};
+        if (path_observer) path_observer(leaf_context, &row);
+        if (label_observer) {
+            auto teacher_status = LeafInferenceStatus::terminal_state;
+            double teacher_value = 0.;
+            if (!world.fields[lost_players]) {
+                // Both encoders consume the exact same observer-relative view.
+                // No value used for the diagnostic enters selection or backup.
+                const bool predicted = label_view && label_inference->predict(*label_model, world,
+                    observer, label_view->encoder_knowledge(), {}, &label_view->public_features,
+                    nullptr, nullptr, forward_options);
+                teacher_status = !label_view ? LeafInferenceStatus::unsupported_request
+                    : predicted ? LeafInferenceStatus::ok : label_inference->failure_stage();
+                if (predicted && !std::isfinite(label_inference->value))
+                    teacher_status = LeafInferenceStatus::nonfinite_value;
+                if (teacher_status == LeafInferenceStatus::ok) teacher_value = label_inference->value;
+            }
+            const NativeValueDistillationSample paired{row, teacher_status, teacher_value};
+            label_observer(leaf_context, &paired);
+        }
+    };
+    const auto extra_path = [&](ValuePathStage stage, const PriorityPosition& world, const InformationView& view,
+                                int iteration = -1, int sample = -1, int depth = 0, int edge = -1,
+                                int action_kind = -1, int atomic_advances = 0) {
+        if (!observe_values || (label_observer && stage != ValuePathStage::live_search
+                && stage != ValuePathStage::final_leaf)) return;
+        auto status = LeafInferenceStatus::terminal_state;
+        if (!world.fields[lost_players]) {
+            const bool ok = stage == ValuePathStage::live_export
+                ? path_inference->predict_export_board(*diagnostic_model, world, config.knowledge,
+                    history ? &history->view.public_features : nullptr)
+                : path_inference->predict(*diagnostic_model, world, observer, view.encoder_knowledge(), {},
+                    &view.public_features, nullptr, nullptr, forward_options);
+            status = ok ? LeafInferenceStatus::ok : path_inference->failure_stage();
+        }
+        emit_path(stage, world, *path_inference, status, iteration, sample, depth, edge, action_kind, atomic_advances, &view);
+    };
     const auto evaluate = [&](PriorityPosition& world, const InformationView& view, Word previous_choice,
                               int diagnostic_iteration = -1, int diagnostic_world = -1,
-                              int diagnostic_depth = 0, int diagnostic_edge = -1) {
-        if (world.fields[lost_players]) return terminal_reward(world.fields[lost_players], observer);
+                              int diagnostic_depth = 0, int diagnostic_edge = -1,
+                              bool observe_path = false, int path_action = -1, int path_advances = 0) {
+        if (world.fields[lost_players]) {
+            if (observe_path) emit_path(ValuePathStage::final_leaf, world, *path_inference,
+                LeafInferenceStatus::terminal_state, diagnostic_iteration, diagnostic_world,
+                diagnostic_depth, diagnostic_edge, path_action, path_advances, &view);
+            return terminal_reward(world.fields[lost_players], observer);
+        }
         double score;
         if (neural_value) {
             SearchStageTimer timing(candidate_work, &CandidateSearchWork::value);
             const bool supported = config.model->schema >= 2 || world.current_decision() == Decision::priority;
-            const bool predicted = supported && inference->predict(*config.model, world, observer, view.encoder_knowledge(), {},
-                                         &view.public_features, candidate_work, forward_work, forward_options);
+            const bool predicted = supported && predict_value(*inference, world, observer, view);
             const bool finite = predicted && std::isfinite(inference->value);
             if (embedding_observer && diagnostic_iteration >= 0) {
                 const auto status = !supported ? LeafInferenceStatus::unsupported_request
@@ -3260,6 +3552,13 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                     world.material_value(observer), finite ? inference->value : 0., embedding.data(), embedding.size()};
                 embedding_observer(leaf_context, &sample);
             }
+            if (observe_path && diagnostic_model != config.model)
+                extra_path(ValuePathStage::final_leaf, world, view, diagnostic_iteration, diagnostic_world,
+                           diagnostic_depth, diagnostic_edge, path_action, path_advances);
+            else if (observe_path) emit_path(ValuePathStage::final_leaf, world, *inference,
+                !supported ? LeafInferenceStatus::unsupported_request : !predicted ? inference->failure_stage()
+                    : !finite ? LeafInferenceStatus::nonfinite_value : LeafInferenceStatus::ok,
+                diagnostic_iteration, diagnostic_world, diagnostic_depth, diagnostic_edge, path_action, path_advances, &view);
             if (finite) {
                 ++summary.neural_values;
                 score = inference->value;
@@ -3318,7 +3617,11 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 if (groups_combat(*world)) {
                     world->enumerate_declaration([&](PriorityAction move) { keys.insert(view.action(*world, move)); });
                 } else for (const auto& row : menu) keys.insert(row.key);
-                if (keys.size() != root_proposal_scores.size() || !std::ranges::all_of(keys,
+                if (prefilter_cap) {
+                    // Verify the *entire* observed legal menu, not merely the
+                    // retained subset; reuse the live root logits verbatim.
+                    if (keys != root_full_proposal_keys) return false;
+                } else if (keys.size() != root_proposal_scores.size() || !std::ranges::all_of(keys,
                         [&](const auto& key) { return root_proposal_scores.contains(key); })) return false;
                 build_neural_menu(menu, *world, view, root_proposal_scores, root_combat_budget, plan != nullptr);
             } else if (groups_combat(*world)) {
@@ -3429,6 +3732,17 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     if (worlds.empty() && !sample_direct_pool(config.worlds)) return false;
     if (diagnostics) describe_belief(original, 1 - observer, tracked_definition, worlds, *diagnostics);
     const auto world_count = static_cast<Word>(worlds.size());
+    if (world_work && (fresh_world || paired || backend == SearchBackend::ismcts_uct_paired || world_count < 1 || world_count > 64))
+        return false;
+    std::array<int, 64> world_loads{};
+
+    if (label_observer) extra_path(ValuePathStage::live_search, position, root_view);
+    if (path_observer) {
+        extra_path(ValuePathStage::live_export, position, root_view);
+        extra_path(ValuePathStage::live_search, position, root_view);
+        for (int sample = 0; sample < world_count; ++sample)
+            extra_path(ValuePathStage::sampled_root, *worlds[sample], initial_views[sample], -1, sample);
+    }
     if (paired) {
         paired->report.worlds = world_count;
         if (tracked_definition) {
@@ -3443,6 +3757,36 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         }
     }
     if (config.model) priors(root_menu, position, root_view);
+    // P38: a controlled neural Top-W root-only prefilter, after belief
+    // admission. All lanes have the same canonical atomic menu and sampled
+    // worlds before this step; keep the worlds' rows in identical order.
+    if (cap_atomic_root) {
+        const auto width = static_cast<std::size_t>(candidate_options.root_random_width
+            ? candidate_options.root_random_width : 64);
+        if (root_menu.size() > width) {
+            std::vector<std::size_t> keep(root_menu.size());
+            std::iota(keep.begin(), keep.end(), 0);
+            std::partial_sort(keep.begin(), keep.begin() + width, keep.end(), [&](auto a, auto b) {
+                if (root_menu[a].prior != root_menu[b].prior) return root_menu[a].prior > root_menu[b].prior;
+                return root_menu[a].key < root_menu[b].key;
+            });
+            keep.resize(width);
+            std::ranges::sort(keep);
+            const auto filter = [&](std::vector<Candidate>& candidates) {
+                std::vector<Candidate> retained;
+                retained.reserve(width);
+                for (auto index : keep) retained.push_back(std::move(candidates[index]));
+                candidates = std::move(retained);
+            };
+            if (candidate_work) candidate_work->discarded_candidates += root_menu.size() - width;
+            filter(root_menu);
+            for (auto& candidates : initial_menus) filter(candidates);
+            double total = 0.;
+            for (const auto& candidate : root_menu) total += candidate.prior;
+            if (!(total > 0) || !std::isfinite(total)) return false;
+            for (auto& candidate : root_menu) candidate.prior = static_cast<float>(candidate.prior / total);
+        }
+    }
     // Freeze the clean compound prior before any Dirichlet exploration.
     std::vector<double> clean_prior;
     double raw_root_value = 0.;
@@ -3452,9 +3796,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         for (const auto& candidate : root_menu)
             clean_prior.push_back(root_menu.size() == 1 ? 1. : candidate.prior);
         auto value_inference = std::make_unique<PooledInference>();
-        const bool predicted = value_inference->predict(*config.model, position, observer,
-            root_view.encoder_knowledge(), {}, &root_view.public_features, candidate_work,
-            forward_work, forward_options);
+        const bool predicted = predict_value(*value_inference, position, observer, root_view);
         if (!predicted || !std::isfinite(value_inference->value) || std::abs(value_inference->value) > 1.)
             reject_neural(2, predicted ? LeafInferenceStatus::nonfinite_value : value_inference->failure_stage(),
                           position, observer, 0);
@@ -3508,7 +3850,8 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     std::unordered_map<Digest, Index, DigestHash> reusable_positions;
     std::unordered_map<Index, ReuseSamples> reuse_samples;
     auto* reuse_cache = reuse && reuse_stats ? &history->reuse_stats[observer] : nullptr;
-    const ReuseSettings reuse_settings{config.depth, config.settlement_steps, config.history_options, combat_plans};
+    const ReuseSettings reuse_settings{frontier_limit ? frontier_limit : config.depth,
+        frontier_limit ? 0 : config.settlement_steps, config.history_options, combat_plans};
     if (reuse) {
         if (experiment) ++experiment->reuse_searches;
         const auto& hints = history->reuse_hints[observer];
@@ -3552,8 +3895,11 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         nodes[0].visits = import_reuse_statistics(*reuse_cache, reuse_settings, root_view.reuse_identity(reuse_path, observer),
                                                   worlds, config.iterations, root_menu, edges, edge_directory, reuse_work);
     }
-    std::array<std::pair<Index, Index>, search_depth_limit + search_settlement_limit> path;
-    const int limit = config.depth + config.settlement_steps;
+    std::array<std::pair<Index, Index>, search_depth_limit + search_settlement_limit> legacy_path;
+    std::vector<std::pair<Index, Index>> frontier_path(frontier_limit);
+    std::span<std::pair<Index, Index>> path = frontier_limit
+        ? std::span(frontier_path) : std::span(legacy_path);
+    const int limit = traversal_limit;
     constexpr int world_mask_capacity = std::numeric_limits<std::uint64_t>::digits;
     const bool shuffle_worlds = backend == SearchBackend::ismcts_shuffled_worlds && world_count > 1;
     std::array<Word, world_mask_capacity> world_order;
@@ -3565,6 +3911,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     std::vector<CachedMenu> cached_menus;
     constexpr std::size_t cache_limit = 8 * 1024 * 1024;
     std::size_t cached_bytes = 0;
+    bool expansion_cache_limited = false;
     if (candidate_options.cache_menus) {
         root_children.reserve(initial_menus.size());
         for (const auto& candidates : initial_menus) {
@@ -3580,6 +3927,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     std::optional<NeuralInputs> neural_inputs;
     if (neural_work) neural_inputs.emplace();
     Digest profiled_trajectory, profiled_paths, profiled_root_visits;
+    if (information_expansion) information_expansion_stats[7] = summary.neural_priors;
     for (; iteration < config.iterations; ++iteration) {
         if (choice_budget && iteration && total_choices() - initial_choices >= choice_budget) break;
         if (paired_finish && (iteration >= config.iterations * 3 / 4
@@ -3590,7 +3938,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         }
         if (tree_work) {
             ++tree_work->tree_updates;
-        } else if (deadline && iteration && std::chrono::steady_clock::now() >= *deadline) {
+        // Timed strict mode 4 must back up at least one trajectory per
+        // admitted world. Afterwards stop cooperatively between trajectories.
+        } else if (deadline && iteration >= (scope ? world_count : 1)
+                && std::chrono::steady_clock::now() >= *deadline) {
             break;
         }
         if (fresh_world && iteration && !sample_fresh_world()) return false;
@@ -3609,6 +3960,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             }
         }
         const int sample = shuffle_worlds ? world_order[ordinal] : ordinal;
+        if (world_work) ++world_loads[sample];
         if (candidate_work) profiled_trajectory.add(sample);
         if (neural_work) profiled_paths.add(sample);
         if (trace) {
@@ -3628,13 +3980,28 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             return input;
         };
         std::optional<double> terminal_score;
+        std::optional<double> expansion_score;
+        bool expansion_stop = false, expansion_opponent = false;
+        bool frontier_deadline = false;
         Word previous_choice = no_target;
-        int path_size = 0;
+        int path_size = 0, transitions = 0;
         bool evaluated_early = false, current_view = true;
         int expanded_edges = 0;
+        // Sample complete world rounds, including the first; no additional RNG.
+        const bool observe_path = observe_values && (iteration / world_count) % path_stride == 0;
+        int path_action = -1, path_advances = 0;
         double early = 0;
         Index* next_menu = nullptr;
         for (int step = 0; step < limit && !world.fields[closed]; ++step) {
+            // Preserve at least one backed-up trajectory for every admitted
+            // world. Later long traversals cooperate with the search clock.
+            if (frontier_limit && deadline && iteration>=world_count && step && step%8==0 && path_size
+                    && std::chrono::steady_clock::now()>=*deadline) {
+                if (!current_view) view.observe(world);
+                frontier_deadline = true;
+                break;
+            }
+            const auto prior_predictions = summary.neural_priors;
             WideningMenu* choices = nullptr;
             std::span<Candidate> active_menu;
             std::span<Index> children;
@@ -3676,10 +4043,10 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 if (ranked_requests && world.current_decision() == Decision::combat_damage) {
                     collect_request_menu(menu, world, view, full_menu, true, config.seed, candidate_work);
                 } else identify_menu(menu, world, view);
-                const auto prior_predictions = summary.neural_priors;
+                if (menu_width_work) record_width(menu_width_work->internal_atomic, menu.size());
                 if (neural_proposals) {
-                    const auto logits = predict_proposals(world, view, menu);
-                    build_neural_menu(menu, world, view, logits, internal_combat_budget, true);
+                    const auto logits = predict_proposals(world, view, menu, false, step);
+                    build_neural_menu(menu, world, view, logits, internal_combat_budget, true, true);
                 } else if (groups_combat(world)) {
                     collect_combat_plans(menu, world, view, plans, !candidate_mode && (weighted || widening), config.seed,
                                          internal_combat_budget, candidate_work);
@@ -3698,6 +4065,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                     neural_inputs->policy.insert(neural_input());
                 }
                 active_menu = menu;
+                if (menu_width_work) record_width(menu_width_work->internal_generated, active_menu.size());
                 if (candidate_work) {
                     ++candidate_work->internal_menus;
                     candidate_work->cache_misses += candidate_options.cache_menus != 0;
@@ -3716,13 +4084,38 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         active_menu = cached_menus.back().menu;
                         children = cached_menus.back().children;
                         cached_bytes += bytes;
+                    } else if (expansion_leaf && deadline && timed_depth) {
+                        // Timed search can finish this last backup and return
+                        // rather than fail when the bounded menu store fills.
+                        // Never traverse another trajectory on a dropped menu.
+                        expansion_cache_limited = true;
                     }
+                }
+                if (expansion_leaf && !information_expansion && summary.neural_priors > prior_predictions) {
+                    // The joint output belongs to this pre-action state and the
+                    // acting seat, not to the subsequent settled world. The
+                    // menu must actually be retained for later traversals,
+                    // unless this timed backup is the last before a cache stop.
+                    if (active_menu.empty() || !path_size
+                            || (children.empty() && (!expansion_cache_limited || iteration + 1 < world_count))) return false;
+                    if (!std::isfinite(inference->value) || std::abs(inference->value)>1.)
+                        reject_neural(2,LeafInferenceStatus::nonfinite_value,world,world.actor(),0);
+                    expansion_stop = true;
+                    expansion_opponent = world.actor()!=observer;
+                    if (!expansion_root_view || !expansion_opponent)
+                        expansion_score = (expansion_opponent ? -inference->value : inference->value) * value_scale;
+                    // Do not select or back up an unexecuted child edge.
+                    break;
                 }
             }
             const auto count = choices ? choices->size() : active_menu.size();
             if (!count) return false;
+            if (menu_width_work && step > 0) record_width(menu_width_work->internal_visits, count);
             const Candidate* selected;
             const Word actor = world.actor();
+            const auto fresh_policy = summary.neural_priors - prior_predictions;
+            if (information_expansion && step && count == 1)
+                information_expansion_stats[6] += fresh_policy;
             if (candidate_work) {
                 auto& request = candidate_work->by_request[code(world.current_decision())];
                 auto& depth = candidate_work->by_depth[step];
@@ -3757,6 +4150,32 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 auto& node = nodes[entry->second];
                 node.observe_sample(fresh_world ? iteration : sample);
                 auto visible = choices ? choices->prefix(widening ? widening_width(node.visits) : count) : active_menu;
+                if (information_expansion && step) {
+                    if (inserted) {
+                        if (!path_size) return false;
+                        ++information_expansion_stats[2];
+                        information_expansion_stats[3] += fresh_policy;
+                        // Register the legal canonical outgoing edges, but do
+                        // not select or increment availability/visit statistics.
+                        // Other sampled worlds may admit additional edges later.
+                        for (const auto& candidate : visible) {
+                            const auto [edge, added] = edge_directory.try_emplace(
+                                EdgeKey{entry->second, candidate.key}, static_cast<Index>(edges.size()));
+                            if (added) edges.emplace_back();
+                        }
+                        expansion_stop = true;
+                        expansion_opponent = actor != observer;
+                        if (fresh_policy && (!expansion_root_view || !expansion_opponent)) {
+                            if (!std::isfinite(inference->value) || std::abs(inference->value)>1.)
+                                reject_neural(2,LeafInferenceStatus::nonfinite_value,world,actor,0);
+                            expansion_score = (expansion_opponent ? -inference->value : inference->value) * value_scale;
+                        }
+                        // Unlike the physical frontier, this node already exists
+                        // in the information tree before backing up its value.
+                        break;
+                    }
+                    information_expansion_stats[5] += fresh_policy;
+                }
                 if (root_scheduler && step == 0) {
                     const auto arm = root_scheduler->next();
                     if (entry->second != 0 || arm >= visible.size() || visible[arm].key != root_menu[arm].key)
@@ -3815,7 +4234,16 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 SearchStageTimer timing(candidate_work, &CandidateSearchWork::apply);
                 world.apply_legal(move.move);
             }
+            ++transitions;
             ++advances;
+            if (path_observer && observe_path && step == 0 && !move.continuation.empty()) {
+                // Capture the intermediate atomic state of a compound edge.
+                // The normal continuation still receives its original view.
+                auto atomic_view = view;
+                if (!world.fields[lost_players]) atomic_view.observe(world);
+                extra_path(ValuePathStage::first_atomic, world, atomic_view, iteration, sample, path_size,
+                    path_size ? static_cast<int>(path[0].second) : -1, move.move.kind, 1);
+            }
             for (const auto action : move.continuation) {
                 view.observe(world);
                 record_move(action, view.action(world, action));
@@ -3843,12 +4271,19 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             if (reusable_path && !can_observe_history(world)) reusable_path = false;
             const bool settled = world.settled_for_search();
             const bool stop = world.fields[closed]
-                || (settled && (expanded_edges >= frontier_expansions || step + 1 >= config.depth));
+                || (!frontier_limit && settled && ((!expansion_leaf && expanded_edges >= frontier_expansions)
+                                || step + 1 >= config.depth));
             // Pass was already recorded. Only defer the next projection while every
             // intervening pass leaves card identities, public rules and private facts intact.
             current_view = move.move != pass_action || !only_priority_changed(world, mark);
             if (current_view && ((!stop && step + 1 < limit) || (neural_value && !world.fields[lost_players]))) {
                 view.observe(world);
+            }
+            if (observe_path && step == 0) {
+                path_action = move.move.kind;
+                path_advances = 1 + static_cast<int>(move.continuation.size());
+                extra_path(ValuePathStage::first_edge, world, view, iteration, sample, path_size,
+                    path_size ? static_cast<int>(path[0].second) : -1, path_action, path_advances);
             }
             // Avoid repeating a costly evaluation at the same final position.
             if (!final_only && settled && !evaluated_early
@@ -3869,10 +4304,47 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         }
         if (trace) trace->leaf = GreedyTraceStage::leaf_start;
         const auto leaf_predictions = summary.neural_values;
-        const int first_edge = embedding_observer && path_size && path[0].first == 0
+        const int first_edge = (embedding_observer || observe_path) && path_size && path[0].first == 0
             ? static_cast<int>(path[0].second) : -1;
-        double score = terminal_score ? *terminal_score : evaluate(world, view, previous_choice,
-            iteration, sample, path_size, first_edge);
+        double score;
+        if (expansion_score) {
+            score = *expansion_score;
+            ++summary.neural_values; // logical value, produced by the policy forward
+        } else if (information_expansion && expansion_stop) {
+            // No fresh joint value for the required viewer (e.g. root-view
+            // opponent leaf or a compound menu without atomic policy logits).
+            const Word viewer = expansion_root_view ? observer : world.actor();
+            const bool predicted = predict_value(*inference, world, viewer, view);
+            if (!predicted || !std::isfinite(inference->value) || std::abs(inference->value)>1.)
+                reject_neural(2, predicted ? LeafInferenceStatus::nonfinite_value : inference->failure_stage(),
+                              world,viewer,0);
+            score = (viewer == observer ? inference->value : -inference->value) * value_scale;
+            ++summary.neural_values;
+            information_expansion_stats[4] += !expansion_opponent;
+        } else {
+            score = terminal_score ? *terminal_score : evaluate(world, view, previous_choice,
+                iteration, sample, path_size, first_edge, observe_path, path_action, path_advances);
+        }
+        if (expansion_leaf) {
+            ++expansion_stats[0];
+            expansion_stats[1] += expansion_stop;
+            expansion_stats[2] += expansion_score.has_value();
+            expansion_stats[3] += expansion_score.has_value() && expansion_opponent;
+            expansion_stats[4] += expansion_stop && !expansion_score.has_value() && expansion_opponent;
+            expansion_stats[5] += !expansion_stop && summary.neural_values > leaf_predictions;
+            expansion_stats[6] += world.fields[lost_players] != 0;
+        }
+        if (frontier_limit) {
+            ++frontier_stats[1];
+            if (expansion_stop) ++frontier_stats[2];
+            else if (world.fields[lost_players]) ++frontier_stats[3];
+            else if (frontier_deadline) ++frontier_stats[5];
+            else if (transitions>=limit) ++frontier_stats[4];
+            else ++frontier_stats[6];
+            frontier_stats[7] += transitions;
+            frontier_stats[8] += path_size + expansion_stop;
+            frontier_stats[9] = std::max(frontier_stats[9],static_cast<std::uint64_t>(transitions));
+        }
         if (neural_inputs && summary.neural_values > leaf_predictions) {
             const auto key = neural_input();
             ++neural_work->leaf_predictions;
@@ -3900,6 +4372,13 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             if (selection_options.tuned) selection_options.squares[chosen] += score * score;
             if (selection_options.fpu) selection_options.parent_totals[parent] += score;
         }
+        if (timed_depth) {
+            ++timed_depth->trajectories;
+            timed_depth->transition_sum += transitions;
+            timed_depth->branching_sum += path_size;
+            timed_depth->max_transitions = std::max(timed_depth->max_transitions, static_cast<std::int64_t>(transitions));
+            timed_depth->max_branching = std::max(timed_depth->max_branching, static_cast<std::int64_t>(path_size));
+        }
         if (root_scheduler) root_scheduler->record(score);
         if (robust) {
             backups.resize(edges.size());
@@ -3921,6 +4400,11 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
         {
             SearchStageTimer timing(candidate_work, &CandidateSearchWork::rollback);
             world.restore(0, saved_key);
+        }
+        if (expansion_cache_limited && iteration + 1 >= world_count) {
+            ++timed_depth->cache_limited_searches;
+            ++iteration; // this trajectory completed and was backed up
+            break;
         }
     }
     if (candidate_work) {
@@ -4285,6 +4769,74 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     }
     if (rollout_work) *rollout_work = local_work;
     if (tree_work) tree_work->rollout_calls += local_work.runs;
+    if (world_work) {
+        const auto loads = std::span(world_loads).first(world_count);
+        const auto used = std::ranges::count_if(loads, [](int n) { return n > 0; });
+        ++world_work->searches;
+        world_work->requested_worlds += config.worlds;
+        world_work->admitted_worlds += world_count;
+        world_work->visited_worlds += used;
+        world_work->partial_pool_searches += world_count < config.worlds;
+        world_work->unused_pool_searches += used < world_count;
+        const auto [low, high] = std::ranges::minmax(loads);
+        world_work->min_load_sum += low;
+        world_work->max_load_sum += high;
+        if (root_scheduler) {
+            ++world_work->gumbel_searches;
+            world_work->gumbel_menu_arms += root_menu.size();
+            for (std::size_t i = 0; i < root_menu.size(); ++i) {
+                const auto visits = root_scheduler->arm(i).decision_visits;
+                if (!visits) continue;
+                ++world_work->gumbel_decision_arms;
+                world_work->gumbel_decision_worlds += std::min(visits, world_count);
+                world_work->gumbel_decision_slots += world_count;
+                world_work->gumbel_full_arms += visits >= world_count;
+            }
+            const auto selected_visits = root_scheduler->arm(best_index).decision_visits;
+            world_work->gumbel_selected_worlds += std::min(selected_visits, world_count);
+            world_work->gumbel_selected_slots += world_count;
+            world_work->gumbel_selected_full += selected_visits >= world_count;
+        }
+    }
+    if (expansion_leaf) {
+        for (std::size_t i=0;i<expansion_stats.size();++i)
+            if (expansion_stats[i]) config.model->expansion_leaf_stats[i].fetch_add(expansion_stats[i],std::memory_order_relaxed);
+    }
+    if (frontier_limit) {
+        frontier_stats[0] = 1;
+        if (frontier_stats[1] != frontier_stats[2]+frontier_stats[3]+frontier_stats[4]+frontier_stats[5]+frontier_stats[6])
+            return false;
+        for (std::size_t i=0;i+1<frontier_stats.size();++i)
+            config.model->information_frontier_stats[i].fetch_add(frontier_stats[i],std::memory_order_relaxed);
+        auto& maximum=config.model->information_frontier_stats.back();
+        auto observed=maximum.load(std::memory_order_relaxed);
+        while (observed<frontier_stats.back() && !maximum.compare_exchange_weak(
+            observed,frontier_stats.back(),std::memory_order_relaxed)) {}
+    }
+    if (information_expansion) {
+        information_expansion_stats[0] = 1;
+        information_expansion_stats[1] = nodes.size();
+        if (nodes.size() != 1 + information_expansion_stats[2]
+                || information_expansion_stats[2] != expansion_stats[1]
+                || information_expansion_stats[2] > expansion_stats[0]) return false;
+        for (std::size_t i=0;i<information_expansion_stats.size();++i)
+            if (information_expansion_stats[i]) config.model->information_expansion_stats[i].fetch_add(
+                information_expansion_stats[i],std::memory_order_relaxed);
+    }
+    // Training observers suppress singleton canonical roots, but the
+    // search (including its memo requests) has already completed. Record
+    // the same search population as the native match report, independent of
+    // export eligibility. Opt-in to avoid changing other benchmark paths.
+    if (scope && config.model->account_search_work) {
+        const std::array<std::uint64_t,6> work{1,
+            static_cast<std::uint64_t>(summary.search.trajectories),
+            static_cast<std::uint64_t>(summary.neural_priors),
+            static_cast<std::uint64_t>(summary.neural_values),
+            static_cast<std::uint64_t>(summary.heuristic_priors),
+            static_cast<std::uint64_t>(summary.heuristic_values)};
+        for (std::size_t i=0;i<work.size();++i)
+            if (work[i]) config.model->search_work_totals[i].fetch_add(work[i],std::memory_order_relaxed);
+    }
     output = result;
     return true;
 }

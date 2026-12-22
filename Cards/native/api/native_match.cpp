@@ -27,6 +27,20 @@ bool valid_candidate_options(const CandidateSearchOptions& options) noexcept {
         && (options.cache_menus == 0 || options.cache_menus == 1);
 }
 
+bool valid_mode_options(int mode, const CandidateSearchOptions& options) noexcept {
+    return valid_root_mode(mode) && valid_candidate_options(options)
+        && (!(mode == 1 || atomic_root_mode(mode)) || (!options.internal_random_width
+            && (capped_atomic_root(mode) || !options.root_random_width)));
+}
+
+bool valid_calibration_options(const RootCalibrationOptions& options) noexcept {
+    return options.top_k >= 0 && options.top_k <= 64
+        && (options.world_aware == 0 || options.world_aware == 1)
+        && options.q_scale >= 0 && options.q_scale <= 100
+        && options.noise_scale >= 0 && options.noise_scale <= 10
+        && (options.visit_offset == 0 || (options.visit_offset >= 1 && options.visit_offset <= 10000));
+}
+
 SampledSearchConfig search_config(const MatchAgent& agent) noexcept {
     return {0, agent.worlds, agent.iterations, agent.depth, {}, agent.selection, agent.settlement_steps, agent.model};
 }
@@ -262,12 +276,9 @@ int cards_priority_root_calibration(const PriorityPosition* position, const Samp
     *count = *row_count = 0;
     if (!position || !config || !options || !calibration || !output || !plan || !capacity || !rows || !row_capacity
             || !valid_sampled_search_config(*config) || !valid_candidate_options(*options)
-            || (mode != 0 && mode != 4 && mode != 5 && mode != 6)
-            || calibration->top_k < 1 || calibration->top_k > 64
-            || (calibration->world_aware != 0 && calibration->world_aware != 1)
-            || !(calibration->q_scale >= 0 && calibration->q_scale <= 100)
-            || !(calibration->noise_scale >= 0 && calibration->noise_scale <= 10)
-            || !(calibration->visit_offset == 0 || (calibration->visit_offset >= 1 && calibration->visit_offset <= 10000))) return 0;
+            || (mode != 0 && mode != 1 && mode != 4 && mode != 5 && mode != 6 && !atomic_root_mode(mode))
+            || !valid_mode_options(mode, *options)
+            || !valid_calibration_options(*calibration)) return 0;
     try {
         InformationSearchResult result{};
         std::vector<PriorityAction> sequence;
@@ -451,6 +462,159 @@ PriorityAction cards::detail::sample_root_visits(std::span<const RootActionStati
  * Each seat can use a different backend. IS-MCTS seats share the same record
  * of committed moves as evidence for sampling.
  */
+// The labels borrow the exact pre-commit position and information set. All
+// diagnostics have their own config, search tree and random stream. They do
+// not contribute to match counters or supply the committed action.
+struct UctTeacherSession {
+    std::span<const UctTeacherWorldLane> lanes;
+    std::span<const std::int32_t> root_indices;
+    NativeUctTeacherObserver observer;
+    int seen = 0;
+    std::size_t sampled = 0;
+    std::span<const NeuralRootLane> neural_lanes{};
+    int cache_menus = 0;
+    const PooledModel* neural_model = nullptr;
+    NativeNeuralRootObserver neural_observer = nullptr;
+    const RootCalibrationOptions* neural_settings = nullptr;
+    NativeMenuCostObserver menu_observer = nullptr;
+    NativePrefilterObserver prefilter_observer = nullptr;
+    const std::int32_t* prefilter_caps = nullptr;
+
+    bool observe(const PriorityPosition& position, const SampledSearchConfig& driver,
+                 int id, int turn, int phase, int decision, int actor, void* context) {
+        // Neural comparisons intentionally use only post-pregame searched roots,
+        // even if the driver model supports a learned opening.
+        if (!neural_lanes.empty() && phase == code(Phase::pregame)) return true;
+        const auto index = seen++;
+        if (sampled >= root_indices.size() || index != root_indices[sampled]) return true;
+        ++sampled;
+        // The driver seed advances per seat. Mix the full root id as well so
+        // different seats/roots do not accidentally reuse the same stream.
+        const auto base = static_cast<std::uint32_t>(random_word(driver.seed ^ 0xb951ad73U, id));
+        const bool neural = !neural_lanes.empty();
+        const auto count = neural ? neural_lanes.size() : lanes.size();
+        for (std::size_t j = 0; j < count; ++j) {
+            // Rotate the lane order across roots to distribute first-use costs.
+            const auto i = (menu_observer || prefilter_observer) ? (j + static_cast<std::size_t>(index)) % count : j;
+            auto config = driver;
+            const auto iterations = neural ? neural_lanes[i].iterations : lanes[i].iterations;
+            const auto worlds = neural ? neural_lanes[i].worlds : lanes[i].worlds;
+            const auto stream = neural ? neural_lanes[i].stream : lanes[i].stream;
+            const auto mode = neural ? neural_lanes[i].mode : 0;
+            const CandidateSearchOptions options = neural
+                ? CandidateSearchOptions{neural_lanes[i].root_width, 0, cache_menus} : CandidateSearchOptions{};
+            config.iterations = iterations;
+            if (neural) {
+                config.model = neural_model;
+                config.selection = SearchSelection::neural_puct;
+            }
+            if (worlds) config.worlds = worlds;
+            config.seed = base ^ (0x9e3779b9U * (stream + 1U));
+            InformationSearchResult result{};
+            RolloutStatistics work{};
+            std::vector<PriorityAction> plan;
+            std::vector<RootCalibrationRow> rows, cost_rows;
+            const bool cost_probe = menu_observer || prefilter_observer;
+            const auto cap = prefilter_caps ? prefilter_caps[i] : 0;
+            const auto run = [&](InformationSearchResult& target, std::vector<PriorityAction>& sequence,
+                                 RolloutStatistics& rollout, CandidateSearchWork* profile,
+                                 NativeMenuWidthWork* widths, NativePrefilterWork* reduction = nullptr) {
+                return information_search(position, config, target, nullptr, neural
+                        ? SearchBackend::ismcts_final_neural_bounded : SearchBackend::ismcts_uct_uniform_mana,
+                        &sequence, nullptr, 0, nullptr, nullptr, &rollout, nullptr, true,
+                        nullptr, nullptr, nullptr, 0, 1, nullptr, nullptr, nullptr,
+                        default_ranked_random_candidates, nullptr, nullptr, options, profile, nullptr,
+                        neural_default_forward, 1.0, nullptr, nullptr, nullptr,
+                        neural ? id : -1, 1.0, 1.0, neural, mode,
+                        neural_settings && gumbel_root_mode(mode) ? &neural_settings[i] : nullptr,
+                        cost_probe ? (reduction ? &cost_rows : nullptr) : &rows,
+                        nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                        nullptr, widths, cap, reduction);
+            };
+            const auto start = std::chrono::steady_clock::now();
+            bool ok = false;
+            NativeNeuralFailure failure{};
+            try {
+                ok = run(result, plan, work, nullptr, nullptr);
+            } catch (const NativeNeuralFailure& error) {
+                if (!neural) throw;
+                failure = error;
+            }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            if (cost_probe) {
+                NativeMenuCostProbe diagnostic{};
+                NativePrefilterWork reduction{};
+                diagnostic.probe.sample = {id, turn, phase, decision, actor, static_cast<int>(i),
+                    config.iterations, config.seed, result.summary, work, elapsed, nullptr, 0};
+                if (ok) {
+                    InformationSearchResult profiled{};
+                    RolloutStatistics profiled_rollout{};
+                    std::vector<PriorityAction> profiled_plan;
+                    const auto profiled_start = std::chrono::steady_clock::now();
+                    try {
+                        ok = run(profiled, profiled_plan, profiled_rollout, &diagnostic.work, &diagnostic.widths,
+                                 prefilter_observer ? &reduction : nullptr);
+                    } catch (const NativeNeuralFailure& error) {
+                        failure = error;
+                        ok = false;
+                    }
+                    diagnostic.profile_elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - profiled_start).count();
+                    if (ok) {
+                        const auto& a = result.summary;
+                        const auto& b = profiled.summary;
+                        const auto counters = [](const SampledSearchResult& r) {
+                            return std::tuple{r.search.choice, r.search.trajectories, r.search.nodes,
+                                r.search.advances, r.search.max_undo, r.worlds, r.root_actions,
+                                r.covered_actions, r.mean_value, r.neural_priors, r.heuristic_priors,
+                                r.neural_values, r.heuristic_values, r.history_attempts,
+                                r.history_advances, r.history_worlds, r.history_candidates, r.history_draws};
+                        };
+                        if (counters(a) != counters(b) || plan != profiled_plan
+                                || profiled_rollout.runs || work.runs) return false;
+                        if (prefilter_observer) {
+                            diagnostic.probe.sample.rows = cost_rows.data();
+                            diagnostic.probe.sample.row_count = cost_rows.size();
+                        }
+                    }
+                }
+                diagnostic.probe.status = ok ? 0 : failure.kind ? 2 : 1;
+                diagnostic.probe.failure = failure;
+                // Do not publish partial counters on rejected lanes.
+                if (!ok) {
+                    diagnostic.probe.sample.result = {};
+                    diagnostic.probe.sample.rollouts = {};
+                    diagnostic.work = {};
+                    diagnostic.widths = {};
+                    reduction = {};
+                }
+                if (prefilter_observer) {
+                    if (!prefilter_observer(context, &diagnostic, &reduction)) return false;
+                } else if (!menu_observer(context, &diagnostic)) return false;
+                continue;
+            }
+            if (!ok) {
+                if (!neural) return false;
+                // Preserve paired scheduling and the untouched driver, but
+                // never publish partial rows or synthesize a replacement Q.
+                const NeuralRootProbe rejected{{id, turn, phase, decision, actor, static_cast<int>(i),
+                    config.iterations, config.seed, {}, {}, elapsed, nullptr, 0},
+                    failure.kind ? 2 : 1, failure};
+                if (!neural_observer(context, &rejected)) return false;
+                continue;
+            }
+            const UctTeacherProbe sample{id, turn, phase, decision, actor, static_cast<int>(i),
+                config.iterations, config.seed, result.summary, work, elapsed, rows.data(), rows.size()};
+            if (neural) {
+                const NeuralRootProbe accepted{sample, 0, {}};
+                if (!neural_observer(context, &accepted)) return false;
+            } else if (!observer(context, &sample)) return false;
+        }
+        return true;
+    }
+};
+
 static int play_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
                       NativeMatchReport* output, NativeDecisionObserver observer, NativeTrainingObserver training,
                       void* context, Word report_roots, int external_seat = no_target,
@@ -468,7 +632,19 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                       NativeLeafEmbeddingObserver embedding_observer = nullptr,
                       const double* value_scales = nullptr, const double* puct_multipliers = nullptr,
                       bool scaling_roots = false, NativeNeuralFailure* strict_failure = nullptr,
-                      const int* candidate_modes = nullptr) noexcept {
+                      const int* candidate_modes = nullptr,
+                      NativeValuePathObserver path_observer = nullptr, int path_stride = 0,
+                      const PooledModel* path_model = nullptr, const PooledModel* label_model = nullptr,
+                      NativeValueDistillationObserver label_observer = nullptr,
+                      UctTeacherSession* teacher_probe = nullptr,
+                      const RootCalibrationOptions* match_calibration = nullptr,
+                      int calibration_opening_iterations = 0,
+                      int calibration_opening_worlds = 0,
+                      NativeWorldAllocationWork* world_work = nullptr,
+                      NativeTimedDepthWork* timed_depth = nullptr,
+                      const PooledModel* const* opening_models = nullptr,
+                      int fixed_opening_iterations = 0,
+                      NativeTimedDepthWork* opening_depth = nullptr) noexcept {
     if (!game || !agents || !output || max_turns < 1 || max_decisions < 1
             || (report_roots != 0 && (report_roots != 1 || !(observer || training || history_training)))
             || (external_seat != 0 && !supported_agent(agents[0]))
@@ -519,7 +695,9 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
         std::unique_ptr<SearchHistory, decltype(&cards_priority_history_destroy)> history(
             track_history ? cards_priority_history_create() : nullptr, &cards_priority_history_destroy);
         if (track_history && !history) throw std::bad_alloc{};
-        if (history_training || belief_observer) cards_priority_history_enable_features(history.get());
+        if (history_training || belief_observer || (teacher_probe && teacher_probe->neural_model
+                && teacher_probe->neural_model->encode_history))
+            cards_priority_history_enable_features(history.get());
         std::optional<BeliefTraining> belief;
         if (belief_observer) belief.emplace(*game);
         for (int seat = 0; seat < 2; ++seat) {
@@ -573,12 +751,17 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
             bool mana_only = true, offers_mana = false;
             const bool neural_opening = strict_failure && image->phase == code(Phase::pregame)
                 && agents[actor].model && agents[actor].model->pregame_features;
-            const int collection_mode = candidate_modes && (image->phase != code(Phase::pregame) || neural_opening)
+            // The calibrated arena shares precisely the same opening policy,
+            // including the budget for asymmetric post-pregame comparisons.
+            const bool calibrated_opening = match_calibration && image->phase == code(Phase::pregame);
+            const int collection_mode = calibrated_opening ? 1 :
+                candidate_modes && (image->phase != code(Phase::pregame) || neural_opening)
                 ? candidate_modes[actor] : 0;
             const bool completed_target = collection_mode == 11 || collection_mode == 12;
             const int candidate_mode = collection_mode == 11 ? 4 : collection_mode == 12 ? 8 : collection_mode;
             // Every Gumbel preset must use exactly its matched PUCT enumeration.
-            const int slate_mode = candidate_mode >= 5 ? gumbel_base_mode(candidate_mode) : candidate_mode;
+            const int slate_mode = gumbel_root_mode(candidate_mode) || atomic_root_mode(candidate_mode)
+                ? gumbel_base_mode(candidate_mode) : candidate_mode;
             const bool full_menu = slate_mode || actor == external_seat || (!policies[actor]
                 && (agents[actor].backend == SearchBackend::ismcts_uct_legal
                     || agents[actor].backend == SearchBackend::ismcts_uct_solved
@@ -655,7 +838,18 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                 }
             } else if (count > 1) {
                 auto& config = configs[actor];
+                const bool fixed_opening = opening_models && image->phase == code(Phase::pregame);
+                // Keep the search seed/history continuous; change only the
+                // model and iteration budget, never mutate shared model state.
+                if (opening_models) {
+                    config.model = fixed_opening ? opening_models[actor] : agents[actor].model;
+                    config.iterations = fixed_opening ? fixed_opening_iterations : agents[actor].iterations;
+                }
                 config.knowledge = knowledge;
+                if (match_calibration) {
+                    config.iterations = calibrated_opening ? calibration_opening_iterations : agents[actor].iterations;
+                    config.worlds = calibrated_opening ? calibration_opening_worlds : agents[actor].worlds;
+                }
                 if (tiered_budget && image->phase != code(Phase::pregame)) {
                     int cheap = 24, expensive = 128;
                     if (mana_only && offers_mana) {
@@ -710,7 +904,7 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                     const bool retain_rows = report_roots || (scaling_roots && bounded);
                     if (!information_search(*position, config, result, retain_rows ? &root_rows : nullptr,
                                             backend, &plan, nullptr, 0, nullptr, nullptr, nullptr,
-                                            budget_ns ? &deadline : nullptr, !report_roots || bounded,
+                                            budget_ns && !fixed_opening ? &deadline : nullptr, !report_roots || bounded,
                                             reuse_work ? &reuse_work[actor].experiment : experiment ? &experiment[actor] : nullptr,
                                             nullptr, choice_match ? &choices : nullptr, choice_budget, 1,
                                             reuse_work ? &reuse_work[actor] : nullptr, mast_prior, mast_output,
@@ -722,8 +916,14 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                                             embedding_observer, report.decisions[0] + report.decisions[1],
                                             value_scales ? value_scales[actor] : 1.0,
                                             puct_multipliers ? puct_multipliers[actor] : 1.0,
-                                            strict_failure != nullptr, candidate_mode, nullptr, nullptr,
-                                            completed_target ? &improved_policy : nullptr)) break;
+                                            strict_failure != nullptr, candidate_mode,
+                                            match_calibration && gumbel_root_mode(candidate_mode) && !calibrated_opening
+                                                ? &match_calibration[actor] : nullptr, nullptr,
+                                            completed_target ? &improved_policy : nullptr, path_observer, path_stride, path_model, label_model, label_observer,
+                                            world_work ? &(image->phase == code(Phase::pregame)
+                                                ? world_work->opening[actor] : world_work->postgame[actor]) : nullptr,
+                                            nullptr, 0, nullptr, fixed_opening ? &opening_depth[actor]
+                                                : timed_depth ? &timed_depth[actor] : nullptr)) break;
                     bounded_plan_actor = bounded ? actor : no_target;
                     search = result.summary;
                     if (choice_match) {
@@ -750,6 +950,12 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
                         && image->turn <= root_exploration->temperature_turns && root_count > 1) {
                     action = sample_root_visits(std::span(root_rows).first(root_count), action,
                                                 config.seed, root_exploration->move_temperature);
+                }
+                if (teacher_probe && !teacher_probe->observe(*position, config,
+                        report.decisions[0] + report.decisions[1], image->turn, image->phase,
+                        decision_kind, actor, context)) {
+                    report.status = MatchStatus::aborted;
+                    break;
                 }
                 ++config.seed;
                 if (backend == SearchBackend::ismcts_scheduled) {
@@ -840,6 +1046,60 @@ static int play_match(const GameConfig* game, const MatchAgent* agents, int max_
         *output = report;
         return 1;
     }
+}
+
+static int play_uct_teacher_world_probe(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+    void* context, const UctTeacherWorldLane* lanes, std::size_t lane_count,
+    const std::int32_t* root_indices, std::size_t root_count, NativeUctTeacherObserver labels) noexcept {
+    if (!game || !agents || !lanes || !labels || !lane_count || lane_count > 32
+            || !root_indices || !root_count || root_count > static_cast<std::size_t>(std::max(0, max_decisions))) return 0;
+    for (std::size_t i = 0; i < root_count; ++i) {
+        if (root_indices[i] < 0 || (i && root_indices[i] <= root_indices[i-1])) return 0;
+    }
+    for (int seat = 0; seat < 2; ++seat) {
+        if (agents[seat].backend != SearchBackend::ismcts_uct_uniform_mana
+                || agents[seat].selection != SearchSelection::uct || agents[seat].model) return 0;
+        for (const auto& lane : std::span(lanes, lane_count)) {
+            auto config = search_config(agents[seat]);
+            config.iterations = lane.iterations;
+            if (lane.worlds) config.worlds = lane.worlds;
+            if (!valid_sampled_search_config(config)) return 0;
+        }
+    }
+    UctTeacherSession probe{std::span(lanes, lane_count), std::span(root_indices, root_count), labels};
+    const int ok = play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
+        no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, no_target,
+        default_ranked_random_candidates, nullptr, nullptr, 0, false, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, false, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, &probe);
+    return ok && probe.sampled == root_count;
+}
+
+int cards_play_uct_teacher_world_probe(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+    void* context, const UctTeacherWorldLane* lanes, std::size_t lane_count,
+    const std::int32_t* root_indices, std::size_t root_count, NativeUctTeacherObserver labels) noexcept {
+    if (!lanes || !lane_count || lane_count > 32) return 0;
+    for (const auto& lane : std::span(lanes, lane_count)) {
+        if (lane.worlds < 1) return 0;
+    }
+    return play_uct_teacher_world_probe(game, agents, max_turns, max_decisions, output, observer,
+        context, lanes, lane_count, root_indices, root_count, labels);
+}
+
+int cards_play_uct_teacher_probe(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+    void* context, const UctTeacherLane* lanes, std::size_t lane_count,
+    const std::int32_t* root_indices, std::size_t root_count, NativeUctTeacherObserver labels) noexcept {
+    if (!lanes || !lane_count || lane_count > 32) return 0;
+    std::array<UctTeacherWorldLane, 32> extended{};
+    for (std::size_t i = 0; i < lane_count; ++i) {
+        // Zero is private to the compatibility path: retain the active seat's
+        // original world count, exactly as P37 did.
+        extended[i] = {lanes[i].iterations, lanes[i].stream, 0};
+    }
+    return play_uct_teacher_world_probe(game, agents, max_turns, max_decisions, output, observer,
+        context, extended.data(), lane_count, root_indices, root_count, labels);
 }
 
 int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
@@ -991,6 +1251,93 @@ static bool valid_strict_agents(const MatchAgent* agents) noexcept {
     });
 }
 
+
+static int play_neural_root_probe(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+        const PooledModel* model, int cache_menus, const NeuralRootLane* lanes, std::size_t lane_count,
+        const std::int32_t* root_indices, std::size_t root_count, NativeNeuralRootObserver labels,
+        const RootCalibrationOptions* settings, NativeMenuCostObserver menu_labels = nullptr,
+        const std::int32_t* caps = nullptr, NativePrefilterObserver prefilter_labels = nullptr) noexcept {
+    if (!game || !agents || !model || cards_native_model_schema(model) != 5
+            || !cards_native_model_matches_game(model, game) || !observer || (!labels && !menu_labels && !prefilter_labels)
+            || (cache_menus != 0 && cache_menus != 1)
+            || !lanes || !lane_count || lane_count > (settings ? 128u : 32u) || !root_indices || !root_count
+            || root_count > static_cast<std::size_t>(std::max(0, max_decisions))) return 0;
+    for (std::size_t i = 0; i < root_count; ++i)
+        if (root_indices[i] < 0 || (i && root_indices[i] <= root_indices[i-1])) return 0;
+    if (settings) {
+        for (std::size_t i = 0; i < lane_count; ++i)
+            if (!valid_calibration_options(settings[i])) return 0;
+    }
+    for (int seat = 0; seat < 2; ++seat) {
+        if (agents[seat].backend != SearchBackend::ismcts_uct_uniform_mana
+                || agents[seat].selection != SearchSelection::uct || agents[seat].model) return 0;
+        for (std::size_t i = 0; i < lane_count; ++i) {
+            const auto& lane = lanes[i];
+            if (prefilter_labels) {
+                if (!settings || !caps || (lane.mode != 4 && lane.mode != 6)
+                        || (caps[i] && (caps[i] < 2 || caps[i] > 64))) return 0;
+            } else if (menu_labels) {
+                if (!settings || (lane.mode != 1 && lane.mode != 4 && lane.mode != 6 && lane.mode != 14))
+                    return 0;
+            } else if (lane.mode != 1 && !atomic_root_mode(lane.mode)) return 0;
+            if (!valid_mode_options(lane.mode, {lane.root_width, 0, cache_menus})) return 0;
+            auto config = search_config(agents[seat]);
+            config.model = model;
+            config.selection = SearchSelection::neural_puct;
+            config.iterations = lane.iterations;
+            config.worlds = lane.worlds;
+            if (lane.worlds < 1 || !valid_sampled_search_config(config)) return 0;
+        }
+    }
+    UctTeacherSession probe{{}, std::span(root_indices, root_count), nullptr, 0, 0,
+        std::span(lanes, lane_count), cache_menus, model, labels, settings, menu_labels, prefilter_labels, caps};
+    const int ok = play_match(game, agents, max_turns, max_decisions, output, observer, nullptr,
+        context, 0, no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+        no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, false, nullptr, nullptr,
+        nullptr, 0, nullptr, nullptr, nullptr, &probe);
+    return ok && probe.sampled == root_count;
+}
+
+int cards_play_neural_root_probe(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+        const PooledModel* model, int cache_menus, const NeuralRootLane* lanes, std::size_t lane_count,
+        const std::int32_t* root_indices, std::size_t root_count, NativeNeuralRootObserver labels) noexcept {
+    return play_neural_root_probe(game, agents, max_turns, max_decisions, output, observer, context,
+        model, cache_menus, lanes, lane_count, root_indices, root_count, labels, nullptr);
+}
+
+int cards_play_neural_root_calibration_probe(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+        const PooledModel* model, int cache_menus, const NeuralRootLane* lanes,
+        const RootCalibrationOptions* settings, std::size_t lane_count, const std::int32_t* root_indices,
+        std::size_t root_count, NativeNeuralRootObserver labels) noexcept {
+    if (!settings) return 0;
+    return play_neural_root_probe(game, agents, max_turns, max_decisions, output, observer, context,
+        model, cache_menus, lanes, lane_count, root_indices, root_count, labels, settings);
+}
+
+int cards_play_menu_cost_probe(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+        const PooledModel* model, int cache_menus, const NeuralRootLane* lanes,
+        const RootCalibrationOptions* settings, std::size_t lane_count, const std::int32_t* root_indices,
+        std::size_t root_count, NativeMenuCostObserver labels) noexcept {
+    if (!settings || !labels) return 0;
+    return play_neural_root_probe(game, agents, max_turns, max_decisions, output, observer, context,
+        model, cache_menus, lanes, lane_count, root_indices, root_count, nullptr, settings, labels);
+}
+
+int cards_play_prefilter_probe(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+        const PooledModel* model, int cache_menus, const NeuralRootLane* lanes,
+        const RootCalibrationOptions* settings, const std::int32_t* caps, std::size_t lane_count,
+        const std::int32_t* root_indices, std::size_t root_count, NativePrefilterObserver labels) noexcept {
+    if (!settings || !caps || !labels) return 0;
+    return play_neural_root_probe(game, agents, max_turns, max_decisions, output, observer, context,
+        model, cache_menus, lanes, lane_count, root_indices, root_count, nullptr, settings, nullptr, caps, labels);
+}
+
 int cards_play_strict_neural_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
         int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
         const CandidateSearchOptions* seat_options, NativeNeuralFailure* failure) noexcept {
@@ -1011,13 +1358,124 @@ int cards_play_neutral_candidate_match(const GameConfig* game, const MatchAgent*
     *failure = {};
     if (!valid_strict_agents(agents) || !seat_options || !seat_modes || !observer) return 0;
     for (int seat = 0; seat < 2; ++seat) {
-        if (!valid_candidate_options(seat_options[seat]) || seat_modes[seat] < 0 || seat_modes[seat] > 10) return 0;
-        if (seat_modes[seat] == 1 && (seat_options[seat].root_random_width || seat_options[seat].internal_random_width)) return 0;
+        if (!valid_mode_options(seat_modes[seat], seat_options[seat])) return 0;
     }
     return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
                       no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
                       no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, seat_options,
                       nullptr, nullptr, nullptr, nullptr, nullptr, false, failure, seat_modes);
+}
+
+int cards_play_timed_neutral_candidate_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+        std::int64_t budget_ns, NativeWorldAllocationWork* world_work, NativeTimedDepthWork* seat_depth,
+        NativeNeuralFailure* failure) noexcept {
+    if (failure) *failure = {};
+    if (world_work) *world_work = {};
+    if (seat_depth) seat_depth[0] = seat_depth[1] = {};
+    if (!game || !output || !observer || !failure || !world_work || !seat_depth || !valid_strict_agents(agents)
+            || budget_ns < 0 || budget_ns > 60'000'000'000LL) return 0;
+    for (int seat = 0; seat < 2; ++seat) {
+        // Never dispatch an unclocked non-neural mulligan in a timed lane.
+        if (!agents[seat].model->pregame_features || !valid_sampled_search_config(search_config(agents[seat]))
+                || !cards_native_model_matches_game(agents[seat].model, game)) return 0;
+    }
+    const int modes[]{4, 4};
+    const CandidateSearchOptions options[]{{0, 0, 1}, {0, 0, 1}};
+    return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
+        no_target, nullptr, budget_ns, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+        no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, options,
+        nullptr, nullptr, nullptr, nullptr, nullptr, false, failure, modes, nullptr, 0,
+        nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, world_work, seat_depth);
+}
+
+int cards_play_timed_opening_control_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+        std::int64_t budget_ns, NativeWorldAllocationWork* world_work, NativeTimedDepthWork* postgame_depth,
+        NativeNeuralFailure* failure, const PooledModel* const* opening_models, int opening_iterations,
+        NativeTimedDepthWork* opening_depth) noexcept {
+    if (failure) *failure = {};
+    if (world_work) *world_work = {};
+    if (postgame_depth) postgame_depth[0] = postgame_depth[1] = {};
+    if (opening_depth) opening_depth[0] = opening_depth[1] = {};
+    if (!game || !output || !observer || !failure || !world_work || !postgame_depth || !opening_depth
+            || postgame_depth == opening_depth || !valid_strict_agents(agents) || !opening_models
+            || opening_models[0] == opening_models[1] || budget_ns < 0 || budget_ns > 60'000'000'000LL
+            || opening_iterations < 1 || opening_iterations > 4096
+            || agents[0].worlds != agents[1].worlds || agents[0].depth != agents[1].depth
+            || agents[0].settlement_steps != agents[1].settlement_steps) return 0;
+    for (int seat = 0; seat < 2; ++seat) {
+        const auto* opening = opening_models[seat];
+        auto config = search_config(agents[seat]);
+        if (!agents[seat].model->pregame_features || !valid_sampled_search_config(config)
+                || !cards_native_model_matches_game(agents[seat].model, game)
+                || !opening || opening == agents[0].model || opening == agents[1].model
+                || cards_native_model_schema(opening) != 5 || !opening->pregame_features
+                || opening->expansion_leaf_mode || opening->policy_depth != -1 || opening->internal_policy_width
+                || opening->value_memo_mode != 1 || !cards_native_model_matches_game(opening, game)) return 0;
+        config.model = opening;
+        config.iterations = opening_iterations;
+        if (!valid_sampled_search_config(config)) return 0;
+    }
+    const int modes[]{4, 4};
+    const CandidateSearchOptions options[]{{0, 0, 1}, {0, 0, 1}};
+    return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
+        no_target, nullptr, budget_ns, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+        no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, options,
+        nullptr, nullptr, nullptr, nullptr, nullptr, false, failure, modes, nullptr, 0,
+        nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, world_work, postgame_depth,
+        opening_models, opening_iterations, opening_depth);
+}
+
+static int play_calibrated_world_match(const GameConfig* game, const MatchAgent* agents,
+        int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+        void* context, const int* seat_modes, const RootCalibrationOptions* settings,
+        int opening_iterations, int opening_worlds, int cache_menus,
+        NativeWorldAllocationWork* world_work, NativeNeuralFailure* failure) noexcept {
+    if (world_work) *world_work = {};
+    if (!failure) return 0;
+    *failure = {};
+    if (!game || !output || !observer || !seat_modes || !settings || !valid_strict_agents(agents)
+            || agents[0].model != agents[1].model || !agents[0].model->pregame_features
+            || agents[0].worlds != agents[1].worlds || agents[0].depth != agents[1].depth
+            || agents[0].settlement_steps != agents[1].settlement_steps
+            || (cache_menus != 0 && cache_menus != 1)
+            || !cards_native_model_matches_game(agents[0].model, game)) return 0;
+    for (int seat = 0; seat < 2; ++seat) {
+        auto config = search_config(agents[seat]);
+        if ((seat_modes[seat] != 1 && seat_modes[seat] != 14)
+                || !valid_calibration_options(settings[seat]) || !valid_sampled_search_config(config)) return 0;
+        config.iterations = opening_iterations;
+        config.worlds = opening_worlds;
+        if (!valid_sampled_search_config(config)) return 0;
+    }
+    const std::array<CandidateSearchOptions, 2> options{{
+        {0, 0, cache_menus}, {0, 0, cache_menus}}};
+    return play_match(game, agents, max_turns, max_decisions, output, observer, nullptr, context, 0,
+        no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+        no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, options.data(),
+        nullptr, nullptr, nullptr, nullptr, nullptr, false, failure, seat_modes, nullptr, 0,
+        nullptr, nullptr, nullptr, nullptr, settings, opening_iterations, opening_worlds, world_work);
+}
+
+int cards_play_calibrated_root_match(const GameConfig* game, const MatchAgent* agents,
+        int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+        void* context, const int* seat_modes, const RootCalibrationOptions* settings,
+        int opening_iterations, int cache_menus, NativeNeuralFailure* failure) noexcept {
+    // Preserve the original ABI and the original P38c opening-world rule.
+    return play_calibrated_world_match(game, agents, max_turns, max_decisions, output, observer,
+        context, seat_modes, settings, opening_iterations, agents ? agents[0].worlds : 0,
+        cache_menus, nullptr, failure);
+}
+
+int cards_play_calibrated_world_match(const GameConfig* game, const MatchAgent* agents,
+        int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+        void* context, const int* seat_modes, const RootCalibrationOptions* settings,
+        int opening_iterations, int opening_worlds, int cache_menus,
+        NativeWorldAllocationWork* world_work, NativeNeuralFailure* failure) noexcept {
+    if (!world_work) return 0;
+    return play_calibrated_world_match(game, agents, max_turns, max_decisions, output, observer,
+        context, seat_modes, settings, opening_iterations, opening_worlds, cache_menus, world_work, failure);
 }
 
 int cards_priority_material_score(const PriorityPosition* position, int perspective, double* score) noexcept {
@@ -1052,6 +1510,68 @@ int cards_play_candidate_embedding_probe(const GameConfig* game, const MatchAgen
                       no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
                       no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, seat_options,
                       nullptr, nullptr, observer);
+}
+
+int cards_play_candidate_value_path_probe(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, const CandidateSearchOptions* seat_options,
+        NativeValuePathObserver observer, void* context, int sample_round_stride) noexcept {
+    if (!agents || !seat_options || !observer || sample_round_stride < 1
+            || !valid_candidate_options(seat_options[0]) || !valid_candidate_options(seat_options[1])) return 0;
+    for (const int seat : {0, 1}) {
+        if (agents[seat].backend != SearchBackend::ismcts_final_neural_bounded || !agents[seat].model
+            || cards_native_model_schema(agents[seat].model) != 5) return 0;
+    }
+    return play_match(game, agents, max_turns, max_decisions, output, nullptr, nullptr, context, 0,
+                      no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                      no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, seat_options,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, false, nullptr, nullptr, observer, sample_round_stride);
+}
+
+// A null path observer is the uninstrumented, action-traced control.
+int cards_play_candidate_value_path_model_probe(const GameConfig* game, const MatchAgent* agents, int max_turns,
+        int max_decisions, NativeMatchReport* output, const CandidateSearchOptions* seat_options,
+        const PooledModel* diagnostic_model, NativeValuePathObserver observer,
+        NativeDecisionObserver decision_observer, void* context, int sample_round_stride) noexcept {
+    if (!game || !valid_strict_agents(agents) || !seat_options || !decision_observer
+            || !valid_candidate_options(seat_options[0]) || !valid_candidate_options(seat_options[1])
+            || sample_round_stride < 1) return 0;
+    if (observer) {
+        if (!diagnostic_model || cards_native_model_schema(diagnostic_model) != 5
+                || !cards_native_model_matches_game(diagnostic_model, game)) return 0;
+        // The behavior model controls whether simulated views retain public
+        // history. Reject an incompatible diagnostic rather than change search.
+        for (const int seat : {0, 1}) {
+            if (diagnostic_model->encode_history && !agents[seat].model->encode_history) return 0;
+        }
+    }
+    return play_match(game, agents, max_turns, max_decisions, output, decision_observer, nullptr, context, 0,
+                      no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                      no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, seat_options,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, false, nullptr, nullptr, observer,
+                      sample_round_stride, diagnostic_model);
+}
+
+int cards_play_candidate_value_distillation_match(const GameConfig* game, const MatchAgent* agents,
+        int max_turns, int max_decisions, NativeMatchReport* output, const CandidateSearchOptions* seat_options,
+        const PooledModel* student, const PooledModel* teacher, NativeValueDistillationObserver observer,
+        NativeDecisionObserver decision_observer, void* context, int sample_round_stride) noexcept {
+    if (!game || !agents || !seat_options || !observer || !decision_observer
+            || !student || !teacher || sample_round_stride < 1
+            || !valid_candidate_options(seat_options[0]) || !valid_candidate_options(seat_options[1])
+            || cards_native_model_schema(student) != 5 || cards_native_model_schema(teacher) != 5
+            || !cards_native_model_matches_game(student, game) || !cards_native_model_matches_game(teacher, game)) return 0;
+    for (const int seat : {0, 1}) {
+        if ((agents[seat].backend != SearchBackend::ismcts_final_neural_bounded
+                && agents[seat].backend != SearchBackend::ismcts_bounded_value)
+                || agents[seat].selection != SearchSelection::neural_puct || !agents[seat].model
+                || cards_native_model_schema(agents[seat].model) != 5) return 0;
+        if ((student->encode_history || teacher->encode_history) && !agents[seat].model->encode_history) return 0;
+    }
+    return play_match(game, agents, max_turns, max_decisions, output, decision_observer, nullptr, context, 0,
+                      no_target, nullptr, 0, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+                      no_target, default_ranked_random_candidates, nullptr, nullptr, 0, false, seat_options,
+                      nullptr, nullptr, nullptr, nullptr, nullptr, false, nullptr, nullptr, nullptr,
+                      sample_round_stride, student, teacher, observer);
 }
 
 int cards_play_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,

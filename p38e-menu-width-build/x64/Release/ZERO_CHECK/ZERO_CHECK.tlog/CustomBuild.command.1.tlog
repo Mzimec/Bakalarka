@@ -1,0 +1,10 @@
+^C:\USERS\STEPA\DOCUMENTS\BAKALARKA\BAKALARKA\P38E-MENU-WIDTH-BUILD\CMAKEFILES\79947690525B3FF6C37D0A596047AE0C\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SC:/Users/stepa/Documents/Bakalarka/Bakalarka/Cards/native -BC:/Users/stepa/Documents/Bakalarka/Bakalarka/p38e-menu-width-build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file C:/Users/stepa/Documents/Bakalarka/Bakalarka/p38e-menu-width-build/CardsNative.sln
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

@@ -38,6 +38,41 @@ else()
     target_compile_options(cards_priority PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 
+# Opt-in local CPU optimization. Only the inference translation unit requires
+# AVX2. Do not distribute this binary to machines without AVX2 support.
+option(CARDS_INFERENCE_AVX2 "Use AVX2 double-precision inference lanes" OFF)
+if(CARDS_INFERENCE_AVX2)
+    set_property(SOURCE model/policy_value.cpp APPEND PROPERTY COMPILE_DEFINITIONS CARDS_INFERENCE_AVX2)
+    if(MSVC)
+        set_property(SOURCE model/policy_value.cpp APPEND PROPERTY COMPILE_OPTIONS /arch:AVX2 /fp:strict)
+    else()
+        set_property(SOURCE model/policy_value.cpp APPEND PROPERTY COMPILE_OPTIONS -mavx2 -ffp-contract=off)
+    endif()
+endif()
+
+# Explicit opt-in for real self-play/training binaries. Non-H32 or non-schema-5
+# models keep their original arithmetic. The reference build always defaults to 0.
+set(CARDS_INFERENCE_MIXED_MODE "0" CACHE STRING "Default H32 mixed projection mode (0, 1, 2)")
+set_property(CACHE CARDS_INFERENCE_MIXED_MODE PROPERTY STRINGS 0 1 2)
+if(NOT CARDS_INFERENCE_MIXED_MODE MATCHES "^[012]$")
+    message(FATAL_ERROR "CARDS_INFERENCE_MIXED_MODE must be 0, 1 or 2")
+endif()
+if(NOT CARDS_INFERENCE_MIXED_MODE STREQUAL "0" AND NOT CARDS_INFERENCE_AVX2)
+    message(FATAL_ERROR "Mixed H32 projections require CARDS_INFERENCE_AVX2")
+endif()
+target_compile_definitions(cards_priority PRIVATE CARDS_INFERENCE_MIXED_MODE=${CARDS_INFERENCE_MIXED_MODE})
+# Opt-in exact inference reuse for every schema-5 model loaded by training or arena.
+option(CARDS_INFERENCE_REUSE "Enable exact P41/P42 inference caches by default" OFF)
+if(CARDS_INFERENCE_REUSE)
+    set(CARDS_INFERENCE_REUSE_LEVEL "2" CACHE STRING "Default reuse: 1 projection, 2 projection + features")
+    set_property(CACHE CARDS_INFERENCE_REUSE_LEVEL PROPERTY STRINGS 1 2)
+    if(NOT CARDS_INFERENCE_REUSE_LEVEL MATCHES "^[12]$")
+        message(FATAL_ERROR "CARDS_INFERENCE_REUSE_LEVEL must be 1 or 2")
+    endif()
+    target_compile_definitions(cards_priority PRIVATE CARDS_INFERENCE_REUSE=${CARDS_INFERENCE_REUSE_LEVEL})
+endif()
+
+
 add_library(cards_console STATIC cli/console.cpp cli/console_view.cpp cli/console.hpp)
 target_include_directories(cards_console PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(cards_console PUBLIC cards_priority)
@@ -48,6 +83,9 @@ target_link_libraries(cards_native PRIVATE cards_console)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(cards_exact_inference_input_test checks/exact_inference_input_test.cpp)
+    target_compile_features(cards_exact_inference_input_test PRIVATE cxx_std_20)
+    add_test(NAME cards_exact_inference_input_test COMMAND cards_exact_inference_input_test)
     add_executable(cards_priority_test checks/priority_test.cpp)
     target_link_libraries(cards_priority_test PRIVATE cards_priority)
     # Native regression fixtures keep several large PositionImage snapshots on

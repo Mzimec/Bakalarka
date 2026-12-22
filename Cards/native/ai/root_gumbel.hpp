@@ -14,7 +14,7 @@
 namespace cards::detail {
 
 struct RootGumbelSettings {
-    std::size_t top_k = 16;
+    std::size_t top_k = 16; // Zero: all affordable arms, no fixed Top-K cap.
     double q_scale = 2.0, noise_scale = 1.0, visit_offset = 0.0;
     // One means the legacy scheduler; otherwise every elimination round uses
     // complete world cycles, shrinking the initial slate to fit the budget.
@@ -23,10 +23,22 @@ struct RootGumbelSettings {
 
 // Match-only modes: paired ranked/macro slates for each calibrated root preset.
 // Keep IDs 5/6 identical to the original experiment. Training stays at 0..4.
+// 11 and 12 remain reserved for Completed-Q collection, not match modes.
+inline constexpr bool atomic_root_mode(int mode) noexcept { return mode >= 13 && mode <= 17; }
+inline constexpr bool capped_atomic_root(int mode) noexcept { return mode >= 15 && mode <= 17; }
+inline constexpr bool gumbel_root_mode(int mode) noexcept {
+    return (mode >= 5 && mode <= 10) || mode == 13 || mode == 14 || mode == 16 || mode == 17;
+}
+inline constexpr bool valid_root_mode(int mode) noexcept {
+    return (mode >= 0 && mode <= 10) || atomic_root_mode(mode);
+}
 inline constexpr int gumbel_base_mode(int mode) noexcept {
+    if (atomic_root_mode(mode)) return 1;
     return mode == 5 || mode == 7 || mode == 9 ? 0 : 4;
 }
 inline constexpr RootGumbelSettings match_gumbel_settings(int mode, int admitted_worlds) noexcept {
+    if (mode == 13 || mode == 16) return {16, 20.0, 1.0, 0.0, 1};
+    if (mode == 14 || mode == 17) return {0, 20.0, 1.0, 0.0, 1};
     if (mode == 7 || mode == 8) return {16, 20.0, 1.0, 0.0, 1};
     if (mode == 9 || mode == 10) return {8, 10.0, 0.0, 50.0, admitted_worlds};
     return {};
@@ -47,7 +59,7 @@ public:
     RootGumbel(std::span<const double> priors, int budget, std::uint32_t seed,
                RootGumbelSettings settings = {})
         : budget_(budget), settings_(settings), arms_(priors.size()) {
-        if (priors.empty() || budget < 1 || settings.top_k < 1 || settings.top_k > 64
+        if (priors.empty() || budget < 1 || settings.top_k > 64
                 || settings.world_cycle < 1 || settings.world_cycle > 64
                 || !std::isfinite(settings.q_scale) || settings.q_scale < 0
                 || !std::isfinite(settings.noise_scale) || settings.noise_scale < 0
@@ -66,8 +78,18 @@ public:
             arm.noise = -std::log(-std::log(u));
             arm.base = arm.log_prior + settings.noise_scale * arm.noise;
         }
-        auto k = std::min({settings.top_k, priors.size(), static_cast<std::size_t>(budget)});
-        while (minimum_cost(k) * settings_.world_cycle > budget) --k;
+        const auto upper = std::min({settings.top_k ? settings.top_k : priors.size(),
+            priors.size(), static_cast<std::size_t>(budget)});
+        // Minimum number of evaluations needed for all elimination rounds.
+        // Monotone even for odd widths; binary search avoids a linear descent
+        // when the complete legal menu is very wide.
+        std::size_t lo = 1, hi = upper;
+        while (lo < hi) {
+            const auto mid = lo + (hi - lo + 1) / 2;
+            if (static_cast<std::int64_t>(minimum_cost(mid)) * settings_.world_cycle <= budget) lo = mid;
+            else hi = mid - 1;
+        }
+        const auto k = lo;
         std::partial_sort(active_.begin(), active_.begin() + k, active_.end(),
             [&](auto a, auto b) { return better(a, b); });
         active_.resize(k);

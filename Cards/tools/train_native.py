@@ -791,8 +791,10 @@ def export_extended(checkpoint, output, history):
 def export_tactical(model, output, flags, schema=4, relation_pooling=None):
     if schema not in TACTICAL_SCHEMAS:
         raise ValueError(f"Unknown tactical export schema {schema}")
-    if not 0 <= flags <= (127 if schema == 5 else 15) or (flags & 8 and not flags & 1):
+    if not 0 <= flags <= (255 if schema == 5 else 15) or (flags & 8 and not flags & 1):
         raise ValueError("Invalid tactical feature flags for the export schema")
+    if flags & 128 and flags & 6 != 6:
+        raise ValueError("Identity semantics require disabled deck and live features")
     layers = ("ws", "bs", "wa", "ba", "wsem", "bsem", "wentity", "bentity", "wrelation", "brelation",
               "wargument", "bargument", "wp", "wv", "bv", "wtree")
     declared_pooling = getattr(model, "relation_pooling", None)
@@ -1120,7 +1122,7 @@ def collect(args):
         print(f"Collection paused with {completed}/{total} games archived.", flush=True)
 
 
-def semantic_bundles(dll):
+def semantic_bundles(dll, identity=False):
     bundles = []
     count = c.c_size_t()
     while dll.cards_entity_semantic_bundle(len(bundles), None, 0, c.byref(count)):
@@ -1130,6 +1132,13 @@ def semantic_bundles(dll):
         if not np.isfinite(values).all():
             raise ValueError("Nonfinite entity semantics.")
         bundles.append(tuple(map(tuple, values.tolist())))
+    if identity:
+        count_identity = dll.cards_entity_identity_count
+        count_identity.argtypes, count_identity.restype = (), c.c_size_t
+        n = count_identity()
+        if not 0 < n <= SEMANTIC_SIZE:
+            raise ValueError("Identity bundle columns are not collision free")
+        bundles.extend((tuple(row),) for row in np.eye(n, SEMANTIC_SIZE, dtype=np.float64))
     return bundles
 
 
@@ -1642,7 +1651,11 @@ def fit(args):
         if not have_labels(training, selected) or not have_labels(validation):
             raise ValueError("Transition training requires labeled positions in both the active training data and validation.")
     dll = bind(args.library)
-    semantics = semantic_bundles(dll if dataset_library.resolve() == args.library.resolve() else bind(dataset_library))
+    identity_semantics = bool(manifest.get("feature_flags", 0) & 128)
+    if identity_semantics and args.warm_start:
+        raise ValueError("Identity control must start from a clean random initialization")
+    semantics = semantic_bundles(dll if dataset_library.resolve() == args.library.resolve() else bind(dataset_library),
+                                 identity=identity_semantics)
     model_type = TacticalPolicyValueModel if schema in TACTICAL_SCHEMAS else DeepSetsPolicyValueModel
     epoch_files = args.checkpoint.with_name(args.checkpoint.stem + "-epochs")
     completed_epoch = 0
@@ -2059,6 +2072,8 @@ def main():
     collect_args.add_argument("--open-lists", action="store_true", help="expose both deck profiles to the tactical encoder")
     collect_args.add_argument("--deck-features", action=argparse.BooleanOptionalAction, default=True)
     collect_args.add_argument("--live-features", action=argparse.BooleanOptionalAction, default=True)
+    collect_args.add_argument("--identity-semantics", action="store_true",
+                              help="Schema 5 card-ID semantic control; requires --no-deck-features --no-live-features")
     collect_args.add_argument("--legacy", action="store_true", help="keep the previous dataset format and collection policy")
     collect_args.add_argument("--iterations", type=count_arg, default=32)
     collect_args.add_argument("--worlds", type=count_arg, default=4)
@@ -2162,11 +2177,16 @@ def main():
         if args.strict_neural and (args.schema != 5 or args.legacy or args.teacher != "puct-final-bounded"
                 or not args.teacher_model or args.opponent):
             parser.error("--strict-neural requires Schema 5 puct-final-bounded self-play without opponent mixing")
-        if (args.pregame_features or args.candidate_mode != "ranked") and not args.strict_neural:
-            parser.error("Pregame features and neutral candidate modes require --strict-neural")
+        # A non-neural teacher may export the same opening-capable feature schema
+        # without performing strict neural opening search. Learned teachers still
+        # need the strict path for this switch.
+        if (args.candidate_mode != "ranked" or (args.pregame_features and args.teacher in LEARNED_TEACHERS)) and not args.strict_neural:
+            parser.error("Neural opening and neutral candidate modes require --strict-neural")
         if args.candidate_mode == "q20-macro-completed-q" and (args.root_noise or args.move_temperature):
             parser.error("Q20 already explores with Gumbel; do not add Dirichlet or visit-temperature sampling")
-        args.feature_flags = (2 * (not args.deck_features) + 4 * (not args.live_features)
+        if args.identity_semantics and (args.schema != 5 or args.legacy or args.deck_features or args.live_features):
+            parser.error("Identity semantics require Schema 5 with no deck or live features")
+        args.feature_flags = (128 * args.identity_semantics + 2 * (not args.deck_features) + 4 * (not args.live_features)
                               + 8 * args.opponent_features + 16 * args.skip_untap_features
                               + 32 * args.compound_move_features + 64 * args.pregame_features)
         # A learned teacher and the collection encoder must agree on the new opt-in fields.

@@ -2218,6 +2218,106 @@ int main(int argc, char** argv) {
     test_neural_candidate_product();
     test_root_gumbel();
     test_completed_q();
+    if (argc == 4 && std::strcmp(argv[1], "--check-identity-model") == 0) {
+        std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> local(
+            cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);
+        std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> id(
+            cards_pooled_model_load(argv[3]), &cards_pooled_model_destroy);
+        require(local && id && cards_native_model_schema(local.get()) == 5 && cards_native_model_schema(id.get()) == 5
+            && !local->identity_semantics && id->identity_semantics
+            && !local->deck_features && !local->live_features && !id->deck_features && !id->live_features,
+            "P36: expected local and identity models");
+        const auto h = id->weights.hidden, base = local->semantic_embeddings.size() / h;
+        const auto count = cards_entity_identity_count();
+        require(local->weights.hidden == h && id->semantic_embeddings.size() == (base + count) * h,
+            "P36: wrong identity catalog size");
+        for (std::size_t k = 0; k < count; ++k)
+            for (std::size_t j = 0; j < h; ++j)
+                require(std::abs(id->semantic_embeddings[(base+k)*h+j] -
+                    std::tanh(id->weights.semantic.weights[k*h+j]+id->weights.semantic.bias[j])) < 1e-12,
+                    "P36: native one-hot projection differs from Python contract");
+        struct Rows {
+            std::vector<std::int64_t> entities, actions, arguments;
+            std::vector<double> state, entity_rows, action_rows, relation_rows, argument_rows;
+            std::size_t bundles = 0;
+        };
+        auto capture = [](void* context, const PolicyValueBatch* batch, const double*, std::size_t) {
+            auto& out = *static_cast<Rows*>(context);
+            out.bundles = batch->bundles;
+            auto read = [](const PolicyValueRows& rows, auto& values, auto* bundles) {
+                if (!rows.count) return;
+                values.assign(rows.values, rows.values+rows.count*rows.width);
+                if (bundles) bundles->assign(rows.bundle, rows.bundle+rows.count);
+            };
+            read(batch->states,out.state,static_cast<std::vector<std::int64_t>*>(nullptr));
+            read(batch->entities,out.entity_rows,&out.entities);
+            read(batch->actions,out.action_rows,&out.actions);
+            read(batch->relations,out.relation_rows,static_cast<std::vector<std::int64_t>*>(nullptr));
+            read(batch->arguments,out.argument_rows,&out.arguments);
+        };
+        auto image=position_image(true);
+        Position position(cards_priority_create(&image), &cards_priority_destroy);
+        require(bool(position), "P36: bad fixture");
+        auto menu = [&] {
+            std::vector<PriorityAction> moves(cards_priority_actions(position.get(),nullptr,0));
+            require(cards_priority_actions(position.get(),moves.data(),moves.size())==moves.size(), "P36: bad menu");
+            return moves;
+        };
+        const auto check=[&] {
+            auto moves=menu();
+            Rows before,after;
+            require(cards_visit_entity_features(local.get(),position.get(),nullptr,moves.data(),moves.size(),capture,&before)
+                && cards_visit_entity_features(id.get(),position.get(),nullptr,moves.data(),moves.size(),capture,&after),
+                "P36: export rejected");
+            require(before.state==after.state && before.entity_rows==after.entity_rows
+                && before.action_rows==after.action_rows && before.relation_rows==after.relation_rows
+                && before.argument_rows==after.argument_rows, "P36: numeric shared features changed");
+            require(before.bundles==base && after.bundles==base+count, "P36: wrong exposed bundle count");
+            for (const auto& bundles : {after.entities, after.actions})
+                for (auto k : bundles) require(k==0 || (k>=static_cast<std::int64_t>(base)
+                    && k<static_cast<std::int64_t>(base+count)), "P36: semantic leakage into ID control");
+            for (auto k:after.arguments) require(k==0,"P36: argument semantic leaked");
+            std::vector<double> logits(moves.size());
+            double v=0.;
+            require(cards_native_predict(id.get(),position.get(),nullptr,moves.data(),moves.size(),logits.data(),&v)
+                && std::isfinite(v) && std::ranges::all_of(logits,[](double x){return std::isfinite(x);}),
+                "P36: native identity inference failed");
+            return after;
+        };
+        const auto before=check();
+        require(std::ranges::find(before.entities,static_cast<std::int64_t>(base))!=before.entities.end()
+            && std::ranges::find(before.entities,static_cast<std::int64_t>(base+2))!=before.entities.end(),
+            "P36: missing mountain or Shock one-hot");
+        apply(position.get(),shock);
+        check();
+        GameConfig game{1234,0,20,7,60,0,{60,60},{},0};
+        for (int i=0;i<60;++i) {
+            game.definitions[i]=i<26?1:i<42?3:11;
+            game.definitions[60+i]=i<26?2:i<42?4:10;
+        }
+        const CandidateSearchOptions options[2]{{0,0,1},{0,0,1}};
+        struct Work { int priors[2]{}, values[2]{}, fallback=0; };
+        const auto observer=[](void* context,const NativeDecisionEvent* event) {
+            auto& w=*static_cast<Work*>(context);
+            w.priors[event->actor]+=event->neural_priors;
+            w.values[event->actor]+=event->neural_values;
+            w.fallback+=event->heuristic_priors+event->heuristic_values;
+            return 1;
+        };
+        for (auto backend : {SearchBackend::ismcts_bounded_value,SearchBackend::ismcts_final_neural_bounded}) {
+            MatchAgent agents[2]{{backend,SearchSelection::neural_puct,2,16,6,4,id.get()},
+                                 {backend,SearchSelection::neural_puct,2,16,6,4,local.get()}};
+            NativeMatchReport report{};
+            Work work{};
+            require(cards_play_candidate_match(&game,agents,8,8000,&report,observer,&work,0,options)
+                && static_cast<int>(report.status)<=3 && !work.fallback
+                && work.values[0]>0 && work.values[1]>0, "P36: native ID arena fallback or failure");
+            for (int seat:{0,1}) require(bool(work.priors[seat])==(backend==SearchBackend::ismcts_final_neural_bounded),
+                "P36: incorrect policy usage");
+        }
+        std::cout << "P36 identity bundle, projection, shared numeric features, stack and match inference passed\n";
+        return EXIT_SUCCESS;
+    }
     if (argc == 4 && std::strcmp(argv[1], "--check-pregame-model") == 0) {
         std::unique_ptr<PooledModel, decltype(&cards_pooled_model_destroy)> legacy(
             cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);

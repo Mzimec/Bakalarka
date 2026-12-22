@@ -1,0 +1,10 @@
+^C:\USERS\STEPA\DOCUMENTS\BAKALARKA\BAKALARKA\P45-SEARCH-EFFICIENCY-BUILD\CMAKEFILES\C97FA5DFB4E1CD39BA25630C44ADE479\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SC:/Users/stepa/Documents/Bakalarka/Bakalarka/Cards/native -BC:/Users/stepa/Documents/Bakalarka/Bakalarka/p45-search-efficiency-build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file C:/Users/stepa/Documents/Bakalarka/Bakalarka/p45-search-efficiency-build/CardsNative.sln
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

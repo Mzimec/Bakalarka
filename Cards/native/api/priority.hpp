@@ -475,6 +475,20 @@ struct RootCalibrationOptions {
     std::int32_t top_k = 16, world_aware = 0;
     double q_scale = 2.0, noise_scale = 1.0, visit_offset = 0.0;
 };
+// P38d: aggregate exposure over successful sampled-search roots. Counts are
+// world slots, not unique hidden states. Gumbel decision exposure is measured
+// at elimination (or at final selection), before leftover winner visits.
+struct NativeRootWorldWork {
+    std::int64_t searches, requested_worlds, admitted_worlds, visited_worlds;
+    std::int64_t partial_pool_searches, unused_pool_searches;
+    std::int64_t min_load_sum, max_load_sum;
+    std::int64_t gumbel_searches, gumbel_menu_arms, gumbel_decision_arms;
+    std::int64_t gumbel_decision_worlds, gumbel_decision_slots, gumbel_full_arms;
+    std::int64_t gumbel_selected_worlds, gumbel_selected_slots, gumbel_selected_full;
+};
+struct NativeWorldAllocationWork {
+    NativeRootWorldWork opening[2], postgame[2];
+};
 struct RootCalibrationRow {
     std::int32_t key[8], policy_key[8];
     std::int32_t visits, selected, decision_visits, decision_worlds;
@@ -496,6 +510,23 @@ struct CandidateSearchWork {
     std::uint64_t trajectory_fingerprint;
     struct MenuWork { std::uint64_t menus, candidates; };
     MenuWork by_request[20], by_depth[192];
+};
+
+// P38e: width histogram of concrete menu occurrences, not unique tree edges.
+// Buckets: 0-1, 2-4, 5-8, 9-16, 17-32, 33-64, 65-128, 129+.
+struct NativeMenuWidthWork {
+    std::uint64_t root_atomic_width;
+    CandidateSearchWork::MenuWork internal_atomic[8], internal_generated[8], internal_visits[8];
+};
+
+// P38f: counts of actual proposal logits (all combat groups, not only
+// the current atomic request). Mandatory combat/priority choices may
+// raise the effective width above the requested budget.
+struct NativePrefilterWork {
+    std::uint64_t root_before, root_after, root_required;
+    std::uint64_t menus, before, after, required, binding_menus, overflow_menus;
+    std::uint64_t combat_menus, combat_before, combat_after, combat_overflow_menus;
+    std::uint64_t policy_calls, policy_rows;
 };
 
 struct ForwardComponentWork {
@@ -696,7 +727,7 @@ using NativeLeafScoreObserver = void (*)(void*, const NativeLeafScoreSample*);
 
 enum class LeafInferenceStatus : std::int32_t {
     ok, projection_rejected, forward_rejected, nonfinite_value, unsupported_request,
-    partial_discard, layer_change, draft_spell, extended_stack, temporary_effect, skipped_untap
+    partial_discard, layer_change, draft_spell, extended_stack, temporary_effect, skipped_untap, terminal_state
 };
 // Fail-closed inference diagnostic. Zero kind means no rejected inference.
 // kind: 1 = policy, 2 = value. status reuses LeafInferenceStatus; nonfinite_value
@@ -721,6 +752,31 @@ struct NativeLeafEmbeddingSample {
     std::size_t embedding_size;
 };
 using NativeLeafEmbeddingObserver = void (*)(void*, const NativeLeafEmbeddingSample*);
+
+// Opt-in value-path probe: one live pair per search, one sampled root per
+// admitted world, and first-edge/final pairs on selected trajectories.
+// No existing callback layout changes. All buffers are borrowed for this call.
+enum class ValuePathStage : std::int32_t { live_export, live_search, sampled_root, first_edge, final_leaf, first_atomic };
+struct NativeValuePathSample {
+    NativeLeafEmbeddingSample observation;
+    ValuePathStage stage;
+    std::int32_t action_kind, atomic_advances;
+    // Exact inputs to the last state layer, in order: globals, 12 pooled
+    // entity groups, 12 log group counts, pooled relations, log relation count.
+    // These are pre-state-layer inputs, not raw card data.
+    const double* state_inputs;
+    std::size_t state_inputs_size, global_width;
+};
+using NativeValuePathObserver = void (*)(void*, const NativeValuePathSample*);
+
+// P34 paired inference on the SAME position, information view and perspective.
+// The teacher is a diagnostic target only; neither prediction changes search.
+struct NativeValueDistillationSample {
+    NativeValuePathSample student;
+    LeafInferenceStatus teacher_status;
+    double teacher_value;
+};
+using NativeValueDistillationObserver = void (*)(void*, const NativeValueDistillationSample*);
 
 struct UctExperimentWork {
     std::int64_t reuse_searches, reuse_matches, reuse_orderings;
@@ -933,7 +989,7 @@ CARDS_API int cards_priority_choose_plan(PriorityPosition* position, const Sampl
 CARDS_API int cards_priority_candidate_search(const PriorityPosition* position, const SampledSearchConfig* config,
     const CandidateSearchOptions* options, SampledSearchResult* output, PriorityAction* plan, std::size_t capacity,
     std::size_t* count, CandidateSearchWork* work) noexcept;
-// Strict fixed-position diagnostic. Modes 0/4 are controls, 5/6 are Gumbel.
+// Strict fixed-position diagnostic. Modes 0/1/4, 5/6 and 13..17.
 // No training target or live action is committed. Rows identify full compound arms.
 CARDS_API int cards_priority_root_calibration(const PriorityPosition* position, const SampledSearchConfig* config,
     const CandidateSearchOptions* options, int mode, const RootCalibrationOptions* calibration,
@@ -1023,6 +1079,88 @@ CARDS_API int cards_definition_id(const char* name, std::size_t size) noexcept;
 CARDS_API int cards_play_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
                                NativeMatchReport* output, NativeDecisionObserver observer, void* context,
                                std::int32_t report_roots) noexcept;
+// P37: offline labels from a live driver information set. A lane specifies a
+// trajectory budget and an independent seed stream (equal stream => matched
+// world/menu random seeds). The diagnostic rows are borrowed until return.
+struct UctTeacherLane {
+    std::int32_t iterations;
+    std::uint32_t stream;
+};
+struct UctTeacherProbe {
+    std::int32_t root_id, turn, phase, decision, actor, lane, iterations;
+    std::uint32_t seed;
+    SampledSearchResult result;
+    RolloutStatistics rollouts;
+    std::int64_t elapsed_ns;
+    const RootCalibrationRow* rows;
+    std::size_t row_count;
+};
+using NativeUctTeacherObserver = int (*)(void*, const UctTeacherProbe*);
+CARDS_API int cards_play_uct_teacher_probe(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+    void* context, const UctTeacherLane* lanes, std::size_t lane_count,
+    const std::int32_t* root_indices, std::size_t root_count, NativeUctTeacherObserver labels) noexcept;
+// P37b: per-label world count, independent of both driver agents. Keep the
+// P37 lane layout and entry point intact for existing clients.
+struct UctTeacherWorldLane {
+    std::int32_t iterations;
+    std::uint32_t stream;
+    std::int32_t worlds;
+};
+CARDS_API int cards_play_uct_teacher_world_probe(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+    void* context, const UctTeacherWorldLane* lanes, std::size_t lane_count,
+    const std::int32_t* root_indices, std::size_t root_count, NativeUctTeacherObserver labels) noexcept;
+// P38: strict schema-5 atomic root probes on a fixed, non-neural UCT
+// driver. Indices count post-pregame searched roots. Borrowed rows use the
+// existing probe payload; rollout counters are zero, never terminal labels.
+struct NeuralRootLane {
+    std::int32_t iterations;
+    std::uint32_t stream;
+    std::int32_t worlds, mode, root_width;
+};
+struct NeuralRootProbe {
+    UctTeacherProbe sample;
+    std::int32_t status; // 0 ok, 1 search rejected, 2 strict neural rejection
+    NativeNeuralFailure failure;
+};
+using NativeNeuralRootObserver = int (*)(void*, const NeuralRootProbe*);
+CARDS_API int cards_play_neural_root_probe(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+    void* context, const PooledModel* model, int cache_menus, const NeuralRootLane* lanes,
+    std::size_t lane_count, const std::int32_t* root_indices, std::size_t root_count,
+    NativeNeuralRootObserver labels) noexcept;
+// P38b: same live probe with explicit per-lane Gumbel settings. The settings
+// array has lane_count entries; PUCT ignores its entry. Old ABI is unchanged.
+CARDS_API int cards_play_neural_root_calibration_probe(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+    void* context, const PooledModel* model, int cache_menus, const NeuralRootLane* lanes,
+    const RootCalibrationOptions* settings, std::size_t lane_count, const std::int32_t* root_indices,
+    std::size_t root_count, NativeNeuralRootObserver labels) noexcept;
+// P38e: strict matched atomic/macro cost probe. Each successful lane runs
+// once without profiling for elapsed_ns, and once with profiling; verify
+// identical non-timing outcomes before publishing the diagnostic counters.
+struct NativeMenuCostProbe {
+    NeuralRootProbe probe;
+    std::int64_t profile_elapsed_ns;
+    CandidateSearchWork work;
+    NativeMenuWidthWork widths;
+};
+using NativeMenuCostObserver = int (*)(void*, const NativeMenuCostProbe*);
+CARDS_API int cards_play_menu_cost_probe(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+    void* context, const PooledModel* model, int cache_menus, const NeuralRootLane* lanes,
+    const RootCalibrationOptions* settings, std::size_t lane_count, const std::int32_t* root_indices,
+    std::size_t root_count, NativeMenuCostObserver labels) noexcept;
+// P38f: experimental uniform pre-neural reduction for existing macro modes.
+// caps[i]==0 is the unchanged baseline; 2..64 requests a soft atomic cap.
+// Root calibration rows are attached to the profiled repeat only.
+using NativePrefilterObserver = int (*)(void*, const NativeMenuCostProbe*, const NativePrefilterWork*);
+CARDS_API int cards_play_prefilter_probe(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+    void* context, const PooledModel* model, int cache_menus, const NeuralRootLane* lanes,
+    const RootCalibrationOptions* settings, const std::int32_t* caps, std::size_t lane_count,
+    const std::int32_t* root_indices, std::size_t root_count, NativePrefilterObserver labels) noexcept;
 /*! @brief Run a measured UCT match and report search reuse and exact terminal work by seat. */
 CARDS_API int cards_play_uct_experiment_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
     int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
@@ -1055,10 +1193,51 @@ CARDS_API int cards_play_strict_neural_match(const GameConfig* game, const Match
 // Match-only strict search: 0 ranked, 1 atomic, 2 sampled, 3 neural, 4 neural-macro.
 // Gumbel ranked/macro pairs: 5/6 legacy, 7/8 Q20, 9/10 combined-zero.
 // Each pair uses the corresponding 0/4 slate and PUCT internally.
-// No training ABI change; neural pregame remains controlled by the model feature flag.
+// P38: mode 13/14 = full atomic Gumbel K16/adaptive K; 15 = atomic
+// PUCT capped root; 16/17 = capped atomic Gumbel K16/adaptive K.
+// For 15..17 root_random_width is the neural Top-W cap (0 -> 64);
+// internal menus remain full atomic, and internal_random_width must be 0.
+// 11/12 are reserved for collection. No training ABI change.
 CARDS_API int cards_play_neutral_candidate_match(const GameConfig* game, const MatchAgent* agents, int max_turns,
     int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
     const CandidateSearchOptions* seat_options, const int* seat_modes, NativeNeuralFailure* failure) noexcept;
+// Macro transitions include forced steps; one compound move and all of
+// its atomic continuations count as one transition. Branching depth counts
+// backed-up tree edges, not all simulator advances.
+struct NativeTimedDepthWork {
+    std::int64_t trajectories, transition_sum, branching_sum, max_transitions, max_branching;
+    std::int64_t cache_limited_searches; // timed expansion safety stop after a completed backup
+};
+// P46: strict mode-4 arena with identical cooperative decision clocks and
+// world exposure reporting. Schema-5 pregame features required; no heuristic
+// fallback. budget_ns=0 is the fixed-iteration structural control only.
+// With a clock, MatchAgent::iterations is an upper bound, not a target.
+CARDS_API int cards_play_timed_neutral_candidate_match(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+    std::int64_t budget_ns, NativeWorldAllocationWork* world_work, NativeTimedDepthWork* seat_depth,
+    NativeNeuralFailure* failure) noexcept;
+// P48: fixed-iteration full-memo opening, timed postgame search. Separate
+// per-seat model handles keep the opening and postgame inference counters
+// disjoint. Both opening handles must be configured identically by the caller.
+CARDS_API int cards_play_timed_opening_control_match(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer, void* context,
+    std::int64_t budget_ns, NativeWorldAllocationWork* world_work, NativeTimedDepthWork* postgame_depth,
+    NativeNeuralFailure* failure, const PooledModel* const* opening_models, int opening_iterations,
+    NativeTimedDepthWork* opening_depth) noexcept;
+// P38c: strict full-atomic arena. Both seats share one frozen schema-5
+// model, worlds/depth/settlement, and full PUCT opening budget. After
+// pregame, allow mode 1 (PUCT) or 14 (explicit Gumbel calibration).
+CARDS_API int cards_play_calibrated_root_match(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+    void* context, const int* seat_modes, const RootCalibrationOptions* settings,
+    int opening_iterations, int cache_menus, NativeNeuralFailure* failure) noexcept;
+// P38d: the opening world pool is fixed independently of post-pregame
+// worlds. The observer ABI and the P38c entry point remain unchanged.
+CARDS_API int cards_play_calibrated_world_match(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, NativeDecisionObserver observer,
+    void* context, const int* seat_modes, const RootCalibrationOptions* settings,
+    int opening_iterations, int opening_worlds, int cache_menus,
+    NativeWorldAllocationWork* world_work, NativeNeuralFailure* failure) noexcept;
 // Score a diagnostic position with the same evaluator used for material leaves.
 CARDS_API int cards_priority_material_score(const PriorityPosition* position, int perspective, double* score) noexcept;
 // Diagnostic only. Observe both scores at nonterminal sampled leaves while still backing up the neural value.
@@ -1067,6 +1246,24 @@ CARDS_API int cards_play_candidate_leaf_probe(const GameConfig* game, const Matc
 // Observe final nonterminal leaf attempts, including failures, with the exact value-head input.
 CARDS_API int cards_play_candidate_embedding_probe(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, const CandidateSearchOptions* seat_options, NativeLeafEmbeddingObserver observer, void* context) noexcept;
+// Probe the value input before sampling, after sampling, and along real search
+// trajectories. sample_round_stride >= 1; round zero always included.
+CARDS_API int cards_play_candidate_value_path_probe(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
+    NativeMatchReport* output, const CandidateSearchOptions* seat_options, NativeValuePathObserver observer,
+    void* context, int sample_round_stride) noexcept;
+// Independent fixed diagnostic model. The two agents still control search.
+// With a null path observer, only the committed-action trace is recorded.
+CARDS_API int cards_play_candidate_value_path_model_probe(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, const CandidateSearchOptions* seat_options,
+    const PooledModel* diagnostic_model, NativeValuePathObserver observer, NativeDecisionObserver decision_observer,
+    void* context, int sample_round_stride) noexcept;
+// Collect paired teacher targets and student features at searched live roots
+// and sampled final leaves, with full bounded PUCT or bounded value-only UCT.
+// Terminal/failed rows have explicit statuses.
+CARDS_API int cards_play_candidate_value_distillation_match(const GameConfig* game, const MatchAgent* agents,
+    int max_turns, int max_decisions, NativeMatchReport* output, const CandidateSearchOptions* seat_options,
+    const PooledModel* student, const PooledModel* teacher, NativeValueDistillationObserver observer,
+    NativeDecisionObserver decision_observer, void* context, int sample_round_stride) noexcept;
 /*! @brief Lend the live root, actor knowledge and canonical action visits before committing a searched move. */
 CARDS_API int cards_play_training_match(const GameConfig* game, const MatchAgent* agents, int max_turns, int max_decisions,
     NativeMatchReport* output, NativeTrainingObserver observer, void* context) noexcept;

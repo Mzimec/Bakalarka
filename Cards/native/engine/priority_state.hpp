@@ -354,7 +354,15 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         bool strict_neural = false, int candidate_mode = 0,
                         const RootCalibrationOptions* calibration = nullptr,
                         std::vector<RootCalibrationRow>* calibration_rows = nullptr,
-                        std::vector<double>* improved_policy = nullptr);
+                        std::vector<double>* improved_policy = nullptr,
+                        NativeValuePathObserver path_observer = nullptr, int path_stride = 0,
+                        const PooledModel* path_model = nullptr,
+                        const PooledModel* label_model = nullptr,
+                        NativeValueDistillationObserver label_observer = nullptr,
+                        NativeRootWorldWork* world_work = nullptr,
+                        NativeMenuWidthWork* menu_width_work = nullptr,
+                        int prefilter_cap = 0, NativePrefilterWork* prefilter_work = nullptr,
+                        NativeTimedDepthWork* timed_depth = nullptr);
 struct InformationView;
 class CombatOrdering;
 struct PooledEncoder;

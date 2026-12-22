@@ -8,6 +8,7 @@
 #include "policy_value.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -16,6 +17,10 @@
 #include <span>
 #include <stdexcept>
 #include <vector>
+
+#ifdef CARDS_INFERENCE_AVX2
+#include <immintrin.h>
+#endif
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -140,16 +145,78 @@ void add_each(WriteRow target, ReadRow embeddings) {
     for (std::size_t i = 0; i < embeddings.size(); i += target.size()) add(target, embeddings.subspan(i, target.size()));
 }
 
+// Preserve the feature accumulation order and FP64 arithmetic. Vectorize
+// independent output lanes, never reduce horizontally or contract into FMA.
+inline void accumulate_feature(WriteRow target, double feature, const double* weights) {
+    std::size_t i = 0;
+#ifdef CARDS_INFERENCE_AVX2
+    const auto f = _mm256_set1_pd(feature);
+    for (; i + 4 <= target.size(); i += 4) {
+        const auto old = _mm256_loadu_pd(target.data() + i);
+        const auto w = _mm256_loadu_pd(weights + i);
+        _mm256_storeu_pd(target.data() + i, _mm256_add_pd(old, _mm256_mul_pd(f, w)));
+    }
+#endif
+    for (; i < target.size(); ++i) target[i] += feature * weights[i];
+}
+
+// Thread-local scope is installed only around the actual optimized forward.
+// The packed weights have the same layout as the model's FP64 storage.
+thread_local const double* mixed_weights = nullptr;
+thread_local const float* mixed_packed = nullptr;
+thread_local int mixed_mode = 0;
+
+#ifdef CARDS_INFERENCE_AVX2
+inline __m256 load_float8(const double* p) {
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(_mm256_loadu_pd(p))),
+                               _mm256_cvtpd_ps(_mm256_loadu_pd(p+4)), 1);
+}
+inline void store_float8(double* dst, __m256 value) {
+    _mm256_storeu_pd(dst, _mm256_cvtps_pd(_mm256_castps256_ps128(value)));
+    _mm256_storeu_pd(dst+4, _mm256_cvtps_pd(_mm256_extractf128_ps(value,1)));
+}
+
+// H32: keep all 32 output lanes in four registers across the feature loop.
+// Conversion is once per projection, not once per feature.
+template<class Each>
+inline void project32(WriteRow result, const double* weights, Each each) {
+    const auto* packed = mixed_packed + (weights - mixed_weights);
+    auto a = load_float8(result.data()), b = load_float8(result.data()+8);
+    auto c = load_float8(result.data()+16), d = load_float8(result.data()+24);
+    each([&](std::size_t column, double value) {
+        const auto* row = packed + 32*column;
+        const auto v = _mm256_set1_ps(static_cast<float>(value));
+        a = _mm256_add_ps(a, _mm256_mul_ps(v, _mm256_loadu_ps(row)));
+        b = _mm256_add_ps(b, _mm256_mul_ps(v, _mm256_loadu_ps(row+8)));
+        c = _mm256_add_ps(c, _mm256_mul_ps(v, _mm256_loadu_ps(row+16)));
+        d = _mm256_add_ps(d, _mm256_mul_ps(v, _mm256_loadu_ps(row+24)));
+    });
+    store_float8(result.data(),a); store_float8(result.data()+8,b);
+    store_float8(result.data()+16,c); store_float8(result.data()+24,d);
+}
+#endif
+
 template<bool SkipZeros = false>
 void multiply_add(WriteRow target, ReadRow input, const double* weights) {
     const auto width = target.size();
+#ifdef CARDS_INFERENCE_AVX2
+    if (mixed_mode && width == 32) {
+        project32(target, weights, [&](auto add_feature) {
+            for (std::size_t i = 0; i < input.size(); ++i) {
+                if constexpr (SkipZeros) { if (input[i] == 0.) continue; }
+                add_feature(i, input[i]);
+            }
+        });
+        return;
+    }
+#endif
     for (double feature : input) {
         const double* row = weights;
         weights += width;
         if constexpr (SkipZeros) {
             if (feature == 0.) continue;
         }
-        for (std::size_t i = 0; i < width; ++i) target[i] += feature * row[i];
+        accumulate_feature(target, feature, row);
     }
 }
 
@@ -202,6 +269,10 @@ public:
 };
 
 void activate(WriteRow values) {
+    if (mixed_mode == 2) {
+        for (double& value : values) value = static_cast<double>(std::tanh(static_cast<float>(value)));
+        return;
+    }
     for (double& value : values) value = std::tanh(value);
 }
 
@@ -232,9 +303,17 @@ void embed_relation(WriteRow result, const PolicyValueWeights& weights, const Ro
 void encode_sparse(WriteRow result, const Layer& layer, std::span<const cards::detail::SparseRelationFeature> features) {
     const auto hidden = result.size();
     std::copy_n(layer.bias, hidden, result.begin());
+#ifdef CARDS_INFERENCE_AVX2
+    if (mixed_mode && hidden == 32) {
+        project32(result, layer.weights, [&](auto add_feature) {
+            for (const auto& feature : features) add_feature(feature.column, feature.value);
+        });
+        return;
+    }
+#endif
     for (const auto& feature : features) {
         const auto* weights = layer.weights + feature.column * hidden;
-        for (std::size_t lane = 0; lane < hidden; ++lane) result[lane] += feature.value * weights[lane];
+        accumulate_feature(result, feature.value, weights);
     }
 }
 
@@ -287,12 +366,66 @@ ReadRow semantic_row(const Rows& rows, std::size_t i, std::size_t bundles, std::
     return embedded.empty() ? semantic_pool.row(bundle) : embedded.subspan(bundle * hidden, hidden);
 }
 
+// Two-way set associative tables with full collision verification.
+using cards::detail::IncrementalCache;
+using cards::detail::IncrementalEntry;
+using cards::detail::SparseRelationFeature;
+std::uint64_t mix_key(std::uint64_t h, std::uint64_t x) {
+    return (h ^ x) * 1099511628211ULL;
+}
+std::span<const SparseRelationFeature> sparse_key(IncrementalCache& c, ReadRow input) {
+    c.key_scratch.clear();
+    for (std::size_t i = 0; i < input.size(); ++i)
+        if (input[i] != 0.) c.key_scratch.push_back({static_cast<std::uint16_t>(i),input[i]});
+    return c.key_scratch;
+}
+bool equal_key(std::span<const SparseRelationFeature> a, std::span<const SparseRelationFeature> b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        if (a[i].column != b[i].column || std::bit_cast<std::uint64_t>(a[i].value) !=
+                                           std::bit_cast<std::uint64_t>(b[i].value)) return false;
+    return true;
+}
+template<class Compute>
+std::uint64_t cached_embedding(IncrementalCache& c, std::vector<IncrementalEntry>& table,
+        std::size_t capacity, std::span<const SparseRelationFeature> key, std::uint64_t source,
+        std::uint64_t target, WriteRow output, std::size_t queries, std::size_t hits, std::size_t cross, Compute compute) {
+    ++c.last[queries];
+    if (table.empty()) table.resize(capacity);
+    auto hash = mix_key(mix_key(14695981039346656037ULL,source),target);
+    for (const auto& feature : key) {
+        hash = mix_key(hash,feature.column);
+        hash = mix_key(hash,std::bit_cast<std::uint64_t>(feature.value));
+    }
+    hash ^= hash >> 33; hash *= 0xff51afd7ed558ccdULL; hash ^= hash >> 33;
+    const auto offset = (hash & (capacity/2-1))*2;
+    auto& a = table[offset]; auto& b = table[offset+1];
+    ++c.age;
+    for (auto* e : {&a,&b}) {
+        if (e->identity && e->hash == hash && e->source == source && e->target == target && equal_key(e->key,key)) {
+            ++c.last[hits];
+            if (e->created_board != c.board) ++c.last[cross];
+            e->age = c.age;
+            std::copy(e->embedding.begin(),e->embedding.end(),output.begin());
+            return e->identity;
+        }
+    }
+    auto& e = !a.identity ? a : !b.identity ? b : (a.age < b.age ? a : b);
+    if (e.identity) ++c.last[cards::detail::inc_evictions];
+    compute();
+    e.key.assign(key.begin(),key.end());
+    e.embedding.assign(output.begin(),output.end());
+    e.hash=hash; e.source=source; e.target=target; e.age=c.age; e.identity=c.next_identity++; e.created_board=c.board;
+    return e.identity;
+}
+
 // Project entities and pool relations into the state representation used by every action chunk.
 void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix& states,
                   Matrix& semantic_pool, Matrix& entities, ReadRow embedded, cards::detail::PredictionWorkspace& workspace,
                   std::array<const cards::detail::DeckFeatureEmbeddings*, 2> decks, std::size_t deck_relation_offset,
                   cards::detail::SparseRelationView requirements, NeuralForwardWork* work, int forward_options,
-                  cards::detail::RelationPooling pooling, bool mean_entity_groups, cards::detail::StackContext stack_context) {
+                  cards::detail::RelationPooling pooling, bool mean_entity_groups, cards::detail::StackContext stack_context,
+                  IncrementalCache* cache) {
     const auto hidden = w.hidden;
     const auto state_count = b.states.count;
     const auto entity_count = b.entities.count;
@@ -318,8 +451,16 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         auto encoded = entities.row(i);
         {
             ForwardTimer timing(work, &NeuralForwardWork::entity, 1);
-            encode<true>(encoded, w.entity, {row(b.entities, i),
-                semantic_row(b.entities, i, b.bundles, hidden, embedded, semantic_pool)});
+            const auto compute = [&] {
+                encode<true>(encoded, w.entity, {row(b.entities, i),
+                    semantic_row(b.entities, i, b.bundles, hidden, embedded, semantic_pool)});
+            };
+            if (cache) {
+                const auto bundle = index(b.entities.bundle,i,b.bundles);
+                cache->entity_ids[i] = cached_embedding(*cache,cache->entities,512,
+                    sparse_key(*cache,row(b.entities,i)),bundle,0,encoded,
+                    cards::detail::inc_entity_queries,cards::detail::inc_entity_hits,cards::detail::inc_entity_cross,compute);
+            } else compute();
         }
         ForwardTimer timing(work, &NeuralForwardWork::entity_pool, 1);
         const auto group = index(b.entities.owner, i, group_counts.size());
@@ -345,19 +486,30 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         context_counts.assign(entity_count, 0);
     }
     Matrix context(workspace.stack_context, contextual ? entity_count : 0, hidden, work);
+    const auto endpoint_id = [&](std::int64_t ref) -> std::uint64_t {
+        if (ref == -1) return 0;
+        if (ref < 0 || static_cast<std::uint64_t>(ref) >= entity_count)
+            throw std::out_of_range("incremental entity reference");
+        return cache->entity_ids[static_cast<std::size_t>(ref)];
+    };
     const auto add_relations = [&](std::size_t begin, std::size_t end) {
         for (auto i = begin; i < end; ++i) {
             {
                 ForwardTimer timing(work, &NeuralForwardWork::relation, 1);
-                if (reuse_endpoints) {
-                    encode<true>(scratch, w.relation, {row(b.relations, i)}, false);
-                    const auto* weights = w.relation.weights + b.relations.width * hidden;
-                    endpoints.accumulate(scratch, b.relations.source, i, entity_count, 0, weights);
-                    endpoints.accumulate(scratch, b.relations.target, i, entity_count, 1, weights + hidden * hidden);
-                    activate(scratch);
-                } else {
-                    embed_relation(scratch, w, b.relations, i, entities, entity_count);
-                }
+                const auto compute = [&] {
+                    if (reuse_endpoints) {
+                        encode<true>(scratch, w.relation, {row(b.relations, i)}, false);
+                        const auto* weights = w.relation.weights + b.relations.width * hidden;
+                        endpoints.accumulate(scratch, b.relations.source, i, entity_count, 0, weights);
+                        endpoints.accumulate(scratch, b.relations.target, i, entity_count, 1, weights + hidden * hidden);
+                        activate(scratch);
+                    } else embed_relation(scratch, w, b.relations, i, entities, entity_count);
+                };
+                if (cache && cache->mode == 2) {
+                    cached_embedding(*cache,cache->relations,2048,sparse_key(*cache,row(b.relations,i)),
+                        endpoint_id(b.relations.source[i]),endpoint_id(b.relations.target[i]),scratch,
+                        cards::detail::inc_relation_queries,cards::detail::inc_relation_hits,cards::detail::inc_relation_cross,compute);
+                } else compute();
             }
             ForwardTimer timing(work, &NeuralForwardWork::relation_pool, 1);
             const auto owner = index(b.relations.owner, i, state_count);
@@ -411,7 +563,15 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         {
             ForwardTimer timing(work, &NeuralForwardWork::requirement, 1);
             auto* sampled = detail && detail->requirement_feature_rows++ % sample_stride == 0 ? detail : nullptr;
-            embed_requirement_relation(scratch, w.relation, b.relations.width, requirement, requirements.features, endpoints, sampled);
+            const auto compute = [&] {
+                embed_requirement_relation(scratch, w.relation, b.relations.width, requirement, requirements.features, endpoints, sampled);
+            };
+            if (cache && cache->mode >= 2) {
+                cached_embedding(*cache,cache->requirements,4096,
+                    requirements.features.subspan(requirement.offset,requirement.count),
+                    endpoint_id(requirement.source),endpoint_id(requirement.target),scratch,
+                    cards::detail::inc_requirement_queries,cards::detail::inc_requirement_hits,cards::detail::inc_requirement_cross,compute);
+            } else compute();
         }
         ForwardTimer timing(work, &NeuralForwardWork::relation_pool, 1);
         add(relations.row(0), scratch);
@@ -598,6 +758,21 @@ void encode_actions(const PolicyValueWeights& w, const PolicyValueBatch& b, Matr
 /*!
  * @brief Encode a shared semantic bundle into its model embedding.
  */
+cards::detail::MixedProjectionScope::MixedProjectionScope(const double* weights, const float* packed,
+        int mode) noexcept : previous_weights(mixed_weights), previous_packed(mixed_packed), previous_mode(mixed_mode) {
+    mixed_weights = weights; mixed_packed = packed; mixed_mode = mode;
+}
+cards::detail::MixedProjectionScope::~MixedProjectionScope() {
+    mixed_weights = previous_weights; mixed_packed = previous_packed; mixed_mode = previous_mode;
+}
+bool cards::detail::mixed_projection_available() noexcept {
+#ifdef CARDS_INFERENCE_AVX2
+    return true;
+#else
+    return false;
+#endif
+}
+
 void cards::detail::semantic_embedding(const PolicyValueWeights& weights, std::span<const double> features,
                                        std::span<double> hidden) {
     encode<true>(hidden, weights.semantic, {features});
@@ -642,7 +817,8 @@ bool cards::detail::predict_embedded(const PolicyValueWeights& w, const PolicyVa
                                      std::size_t deck_relation_offset, SparseRelationView requirements,
                                      bool reuse_state, NeuralForwardWork* work, int forward_options,
                                      std::span<const double> argument_semantics, SparseArgumentView sparse_arguments,
-                                     RelationPooling pooling, bool mean_entity_groups, StackContext stack_context) {
+                                     RelationPooling pooling, bool mean_entity_groups, StackContext stack_context,
+                                     std::uint64_t incremental_epoch, int incremental_mode) {
     if (work) {
         ++work->batches;
         if (reuse_state) ++work->reused_state_batches;
@@ -653,8 +829,26 @@ bool cards::detail::predict_embedded(const PolicyValueWeights& w, const PolicyVa
         Matrix states(workspace.states, b.states.count, w.hidden, work);
         Matrix entities(workspace.entities, b.entities.count + 1, w.hidden, work);
         Matrix semantic_pool(workspace.semantics, semantics.empty() ? b.bundles : 0, w.hidden, work);
+        IncrementalCache* cache = nullptr;
+        auto& c = workspace.incremental;
+        c.last = {};
+        if (incremental_epoch && incremental_mode && !semantics.empty() && !b.semantics.count
+                && !(forward_options & neural_detailed_profile)
+                && b.entities.width <= 65535 && b.relations.width <= 65535) {
+            if (c.epoch != incremental_epoch || c.mode != incremental_mode || c.precision != mixed_mode ||
+                    c.options != forward_options || c.hidden != w.hidden || c.entity_width != b.entities.width
+                    || c.relation_width != b.relations.width) {
+                c = IncrementalCache{};
+                c.epoch=incremental_epoch; c.mode=incremental_mode; c.precision=mixed_mode;
+                c.options=forward_options; c.hidden=w.hidden;
+                c.entity_width=b.entities.width; c.relation_width=b.relations.width;
+            }
+            ++c.board;
+            c.entity_ids.resize(b.entities.count);
+            cache=&c;
+        }
         encode_board(w, b, states, semantic_pool, entities, semantics, workspace, decks, deck_relation_offset,
-                     requirements, work, forward_options, pooling, mean_entity_groups, stack_context);
+                     requirements, work, forward_options, pooling, mean_entity_groups, stack_context,cache);
     }
     Matrix states(std::span(workspace.states), w.hidden);
     Matrix entities(std::span(workspace.entities), w.hidden);

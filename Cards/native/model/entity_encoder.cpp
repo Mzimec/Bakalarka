@@ -6,9 +6,13 @@
  * and action arguments. The resulting row groups carry ownership information for pooling.
  */
 #include "entity_encoder.hpp"
+#include "exact_inference_input.hpp"
 #include "../engine/priority_state.hpp"
 
 #include <cmath>
+#include <bit>
+#include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -105,6 +109,15 @@ static_assert(std::size(cards_v2) == static_cast<int>(CardKind::count));
 static_assert(std::size(cards_v3) == std::size(cards_v2) && std::size(cards_v4) == std::size(cards_v2));
 static_assert(std::size(ability_groups) == std::size(cards_v4));
 constexpr auto legacy_bundle_count = std::size(semantic_bundles);
+constexpr auto identity_base = legacy_bundle_count + std::size(ability_semantic_bundles);
+constexpr auto identity_count = static_cast<std::size_t>(CardKind::count) - 1;
+static_assert(identity_count <= entity_semantic_width,
+              "Identity control requires a collision-free one-hot column for each definition");
+
+int card_bundle(const PooledModel& model, int definition, int semantic) {
+    if (!model.identity_semantics) return semantic;
+    return definition > 0 ? static_cast<int>(identity_base + definition - 1) : 0;
+}
 
 static_assert([] {
     for (const auto& recipe : req_templates) {
@@ -150,6 +163,7 @@ struct LiveCard {
     std::array<int, 12> roles;
     std::uint64_t enablers = 0, payoffs = 0;
     int missing = 0;
+    bool operator==(const LiveCard&) const = default;
 };
 
 /*!
@@ -176,6 +190,7 @@ struct Check {
     int available = 0;
     bool has_available = false;
     int amount = -1;
+    bool operator==(const Check&) const = default;
 };
 
 /*!
@@ -223,6 +238,12 @@ struct Rows {
         append_references(who, from, to, semantics, ancestor);
         return std::span(values).subspan(offset, width);
     }
+    bool exact(const Rows& other) const {
+        return width == other.width && owner == other.owner && source == other.source
+            && target == other.target && bundle == other.bundle && parent == other.parent
+            && values.size() == other.values.size()
+            && (values.empty() || !std::memcmp(values.data(), other.values.data(), values.size()*sizeof(double)));
+    }
     PolicyValueRows view() const {
         return {owner.size(), width, values.data(), owner.data(), source.data(), target.data(), bundle.data(), parent.data()};
     }
@@ -247,6 +268,19 @@ struct RequirementRelations {
     }
 
     SparseRelationView view() const { return {rows, features}; }
+
+    bool exact(const RequirementRelations& other) const {
+        if (rows.size() != other.rows.size() || features.size() != other.features.size()) return false;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const auto& a=rows[i]; const auto& b=other.rows[i];
+            if (a.offset != b.offset || a.source != b.source || a.target != b.target || a.count != b.count) return false;
+        }
+        for (std::size_t i = 0; i < features.size(); ++i) {
+            const auto& a=features[i]; const auto& b=other.features[i];
+            if (a.column != b.column || std::memcmp(&a.value,&b.value,sizeof(double))) return false;
+        }
+        return true;
+    }
 
     void reserve(std::size_t row_count) {
         track_relation_growth(profile, rows, [&] { rows.reserve(row_count); });
@@ -273,12 +307,12 @@ struct RequirementRelations {
     }
 };
 
-void append_ability_entities(Rows& entities, Rows& relations, int from, int group, int definition, int location) {
+void append_ability_entities(const PooledModel& model, Rows& entities, Rows& relations, int from, int group, int definition, int location) {
     const auto range = ability_groups[definition][location];
     for (int item = range.begin; item < range.end; ++item) {
         const auto to = static_cast<int>(entities.owner.size());
         const auto bundle = legacy_bundle_count + ability_group_members[item];
-        entities.append(group, -1, -1, static_cast<int>(bundle))[0] = -one;
+        entities.append(group, -1, -1, card_bundle(model, definition, static_cast<int>(bundle)))[0] = -one;
         // Negative marks the intrinsic card-to-ability edge.
         relations.append(0, from, to)[7] = -one;
     }
@@ -310,7 +344,7 @@ std::array<double, 15> append_deck_rows(const PooledModel& model, const DeckMode
     }
     if (model.dynamic_decks) {
         for (int i = 0; i < static_cast<int>(deck.cards.size()); ++i) {
-            append_ability_entities(entities, relations, base + i, group, deck.cards[i].kind, 6);
+            append_ability_entities(model, entities, relations, base + i, group, deck.cards[i].kind, 6);
         }
     }
     summary[14] = 1;
@@ -449,6 +483,15 @@ void prepare_entity_model(PooledModel& model) {
     if (model.dynamic_decks) {
         append(ability_semantic_rows, ability_semantic_entries, ability_semantic_bundles, ability_semantic_members);
     }
+    if (model.identity_semantics) {
+        const auto offset = model.semantic_embeddings.size();
+        model.semantic_embeddings.resize(offset + identity_count * hidden);
+        for (std::size_t i = 0; i < identity_count; ++i) {
+            std::array<double, entity_semantic_width> row{};
+            row[i] = 1.;
+            semantic_embedding(model.weights, row, std::span(model.semantic_embeddings).subspan(offset + i * hidden, hidden));
+        }
+    }
     if (model.schema == 4) {
         prepare_argument_semantics(model.weights, entity_widths[model.schema - 1].argument,
                                    model.semantic_embeddings, model.argument_semantic_projections);
@@ -459,6 +502,42 @@ void prepare_entity_model(PooledModel& model) {
  * @brief Keep feature buffers and inference scratch capacity for one search.
  * Each prediction clears the logical rows before reading a viewer's state.
  */
+// Only derived live-graph inputs are keyed. No raw hidden cards or sampled
+// world identity, and no hash-only equality. Graph checks read zone/control,
+// tapped and summoning sickness, player life/mana; links additionally read
+// the initial profile/roles and exact entity indices. Stack, globals and
+// action-dependent features remain live on every call.
+struct GraphCardKey {
+    LiveCard card;
+    int tapped, sick;
+    bool operator==(const GraphCardKey&) const = default;
+};
+struct GraphKey {
+    int viewer = -1;
+    std::array<int, 2 + 2*color_count> resources{};
+    std::vector<GraphCardKey> cards;
+    bool operator==(const GraphKey&) const = default;
+};
+struct FeatureGraphEntry {
+    std::uint64_t age = 0;
+    GraphKey key;
+    std::vector<LiveCard> visible;
+    std::vector<LiveLink> links;
+    std::vector<Check> checks;
+    RequirementRelations requirements;
+};
+struct NormalizedNode {
+    bool valid = false;
+    PooledEncoder::Node key{};
+    std::array<double, std::tuple_size_v<PooledEncoder::Node>> values{};
+};
+struct FeatureCache {
+    std::uint64_t epoch = 0, age = 0;
+    GraphKey scratch;
+    // Keep at most four complete graph versions per inference workspace.
+    std::array<FeatureGraphEntry, 4> graphs;
+    std::vector<NormalizedNode> nodes;
+};
 struct EntityWorkspace {
     Rows state{0}, entities{0}, relations{0}, actions{0}, arguments{0};
     LeafInferenceStatus failure = LeafInferenceStatus::projection_rejected;
@@ -467,6 +546,10 @@ struct EntityWorkspace {
     std::vector<LiveLink> links;
     std::vector<Check> checks;
     PredictionWorkspace prediction;
+    std::unique_ptr<PredictionWorkspace> incremental_reference;
+    std::vector<double> incremental_reference_logits;
+    std::unique_ptr<FeatureCache> feature_cache;
+    std::unique_ptr<EntityWorkspace> feature_reference;
     std::vector<std::size_t> argument_ends;
     std::vector<SparseRelationFeature> argument_features;
 
@@ -507,6 +590,22 @@ LeafInferenceStatus PooledInference::failure_stage() const noexcept {
     return entity_workspace ? entity_workspace->failure : LeafInferenceStatus::unsupported_request;
 }
 
+std::size_t PooledInference::copy_state_inputs(std::vector<double>& output) const {
+    output.clear();
+    if (!entity_workspace || entity_workspace->failure != LeafInferenceStatus::ok) return 0;
+    const auto& w = *entity_workspace;
+    const auto& p = w.prediction;
+    if (w.state.owner.size() != 1 || p.group_counts.size() != entity_group_count
+            || p.relation_counts.size() != 1) return 0;
+    const auto append = [&](const auto& values) { output.insert(output.end(), values.begin(), values.end()); };
+    append(w.state.values);
+    append(p.groups);
+    append(p.group_counts);
+    append(p.relations);
+    output.push_back(std::log1p(p.relation_counts[0]));
+    return w.state.width;
+}
+
 // Relations and action arguments use the visible entity indices from this decision.
 struct EntityEncoder {
     const PooledModel& model;
@@ -527,10 +626,16 @@ struct EntityEncoder {
     std::size_t dense_requirement_count = 0;
     bool dense_requirements, sparse_arguments;
     NeuralForwardWork* detailed_work;
+    FeatureCache* feature_cache = nullptr;
+    FeatureGraphEntry* held_graph = nullptr;
+    std::size_t held_checks = 0;
+    bool graph_hit = false, topology_hit = false;
+    std::array<std::uint64_t, feature_count> feature_stats{};
+    int feature_mode = 0;
 
     EntityEncoder(const PooledModel& model, const PriorityPosition& position, int actor,
                   const SearchKnowledge& knowledge, EntityWorkspace& workspace, bool dense = false,
-                  RequirementPredictionProfile* profile = nullptr, bool sparse = false, NeuralForwardWork* detail = nullptr)
+                  RequirementPredictionProfile* profile = nullptr, bool sparse = false, NeuralForwardWork* detail = nullptr, int cache_mode = 0)
         : model(model), p(position), viewer(actor), view(position, actor, knowledge, -1, false,
               model.extended_entities, model.skip_untap_features),
           workspace(workspace),
@@ -544,6 +649,26 @@ struct EntityEncoder {
         indices.fill(-1);
         card_indices.fill(-1);
         if (model.stack_context == StackContext::arguments) stack_spell_indices.fill(-1);
+        feature_mode = cache_mode;
+        if (feature_mode) {
+            if (!workspace.feature_cache || workspace.feature_cache->epoch != model.feature_cache_epoch) {
+                workspace.feature_cache = std::make_unique<FeatureCache>();
+                workspace.feature_cache->epoch = model.feature_cache_epoch;
+            }
+            feature_cache = workspace.feature_cache.get();
+        }
+    }
+
+    // Return borrowed graph buffers to the slot. Action checks appended after
+    // board encoding are never stored. RAII also covers rejected actions.
+    ~EntityEncoder() {
+        if (!held_graph) return;
+        checks.resize(held_checks);
+        held_graph->visible.swap(visible);
+        held_graph->links.swap(links);
+        held_graph->checks.swap(checks);
+        held_graph->requirements.rows.swap(relation_requirements.rows);
+        held_graph->requirements.features.swap(relation_requirements.features);
     }
 
     int entity(int slot) const {
@@ -554,7 +679,20 @@ struct EntityEncoder {
         indices[slot] = static_cast<int>(entities.owner.size());
         auto row = entities.append(group, -1, -1, semantics);
         const auto& node = view.node(slot);
-        std::transform(node.begin(), node.end(), row.begin(), norm);
+        if (feature_mode == 2 || feature_mode == 3) {
+            ++feature_stats[feature_node_queries];
+            auto& nodes = feature_cache->nodes;
+            if (nodes.empty()) nodes.resize(cards_capacity + 2);
+            auto& cached = nodes[slot];
+            if (cached.valid && cached.key == node) {
+                ++feature_stats[feature_node_hits];
+            } else {
+                cached.key = node;
+                std::transform(node.begin(), node.end(), cached.values.begin(), norm);
+                cached.valid = true;
+            }
+            std::copy(cached.values.begin(), cached.values.end(), row.begin());
+        } else std::transform(node.begin(), node.end(), row.begin(), norm);
     }
 
     const DeckModelProfile* deck_for(int seat) const {
@@ -572,7 +710,7 @@ struct EntityEncoder {
     }
 
     void ability_entities(int from, int group, int definition, int location) {
-        if (model.dynamic_decks) append_ability_entities(entities, relations, from, group, definition, location);
+        if (model.dynamic_decks) append_ability_entities(model, entities, relations, from, group, definition, location);
     }
 
     /*!
@@ -648,7 +786,7 @@ struct EntityEncoder {
                 }
             }
             const auto group = (p.controller_of(slot) == viewer ? 0 : 5) + zone;
-            fill_entity(slot, group, granted ? entry.granted_trigger : entry.semantics[zone]);
+            fill_entity(slot, group, card_bundle(model, definition, granted ? entry.granted_trigger : entry.semantics[zone]));
             auto row = std::span(entities.values).last(entities.width);
             for (auto flags = entry.subtypes; flags; flags &= flags - 1) {
                 row[node.size() + std::countr_zero(flags)] = one;
@@ -764,7 +902,7 @@ struct EntityEncoder {
                 }
             }
             const int from = static_cast<int>(entities.owner.size());
-            auto row = entities.append(p.stack_controller(packed) == viewer ? 2 : 7, -1, -1, bundle ? bundle : unknown_semantics);
+            auto row = entities.append(p.stack_controller(packed) == viewer ? 2 : 7, -1, -1, card_bundle(model, definition, bundle ? bundle : unknown_semantics));
             row[entity_base_width - 3] = one;
             row[entity_base_width - 2] = norm(i);
             row[entity_base_width - 1] = i + 1 == f[stack_size] ? one : 0.;
@@ -834,7 +972,89 @@ struct EntityEncoder {
             }
         }
         if (!model.live_features) return;
+        FeatureGraphEntry* selected = nullptr;
+        if (feature_mode == 1 || feature_mode == 2 || feature_mode == 4) {
+            ++feature_stats[feature_graph_queries];
+            auto& c = *feature_cache;
+            auto& key = c.scratch;
+            key.viewer = viewer;
+            for (int seat=0; seat<2; ++seat) key.resources[seat] = p.fields[life + seat];
+            for (int i=0; i<2*color_count; ++i) key.resources[2+i] = p.fields[mana+i];
+            key.cards.clear();
+            for (const auto& card : visible) {
+                const auto& node = view.node(card.slot);
+                key.cards.push_back({card,node[5],node[9]});
+            }
+            for (auto& entry : c.graphs) {
+                if (entry.age && entry.key == key) { selected = &entry; break; }
+            }
+            if (selected) {
+                graph_hit = true;
+                ++feature_stats[feature_graph_hits];
+                selected->age = ++c.age;
+                selected->visible.swap(visible);
+                selected->links.swap(links);
+                selected->checks.swap(checks);
+                selected->requirements.rows.swap(relation_requirements.rows);
+                selected->requirements.features.swap(relation_requirements.features);
+                held_graph = selected;
+                held_checks = checks.size();
+                feature_stats[feature_requirements_reused] += relation_requirements.rows.size();
+                feature_stats[feature_links_reused] += links.size();
+                for (const auto& link : links) {
+                    encode_link(visible[link.source].entity, visible[link.target].entity,
+                                link.event, link.status, link.requirements);
+                }
+            } else {
+                // Topology does not read player resources; requirement
+                // assessments do. Reuse final link structure/roles only,
+                // re-evaluate every check and sparse row with fresh resources.
+                if (feature_mode == 4) {
+                    const FeatureGraphEntry* topology = nullptr;
+                    for (const auto& entry : c.graphs) {
+                        if (entry.age && entry.key.viewer == key.viewer && entry.key.cards == key.cards
+                                && (!topology || entry.age > topology->age)) topology = &entry;
+                    }
+                    if (topology) {
+                        topology_hit = true;
+                        ++feature_stats[feature_topology_hits];
+                        visible = topology->visible;
+                        links = topology->links;
+                        feature_stats[feature_links_reused] += links.size();
+                        for (auto& link : links) {
+                            link.check = -1;
+                            encode_link(visible[link.source].entity, visible[link.target].entity,
+                                        link.event, link.status, link.requirements);
+                        }
+                    }
+                }
+                selected = &*std::min_element(c.graphs.begin(),c.graphs.end(),
+                    [](const auto& a,const auto& b){ return a.age < b.age; });
+            }
+        }
+        if (!graph_hit) {
+            if (!topology_hit) build_live_topology(encode_link,tactical);
+            if (tactical) add_opportunities();
+            if (selected) {
+                if (selected->age) ++feature_stats[feature_graph_evictions];
+                selected->age = ++feature_cache->age;
+                std::swap(selected->key, feature_cache->scratch);
+                held_graph = selected;
+                held_checks = checks.size();
+            }
+        }
+        for (const auto& card : visible) {
+            auto extra = std::span(entities.values).subspan(card.entity * entities.width + entity_base_width, 17);
+            extra[0] = one;
+            std::transform(card.roles.begin(), card.roles.end(), extra.begin() + 2, norm);
+            extra[15] = norm(card.profile->unknowns);
+            extra[16] = norm(card.missing);
+        }
+    }
 
+    // Structural inputs only. All resource-dependent checks stay in
+    // add_opportunities(), so a topology hit can safely reassess them.
+    void build_live_topology(const auto& encode_link, bool tactical) {
         struct Producer { int card, ability, signal; };
         std::array<std::vector<Producer>, live_event_count> producers;
         for (int card = 0; card < static_cast<int>(visible.size()); ++card) {
@@ -892,14 +1112,6 @@ struct EntityEncoder {
                 }
             }
         }
-        for (const auto& card : visible) {
-            auto extra = std::span(entities.values).subspan(card.entity * entities.width + entity_base_width, 17);
-            extra[0] = one;
-            std::transform(card.roles.begin(), card.roles.end(), extra.begin() + 2, norm);
-            extra[15] = norm(card.profile->unknowns);
-            extra[16] = norm(card.missing);
-        }
-        if (tactical) add_opportunities();
     }
 
     const LiveCard* live(int slot) const {
@@ -1236,6 +1448,7 @@ struct EntityEncoder {
     // Both destinations receive the same column-ordered features. Dense rows
     // remain the training export, sparse rows go directly to native inference.
     void emit_argument(int owner, int from, int to, int bundle, int parent, const auto& fill) {
+        if (model.identity_semantics) bundle = 0; // Typed binding geometry remains; static argument semantics do not.
         if (sparse_arguments) {
             arguments.append_references(owner, from, to, bundle, parent);
             fill([&](int column, double value) {
@@ -1583,7 +1796,7 @@ struct EntityEncoder {
         const auto& recipe = mana_move ? mana_entities[schema_index][card_kind][cards::activation_index(move.ability)]
             : (kind == ActionKind::cast ? spell_entities : activation_entities)[schema_index][card_kind];
         if (!recipe.supported || (!mana_move && move.ability != 0)) return false;
-        auto row = actions.append(0, entity(move.card), -1, recipe.semantics);
+        auto row = actions.append(0, entity(move.card), -1, card_bundle(model, card_kind, recipe.semantics));
         row[mana_move ? 1 : 0] = 1.;
         row[21] = mana_move ? 0. : 1.;
         std::array<int, cards_capacity> sources;
@@ -1608,7 +1821,8 @@ struct EntityEncoder {
     }
 
     PolicyValueBatch batch() const {
-        const auto bundles = legacy_bundle_count + (model.dynamic_decks ? std::size(ability_semantic_bundles) : 0);
+        const auto bundles = legacy_bundle_count + (model.dynamic_decks ? std::size(ability_semantic_bundles) : 0)
+            + (model.identity_semantics ? identity_count : 0);
         return {state.view(), actions.view(), {}, entities.view(), relations.view(),
                 arguments.view(), groups, bundles};
     }
@@ -1621,29 +1835,137 @@ struct EntityEncoder {
  * Reuses the board for every chunk of the menu. Chunking bounds argument storage
  * while output offsets preserve the original order of the logits.
  */
+bool PooledInference::predict_export_board(const PooledModel& model, const PriorityPosition& position,
+                                             const SearchKnowledge& knowledge, const PublicHistorySummary* history) {
+    if (cards_native_model_schema(&model) != 5) return false;
+    if (!entity_workspace) entity_workspace = std::make_unique<EntityWorkspace>();
+    // Same construction as cards_visit_entity_features_with_history, before
+    // serialization/quantization. Use the same weights and pooling as search.
+    EntityEncoder encoder(model, position, position.actor(), knowledge, *entity_workspace);
+    if (!encoder.board(history)) return false;
+    encoder.relation_requirements.append_dense(encoder.relations);
+    entity_workspace->failure = LeafInferenceStatus::forward_rejected;
+    const bool ok = predict_embedded(model.weights, encoder.batch(), model.semantic_embeddings, nullptr, &value,
+        entity_workspace->prediction, {}, 0, {}, false, nullptr, 0, {}, {}, model.relation_pooling,
+        model.mean_entity_groups, model.stack_context);
+    if (ok) entity_workspace->failure = LeafInferenceStatus::ok;
+    return ok;
+}
+
 static bool predict_entities_impl(const PooledModel& model, const PriorityPosition& position, int viewer,
         const SearchKnowledge& knowledge, std::span<const PriorityAction> menu, std::vector<double>& logits,
         double& value, const PublicHistorySummary* history, std::unique_ptr<EntityWorkspace>& workspace,
         bool dense, RequirementPredictionProfile* profile, bool track_growth, CandidateSearchWork* search_work = nullptr,
-        NeuralForwardWork* forward_work = nullptr, int forward_options = neural_default_forward) {
+        NeuralForwardWork* forward_work = nullptr, int forward_options = neural_default_forward,
+        InformationInferenceCache* information_cache = nullptr,
+        InformationInferenceCache::Key information_key = {},
+        std::span<const std::int32_t> canonical_actions = {}) {
     using Clock = std::chrono::steady_clock;
-    auto started = profile || search_work ? Clock::now() : Clock::time_point{};
+    const bool measure = model.incremental_measure && !profile && !model.external_forward && !model.sparse_forward;
+    const auto record = [&](std::size_t counter, std::uint64_t amount) {
+        if (amount) model.incremental_stats[counter].fetch_add(amount,std::memory_order_relaxed);
+    };
+    auto started = profile || search_work || measure ? Clock::now() : Clock::time_point{};
     const auto finish = [&]() {
-        if (!profile && !search_work) return std::uint64_t{0};
+        if (!profile && !search_work && !measure) return std::uint64_t{0};
         const auto now = Clock::now();
         const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(now - started).count();
         started = now;
         return static_cast<std::uint64_t>(elapsed);
     };
     if (!workspace) workspace = std::make_unique<EntityWorkspace>();
+    if (model.external_forward && !profile) {
+        // Start with the export representation, not a second feature schema.
+        // Keep chunking to bound memory without dropping any legal action.
+        EntityEncoder encoder(model, position, viewer, knowledge, *workspace);
+        if (!encoder.board(history)) return false;
+        encoder.relation_requirements.append_dense(encoder.relations);
+        workspace->failure = LeafInferenceStatus::forward_rejected;
+        if (search_work) search_work->state_encoding_ns += finish();
+        logits.resize(menu.size());
+        workspace->prediction.states.resize(model.weights.hidden);
+        workspace->prediction.group_counts.clear();
+        workspace->prediction.relation_counts.clear();
+        const auto count = model.semantic_embeddings.size() / model.weights.hidden;
+        const auto checks = encoder.checks.size();
+        constexpr std::size_t chunk = 32;
+        for (std::size_t start = 0; start < std::max(std::size_t{1}, menu.size()); start += chunk) {
+            encoder.actions.clear();
+            workspace->clear_arguments();
+            encoder.checks.resize(checks);
+            for (const auto& action : menu.subspan(start, std::min(chunk, menu.size() - start))) {
+                if (!encoder.action(action)) return false;
+                if (search_work) ++search_work->encoded_actions;
+            }
+            if (search_work) search_work->action_encoding_ns += finish();
+            const auto batch = encoder.batch();
+            auto* scores = menu.empty() ? nullptr : logits.data() + start;
+            if (!model.external_forward(model.external_context, &model, &model.weights, &batch,
+                    model.semantic_embeddings.data(), count, static_cast<int>(model.relation_pooling),
+                    model.mean_entity_groups, static_cast<int>(model.stack_context),
+                    scores, &value, workspace->prediction.states.data())) return false;
+            if (search_work) search_work->forward_ns += finish();
+            if (!std::isfinite(value) || std::abs(value) > 1. ||
+                !std::all_of(workspace->prediction.states.begin(), workspace->prediction.states.end(),
+                    [](double x) { return std::isfinite(x); }) ||
+                (scores && !std::all_of(scores, scores + batch.actions.count,
+                    [](double x) { return std::isfinite(x); }))) return false;
+        }
+        workspace->failure = LeafInferenceStatus::ok;
+        return true;
+    }
     // Schema 4 uses the measured workspace path. Raw batches and older models keep their original arithmetic.
     const int projection_options = model.schema == 4 ? forward_options : 0;
+    const int cache_mode = !dense && !profile && !forward_work && !model.external_forward
+        && !model.sparse_forward && !model.replay_visitor && cards_native_model_schema(&model) == 5
+        ? model.feature_cache_mode : 0;
     EntityEncoder encoder(model, position, viewer, knowledge, *workspace, dense, track_growth ? profile : nullptr,
                           (projection_options & neural_sparse_arguments) != 0,
-                          (forward_options & neural_detailed_profile) ? forward_work : nullptr);
+                          (forward_options & neural_detailed_profile) ? forward_work : nullptr, cache_mode);
     if (!encoder.board(history, true)) return false;
     workspace->failure = LeafInferenceStatus::forward_rejected;
-    if (search_work) search_work->state_encoding_ns += finish();
+    if (search_work || measure) {
+        const auto elapsed=finish();
+        if (search_work) search_work->state_encoding_ns += elapsed;
+        if (measure) record(inc_state_ns,elapsed);
+    }
+    // Counters on cache path only; verify on actual reusable inputs, rather
+    // than spending the audit budget on cold misses.
+    const auto feature_record = [&](std::size_t field, std::uint64_t amount=1) {
+        if (amount) model.feature_cache_stats[field].fetch_add(amount,std::memory_order_relaxed);
+    };
+    if (cache_mode && model.feature_cache_measure) {
+        for (std::size_t i=0; i<feature_verified_boards; ++i) {
+            if (encoder.feature_stats[i]) feature_record(i,encoder.feature_stats[i]);
+        }
+    }
+    std::unique_ptr<EntityEncoder> feature_ref;
+    if (cache_mode && model.feature_cache_measure && (encoder.graph_hit || encoder.topology_hit ||
+                       (cache_mode == 3 && encoder.feature_stats[feature_node_hits]))) {
+        // The rare topology-only hits need their own audit quota. Otherwise
+        // opening positions can consume the whole budget on full graph hits.
+        auto& quota = encoder.topology_hit ? model.feature_verify_topology_remaining
+                                           : model.feature_verify_remaining;
+        auto remaining = quota.load(std::memory_order_relaxed);
+        while (remaining && !quota.compare_exchange_weak(
+                   remaining,remaining-1,std::memory_order_relaxed)) {}
+        if (remaining) {
+            if (!workspace->feature_reference) workspace->feature_reference = std::make_unique<EntityWorkspace>();
+            feature_ref=std::make_unique<EntityEncoder>(model,position,viewer,knowledge,*workspace->feature_reference,
+                                false,nullptr,(projection_options & neural_sparse_arguments) != 0);
+            auto& ref=*feature_ref;
+            const bool exact=ref.board(history,true) && encoder.state.exact(ref.state)
+                && encoder.entities.exact(ref.entities) && encoder.relations.exact(ref.relations)
+                && encoder.relation_requirements.exact(ref.relation_requirements)
+                && encoder.visible == ref.visible && encoder.links == ref.links && encoder.checks == ref.checks
+                && encoder.deck_relation_offset == ref.deck_relation_offset
+                && encoder.cached_decks == ref.cached_decks;
+            if (!exact) { feature_record(feature_verify_failures); return false; }
+            feature_record(feature_verified_boards);
+            if (encoder.topology_hit) feature_record(feature_verified_topology);
+            finish();
+        }
+    }
     const std::array decks{encoder.cached_decks[0].get(), encoder.cached_decks[1].get()};
     const auto requirements = encoder.relation_requirements.view();
     if (profile) {
@@ -1654,37 +1976,340 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
     logits.resize(menu.size());
     const auto argument_semantics = projection_options & neural_argument_semantics
         ? std::span<const double>(model.argument_semantic_projections) : std::span<const double>{};
+    const auto forward = [&](PredictionWorkspace& prediction, double* scores, double& v,
+                             bool reuse_state, int mode, NeuralForwardWork* work, bool incremental = false) {
+        MixedProjectionScope precision(model.storage.data(), model.packed_weights.data(), mode);
+        return predict_embedded(model.weights, encoder.batch(), model.semantic_embeddings, scores, &v,
+                                prediction, decks, encoder.deck_relation_offset, requirements,
+                                reuse_state, work, projection_options, argument_semantics,
+                                {workspace->argument_ends, workspace->argument_features}, model.relation_pooling,
+                                model.mean_entity_groups, model.stack_context,
+                                incremental ? model.incremental_epoch : 0,
+                                incremental ? model.incremental_mode : 0);
+    };
+    const bool offload = model.sparse_forward && !profile && !forward_work
+        && menu.size() >= model.sparse_min_actions && menu.size() <= model.sparse_max_actions;
+    const bool incremental = model.incremental_mode && !profile && !offload && !model.replay_visitor
+        && !(forward_options & neural_detailed_profile);
+    bool verify = false;
+    if (incremental) {
+        auto remaining = model.incremental_verify_remaining.load(std::memory_order_relaxed);
+        while (remaining && !model.incremental_verify_remaining.compare_exchange_weak(
+                   remaining,remaining-1,std::memory_order_relaxed)) {}
+        verify = remaining != 0;
+        if (verify && !workspace->incremental_reference)
+            workspace->incremental_reference=std::make_unique<PredictionWorkspace>();
+    }
+    double reference_value=0.;
+    const auto sample_view = [&](const PolicyValueBatch& batch) {
+        ForwardReplaySample sample{};
+        sample.weights = &model.weights;
+        sample.batch = &batch;
+        sample.semantics = model.semantic_embeddings.data();
+        sample.semantic_count = model.semantic_embeddings.size() / model.weights.hidden;
+        sample.pooling = static_cast<int>(model.relation_pooling);
+        sample.mean_groups = model.mean_entity_groups;
+        sample.stack_context = static_cast<int>(model.stack_context);
+        for (int i = 0; i < 2; ++i) if (decks[i]) sample.decks[i] = {decks[i]->entities.data(),
+            decks[i]->relations.data(), decks[i]->entity_count, decks[i]->relation_count};
+        sample.requirements = requirements.rows.data();
+        sample.requirement_count = requirements.rows.size();
+        sample.requirement_features = requirements.features.data();
+        sample.requirement_feature_count = requirements.features.size();
+        sample.argument_ends = workspace->argument_ends.data();
+        sample.argument_end_count = workspace->argument_ends.size();
+        sample.argument_features = workspace->argument_features.data();
+        sample.argument_feature_count = workspace->argument_features.size();
+        sample.repeats = model.replay_repeats;
+        sample.sequence = model.replay_seen;
+        return sample;
+    };
+    const auto replay = [&]() {
+        const auto batch = encoder.batch();
+        auto sample = sample_view(batch);
+        std::array<PredictionWorkspace, 3> workspaces;
+        std::array<std::vector<double>, 3> logits;
+        std::array<double, 3> values{};
+        std::array<std::vector<double>, 3> timings;
+        for (int mode = 0; mode < 3; ++mode) {
+            logits[mode].resize(batch.actions.count);
+            if (!forward(workspaces[mode], logits[mode].data(), values[mode], false, mode, nullptr)) return false;
+        }
+        // Rotate order to reduce systematic warm-cache bias. First forward above
+        // warms allocations separately for each numerical implementation.
+        for (std::size_t repeat = 0; repeat < sample.repeats; ++repeat) {
+            for (int i = 0; i < 3; ++i) {
+                const auto mode = static_cast<int>((repeat+i)%3);
+                const auto start = Clock::now();
+                if (!forward(workspaces[mode], logits[mode].data(), values[mode], false, mode, nullptr)) return false;
+                timings[mode].push_back(static_cast<double>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count()));
+            }
+        }
+        for (int mode = 0; mode < 3; ++mode) {
+            auto& time = timings[mode];
+            std::sort(time.begin(), time.end());
+            sample.elapsed_ns[mode] = time[time.size()/2];
+        }
+        const auto max_error = [](const auto& a, const auto& b) {
+            if (a.size() != b.size()) return std::numeric_limits<double>::infinity();
+            double error = 0.;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return std::numeric_limits<double>::infinity();
+                error = std::max(error, std::abs(a[i]-b[i]));
+            }
+            return error;
+        };
+        for (int mode = 1; mode < 3; ++mode) {
+            sample.max_error[mode-1][0] = max_error(logits[0], logits[mode]);
+            sample.max_error[mode-1][1] = max_error(std::array{values[0]}, std::array{values[mode]});
+            sample.max_error[mode-1][2] = max_error(workspaces[0].states, workspaces[mode].states);
+            const auto argmax = [](const auto& x) {
+                return std::max_element(x.begin(), x.end()) - x.begin();
+            };
+            sample.top1_equal[mode-1] = argmax(logits[0]) == argmax(logits[mode]);
+        }
+        sample.logits = logits[0].data();
+        sample.value = values[0];
+        sample.embedding = workspaces[0].states.data();
+        return model.replay_visitor(model.replay_context, &sample) != 0;
+    };
+    ExactInferenceInput exact_input;
+    const InformationInferenceCache::Entry* information_hit = nullptr;
+    const auto cache_record = [&](std::size_t field) {
+        model.information_cache_stats[field].fetch_add(1,std::memory_order_relaxed);
+    };
+    const auto board_checks = encoder.checks.size();
+    bool probe_existing = false;
+    bool preflight_complete = false;
+    int mismatch_section = -1;
+    const InformationInferenceCache::Entry* information_entry = nullptr;
+    if (information_cache) {
+        cache_record(0);
+        const auto found = information_cache->entries.find(information_key);
+        if (found != information_cache->entries.end()) information_entry = &found->second;
+        probe_existing = information_entry != nullptr;
+        if (information_cache->saturated && !probe_existing) {
+            // Once admission fills, retain existing reusable nodes but avoid
+            // encoding/serializing new entries that cannot be retained.
+            cache_record(4);
+            information_cache = nullptr;
+        } else if (information_entry) {
+            exact_input.compare(information_entry->input);
+        } else {
+            exact_input.capture(information_cache->scratch);
+        }
+    }
+    const auto section = [&](int id) {
+        if (mismatch_section < 0 && !exact_input.equal()) mismatch_section = id;
+    };
+    const auto input_rows = [&](const Rows& r) {
+        exact_input.add(r.width);
+        // Sparse argument rows intentionally have no dense value storage.
+        exact_input.doubles(r.values);
+        for (const auto* column : {&r.owner,&r.source,&r.target,&r.bundle,&r.parent})
+            exact_input.column(*column);
+    };
+    const auto input_sparse = [&](std::span<const SparseRelationFeature> features) {
+        exact_input.add(features.size());
+        for (const auto& f : features) {
+            if (!exact_input.equal()) break;
+            exact_input.u16(f.column); exact_input.add(std::bit_cast<std::uint64_t>(f.value));
+        }
+    };
+    const auto append_action_input = [&] {
+        input_rows(encoder.actions); input_rows(encoder.arguments);
+        exact_input.add(workspace->argument_ends.size());
+        for (auto end : workspace->argument_ends) exact_input.add(end);
+        input_sparse(workspace->argument_features);
+        section(6);
+    };
+    if (information_cache) {
+        auto& input = exact_input;
+        input.add(viewer);
+        section(7);
+        input.add(canonical_actions.size());
+        for (auto k : canonical_actions) input.i32(k);
+        section(0);
+        const auto batch = encoder.batch();
+        input.add(batch.groups); input.add(batch.bundles);
+        section(7);
+        input_rows(encoder.state); section(1);
+        input_rows(encoder.entities); section(2);
+        input_rows(encoder.relations); section(3);
+        input.add(encoder.deck_relation_offset);
+        section(7);
+        // cached_decks are immutable model-owned projections. Entry-owned
+        // shared_ptrs pin them, so pointer identity implies exact contents and
+        // cannot alias a freed/reallocated deck. Avoid copying them per node.
+        if (mismatch_section < 0 && information_entry && information_entry->decks != encoder.cached_decks)
+            mismatch_section = 4;
+        input.add(requirements.rows.size());
+        for (const auto& r : requirements.rows) {
+            input.add(r.offset); input.i32(r.source); input.i32(r.target); input.u16(r.count);
+        }
+        input_sparse(requirements.features);
+        section(5);
+        input.add(menu.size());
+        section(0);
+        for (std::size_t start=0; probe_existing && mismatch_section < 0 && start<menu.size(); start+=32) {
+            encoder.actions.clear(); workspace->clear_arguments(); encoder.checks.resize(board_checks);
+            for (const auto move : menu.subspan(start,std::min<std::size_t>(32,menu.size()-start)))
+                if (!encoder.action(move)) return false;
+            append_action_input();
+            // Even a differing action input has been fully encoded and can
+            // feed a single-chunk fallback without a second encoder pass.
+            preflight_complete = start+32>=menu.size();
+        }
+        if (information_entry) {
+            if (mismatch_section < 0 && !input.complete()) mismatch_section = 7;
+            if (mismatch_section < 0) {
+                information_hit = information_entry;
+                cache_record(1);
+                if (!model.information_cache_verify) {
+                    logits = information_hit->logits;
+                    value = information_hit->value;
+                    workspace->prediction.states.clear(); // no stale borrowed embedding
+                    workspace->failure = LeafInferenceStatus::ok;
+                    return true;
+                }
+            } else {
+                cache_record(2);
+                model.information_cache_mismatches[mismatch_section].fetch_add(1,std::memory_order_relaxed);
+            }
+        }
+    }
     const auto predict_chunk = [&](double* scores, bool reuse_state) {
         const auto encoding = finish();
         if (profile) profile->feature_ns += encoding;
         if (search_work) search_work->action_encoding_ns += encoding;
-        const bool ok = predict_embedded(model.weights, encoder.batch(), model.semantic_embeddings, scores, &value,
-                                        workspace->prediction, decks, encoder.deck_relation_offset, requirements,
-                                        reuse_state, forward_work, projection_options, argument_semantics,
-                                        {workspace->argument_ends, workspace->argument_features}, model.relation_pooling,
-                                        model.mean_entity_groups, model.stack_context);
-        const auto forward = finish();
-        if (profile) profile->forward_ns += forward;
-        if (search_work) search_work->forward_ns += forward;
+        if (measure) record(inc_action_ns,encoding);
+        if (model.replay_visitor && !reuse_state && !profile &&
+                model.replay_seen++ % model.replay_stride == 0 && !replay()) return false;
+        bool ok = false;
+        if (offload) {
+            const auto batch = encoder.batch();
+            const auto sample = sample_view(batch);
+            auto& prediction = workspace->prediction;
+            prediction.states.resize(model.weights.hidden);
+            prediction.group_counts.clear();
+            prediction.relation_counts.clear();
+            ok = model.sparse_forward(model.sparse_context, &sample, scores, &value,
+                                      prediction.states.data()) != 0;
+            ok = ok && std::isfinite(value) && std::abs(value) <= 1.
+                && std::all_of(prediction.states.begin(), prediction.states.end(), [](double x) { return std::isfinite(x); })
+                && (!scores || std::all_of(scores, scores+batch.actions.count, [](double x) { return std::isfinite(x); }));
+        } else {
+            ok = forward(workspace->prediction, scores, value, reuse_state,
+                         model.mixed_projection, forward_work, incremental);
+        }
+        const auto elapsed = finish();
+        if (profile) profile->forward_ns += elapsed;
+        if (search_work) search_work->forward_ns += elapsed;
+        if (measure) {
+            record(inc_calls,1); record(inc_forward_ns,elapsed);
+            if (!reuse_state) {
+                record(inc_boards,1);
+                if (incremental) {
+                    const auto& stats=workspace->prediction.incremental.last;
+                    for (std::size_t i=inc_entity_queries;i<=inc_evictions;++i) record(i,stats[i]);
+                }
+            }
+        }
+        // Verify all chunks of a sampled board against the same encoded input,
+        // with precisely the same arithmetic and order of aggregation.
+        if (ok && verify) {
+            auto& ref=*workspace->incremental_reference;
+            auto& ref_logits=workspace->incremental_reference_logits;
+            ref_logits.resize(encoder.batch().actions.count);
+            if (!forward(ref,ref_logits.data(),reference_value,reuse_state,
+                         model.mixed_projection,nullptr,false)) return false;
+            const auto same=[](const auto& a,const auto& b) {
+                return a.size()==b.size() && (a.empty() || !std::memcmp(a.data(),b.data(),a.size()*sizeof(double)));
+            };
+            const auto n=ref_logits.size();
+            const bool exact=!std::memcmp(&reference_value,&value,sizeof(double))
+                && same(ref.states,workspace->prediction.states)
+                && (!n || (scores && !std::memcmp(scores,ref_logits.data(),n*sizeof(double))));
+            record(inc_verified_chunks,1);
+            if (!reuse_state) record(inc_verified_boards,1);
+            if (!exact) { record(inc_verify_failures,1); return false; }
+            finish(); // verification time is not included in the forward counter
+        }
         return ok;
     };
     if (menu.empty()) {
+        if (feature_ref) feature_record(feature_verified_chunks);
         const bool ok = predict_chunk(nullptr, false);
         if (ok) workspace->failure = LeafInferenceStatus::ok;
         return ok;
     }
     // Bound argument rows while sharing the board projection and value across action chunks.
-    constexpr std::size_t action_chunk = 32;
-    const auto board_checks = encoder.checks.size();
+    const std::size_t action_chunk = offload ? model.sparse_max_actions : 32;
     for (std::size_t start = 0; start < menu.size(); start += action_chunk) {
-        encoder.actions.clear();
-        workspace->clear_arguments();
-        encoder.checks.resize(board_checks);
-        for (const auto move : menu.subspan(start, std::min(action_chunk, menu.size() - start))) {
-            if (!encoder.action(move)) return false;
-            if (search_work) ++search_work->encoded_actions;
+        // The preflight already encoded this entire menu when it fits one chunk.
+        if (!information_cache || !preflight_complete || menu.size()>action_chunk) {
+            encoder.actions.clear();
+            workspace->clear_arguments();
+            encoder.checks.resize(board_checks);
+            for (const auto move : menu.subspan(start, std::min(action_chunk, menu.size() - start))) {
+                if (!encoder.action(move)) return false;
+                if (search_work) ++search_work->encoded_actions;
+            }
+        }
+        // Cold entries capture the normal encoding, with no second action pass.
+        if (information_cache && !probe_existing) append_action_input();
+        if (feature_ref) {
+            const auto encoding = finish();
+            if (search_work) search_work->action_encoding_ns += encoding;
+            if (measure) record(inc_action_ns,encoding);
+            auto& ref=*feature_ref;
+            ref.actions.clear();
+            ref.workspace.clear_arguments();
+            ref.checks.resize(board_checks);
+            for (const auto move : menu.subspan(start,std::min(action_chunk,menu.size()-start))) {
+                if (!ref.action(move)) { feature_record(feature_verify_failures); return false; }
+            }
+            const auto& a=workspace->argument_features;
+            const auto& b=ref.workspace.argument_features;
+            bool sparse_exact=a.size()==b.size() && workspace->argument_ends==ref.workspace.argument_ends;
+            for (std::size_t i=0; sparse_exact && i<a.size(); ++i)
+                sparse_exact=a[i].column==b[i].column && !std::memcmp(&a[i].value,&b[i].value,sizeof(double));
+            if (!ref.actions.exact(encoder.actions) || !ref.arguments.exact(encoder.arguments) || !sparse_exact) {
+                feature_record(feature_verify_failures); return false;
+            }
+            feature_record(feature_verified_chunks);
+            finish();
         }
         if (!predict_chunk(logits.data() + start, start != 0 && !(forward_options & neural_repeat_board))) return false;
+    }
+    if (information_cache) {
+        if (information_hit) {
+            cache_record(5);
+            if (logits.size()!=information_hit->logits.size()
+                    || std::memcmp(&value,&information_hit->value,sizeof(double))
+                    || std::memcmp(logits.data(),information_hit->logits.data(),logits.size()*sizeof(double))) {
+                cache_record(6);
+                return false;
+            }
+        } else if (!information_entry) {
+            const auto captured = exact_input.captured();
+            const auto bytes = captured.size()
+                + logits.size()*sizeof(double) + sizeof(InformationInferenceCache::Entry) + 128;
+            if (bytes <= InformationInferenceCache::byte_limit-information_cache->bytes) {
+                if (!std::isfinite(value) || std::abs(value)>1.
+                        || !std::ranges::all_of(logits,[](double x) { return std::isfinite(x); })) return false;
+                information_cache->entries.emplace(information_key,
+                    InformationInferenceCache::Entry{{captured.begin(),captured.end()},
+                        logits,value,encoder.cached_decks});
+                information_cache->bytes += bytes;
+                cache_record(3);
+                model.information_cache_stats[7].fetch_add(bytes,std::memory_order_relaxed);
+            } else {
+                cache_record(4);
+                information_cache->saturated = true;
+            }
+        }
     }
     workspace->failure = LeafInferenceStatus::ok;
     return true;
@@ -1697,6 +2322,17 @@ bool predict_entities(const PooledModel& model, const PriorityPosition& position
                       NeuralForwardWork* forward_work, int forward_options) {
     return predict_entities_impl(model, position, viewer, knowledge, menu, logits, value, history, workspace,
                                  false, nullptr, false, search_work, forward_work, forward_options);
+}
+
+bool PooledInference::predict_information(const PooledModel& model, const PriorityPosition& position,
+        int viewer, const SearchKnowledge& knowledge, std::span<const PriorityAction> menu,
+        const PublicHistorySummary* history, InformationInferenceCache& cache,
+        InformationInferenceCache::Key key, std::span<const std::int32_t> canonical_actions) {
+    if (!model.information_cache || model.expansion_leaf_mode<3 || menu.empty()
+            || cards_native_model_schema(&model)!=5 || model.external_forward || model.sparse_forward
+            || model.replay_visitor || model.incremental_measure || model.feature_cache_measure) return false;
+    return predict_entities_impl(model,position,viewer,knowledge,menu,logits,value,history,entity_workspace,
+        false,nullptr,false,nullptr,nullptr,neural_default_forward,&cache,key,canonical_actions);
 }
 }
 
@@ -1750,6 +2386,220 @@ int cards_profile_requirement_relations(const PooledModel* model, const Priority
 /*!
  * @brief Build and lend the action and board features for the duration of a visitor call.
  */
+int cards_native_model_set_mixed_projection(PooledModel* model, int mode) noexcept {
+    if (!model || mode < 0 || mode > 2) return 0;
+    if (!mode) { model->mixed_projection = 0; return 1; }
+    if (cards_native_model_schema(model) != 5 || model->weights.hidden != 32 ||
+            !cards::detail::mixed_projection_available()) return 0;
+    try {
+        if (model->packed_weights.empty()) {
+            std::vector<float> packed(model->storage.begin(), model->storage.end());
+            if (!std::all_of(packed.begin(), packed.end(), [](float x) { return std::isfinite(x); })) return 0;
+            model->packed_weights = std::move(packed);
+        }
+        model->mixed_projection = mode;
+        return 1;
+    } catch (...) { return 0; }
+}
+int cards_native_model_set_incremental(PooledModel* model, int mode, std::uint64_t verify_boards,
+        int measure) noexcept {
+    if (!model || mode < 0 || mode > 3 || (measure != 0 && measure != 1)
+            || (verify_boards && !mode) || cards_native_model_schema(model) != 5
+            || model->external_forward || model->sparse_forward || model->replay_visitor) return 0;
+    static std::atomic<std::uint64_t> epochs{1};
+    model->incremental_mode=mode;
+    model->incremental_measure=measure != 0;
+    model->incremental_epoch=mode ? epochs.fetch_add(1,std::memory_order_relaxed) : 0;
+    model->incremental_verify_remaining.store(verify_boards,std::memory_order_relaxed);
+    for (auto& counter:model->incremental_stats) counter.store(0,std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_incremental_stats(const PooledModel* model, std::uint64_t* out, std::size_t count) noexcept {
+    if (!model || !out || count != cards::detail::inc_count) return 0;
+    for (std::size_t i=0;i<count;++i) out[i]=model->incremental_stats[i].load(std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_set_feature_cache(PooledModel* model, int mode, std::uint64_t verify_boards) noexcept {
+    if (!model || mode < 0 || mode > 4 || (!mode && verify_boards)
+            || cards_native_model_schema(model) != 5 || model->external_forward
+            || model->sparse_forward || model->replay_visitor) return 0;
+    static std::atomic<std::uint64_t> epochs{1};
+    model->feature_cache_mode=mode;
+    model->feature_cache_measure=mode != 0;
+    model->feature_cache_epoch=epochs.fetch_add(1,std::memory_order_relaxed);
+    const auto topology_quota = mode == 4 && verify_boards
+        ? std::max<std::uint64_t>(1,verify_boards/4) : 0;
+    model->feature_verify_remaining.store(verify_boards-topology_quota,std::memory_order_relaxed);
+    model->feature_verify_topology_remaining.store(topology_quota,std::memory_order_relaxed);
+    for (auto& counter:model->feature_cache_stats) counter.store(0,std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_feature_cache_stats(const PooledModel* model, std::uint64_t* out, std::size_t count) noexcept {
+    if (!model || !out || count != feature_count) return 0;
+    for (std::size_t i=0;i<count;++i) out[i]=model->feature_cache_stats[i].load(std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_configure_reuse(PooledModel* model, int level, int measure,
+        std::uint64_t verify_boards) noexcept {
+    // All rejection conditions precede either mutation.
+    if (!model || level < 0 || level > 2 || (measure != 0 && measure != 1)
+            || (verify_boards && (!level || !measure))
+            || cards_native_model_schema(model) != 5 || model->external_forward
+            || model->sparse_forward || model->replay_visitor) return 0;
+    if (!cards_native_model_set_incremental(model,level ? 2 : 0,verify_boards,measure)) return 0;
+    if (!cards_native_model_set_feature_cache(model,level == 2 ? 2 : 0,
+            level == 2 ? verify_boards : 0)) return 0;
+    model->feature_cache_measure=level == 2 && measure;
+    return 1;
+}
+int cards_native_model_inference_config(const PooledModel* model, int* out, std::size_t count) noexcept {
+    if (!model || !out || count != 5) return 0;
+    out[0]=model->mixed_projection;
+    out[1]=model->incremental_mode;
+    out[2]=model->feature_cache_mode;
+    out[3]=model->incremental_measure;
+    out[4]=model->feature_cache_measure;
+    return 1;
+}
+int cards_native_model_set_search_scope(PooledModel* model, int depth, int width, int memo, int verify) noexcept {
+    if (!model || cards_native_model_schema(model) != 5 || depth < -1 || depth > 64
+            || (width && (width < 2 || width > 64))
+            || memo < 0 || memo > 2 || (verify != 0 && verify != 1) || (verify && !memo)
+            || (model->expansion_leaf_mode && (depth != -1 || width || memo == 2))
+            || model->external_forward || model->sparse_forward || model->replay_visitor) return 0;
+    model->policy_depth=depth;
+    model->internal_policy_width=width;
+    model->value_memo_mode=memo;
+    model->value_memo_verify=verify != 0;
+    for (auto& counter:model->value_memo_stats) counter.store(0,std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_value_memo_stats(const PooledModel* model, std::uint64_t* out, std::size_t count) noexcept {
+    if (!model || !out || count != model->value_memo_stats.size()) return 0;
+    for (std::size_t i=0;i<count;++i) out[i]=model->value_memo_stats[i].load(std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_set_expansion_leaf(PooledModel* model, int mode) noexcept {
+    if (!model || cards_native_model_schema(model) != 5 || mode < 0 || mode > 4
+            || ((model->information_cache || model->information_frontier_steps) && mode < 3)
+            || (mode && (model->policy_depth != -1 || model->internal_policy_width
+                || model->value_memo_mode == 2 || model->external_forward || model->sparse_forward
+                || model->replay_visitor || model->incremental_measure || model->feature_cache_measure))) return 0;
+    model->expansion_leaf_mode=mode;
+    for (auto& counter:model->expansion_leaf_stats) counter.store(0,std::memory_order_relaxed);
+    for (auto& counter:model->information_expansion_stats) counter.store(0,std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_expansion_leaf_stats(const PooledModel* model, std::uint64_t* out, std::size_t count) noexcept {
+    if (!model || !out || count != model->expansion_leaf_stats.size()) return 0;
+    for (std::size_t i=0;i<count;++i) out[i]=model->expansion_leaf_stats[i].load(std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_information_expansion_stats(const PooledModel* model, std::uint64_t* out, std::size_t count) noexcept {
+    if (!model || !out || count != model->information_expansion_stats.size()) return 0;
+    for (std::size_t i=0;i<count;++i) out[i]=model->information_expansion_stats[i].load(std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_set_information_frontier(PooledModel* model, int max_steps) noexcept {
+    if (!model || cards_native_model_schema(model)!=5 || max_steps<0 || max_steps>1024
+            || (max_steps && (model->expansion_leaf_mode<3 || model->external_forward || model->sparse_forward
+                || model->replay_visitor || model->incremental_measure || model->feature_cache_measure))) return 0;
+    model->information_frontier_steps=max_steps;
+    for (auto& counter:model->information_frontier_stats) counter.store(0,std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_information_frontier_limit(const PooledModel* model) noexcept {
+    return model ? model->information_frontier_steps : -1;
+}
+int cards_native_model_information_frontier_stats(const PooledModel* model, std::uint64_t* out, std::size_t count) noexcept {
+    if (!model || !out || count!=model->information_frontier_stats.size()) return 0;
+    for (std::size_t i=0;i<count;++i) out[i]=model->information_frontier_stats[i].load(std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_set_information_cache(PooledModel* model, int enabled, int verify) noexcept {
+    if (!model || cards_native_model_schema(model)!=5 || (enabled!=0 && enabled!=1)
+            || (verify!=0 && verify!=1) || (verify && !enabled)
+            || (enabled && (model->expansion_leaf_mode<3 || model->external_forward || model->sparse_forward
+                || model->replay_visitor || model->incremental_measure || model->feature_cache_measure))) return 0;
+    model->information_cache=enabled!=0;
+    model->information_cache_verify=verify!=0;
+    for (auto& counter:model->information_cache_stats) counter.store(0,std::memory_order_relaxed);
+    for (auto& counter:model->information_cache_mismatches) counter.store(0,std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_information_cache_stats(const PooledModel* model, std::uint64_t* out, std::size_t count) noexcept {
+    if (!model || !out || count!=model->information_cache_stats.size()) return 0;
+    for (std::size_t i=0;i<count;++i) out[i]=model->information_cache_stats[i].load(std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_information_cache_mismatches(const PooledModel* model, std::uint64_t* out, std::size_t count) noexcept {
+    if (!model || !out || count!=model->information_cache_mismatches.size()) return 0;
+    for (std::size_t i=0;i<count;++i) out[i]=model->information_cache_mismatches[i].load(std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_set_search_accounting(PooledModel* model, int enabled) noexcept {
+    if (!model || cards_native_model_schema(model) != 5 || (enabled != 0 && enabled != 1)) return 0;
+    model->account_search_work = enabled != 0;
+    for (auto& counter:model->search_work_totals) counter.store(0,std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_search_work_totals(const PooledModel* model, std::uint64_t* out, std::size_t count) noexcept {
+    if (!model || !out || count != model->search_work_totals.size()) return 0;
+    for (std::size_t i=0;i<count;++i) out[i]=model->search_work_totals[i].load(std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_set_forward_replay(PooledModel* model, ForwardReplayVisitor visitor,
+        void* context, std::size_t repeats, std::size_t stride) noexcept {
+    if (!model) return 0;
+    if (visitor) {
+        if (model->external_forward || model->sparse_forward || model->incremental_mode || model->feature_cache_mode || !repeats || repeats > 31 || !stride || stride > 32) return 0;
+        const auto original = model->mixed_projection;
+        if (!cards_native_model_set_mixed_projection(model, 1)) return 0;
+        model->mixed_projection = original;
+    }
+    model->replay_visitor = visitor;
+    model->replay_context = context;
+    model->replay_repeats = repeats;
+    model->replay_stride = stride ? stride : 1;
+    model->replay_seen = 0;
+    return 1;
+}
+int cards_native_model_set_sparse_forward(PooledModel* model, SparseForwardVisitor visitor,
+        void* context, std::size_t min_actions, std::size_t max_actions) noexcept {
+    if (!model || (visitor && (cards_native_model_schema(model) != 5 || model->weights.hidden != 32
+            || model->external_forward || model->replay_visitor || model->incremental_mode || model->feature_cache_mode || min_actions > max_actions
+            || !max_actions || max_actions > 256))) return 0;
+    model->sparse_forward = visitor;
+    model->sparse_context = context;
+    model->sparse_min_actions = min_actions;
+    model->sparse_max_actions = max_actions;
+    return 1;
+}
+
+int cards_native_model_set_external_forward(PooledModel* model, ExternalForward callback,
+                                            void* context) noexcept {
+    if (!model || (callback && (cards_native_model_schema(model) != 5 || model->sparse_forward || model->replay_visitor || model->incremental_mode || model->feature_cache_mode))) return 0;
+    model->external_context = context;
+    model->external_forward = callback;
+    return 1;
+}
+
+int cards_native_model_external_reference(const PooledModel* model, const PolicyValueBatch* batch,
+                                          double* logits, double* values, double* embeddings) noexcept {
+    if (!model || !batch || !values || !embeddings || batch->states.count != 1
+        || (batch->actions.count && !logits) || cards_native_model_schema(model) != 5
+        || batch->semantics.count || batch->bundles != model->semantic_embeddings.size() / model->weights.hidden)
+        return 0;
+    try {
+        cards::detail::PredictionWorkspace workspace;
+        if (!cards::detail::predict_embedded(model->weights, *batch, model->semantic_embeddings,
+                logits, values, workspace, {}, 0, {}, false, nullptr, 0, {}, {},
+                model->relation_pooling, model->mean_entity_groups, model->stack_context)) return 0;
+        std::copy(workspace.states.begin(), workspace.states.end(), embeddings);
+        return 1;
+    } catch (...) { return 0; }
+}
+
 int cards_visit_entity_features(const PooledModel* model, const PriorityPosition* position,
     const SearchKnowledge* knowledge, const PriorityAction* actions, std::size_t count,
     EntityFeatureVisitor visit, void* context) noexcept {
@@ -1799,3 +2649,5 @@ int cards_entity_semantic_bundle(std::size_t bundle, double* output, std::size_t
     }
     return 1;
 }
+
+std::size_t cards_entity_identity_count() noexcept { return cards::detail::identity_count; }

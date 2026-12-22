@@ -122,6 +122,32 @@ struct EntityProjection {
     std::vector<unsigned char> ready;
 };
 
+// Local to one PooledInference/search. Never key by a physical card slot,
+// world seed, turn, or pointer: identical encoded inputs alone permit reuse.
+enum IncrementalCounter : std::size_t {
+    inc_calls, inc_boards, inc_entity_queries, inc_entity_hits,
+    inc_relation_queries, inc_relation_hits, inc_requirement_queries, inc_requirement_hits,
+    inc_entity_cross, inc_relation_cross, inc_requirement_cross,
+    inc_evictions, inc_verified_boards, inc_verified_chunks, inc_verify_failures,
+    inc_state_ns, inc_action_ns, inc_forward_ns, inc_count
+};
+using IncrementalStats = std::array<std::uint64_t, inc_count>;
+
+struct IncrementalEntry {
+    std::uint64_t hash = 0, identity = 0, source = 0, target = 0, age = 0, created_board = 0;
+    std::vector<SparseRelationFeature> key;
+    std::vector<double> embedding;
+};
+struct IncrementalCache {
+    std::uint64_t epoch = 0, next_identity = 1, age = 0, board = 0;
+    int precision = 0, options = 0, mode = 0;
+    std::size_t hidden = 0, entity_width = 0, relation_width = 0;
+    std::vector<IncrementalEntry> entities, relations, requirements;
+    std::vector<std::uint64_t> entity_ids;
+    std::vector<SparseRelationFeature> key_scratch;
+    IncrementalStats last{};
+};
+
 struct PredictionWorkspace {
     std::vector<double> states, actions, semantics, entities, groups, relations, arguments, children;
     std::vector<double> group_counts, relation_counts, row;
@@ -137,7 +163,21 @@ struct PredictionWorkspace {
         std::vector<double> embedding;
     };
     std::map<SubtreeKey, SubtreeEntry> argument_subtrees;
+    IncrementalCache incremental;
 };
+
+// Local to one inference call/thread. FP64 pools and heads are retained.
+struct MixedProjectionScope {
+    MixedProjectionScope(const double* weights, const float* packed, int mode) noexcept;
+    ~MixedProjectionScope();
+    MixedProjectionScope(const MixedProjectionScope&) = delete;
+    MixedProjectionScope& operator=(const MixedProjectionScope&) = delete;
+private:
+    const double* previous_weights;
+    const float* previous_packed;
+    int previous_mode;
+};
+bool mixed_projection_available() noexcept;
 
 void semantic_embedding(const PolicyValueWeights& weights, std::span<const double> features, std::span<double> hidden);
 void prepare_argument_semantics(const PolicyValueWeights& weights, std::size_t feature_width,
@@ -151,7 +191,8 @@ bool predict_embedded(const PolicyValueWeights& weights, const PolicyValueBatch&
                       bool reuse_state = false, NeuralForwardWork* work = nullptr, int forward_options = 0,
                       std::span<const double> argument_semantics = {}, SparseArgumentView sparse_arguments = {},
                       RelationPooling pooling = RelationPooling::sum, bool mean_entity_groups = false,
-                      StackContext stack_context = StackContext::none);
+                      StackContext stack_context = StackContext::none,
+                      std::uint64_t incremental_epoch = 0, int incremental_mode = 0);
 bool predict_rows(const PolicyValueWeights* weights, const PolicyValueBatch* batch,
                   double* logits, double* values, RelationPooling pooling, bool mean_entity_groups = false,
                   StackContext stack_context = StackContext::none);

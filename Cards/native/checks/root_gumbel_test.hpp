@@ -89,6 +89,39 @@ inline void test_root_gumbel() {
             }
         }
     }
+    // P38 adaptive K is independent of the fixed 16-arm scheduler cap.
+    for (int mode : {13,14,15,16,17}) {
+        check(cards::detail::valid_root_mode(mode));
+        check(cards::detail::gumbel_base_mode(mode) == 1);
+        check(cards::detail::gumbel_root_mode(mode) == (mode != 15));
+        check(cards::detail::capped_atomic_root(mode) == (mode >= 15));
+    }
+    check(!cards::detail::valid_root_mode(11) && !cards::detail::valid_root_mode(12));
+    for (int width : {1,17,65,257,1024}) {
+        for (int budget : {1,16,32,128,512,4096}) {
+            for (int cycle : {1,4,64}) {
+                const std::vector<double> p(width, 1.0 / width);
+                RootGumbel a(p,budget,11,{0,20.,1.,0.,cycle});
+                const auto cost = [](std::size_t n) {
+                    int result=0;
+                    while (n>1) { result+=static_cast<int>(n); n=(n+1)/2; }
+                    return result;
+                };
+                auto expected=static_cast<std::size_t>(std::min(width,budget));
+                while (cost(expected)*cycle>budget) --expected;
+                check(a.initial_width()==expected);
+                std::vector<int> visits(width);
+                while (!a.done()) {
+                    auto arm=a.next();
+                    ++visits[arm];
+                    a.record(static_cast<double>(arm%9)/9);
+                }
+                check(a.used()==budget && visits[a.winner()]>0);
+                check(static_cast<std::size_t>(std::count_if(visits.begin(),visits.end(),
+                    [](int v){return v>0;}))==expected);
+            }
+        }
+    }
     // No noise, equal priors, deterministic superior Q wins.
     const std::vector<double> equal{0.25, 0.25, 0.25, 0.25};
     RootGumbel calibrated(equal, 32, 99, {4, 10.0, 0.0, 50.0, 4});
