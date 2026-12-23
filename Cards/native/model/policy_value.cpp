@@ -700,7 +700,28 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                 ForwardTimer timing(work, &NeuralForwardWork::relation, 1);
                 const auto compute = [&] {
                     if (reuse_endpoints) {
-                        encode<true>(scratch, w.relation, {row(b.relations, i)}, false);
+                        static const bool sparse_projection = [] {
+                            const char* v = std::getenv("CARDS_RELATION_SPARSE_PROJECTION");
+                            return v && v[0] == '1' && v[1] == 0;
+                        }();
+                        static const bool projection_audit = [] {
+                            const char* v = std::getenv("CARDS_RELATION_PROJECTION_AUDIT");
+                            return v && v[0] == '1' && v[1] == 0;
+                        }();
+                        const bool sparse = sparse_projection
+                            && workspace.relation_sparse_values == b.relations.values
+                            && workspace.relation_sparse_rows.size() == b.relations.count;
+                        if (sparse) {
+                            encode_sparse(scratch, w.relation, workspace.relation_sparse_rows[i]);
+                            if (projection_audit) {
+                                std::vector<double> reference(hidden);
+                                encode<true>(reference, w.relation, {row(b.relations, i)}, false);
+                                for (std::size_t k = 0; k < hidden; ++k)
+                                    if (std::bit_cast<std::uint64_t>(reference[k]) != std::bit_cast<std::uint64_t>(scratch[k]))
+                                        throw std::runtime_error("P64c projection mismatch");
+                                std::fprintf(stderr, "P64c PASS projection\n");
+                            }
+                        } else encode<true>(scratch, w.relation, {row(b.relations, i)}, false);
                         const auto* weights = w.relation.weights + b.relations.width * hidden;
                         endpoints.accumulate(scratch, b.relations.source, i, entity_count, 0, weights);
                         endpoints.accumulate(scratch, b.relations.target, i, entity_count, 1, weights + hidden * hidden);
