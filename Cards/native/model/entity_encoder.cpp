@@ -946,27 +946,26 @@ struct EntityEncoder {
         for (int relative = 0; relative < 2; ++relative) {
             const int seat = relative == 0 ? viewer : 1 - viewer;
             fill_entity(first_player_target + seat, 10 + relative, 0);
+            const auto player_row = entities.owner.size() - 1;
             if (opening) {
                 // These player-row columns belong to card stats and are unused
                 // on player entities. All counts and setup flags are public.
-                auto row = std::span(entities.values).last(entities.width);
-                row[8] = norm_integer(f[mulligans + seat]);
-                row[9] = (f[setup_pending] & (1 << seat)) ? one : 0.;
-                row[10] = (f[setup_redraw] & (1 << seat)) ? one : 0.;
-                row[11] = norm_integer(f[opening_hand_size]);
-                row[12] = boundary == Decision::bottom && p.actor() == seat
-                    ? norm_integer(f[decision_remaining]) : 0.;
-                row[13] = p.actor() == seat ? one : 0.;
+                entities.set_feature(player_row, 8, norm_integer(f[mulligans + seat]));
+                entities.set_feature(player_row, 9, (f[setup_pending] & (1 << seat)) ? one : 0.);
+                entities.set_feature(player_row, 10, (f[setup_redraw] & (1 << seat)) ? one : 0.);
+                entities.set_feature(player_row, 11, norm_integer(f[opening_hand_size]));
+                entities.set_feature(player_row, 12, boundary == Decision::bottom && p.actor() == seat
+                    ? norm_integer(f[decision_remaining]) : 0.);
+                entities.set_feature(player_row, 13, p.actor() == seat ? one : 0.);
             }
             if (compound_move) {
                 // Player rows do not use the card-stat columns 2–53.
-                auto row = std::span(entities.values).last(entities.width);
                 if (seat == move_actor) {
-                    row[2] = norm_integer(f[decision_remaining]);
-                    row[effect_move ? (sacrifice ? 5 : 4) : 3] = one;
-                    if (effect_move && !sacrifice) row[6] = norm_integer(f[program_counter]);
+                    entities.set_feature(player_row, 2, norm_integer(f[decision_remaining]));
+                    entities.set_feature(player_row, effect_move ? (sacrifice ? 5 : 4) : 3, one);
+                    if (effect_move && !sacrifice) entities.set_feature(player_row, 6, norm_integer(f[program_counter]));
                 }
-                if (effect_move && (f[failed_draw_players] & (1 << seat))) row[7] = one;
+                if (effect_move && (f[failed_draw_players] & (1 << seat))) entities.set_feature(player_row, 7, one);
             }
             // Card subtype columns are unused for player entities.
             if (model.encode_history && history) {
