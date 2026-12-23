@@ -1020,10 +1020,10 @@ struct EntityEncoder {
                 }
             }
             const int from = static_cast<int>(entities.owner.size());
-            auto row = entities.append(p.stack_controller(packed) == viewer ? 2 : 7, -1, -1, card_bundle(model, definition, bundle ? bundle : unknown_semantics));
-            row[entity_base_width - 3] = one;
-            row[entity_base_width - 2] = norm_integer(i);
-            row[entity_base_width - 1] = i + 1 == f[stack_size] ? one : 0.;
+            entities.append(p.stack_controller(packed) == viewer ? 2 : 7, -1, -1, card_bundle(model, definition, bundle ? bundle : unknown_semantics));
+            entities.set_feature(from, entity_base_width - 3, one);
+            entities.set_feature(from, entity_base_width - 2, norm_integer(i));
+            entities.set_feature(from, entity_base_width - 1, i + 1 == f[stack_size] ? one : 0.);
             relation(stack_source_column, from, entity(source), i);
             if (model.stack_context == StackContext::arguments && kind == StackKind::spell && entity(source) >= 0) {
                 stack_spell_indices[source] = i;
