@@ -302,7 +302,7 @@ struct Rows {
     void set_relation_feature(std::size_t c, double value) {
         const auto r = owner.size() - 1;
         set_feature(r, c, value);
-        if (track_sparse) set_sparse_feature(r, c, value);
+        if (track_sparse && !sparse_first) set_sparse_feature(r, c, value);
     }
     void set_feature(std::size_t r, std::size_t c, double value) {
         if (sparse_first) {
@@ -751,6 +751,7 @@ struct EntityWorkspace {
             entities.enable_nonzero_tracking();
         }
         relations.clear();
+        relations.sparse_first = false;
         const char* relation_mode = std::getenv("CARDS_RELATION_SPARSE_TRACK");
         relations.track_sparse = relation_mode && std::strcmp(relation_mode, "1") == 0;
         relations.width = widths.relation;
@@ -2157,7 +2158,12 @@ struct EntityEncoder {
             entity_view.values = nullptr;
             workspace.prediction.entity_mask_values = nullptr;
         }
-        return {state.view(), actions.view(), {}, entity_view, relations.view(),
+        auto relation_view = relations.view();
+        if (relations.sparse_first) {
+            relation_view.values = nullptr;
+            workspace.prediction.relation_sparse_values = nullptr;
+        }
+        return {state.view(), actions.view(), {}, entity_view, relation_view,
                 arguments.view(), groups, bundles};
     }
 };
@@ -2256,9 +2262,16 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
     EntityEncoder encoder(model, position, viewer, knowledge, *workspace, dense, track_growth ? profile : nullptr,
                           (projection_options & neural_sparse_arguments) != 0,
                           (forward_options & neural_detailed_profile) ? forward_work : nullptr, cache_mode);
+    const char* relation_first = std::getenv("CARDS_RELATION_SPARSE_FIRST");
+    if (relation_first && std::strcmp(relation_first,"1")==0 && !dense
+        && !model.external_forward && !model.sparse_forward && !model.replay_visitor && !cache_mode) {
+        encoder.relations.sparse_first = true;
+        encoder.relations.track_sparse = true;
+    }
     if (!encoder.board(history, true)) return false;
+    if (encoder.relations.sparse_first && !encoder.relations.values.empty()) std::abort();
     const char* relation_audit = std::getenv("CARDS_RELATION_KEY_AUDIT");
-    if (encoder.relations.track_sparse && relation_audit && std::strcmp(relation_audit, "1") == 0) {
+    if (!encoder.relations.sparse_first && encoder.relations.track_sparse && relation_audit && std::strcmp(relation_audit, "1") == 0) {
         const auto& rows = encoder.relations;
         for (std::size_t r = 0; r < rows.owner.size(); ++r) {
             const auto& features = rows.sparse_rows[r];
@@ -2305,7 +2318,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         ref.entities.sparse_first = false;
         ref.entities.track_sparse = false;
         ref.entities.track_nonzero = false;
-        if (!ref.board(history,true) || !encoder.entities.exact(ref.entities)) {
+        if (!ref.board(history,true) || !encoder.entities.exact(ref.entities) || !encoder.relations.exact(ref.relations)) {
             std::fprintf(stderr,"P63c5b FAIL board\n"); std::abort();
         }
         information_cache = nullptr;
@@ -2368,7 +2381,10 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
                              bool reuse_state, int mode, NeuralForwardWork* work, bool incremental = false) {
         P57_SCOPE(forward);
         MixedProjectionScope precision(model.storage.data(), model.packed_weights.data(), mode);
-        return predict_embedded(model.weights, encoder.batch(), model.semantic_embeddings, scores, &v,
+        const auto batch = encoder.batch();
+        prediction.relation_sparse_rows = workspace->prediction.relation_sparse_rows;
+        prediction.relation_sparse_values = workspace->prediction.relation_sparse_values;
+        return predict_embedded(model.weights, batch, model.semantic_embeddings, scores, &v,
                                 prediction, decks, encoder.deck_relation_offset, requirements,
                                 reuse_state, work, projection_options, argument_semantics,
                                 {workspace->argument_ends, workspace->argument_features}, model.relation_pooling,
@@ -2609,6 +2625,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
             if (!ok || offload) { std::fprintf(stderr,"P63c5b FAIL production\n"); std::abort(); }
             auto batch = encoder.batch();
             batch.entities = parity_encoder->entities.view();
+            batch.relations = parity_encoder->relations.view();
             auto& ref = parity_workspace->prediction;
             std::vector<double> reference_scores(batch.actions.count);
             double reference_v = 0.;

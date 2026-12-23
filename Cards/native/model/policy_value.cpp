@@ -680,7 +680,11 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         const char* v = std::getenv("CARDS_RELATION_CONTEXT_AUDIT");
         return v && v[0] == '1' && v[1] == 0;
     }();
-    const bool sparse_context_available = sparse_context
+    const bool relation_only = b.relations.count && b.relations.values == nullptr;
+    if (relation_only && (workspace.relation_sparse_values != nullptr
+        || workspace.relation_sparse_rows.size() != b.relations.count))
+        throw std::invalid_argument("missing sparse relation input");
+    const bool sparse_context_available = (sparse_context || relation_only)
         && workspace.relation_sparse_values == b.relations.values
         && workspace.relation_sparse_rows.size() == b.relations.count;
     const auto relation_feature = [&](std::size_t i, std::size_t column) -> double {
@@ -689,7 +693,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         const auto it = std::lower_bound(features.begin(), features.end(), column,
             [](const auto& feature, std::size_t c) { return feature.column < c; });
         const double value = it != features.end() && it->column == column ? it->value : 0.;
-        if (context_audit) {
+        if (context_audit && !relation_only) {
             const double reference = row(b.relations, i)[column];
             if (value != reference) throw std::runtime_error("P64d1 context mismatch");
             std::fprintf(stderr, "P64d1 PASS context\n");
@@ -732,12 +736,12 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                             const char* v = std::getenv("CARDS_RELATION_PROJECTION_AUDIT");
                             return v && v[0] == '1' && v[1] == 0;
                         }();
-                        const bool sparse = sparse_projection
+                        const bool sparse = (sparse_projection || relation_only)
                             && workspace.relation_sparse_values == b.relations.values
                             && workspace.relation_sparse_rows.size() == b.relations.count;
                         if (sparse) {
                             encode_sparse(scratch, w.relation, workspace.relation_sparse_rows[i]);
-                            if (projection_audit) {
+                            if (projection_audit && !relation_only) {
                                 std::vector<double> reference(hidden);
                                 encode<true>(reference, w.relation, {row(b.relations, i)}, false);
                                 for (std::size_t k = 0; k < hidden; ++k)
@@ -750,6 +754,14 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                         endpoints.accumulate(scratch, b.relations.source, i, entity_count, 0, weights);
                         endpoints.accumulate(scratch, b.relations.target, i, entity_count, 1, weights + hidden * hidden);
                         activate(scratch);
+                    } else if (relation_only) {
+                        // Preserve the original combined projection arithmetic on this fallback path.
+                        std::vector<double> dense_row(b.relations.width, 0.);
+                        for (const auto& feature : workspace.relation_sparse_rows[i])
+                            dense_row[feature.column] = feature.value;
+                        encode<true>(scratch, w.relation, {dense_row,
+                            endpoint(entities, b.relations.source, i, entity_count),
+                            endpoint(entities, b.relations.target, i, entity_count)});
                     } else embed_relation(scratch, w, b.relations, i, entities, entity_count);
                 };
                 if (cache && cache->mode == 2) {
@@ -763,10 +775,10 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                     }();
                     const bool available = workspace.relation_sparse_values == b.relations.values
                         && workspace.relation_sparse_rows.size() == b.relations.count;
-                    const auto key = direct_relation && available
+                    const auto key = (direct_relation || relation_only) && available
                         ? std::span<const SparseRelationFeature>(workspace.relation_sparse_rows[i])
                         : sparse_key(*cache,row(b.relations,i));
-                    if (direct_relation && available && audit_relation) {
+                    if (direct_relation && available && audit_relation && !relation_only) {
                         const auto reference = sparse_key(*cache,row(b.relations,i));
                         if (key.size() != reference.size()) throw std::runtime_error("P64b2 key size mismatch");
                         for (std::size_t k=0; k<key.size(); ++k)
