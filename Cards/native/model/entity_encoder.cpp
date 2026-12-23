@@ -264,6 +264,29 @@ struct Rows {
     std::vector<std::int64_t> owner, source, target, bundle, parent;
     RequirementPredictionProfile* profile = nullptr;
 
+    // P62c: optional row-major nonzero masks. Dense values remain authoritative.
+    std::vector<std::uint64_t> nonzero_masks;
+    bool track_nonzero = false;
+
+    std::size_t mask_stride() const { return (width + 63) / 64; }
+    void enable_nonzero_tracking() {
+        track_nonzero = true;
+        nonzero_masks.assign(owner.size() * mask_stride(), 0);
+        for (std::size_t r = 0; r < owner.size(); ++r)
+            for (std::size_t c = 0; c < width; ++c)
+                if (values[r * width + c] != 0.)
+                    nonzero_masks[r * mask_stride() + c / 64] |= std::uint64_t{1} << (c % 64);
+    }
+    void set_feature(std::size_t r, std::size_t c, double value) {
+        values[r * width + c] = value;
+        if (track_nonzero) {
+            auto& word = nonzero_masks[r * mask_stride() + c / 64];
+            const auto bit = std::uint64_t{1} << (c % 64);
+            if (value != 0.) word |= bit;
+            else word &= ~bit;
+        }
+    }
+
     explicit Rows(std::size_t width) : width(width) {}
     void append_references(int who, int from, int to, int semantics, int ancestor) {
         owner.push_back(who);
@@ -276,6 +299,7 @@ struct Rows {
         const auto offset = values.size();
         track_relation_growth(profile, values, [&] { values.resize(offset + width); });
         append_references(who, from, to, semantics, ancestor);
+        if (track_nonzero) nonzero_masks.resize(owner.size() * mask_stride(), 0);
         return std::span(values).subspan(offset, width);
     }
     bool exact(const Rows& other) const {
@@ -289,6 +313,7 @@ struct Rows {
     }
     void clear() {
         values.clear();
+        nonzero_masks.clear();
         owner.clear();
         source.clear();
         target.clear();
