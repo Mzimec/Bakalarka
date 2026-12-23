@@ -299,7 +299,6 @@ struct Rows {
     }
     void set_feature(std::size_t r, std::size_t c, double value) {
         values[r * width + c] = value;
-        if (track_sparse) set_sparse_feature(r, c, value);
         if (track_nonzero) {
             auto& word = nonzero_masks[r * mask_stride() + c / 64];
             const auto bit = std::uint64_t{1} << (c % 64);
@@ -685,8 +684,8 @@ struct EntityWorkspace {
         entities.track_sparse = (sparse_mode && std::strcmp(sparse_mode, "1") == 0)
             || (direct_mode && std::strcmp(direct_mode, "1") == 0);
         entities.track_nonzero = false;
-        if (mask_mode && (std::strcmp(mask_mode, "1") == 0 ||
-                          std::strcmp(mask_mode, "2") == 0)) {
+        if (entities.track_sparse || (mask_mode && (std::strcmp(mask_mode, "1") == 0 ||
+                          std::strcmp(mask_mode, "2") == 0))) {
             entities.enable_nonzero_tracking();
         }
         relations.clear();
@@ -822,11 +821,6 @@ struct EntityEncoder {
                 cached.valid = true;
             }
             std::copy(cached.values.begin(), cached.values.end(), row.begin());
-            if (entities.track_sparse) {
-                const auto r = static_cast<std::size_t>(indices[slot]);
-                for (std::size_t c = 0; c < cached.values.size(); ++c)
-                    entities.set_sparse_feature(r, c, cached.values[c]);
-            }
             if (entities.track_nonzero) {
                 // The row was just appended and its mask words are zero.
                 // Later feature writes still update the mask through set_feature.
@@ -1089,6 +1083,22 @@ struct EntityEncoder {
             }
         }
         if (model.schema >= 3) encode_profiles(globals, reuse_decks);
+        if (entities.track_sparse) {
+            const auto stride = entities.mask_stride();
+            for (std::size_t r = 0; r < entities.owner.size(); ++r) {
+                auto& features = entities.sparse_rows[r];
+                features.clear();
+                for (std::size_t w = 0; w < stride; ++w) {
+                    auto bits = entities.nonzero_masks[r * stride + w];
+                    while (bits) {
+                        const auto c = w * 64 + std::countr_zero(bits);
+                        features.push_back({static_cast<std::uint16_t>(c),
+                                            entities.values[r * entities.width + c]});
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
         const char* audit_mode = std::getenv("CARDS_ENTITY_SPARSE_AUDIT");
         if (audit_mode && std::strcmp(audit_mode, "1") == 0) {
             if (entities.sparse_rows.size() < entities.owner.size()) std::abort();
