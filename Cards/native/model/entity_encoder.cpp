@@ -1162,11 +1162,11 @@ struct EntityEncoder {
             }
         }
         for (const auto& card : visible) {
-            auto extra = std::span(entities.values).subspan(card.entity * entities.width + entity_base_width, 17);
-            extra[0] = one;
-            std::transform(card.roles.begin(), card.roles.end(), extra.begin() + 2, norm_integer);
-            extra[15] = norm_integer(card.profile->unknowns);
-            extra[16] = norm_integer(card.missing);
+            entities.set_feature(card.entity, entity_base_width, one);
+            for (std::size_t role = 0; role < card.roles.size(); ++role)
+                entities.set_feature(card.entity, entity_base_width + 2 + role, norm_integer(card.roles[role]));
+            entities.set_feature(card.entity, entity_base_width + 15, norm_integer(card.profile->unknowns));
+            entities.set_feature(card.entity, entity_base_width + 16, norm_integer(card.missing));
         }
     }
 
