@@ -565,7 +565,18 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                 const bool masked = stride && workspace.entity_mask_values == b.entities.values
                     && workspace.entity_masks.size() == b.entities.count * stride;
                 const auto input = row(b.entities,i);
+                const bool direct = workspace.entity_mask_values == b.entities.values
+                    && workspace.entity_sparse_rows.size() == b.entities.count;
                 const auto build_key = [&]() {
+                    if (direct) {
+                        const std::span<const SparseRelationFeature> features = workspace.entity_sparse_rows[i];
+                        hash = mix_key(mix_key(14695981039346656037ULL,bundle),0);
+                        for (const auto& feature : features) {
+                            hash = mix_key(hash,feature.column);
+                            hash = mix_key(hash,std::bit_cast<std::uint64_t>(feature.value));
+                        }
+                        return features;
+                    }
                     return masked
                         ? sparse_key_masked(*cache,input,
                             workspace.entity_masks.subspan(i * stride,stride),hash,bundle)
@@ -578,7 +589,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                     return mode && mode[0] == '1' && mode[1] == '\0';
                 }();
                 std::span<const SparseRelationFeature> key;
-                if (reuse_keys && i < 512) {
+                if (!direct && reuse_keys && i < 512) {
                     struct SavedKey {
                         bool valid = false;
                         std::uint64_t bundle = 0, hash = 0;

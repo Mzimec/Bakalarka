@@ -674,7 +674,9 @@ struct EntityWorkspace {
         entities.width = widths.entity;
         const char* mask_mode = std::getenv("CARDS_ENTITY_MASK_MODE");
         const char* sparse_mode = std::getenv("CARDS_ENTITY_SPARSE_AUDIT");
-        entities.track_sparse = sparse_mode && std::strcmp(sparse_mode, "1") == 0;
+        const char* direct_mode = std::getenv("CARDS_ENTITY_DIRECT_SPARSE");
+        entities.track_sparse = (sparse_mode && std::strcmp(sparse_mode, "1") == 0)
+            || (direct_mode && std::strcmp(direct_mode, "1") == 0);
         entities.track_nonzero = false;
         if (mask_mode && (std::strcmp(mask_mode, "1") == 0 ||
                           std::strcmp(mask_mode, "2") == 0)) {
@@ -1080,7 +1082,8 @@ struct EntityEncoder {
             }
         }
         if (model.schema >= 3) encode_profiles(globals, reuse_decks);
-        if (entities.track_sparse) {
+        const char* audit_mode = std::getenv("CARDS_ENTITY_SPARSE_AUDIT");
+        if (audit_mode && std::strcmp(audit_mode, "1") == 0) {
             if (entities.sparse_rows.size() != entities.owner.size()) std::abort();
             for (std::size_t r = 0; r < entities.owner.size(); ++r) {
                 const auto& features = entities.sparse_rows[r];
@@ -2044,6 +2047,10 @@ struct EntityEncoder {
     PolicyValueBatch batch() const {
         workspace.prediction.entity_masks = entities.nonzero_masks;
         workspace.prediction.entity_mask_values = entities.values.data();
+        const char* direct_mode = std::getenv("CARDS_ENTITY_DIRECT_SPARSE");
+        workspace.prediction.entity_sparse_rows = direct_mode && std::strcmp(direct_mode, "1") == 0
+            ? std::span<const std::vector<SparseRelationFeature>>(entities.sparse_rows)
+            : std::span<const std::vector<SparseRelationFeature>>{};
 
         const auto bundles = legacy_bundle_count + (model.dynamic_decks ? std::size(ability_semantic_bundles) : 0)
             + (model.identity_semantics ? identity_count : 0);
