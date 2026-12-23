@@ -299,6 +299,11 @@ struct Rows {
                 if (values[r * width + c] != 0.)
                     nonzero_masks[r * mask_stride() + c / 64] |= std::uint64_t{1} << (c % 64);
     }
+    void set_relation_feature(std::size_t c, double value) {
+        const auto r = owner.size() - 1;
+        set_feature(r, c, value);
+        if (track_sparse) set_sparse_feature(r, c, value);
+    }
     void set_feature(std::size_t r, std::size_t c, double value) {
         if (sparse_first) {
             set_sparse_feature(r, c, value);
@@ -454,7 +459,8 @@ void append_ability_entities(const PooledModel& model, Rows& entities, Rows& rel
         entities.append(group, -1, -1, card_bundle(model, definition, static_cast<int>(bundle)));
         entities.set_feature(static_cast<std::size_t>(to), 0, -one);
         // Negative marks the intrinsic card-to-ability edge.
-        relations.append(0, from, to)[7] = -one;
+        relations.append(0, from, to);
+        relations.set_relation_feature(7, -one);
     }
 }
 
@@ -478,10 +484,10 @@ std::array<double, 15> append_deck_rows(const PooledModel& model, const DeckMode
         summary[13] += card.copies * card.unknowns;
     }
     for (const auto& link : deck.links) {
-        auto row = relations.append(0, base + link.source, base + link.target);
-        if (link.mechanic >= 0 && link.mechanic < mechanic_width) row[8 + link.mechanic] = one;
-        row[18] = norm_integer(link.requirements);
-        row[19] = one;
+        relations.append(0, base + link.source, base + link.target);
+        if (link.mechanic >= 0 && link.mechanic < mechanic_width) relations.set_relation_feature(8 + link.mechanic, one);
+        relations.set_relation_feature(18, norm_integer(link.requirements));
+        relations.set_relation_feature(19, one);
     }
     if (model.dynamic_decks) {
         for (int i = 0; i < static_cast<int>(deck.cards.size()); ++i) {
@@ -745,6 +751,8 @@ struct EntityWorkspace {
             entities.enable_nonzero_tracking();
         }
         relations.clear();
+        const char* relation_mode = std::getenv("CARDS_RELATION_SPARSE_TRACK");
+        relations.track_sparse = relation_mode && std::strcmp(relation_mode, "1") == 0;
         relations.width = widths.relation;
         actions.clear();
         actions.width = action_width;
@@ -903,9 +911,11 @@ struct EntityEncoder {
     void relation(int kind, int from, int to, int order = 0) {
         P57_SCOPE(relation);
         if (from < 0 || to < 0) return;
-        auto row = relations.append(0, from, to);
-        row[kind] = row[6] = row[7] = one;
-        row[5] = norm_integer(order);
+        relations.append(0, from, to);
+        relations.set_relation_feature(kind, one);
+        relations.set_relation_feature(6, one);
+        relations.set_relation_feature(7, one);
+        relations.set_relation_feature(5, norm_integer(order));
     }
 
     void ability_entities(int from, int group, int definition, int location) {
@@ -1226,10 +1236,10 @@ struct EntityEncoder {
     void encode_profiles(std::span<double> globals, bool reuse_decks) {
         const bool tactical = model.schema == 4;
         const auto encode_link = [&](int source, int target, int event, int status, int requirements) {
-            auto row = relations.append(0, source, target);
-            if (event >= 0 && event < mechanic_width) row[8 + event] = one;
-            if (status >= 0) row[8 + mechanic_width + status] = one;
-            row[18] = norm_integer(requirements);
+            relations.append(0, source, target);
+            if (event >= 0 && event < mechanic_width) relations.set_relation_feature(8 + event, one);
+            if (status >= 0) relations.set_relation_feature(8 + mechanic_width + status, one);
+            relations.set_relation_feature(18, norm_integer(requirements));
         };
         deck_relation_offset = relations.owner.size();
         for (int seat : {viewer, 1-viewer}) {
@@ -1637,9 +1647,9 @@ struct EntityEncoder {
                              context_opportunity, context.event, context.status);
         };
         if (dense_requirements) {
-            auto row = relations.append(0, context.source, context.target);
-            write_context([&](int column, double value) { row[column] = value; });
-            requirement_features([&](int column, double value) { row[prefix + column] = value; }, check, parent, depth, index);
+            relations.append(0, context.source, context.target);
+            write_context([&](int column, double value) { relations.set_relation_feature(column, value); });
+            requirement_features([&](int column, double value) { relations.set_relation_feature(prefix + column, value); }, check, parent, depth, index);
             ++dense_requirement_count;
         } else {
             const auto offset = relation_requirements.features.size();
@@ -2243,6 +2253,25 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
                           (projection_options & neural_sparse_arguments) != 0,
                           (forward_options & neural_detailed_profile) ? forward_work : nullptr, cache_mode);
     if (!encoder.board(history, true)) return false;
+    if (encoder.relations.track_sparse) {
+        const auto& rows = encoder.relations;
+        for (std::size_t r = 0; r < rows.owner.size(); ++r) {
+            const auto& features = rows.sparse_rows[r];
+            std::size_t j = 0;
+            for (std::size_t c = 0; c < rows.width; ++c) {
+                const double value = rows.values[r * rows.width + c];
+                if (value == 0.) continue;
+                if (j >= features.size() || features[j].column != c ||
+                    std::bit_cast<std::uint64_t>(features[j].value) != std::bit_cast<std::uint64_t>(value)) {
+                    std::fprintf(stderr, "P64b1 FAIL relation row\n");
+                    std::abort();
+                }
+                ++j;
+            }
+            if (j != features.size()) std::abort();
+        }
+        std::fprintf(stderr, "P64b1 PASS board rows=%zu\n", rows.owner.size());
+    }
     const char* parity_mode = std::getenv("CARDS_ENTITY_SPARSE_FIRST_PARITY");
     const char* inference_parity_mode = std::getenv("CARDS_ENTITY_INFERENCE_PARITY");
     const bool inference_parity = encoder.entities.sparse_first && inference_parity_mode
