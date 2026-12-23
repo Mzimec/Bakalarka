@@ -598,6 +598,7 @@ struct NormalizedNode {
     bool valid = false;
     PooledEncoder::Node key{};
     std::array<double, std::tuple_size_v<PooledEncoder::Node>> values{};
+    std::array<std::uint64_t, (std::tuple_size_v<PooledEncoder::Node> + 63) / 64> masks{};
 };
 struct FeatureCache {
     std::uint64_t epoch = 0, age = 0;
@@ -783,12 +784,21 @@ struct EntityEncoder {
             } else {
                 cached.key = node;
                 std::transform(node.begin(), node.end(), cached.values.begin(), norm_integer);
+                cached.masks.fill(0);
+                for (std::size_t c = 0; c < cached.values.size(); ++c) {
+                    if (cached.values[c] != 0.)
+                        cached.masks[c / 64] |= std::uint64_t{1} << (c % 64);
+                }
                 cached.valid = true;
             }
+            std::copy(cached.values.begin(), cached.values.end(), row.begin());
             if (entities.track_nonzero) {
-                for (std::size_t c = 0; c < cached.values.size(); ++c)
-                    entities.set_feature(indices[slot], c, cached.values[c]);
-            } else std::copy(cached.values.begin(), cached.values.end(), row.begin());
+                // The row was just appended and its mask words are zero.
+                // Later feature writes still update the mask through set_feature.
+                const auto offset = static_cast<std::size_t>(indices[slot]) * entities.mask_stride();
+                std::copy(cached.masks.begin(), cached.masks.end(),
+                          entities.nonzero_masks.begin() + offset);
+            }
         } else if (entities.track_nonzero) {
             for (std::size_t c = 0; c < node.size(); ++c)
                 entities.set_feature(indices[slot], c, norm_integer(node[c]));
