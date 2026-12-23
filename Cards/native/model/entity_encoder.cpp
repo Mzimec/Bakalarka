@@ -328,7 +328,15 @@ struct Rows {
         append_references(who, from, to, semantics, ancestor);
         if (track_sparse) {
             if (sparse_rows.size() < owner.size()) sparse_rows.resize(owner.size());
-            sparse_rows[owner.size() - 1].clear();
+            auto& sparse_row = sparse_rows[owner.size() - 1];
+            sparse_row.clear();
+            // P63c6: reserve once per retained row, only in the experimental mode.
+            static const bool reserve_sparse = [] {
+                const char* mode = std::getenv("CARDS_ENTITY_SPARSE_RESERVE");
+                return mode && std::strcmp(mode, "1") == 0;
+            }();
+            if (sparse_first && reserve_sparse && sparse_row.capacity() < 32)
+                sparse_row.reserve(32);
         }
         if (track_nonzero) nonzero_masks.resize(owner.size() * mask_stride(), 0);
         if (sparse_first) return {};
