@@ -564,10 +564,47 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                 const auto stride = (b.entities.width + 63) / 64;
                 const bool masked = stride && workspace.entity_mask_values == b.entities.values
                     && workspace.entity_masks.size() == b.entities.count * stride;
-                const auto key = masked
-                    ? sparse_key_masked(*cache,row(b.entities,i),
-                        workspace.entity_masks.subspan(i * stride,stride),hash,bundle)
-                    : sparse_key(*cache,row(b.entities,i),hash,bundle);
+                const auto input = row(b.entities,i);
+                const auto build_key = [&]() {
+                    return masked
+                        ? sparse_key_masked(*cache,input,
+                            workspace.entity_masks.subspan(i * stride,stride),hash,bundle)
+                        : sparse_key(*cache,input,hash,bundle);
+                };
+                // Experimental bounded, thread-local cache of exact row keys.
+                // Keys depend only on the feature bits and bundle, not model weights.
+                static const bool reuse_keys = [] {
+                    const auto* mode = std::getenv("CARDS_ENTITY_KEY_REUSE");
+                    return mode && mode[0] == '1' && mode[1] == '\0';
+                }();
+                std::span<const SparseRelationFeature> key;
+                if (reuse_keys && i < 512) {
+                    struct SavedKey {
+                        bool valid = false;
+                        std::uint64_t bundle = 0, hash = 0;
+                        std::vector<double> input;
+                        std::vector<SparseRelationFeature> key;
+                    };
+                    static thread_local std::vector<SavedKey> saved(512);
+                    auto& entry = saved[i];
+                    const bool same = entry.valid && entry.bundle == bundle
+                        && entry.input.size() == input.size()
+                        && std::equal(input.begin(),input.end(),entry.input.begin(),
+                            [](double a, double b) {
+                                return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b);
+                            });
+                    if (!same) {
+                        const auto fresh = build_key();
+                        entry.valid = false;
+                        entry.input.assign(input.begin(),input.end());
+                        entry.key.assign(fresh.begin(),fresh.end());
+                        entry.bundle = bundle;
+                        entry.hash = hash;
+                        entry.valid = true;
+                    }
+                    hash = entry.hash;
+                    key = entry.key;
+                } else key = build_key();
                 cache->entity_ids[i] = cached_embedding(*cache,cache->entities,512,
                     key,bundle,0,encoded,
                     cards::detail::inc_entity_queries,cards::detail::inc_entity_hits,cards::detail::inc_entity_cross,compute,&hash);
