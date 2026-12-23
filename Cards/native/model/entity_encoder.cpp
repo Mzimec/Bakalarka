@@ -2071,7 +2071,15 @@ struct EntityEncoder {
 
         const auto bundles = legacy_bundle_count + (model.dynamic_decks ? std::size(ability_semantic_bundles) : 0)
             + (model.identity_semantics ? identity_count : 0);
-        return {state.view(), actions.view(), {}, entities.view(), relations.view(),
+        auto entity_view = entities.view();
+        const char* sparse_only = std::getenv("CARDS_ENTITY_SPARSE_ONLY_INPUT");
+        if (sparse_only && std::strcmp(sparse_only, "1") == 0) {
+            if (!direct_mode || std::strcmp(direct_mode, "1") != 0)
+                throw std::invalid_argument("sparse-only input requires direct sparse rows");
+            entity_view.values = nullptr;
+            workspace.prediction.entity_mask_values = nullptr;
+        }
+        return {state.view(), actions.view(), {}, entity_view, relations.view(),
                 arguments.view(), groups, bundles};
     }
 };

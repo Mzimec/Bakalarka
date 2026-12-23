@@ -564,9 +564,12 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
             }();
             const bool sparse_available = workspace.entity_mask_values == b.entities.values
                 && workspace.entity_sparse_rows.size() == b.entities.count;
+            const bool sparse_only = b.entities.values == nullptr;
+            if (sparse_only && (!sparse_available || projection_audit))
+                throw std::invalid_argument("sparse-only entity batch requires sparse rows without projection audit");
             const auto compute = [&] {
                 const auto semantic = semantic_row(b.entities, i, b.bundles, hidden, embedded, semantic_pool);
-                if (sparse_available && (sparse_projection || projection_audit)) {
+                if (sparse_available && (sparse_only || sparse_projection || projection_audit)) {
                     if (!w.entity.weights || !w.entity.bias) throw std::invalid_argument("model layer");
                     encode_sparse(encoded, w.entity, workspace.entity_sparse_rows[i]);
                     multiply_add<true>(encoded, semantic, w.entity.weights + b.entities.width * hidden);
@@ -587,7 +590,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                 const auto stride = (b.entities.width + 63) / 64;
                 const bool masked = stride && workspace.entity_mask_values == b.entities.values
                     && workspace.entity_masks.size() == b.entities.count * stride;
-                const auto input = row(b.entities,i);
+                const auto input = sparse_only ? ReadRow{} : row(b.entities,i);
                 const bool direct = workspace.entity_mask_values == b.entities.values
                     && workspace.entity_sparse_rows.size() == b.entities.count;
                 const auto build_key = [&]() {
