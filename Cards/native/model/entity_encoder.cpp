@@ -652,6 +652,12 @@ struct EntityWorkspace {
         state.width = widths.globals;
         entities.clear();
         entities.width = widths.entity;
+        const char* mask_mode = std::getenv("CARDS_ENTITY_MASK_MODE");
+        entities.track_nonzero = false;
+        if (mask_mode && (std::strcmp(mask_mode, "1") == 0 ||
+                          std::strcmp(mask_mode, "2") == 0)) {
+            entities.enable_nonzero_tracking();
+        }
         relations.clear();
         relations.width = widths.relation;
         actions.clear();
@@ -1038,6 +1044,21 @@ struct EntityEncoder {
             }
         }
         if (model.schema >= 3) encode_profiles(globals, reuse_decks);
+        const char* mask_mode = std::getenv("CARDS_ENTITY_MASK_MODE");
+        if (mask_mode && std::strcmp(mask_mode, "2") == 0) {
+            const auto stride = entities.mask_stride();
+            if (entities.nonzero_masks.size() != entities.owner.size() * stride)
+                std::abort();
+            for (std::size_t r = 0; r < entities.owner.size(); ++r) {
+                for (std::size_t c = 0; c < entities.width; ++c) {
+                    const bool marked = (entities.nonzero_masks[r * stride + c / 64]
+                                         & (std::uint64_t{1} << (c % 64))) != 0;
+                    if (marked != (entities.values[r * entities.width + c] != 0.)) {
+                        std::abort();
+                    }
+                }
+            }
+        }
         return true;
     }
 
