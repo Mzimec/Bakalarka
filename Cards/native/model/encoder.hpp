@@ -140,6 +140,7 @@ struct PooledModel {
     mutable std::array<std::atomic<std::uint64_t>, 6> search_work_totals{};
     int feature_cache_mode = 0;
     bool feature_cache_measure = false;
+    bool board_reuse_measure = false;
     std::uint64_t feature_cache_epoch = 0;
     mutable std::atomic<std::uint64_t> feature_verify_remaining{0};
     mutable std::atomic<std::uint64_t> feature_verify_topology_remaining{0};
@@ -208,6 +209,9 @@ CARDS_API int cards_native_model_incremental_stats(const PooledModel*, std::uint
 // P42: 0 off, 1 tactical graph, 2 graph + normalized node, 3 normalized node, 4 graph + topology reuse.
 // Quiescent model only. Verification compares independent uncached feature rows.
 CARDS_API int cards_native_model_set_feature_cache(PooledModel*, int mode, std::uint64_t verify_boards) noexcept;
+// Change only feature reuse. Projection reuse keeps its current setting.
+CARDS_API int cards_native_model_configure_board_reuse(PooledModel*, int mode, int measure,
+    std::uint64_t verify_boards) noexcept;
 CARDS_API int cards_native_model_feature_cache_stats(const PooledModel*, std::uint64_t*, std::size_t count) noexcept;
 // P43: atomic configuration on a quiescent schema-5 model: 0 off, 1 P41,
 // 2 P41 + P42. Measurement is optional; verification requires measurement.

@@ -1,0 +1,10 @@
+^C:\USERS\STEPA\DOCUMENTS\BAKALARKA\BAKALARKA\P58B-DETAIL-BUILD\CMAKEFILES\183179E5FDCC13B0CA5026FFB4CBA667\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SC:/Users/stepa/Documents/Bakalarka/Bakalarka/Cards/native -BC:/Users/stepa/Documents/Bakalarka/Bakalarka/p58b-detail-build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file C:/Users/stepa/Documents/Bakalarka/Bakalarka/p58b-detail-build/CardsNative.sln
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

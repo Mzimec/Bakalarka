@@ -20,7 +20,6 @@
 #include <map>
 #include <mutex>
 #include <set>
-#include <unordered_map>
 
 namespace cards::detail {
 namespace {
@@ -147,6 +146,20 @@ constexpr auto requirement_tree_sizes = [] {
 
 double norm(double n) { return n == 0 ? 0. : std::copysign(std::log1p(std::abs(n)), n); }
 
+// Integer-valued rows contain repeated small counts and flags. Build
+// the table with the reference transform, including signed values.
+constexpr int norm_min = -64, norm_max = 256;
+const auto integer_norms = [] {
+    std::array<double, norm_max - norm_min + 1> result{};
+    for (int i = norm_min; i <= norm_max; ++i) result[i - norm_min] = norm(i);
+    return result;
+}();
+
+double norm_integer(int n) {
+    return n >= norm_min && n <= norm_max ? integer_norms[n - norm_min] : norm(n);
+}
+
+
 bool compatible(const MechanicSignal& signal, const MechanicSignal& required, bool same, bool tactical) {
     if (signal.event != required.event) return false;
     const auto matches = [&](int actual, int wanted) { return wanted < 0 || actual == wanted || (tactical && actual < 0); };
@@ -182,6 +195,29 @@ struct LiveLink {
 enum Assessment { satisfied, unsatisfied, unknown };
 constexpr int requirement_source = 0, requirement_controller = 1, requirement_target = 2;
 constexpr int phase_cost = 0, phase_effect = 1;
+// Most requirement recipes have at most four direct children. Larger
+// generated recipes and compound actions retain an unbounded fallback.
+struct CheckChildren {
+    std::array<int, 4> local{};
+    std::vector<int> overflow;
+    std::size_t count = 0;
+
+    const int* begin() const { return overflow.empty() ? local.data() : overflow.data(); }
+    const int* end() const { return begin() + count; }
+    std::size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+    bool operator==(const CheckChildren& other) const { return std::ranges::equal(*this, other); }
+
+    void push_back(int child) {
+        if (count < local.size()) local[count] = child;
+        else {
+            if (overflow.empty()) overflow.assign(local.begin(), local.end());
+            overflow.push_back(child);
+        }
+        ++count;
+    }
+};
+
 /*!
  * @brief Records whether one tactical requirement holds on the visible board, including
  * the results of any nested checks.
@@ -190,7 +226,7 @@ struct Check {
     int recipe;
     Assessment status = unknown;
     std::array<int, 3> subjects{-1, -1, -1};
-    std::vector<int> children;
+    CheckChildren children;
     int available = 0;
     bool has_available = false;
     int amount = -1;
@@ -312,6 +348,7 @@ struct RequirementRelations {
 };
 
 void append_ability_entities(const PooledModel& model, Rows& entities, Rows& relations, int from, int group, int definition, int location) {
+    P58B_ALLOC_SCOPE(ability_rows);
     const auto range = ability_groups[definition][location];
     for (int item = range.begin; item < range.end; ++item) {
         const auto to = static_cast<int>(entities.owner.size());
@@ -324,6 +361,7 @@ void append_ability_entities(const PooledModel& model, Rows& entities, Rows& rel
 
 std::array<double, 15> append_deck_rows(const PooledModel& model, const DeckModelProfile& deck, int group,
                                       Rows& entities, Rows& relations) {
+    P58B_ALLOC_SCOPE(deck_rows);
     const int base = static_cast<int>(entities.owner.size());
     std::array<int, 15> summary{};
     for (const auto& card : deck.cards) {
@@ -331,19 +369,19 @@ std::array<double, 15> append_deck_rows(const PooledModel& model, const DeckMode
         auto extra = row.subspan(entity_base_width);
         extra[1] = one;
         for (std::size_t role = 0; role < card.roles.size(); ++role) {
-            extra[2 + role] = norm(card.roles[role]);
+            extra[2 + role] = norm_integer(card.roles[role]);
             summary[role] += card.copies * card.roles[role];
         }
-        extra[14] = norm(card.copies);
-        extra[15] = norm(card.unknowns);
-        extra[16] = norm(card.missing);
+        extra[14] = norm_integer(card.copies);
+        extra[15] = norm_integer(card.unknowns);
+        extra[16] = norm_integer(card.missing);
         summary[12] += card.copies;
         summary[13] += card.copies * card.unknowns;
     }
     for (const auto& link : deck.links) {
         auto row = relations.append(0, base + link.source, base + link.target);
         if (link.mechanic >= 0 && link.mechanic < mechanic_width) row[8 + link.mechanic] = one;
-        row[18] = norm(link.requirements);
+        row[18] = norm_integer(link.requirements);
         row[19] = one;
     }
     if (model.dynamic_decks) {
@@ -353,7 +391,7 @@ std::array<double, 15> append_deck_rows(const PooledModel& model, const DeckMode
     }
     summary[14] = 1;
     std::array<double, 15> result{};
-    std::transform(summary.begin(), summary.end(), result.begin(), norm);
+    std::transform(summary.begin(), summary.end(), result.begin(), norm_integer);
     return result;
 }
 
@@ -554,6 +592,20 @@ struct EntityWorkspace {
     std::vector<LiveCard> visible;
     std::vector<LiveLink> links;
     std::vector<Check> checks;
+    struct AssessmentEntry { int recipe, check, next; };
+    using RequirementKey = std::tuple<int, int, int, int, int>;
+    struct BoundLink { RequirementKey key; int counterpart, status, check; };
+    std::vector<AssessmentEntry> assessments;
+    std::vector<BoundLink> bound_links;
+    struct ActionLink {
+        int kind, from, to, event, status, check;
+        bool operator==(const ActionLink&) const = default;
+    };
+    // These are temporary rows for one action. They do not escape the
+    // encoder or participate in the board feature cache.
+    std::vector<BoundEffect> bound_effects;
+    std::vector<ActionLink> action_links;
+
     PredictionWorkspace prediction;
     std::unique_ptr<PredictionWorkspace> incremental_reference;
     std::vector<double> incremental_reference_logits;
@@ -698,11 +750,11 @@ struct EntityEncoder {
                 ++feature_stats[feature_node_hits];
             } else {
                 cached.key = node;
-                std::transform(node.begin(), node.end(), cached.values.begin(), norm);
+                std::transform(node.begin(), node.end(), cached.values.begin(), norm_integer);
                 cached.valid = true;
             }
             std::copy(cached.values.begin(), cached.values.end(), row.begin());
-        } else std::transform(node.begin(), node.end(), row.begin(), norm);
+        } else std::transform(node.begin(), node.end(), row.begin(), norm_integer);
     }
 
     const DeckModelProfile* deck_for(int seat) const {
@@ -717,7 +769,7 @@ struct EntityEncoder {
         if (from < 0 || to < 0) return;
         auto row = relations.append(0, from, to);
         row[kind] = row[6] = row[7] = one;
-        row[5] = norm(order);
+        row[5] = norm_integer(order);
     }
 
     void ability_entities(int from, int group, int definition, int location) {
@@ -822,7 +874,7 @@ struct EntityEncoder {
             for (auto flags = entry.subtypes; flags; flags &= flags - 1) {
                 row[node.size() + std::countr_zero(flags)] = one;
             }
-            row[entity_base_width - 6] = norm(f[p.layout.counters + slot]);
+            row[entity_base_width - 6] = norm_integer(f[p.layout.counters + slot]);
             // Type-dependent base column: unused on physical cards, "resolves next"
             // on stack-item entities. Card identity/type and stack markers distinguish them.
             if (model.skip_untap_features && p.zone_of(slot) == Zone::battlefield
@@ -836,7 +888,7 @@ struct EntityEncoder {
                 // in the round is committed. Never reveal the opponent's draft.
                 const auto start = p.layout.bottom + viewer * f[opening_hand_size];
                 for (int i = 0; i < f[mulligans + viewer]; ++i) {
-                    if (f[start + i] == slot + 1) row[54] = norm(i + 1);
+                    if (f[start + i] == slot + 1) row[54] = norm_integer(i + 1);
                 }
             }
             if (compound_move) {
@@ -865,21 +917,21 @@ struct EntityEncoder {
                 // These player-row columns belong to card stats and are unused
                 // on player entities. All counts and setup flags are public.
                 auto row = std::span(entities.values).last(entities.width);
-                row[8] = norm(f[mulligans + seat]);
+                row[8] = norm_integer(f[mulligans + seat]);
                 row[9] = (f[setup_pending] & (1 << seat)) ? one : 0.;
                 row[10] = (f[setup_redraw] & (1 << seat)) ? one : 0.;
-                row[11] = norm(f[opening_hand_size]);
+                row[11] = norm_integer(f[opening_hand_size]);
                 row[12] = boundary == Decision::bottom && p.actor() == seat
-                    ? norm(f[decision_remaining]) : 0.;
+                    ? norm_integer(f[decision_remaining]) : 0.;
                 row[13] = p.actor() == seat ? one : 0.;
             }
             if (compound_move) {
                 // Player rows do not use the card-stat columns 2–53.
                 auto row = std::span(entities.values).last(entities.width);
                 if (seat == move_actor) {
-                    row[2] = norm(f[decision_remaining]);
+                    row[2] = norm_integer(f[decision_remaining]);
                     row[effect_move ? (sacrifice ? 5 : 4) : 3] = one;
-                    if (effect_move && !sacrifice) row[6] = norm(f[program_counter]);
+                    if (effect_move && !sacrifice) row[6] = norm_integer(f[program_counter]);
                 }
                 if (effect_move && (f[failed_draw_players] & (1 << seat))) row[7] = one;
             }
@@ -890,7 +942,7 @@ struct EntityEncoder {
                 static_assert(opponent_column + 12 <= entity_base_width);
                 auto row = std::span(entities.values).last(entities.width);
                 const auto& counts = history->player[seat];
-                std::transform(std::begin(counts), std::end(counts), row.begin() + history_column, norm);
+                std::transform(std::begin(counts), std::end(counts), row.begin() + history_column, norm_integer);
                 if (relative == 1 && model.opponent_features) {
                     // Counts describe observed actions, not the opponent's legal options.
                     const double main_actions = double(counts[0]) + counts[1] + counts[2];
@@ -936,7 +988,7 @@ struct EntityEncoder {
             const int from = static_cast<int>(entities.owner.size());
             auto row = entities.append(p.stack_controller(packed) == viewer ? 2 : 7, -1, -1, card_bundle(model, definition, bundle ? bundle : unknown_semantics));
             row[entity_base_width - 3] = one;
-            row[entity_base_width - 2] = norm(i);
+            row[entity_base_width - 2] = norm_integer(i);
             row[entity_base_width - 1] = i + 1 == f[stack_size] ? one : 0.;
             relation(stack_source_column, from, entity(source), i);
             if (model.stack_context == StackContext::arguments && kind == StackKind::spell && entity(source) >= 0) {
@@ -987,7 +1039,7 @@ struct EntityEncoder {
             auto row = relations.append(0, source, target);
             if (event >= 0 && event < mechanic_width) row[8 + event] = one;
             if (status >= 0) row[8 + mechanic_width + status] = one;
-            row[18] = norm(requirements);
+            row[18] = norm_integer(requirements);
         };
         deck_relation_offset = relations.owner.size();
         for (int seat : {viewer, 1-viewer}) {
@@ -1078,15 +1130,16 @@ struct EntityEncoder {
         for (const auto& card : visible) {
             auto extra = std::span(entities.values).subspan(card.entity * entities.width + entity_base_width, 17);
             extra[0] = one;
-            std::transform(card.roles.begin(), card.roles.end(), extra.begin() + 2, norm);
-            extra[15] = norm(card.profile->unknowns);
-            extra[16] = norm(card.missing);
+            std::transform(card.roles.begin(), card.roles.end(), extra.begin() + 2, norm_integer);
+            extra[15] = norm_integer(card.profile->unknowns);
+            extra[16] = norm_integer(card.missing);
         }
     }
 
     // Structural inputs only. All resource-dependent checks stay in
     // add_opportunities(), so a topology hit can safely reassess them.
     void build_live_topology(const auto& encode_link, bool tactical) {
+        P58B_ALLOC_SCOPE(live_topology);
         auto& producers = workspace.producers;
         for (auto& bucket : producers) bucket.clear();
         for (int card = 0; card < static_cast<int>(visible.size()); ++card) {
@@ -1172,7 +1225,23 @@ struct EntityEncoder {
     void account(Check& node) const {
         const int kind = req_templates[node.recipe].kind;
         if (node.status != satisfied || (kind != req_all_of && kind != req_sequence)) return;
-        std::vector<std::pair<int, int>> spent;
+        std::array<unsigned char, first_player_target + 2> spent{};
+        std::vector<std::pair<int, unsigned>> extra_spent;
+        const auto spend = [&](int subject, unsigned flag) {
+            if (subject < static_cast<int>(spent.size())) {
+                const unsigned previous = spent[subject];
+                spent[subject] |= flag;
+                return previous;
+            }
+            for (auto& [reference, flags] : extra_spent) {
+                if (reference != subject) continue;
+                const unsigned previous = flags;
+                flags |= flag;
+                return previous;
+            }
+            extra_spent.emplace_back(subject, flag);
+            return 0u;
+        };
         std::array<double, 2> life_paid{};
         std::array<double, 2> life_available{std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()};
         int mana_pools = 0;
@@ -1199,14 +1268,13 @@ struct EntityEncoder {
             if (recipe.phase == phase_cost && (recipe.kind == req_tap || recipe.kind == req_sacrifice)) {
                 for (const int subject : child.subjects) {
                     if (subject < 0) continue;
-                    const std::pair key{recipe.kind, subject};
-                    collision |= std::find(spent.begin(), spent.end(), key) != spent.end();
-                    const std::pair opposite{recipe.kind == req_tap ? req_sacrifice : req_tap, subject};
-                    if (std::find(spent.begin(), spent.end(), opposite) != spent.end()) {
+                    const unsigned flag = recipe.kind == req_tap ? 1u : 2u;
+                    const auto previous = spend(subject, flag);
+                    collision |= (previous & flag) != 0;
+                    if (previous & (flag ^ 3u)) {
                         if (kind == req_all_of) order_dependent = true;
                         else if (recipe.kind == req_tap) collision = true;
                     }
-                    spent.push_back(key);
                 }
             } else if (recipe.phase == phase_cost && recipe.kind == req_life && recipe.has_amount) {
                 for (const int seat : child.subjects) {
@@ -1225,6 +1293,7 @@ struct EntityEncoder {
     }
 
     int assess(int id, int source, int controller, std::array<int, 3> targets = {-1, -1, -1}, int paid_amount = -1) {
+        P58B_ALLOC_SCOPE(requirement_assessment);
         const auto& recipe = req_templates[id];
         Check check{id};
         if (recipe.subject == requirement_controller) check.subjects[0] = first_player_target + controller;
@@ -1319,11 +1388,11 @@ struct EntityEncoder {
     static std::array<SparseFeature, 8> requirement_overrides(const Check& check, int parent, int depth, int index) {
         return {{{req_kind_width + (parent < 0 ? req_kind_width - 1 : parent), one},
                  {req_status_index + check.status, one},
-                 {check.amount >= 0 ? req_fact_index : -1, check.amount >= 0 ? norm(check.amount) : 0.},
-                 {requirement_width - 5, norm(depth)},
-                 {requirement_width - 4, parent == req_sequence ? norm(index) : 0.},
+                 {check.amount >= 0 ? req_fact_index : -1, check.amount >= 0 ? norm_integer(check.amount) : 0.},
+                 {requirement_width - 5, norm_integer(depth)},
+                 {requirement_width - 4, parent == req_sequence ? norm_integer(index) : 0.},
                  {requirement_width - 3, norm(static_cast<double>(check.children.size()))},
-                 {requirement_width - 2, check.has_available ? norm(check.available) : 0.},
+                 {requirement_width - 2, check.has_available ? norm_integer(check.available) : 0.},
                  {requirement_width - 1, check.has_available ? one : 0.}}};
     }
 
@@ -1371,7 +1440,7 @@ struct EntityEncoder {
             if (context.role) {
                 write(0, context.role * one);
                 if (!depth) {
-                    for (int i = 0; i < 3; ++i) write(1 + i, norm(context.compatible[i]));
+                    for (int i = 0; i < 3; ++i) write(1 + i, norm_integer(context.compatible[i]));
                 }
             }
             context_features([&](int column, double value) { write(prefix + column, value); },
@@ -1402,27 +1471,24 @@ struct EntityEncoder {
      * Encode tactical links and their requirement results as relations between visible entities.
      */
     void add_opportunities() {
-        std::unordered_map<std::uint64_t, int> assessments;
+        P58B_ALLOC_SCOPE(bound_requirements);
+        // A per-card list keeps the assessment cache local and reuses a
+        // single vector instead of allocating a hash node per recipe.
+        std::array<int, cards_capacity> heads;
+        heads.fill(-1);
+        auto& assessments = workspace.assessments;
+        auto& bindings = workspace.bound_links;
+        assessments.clear();
+        bindings.clear();
         std::size_t row_count = 0;
-        struct BoundRequirement {
-            int check;
-            std::map<int, int> counterpart_status;
-        };
-        // The indices distinguish runtime ability instances. They are never emitted as features.
-        std::map<std::tuple<int, int, int, int, int>, BoundRequirement> bound_requirements;
         const auto assess_once = [&](int recipe, const LiveCard& card) {
-            const auto key = (static_cast<std::uint64_t>(recipe) << 32) | static_cast<std::uint32_t>(card.slot);
-            auto [entry, inserted] = assessments.try_emplace(key);
-            if (inserted) entry->second = assess(recipe, card.slot, card.controller);
-            return entry->second;
-        };
-        const auto relate_requirement = [&](int card, int ability, int recipe, int role, int counterpart,
-                                             int event, int status, int check) {
-            auto [entry, added] = bound_requirements.try_emplace({card, ability, recipe, event, role}, BoundRequirement{check});
-            if (added) row_count += requirement_tree_sizes[recipe];
-            // Count each compatible counterpart card once at its best available connection.
-            auto [partner, inserted] = entry->second.counterpart_status.try_emplace(counterpart, status);
-            if (!inserted) partner->second = std::min(partner->second, status);
+            for (int i = heads[card.slot]; i >= 0; i = assessments[i].next)
+                if (assessments[i].recipe == recipe) return assessments[i].check;
+            const int check = assess(recipe, card.slot, card.controller);
+            const int index = static_cast<int>(assessments.size());
+            assessments.push_back({recipe, check, heads[card.slot]});
+            heads[card.slot] = index;
+            return check;
         };
         for (auto& link : links) {
             const auto& producer = visible[link.source];
@@ -1437,17 +1503,28 @@ struct EntityEncoder {
             const int dst = assess_once(payoff, receiver);
             Check combined{combined_requirement};
             combined.subjects = checks[src].subjects;
-            combined.children = {src, dst};
+            combined.children.push_back(src);
+            combined.children.push_back(dst);
             combined.status = checks[src].status == unsatisfied || checks[dst].status == unsatisfied ? unsatisfied : unknown;
             link.check = static_cast<int>(checks.size());
             checks.push_back(std::move(combined));
             if (model.factorized_requirements) {
-                relate_requirement(link.source, link.source_ability, recipe, 1, link.target, link.event, link.status, src);
-                relate_requirement(link.target, link.target_ability, payoff, -1, link.source, link.event, link.status, dst);
+                bindings.push_back({{link.source, link.source_ability, recipe, link.event, 1},
+                                    link.target, link.status, src});
+                bindings.push_back({{link.target, link.target_ability, payoff, link.event, -1},
+                                    link.source, link.status, dst});
             } else {
                 row_count += 1 + requirement_tree_sizes[recipe] + requirement_tree_sizes[payoff];
             }
         }
+        // Preserve the old ordered-map emission order. Within a counterpart
+        // group the best status sorts first.
+        std::ranges::sort(bindings, {}, [](const auto& entry) {
+            return std::tie(entry.key, entry.counterpart, entry.status);
+        });
+        for (std::size_t i = 0; i < bindings.size(); ++i)
+            if (i == 0 || bindings[i-1].key != bindings[i].key)
+                row_count += requirement_tree_sizes[std::get<2>(bindings[i].key)];
         if (!dense_requirements) relation_requirements.reserve(row_count);
         if (detailed_work) {
             std::set<std::pair<int, int>> pairs;
@@ -1461,14 +1538,20 @@ struct EntityEncoder {
             detailed_work->graph_unique_assessments += assessments.size();
         }
         if (model.factorized_requirements) {
-            for (const auto& [key, assessment] : bound_requirements) {
-                const auto [card, ability, recipe, event, role] = key;
+            for (std::size_t i = 0; i < bindings.size();) {
+                const auto& first = bindings[i];
+                const auto [card, ability, recipe, event, role] = first.key;
                 const auto& binding = visible[card];
                 const bool ability_active = (live_abilities[ability].zones & (1 << binding.zone)) != 0;
                 const int status = ability_active ? 0 : binding.zone == code(Zone::hand) ? 1 : 2;
                 RequirementContext context{binding.entity, binding.entity, event, status, role};
-                for (const auto& [counterpart, available] : assessment.counterpart_status) ++context.compatible[available];
-                relation_tree(context, assessment.check);
+                do {
+                    ++context.compatible[bindings[i].status];
+                    const int counterpart = bindings[i].counterpart;
+                    do { ++i; } while (i < bindings.size() && bindings[i].key == first.key
+                                       && bindings[i].counterpart == counterpart);
+                } while (i < bindings.size() && bindings[i].key == first.key);
+                relation_tree(context, first.check);
             }
         } else {
             for (const auto& link : links) {
@@ -1497,8 +1580,8 @@ struct EntityEncoder {
         emit_argument(owner, -1, to, bundle, -1, [&](const auto& write) {
             write(kind, one);
             write(4 + role, one);
-            write(7, norm(group));
-            write(8, norm(order));
+            write(7, norm_integer(group));
+            write(8, norm_integer(order));
             write(9, one);
         });
     }
@@ -1521,8 +1604,8 @@ struct EntityEncoder {
             // A re-entered or no longer visible permanent is a different object.
             if (to < 0 || (p.valid_card(target) && fields[p.layout.revisions + target] != revision)) return;
             emit_argument(owner, entity(slot), to, 0, parent, [&](const auto& write) {
-                write(7, norm(binding.group));
-                write(8, norm(ordinal));
+                write(7, norm_integer(binding.group));
+                write(8, norm_integer(ordinal));
                 context_features([&](int column, double value) { write(11 + column, value); }, context_affects_source, -1, -1);
             });
         };
@@ -1614,7 +1697,8 @@ struct EntityEncoder {
     void action_tactics(int owner, PriorityAction move, const EntityActionTemplate* recipe,
                         std::span<const double> numeric = {}, std::span<const int> mana_sources = {}) {
         const int source = recipe || move.kind == code(ActionKind::play_land) ? move.card : -1;
-        std::vector<BoundEffect> effects;
+        auto& effects = workspace.bound_effects;
+        effects.clear();
         Check costs{sequence_requirement};
         costs.subjects[0] = source;
         for (const int mana_source : mana_sources) {
@@ -1666,11 +1750,9 @@ struct EntityEncoder {
                     || effect.recipe->destination == code(Zone::battlefield))
                 && std::find(effect.targets.begin(), effect.targets.end(), source) != effect.targets.end();
         }
-        struct ActionLink {
-            int kind, from, to, event, status, check;
-            bool operator==(const ActionLink&) const = default;
-        };
-        std::vector<ActionLink> emitted;
+        using ActionLink = EntityWorkspace::ActionLink;
+        auto& emitted = workspace.action_links;
+        emitted.clear();
         for (const auto& link : links) {
             const auto& producer = visible[link.source];
             const auto& receiver = visible[link.target];
@@ -1756,7 +1838,7 @@ struct EntityEncoder {
         if (model.extended_entities && kind == ActionKind::assign_damage) {
             auto row = actions.append(0, entity(p.fields[damage_source] - 1));
             row[10] = one;
-            row[32] = norm(move.target);
+            row[32] = norm_integer(move.target);
             row[33] = norm(p.fields[decision_remaining]);
             argument(owner, 0, 2, 0, 0, entity(move.card));
             return true;
@@ -1765,7 +1847,7 @@ struct EntityEncoder {
             const auto trigger = p.pending_trigger(move.target);
             auto row = actions.append(0, entity(trigger.card));
             row[11] = one;
-            row[32] = norm(trigger.ability + 1);
+            row[32] = norm_integer(trigger.ability + 1);
             argument(owner, 0, 2, 0, 0, entity(trigger.event_subject));
             return true;
         }
@@ -1967,13 +2049,14 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
     const auto feature_record = [&](std::size_t field, std::uint64_t amount=1) {
         if (amount) model.feature_cache_stats[field].fetch_add(amount,std::memory_order_relaxed);
     };
-    if (cache_mode && model.feature_cache_measure) {
+    const bool measure_features = model.feature_cache_measure || model.board_reuse_measure;
+    if (cache_mode && measure_features) {
         for (std::size_t i=0; i<feature_verified_boards; ++i) {
             if (encoder.feature_stats[i]) feature_record(i,encoder.feature_stats[i]);
         }
     }
     std::unique_ptr<EntityEncoder> feature_ref;
-    if (cache_mode && model.feature_cache_measure && (encoder.graph_hit || encoder.topology_hit ||
+    if (cache_mode && measure_features && (encoder.graph_hit || encoder.topology_hit ||
                        (cache_mode == 3 && encoder.feature_stats[feature_node_hits]))) {
         // The rare topology-only hits need their own audit quota. Otherwise
         // opening positions can consume the whole budget on full graph hits.
@@ -2539,12 +2622,23 @@ int cards_native_model_set_feature_cache(PooledModel* model, int mode, std::uint
     static std::atomic<std::uint64_t> epochs{1};
     model->feature_cache_mode=mode;
     model->feature_cache_measure=mode != 0;
+    model->board_reuse_measure=false;
     model->feature_cache_epoch=epochs.fetch_add(1,std::memory_order_relaxed);
     const auto topology_quota = mode == 4 && verify_boards
         ? std::max<std::uint64_t>(1,verify_boards/4) : 0;
     model->feature_verify_remaining.store(verify_boards-topology_quota,std::memory_order_relaxed);
     model->feature_verify_topology_remaining.store(topology_quota,std::memory_order_relaxed);
     for (auto& counter:model->feature_cache_stats) counter.store(0,std::memory_order_relaxed);
+    return 1;
+}
+int cards_native_model_configure_board_reuse(PooledModel* model, int mode, int measure,
+        std::uint64_t verify_boards) noexcept {
+    if ((measure != 0 && measure != 1) || (verify_boards && !measure)
+        || !cards_native_model_set_feature_cache(model, mode, verify_boards)) return 0;
+    // The existing feature measurement mode is used by external diagnostic
+    // workflows. This counter/audit path also supports strict Frontier.
+    model->feature_cache_measure = false;
+    model->board_reuse_measure = mode && measure;
     return 1;
 }
 int cards_native_model_feature_cache_stats(const PooledModel* model, std::uint64_t* out, std::size_t count) noexcept {

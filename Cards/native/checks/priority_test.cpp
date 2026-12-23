@@ -23,6 +23,11 @@
 #include <utility>
 #include <vector>
 
+#ifdef CARDS_P57_PROFILE
+extern "C" CARDS_API bool cards_priority_verify_view_transition(
+        const PriorityPosition*, PriorityAction) noexcept;
+#endif
+
 namespace {
 constexpr PriorityAction pass{0, -1, -1};
 constexpr PriorityAction shock{1, 1, first_player_target + 1};
@@ -60,6 +65,10 @@ PositionImage view(const PriorityPosition* position) {
 }
 
 void apply(PriorityPosition* position, PriorityAction action) {
+#ifdef CARDS_P57_PROFILE
+    require(cards_priority_verify_view_transition(position, action),
+            "incremental information view changed after applying and undoing a fixture action");
+#endif
     require(cards_priority_apply(position, action), "expected a legal action");
     require(cards_priority_hash(position) == cards_priority_recompute_hash(position), "incremental hash mismatch");
 }

@@ -11,6 +11,16 @@ void* operator new(std::size_t n) {
         ++p57::active->allocations[stage];
         p57::active->bytes[stage]+=n;
     }
+#ifdef CARDS_P58B_ALLOCATION_DIAGNOSTICS
+    if (p57::board_allocations && p57::allocation_site != p57::board_allocation_count) {
+        for (auto* scope = p57::Scope::parent; scope; scope = scope->outer) {
+            if (scope->stage != p57::board) continue;
+            ++p57::board_allocations->calls[p57::allocation_site];
+            p57::board_allocations->bytes[p57::allocation_site] += n;
+            break;
+        }
+    }
+#endif
     return p;
 }
 void* operator new[](std::size_t n) { return ::operator new(n); }

@@ -12,10 +12,23 @@ U = c.c_uint64
 I = c.c_int
 P = c.c_void_p
 Callback = c.CFUNCTYPE(None,P,P,I,I,I,I,I,I)
+BOARD_ALLOCATION_SITES = "ability_rows deck_rows live_topology requirement_assessment bound_requirements".split()
 
 
-class Work(c.Structure):
-    _fields_ = [("ns", U*len(STAGES)), ("calls", U*len(STAGES)), ("loads", U*64), ("tree_bytes", U), ("allocations",U*len(STAGES)), ("bytes",U*len(STAGES)), ("inclusive",U*len(STAGES))]
+class BoardAllocationWork(c.Structure):
+    _fields_ = [("calls", U*len(BOARD_ALLOCATION_SITES)), ("bytes", U*len(BOARD_ALLOCATION_SITES))]
+
+
+
+VIEW_STAGES = "observe_layout observe_layout_reused observe_public observe_private observe_journal".split()
+
+
+def work_type(stages):
+    class Work(c.Structure):
+        _fields_ = [("ns", U*len(stages)), ("calls", U*len(stages)), ("loads", U*64),
+                    ("tree_bytes", U), ("allocations",U*len(stages)), ("bytes",U*len(stages)),
+                    ("inclusive",U*len(stages))]
+    return Work
 
 
 def select(catalog, count):
@@ -44,7 +57,32 @@ def main():
     parser.add_argument("--model",type=Path,default=Path("Cards/artifacts/fitting/p13b-neural-pregame/pregame-untrained.pv"))
     parser.add_argument("--roster-summary",type=Path,default=Path("Cards/artifacts/fitting/p48-opening-control/summary.json"))
     parser.add_argument("--corpus",type=Path,help="Replay the exact roots from an existing corpus.json")
+    parser.add_argument("--audit-only",action="store_true",help="Capture exact root inputs and predictions for parity")
+    parser.add_argument("--audit-reference",type=Path,help="Require exact parity with this encoder-audit.json")
+    parser.add_argument("--board-allocations",action="store_true",help="Attribute allocations in instrumented searches")
+    parser.add_argument("--board-reuse",type=int,choices=range(5),help="Override the probe's feature-cache mode")
+    parser.add_argument("--verify-board-reuse",action="store_true",
+                        help="Independently verify every feature-cache hit in the audit")
+    parser.add_argument("--clock-ms",type=int,nargs="+",default=[25,100])
+    parser.add_argument("--iterations",type=int,nargs="+",default=[128,512,2048])
+    parser.add_argument("--cpu-mask",type=int,help="Pin this Windows benchmark process to a logical CPU")
     args=parser.parse_args()
+    if args.cpu_mask:
+        kernel = c.WinDLL("kernel32",use_last_error=True)
+        kernel.GetCurrentProcess.restype=P
+        kernel.SetProcessAffinityMask.argtypes=[P,c.c_size_t]
+        kernel.SetProcessAffinityMask.restype=I
+        if not kernel.SetProcessAffinityMask(kernel.GetCurrentProcess(),args.cpu_mask):
+            raise c.WinError(c.get_last_error())
+    if any(not 1<=clock<=1000 for clock in args.clock_ms):
+        parser.error("Clock budgets must be in 1..1000 ms")
+    budgets=[(it,0) for it in args.iterations]+[(32768,ms) for ms in args.clock_ms]
+    if args.verify_board_reuse and (not args.audit_only or args.board_reuse not in (1,3,4)):
+        parser.error("--verify-board-reuse requires --audit-only and board mode 1, 3 or 4")
+    if args.audit_reference and not args.audit_only:
+        parser.error("--audit-reference requires --audit-only")
+    if args.audit_only and not args.corpus:
+        parser.error("--audit-only requires --corpus")
     args.output.mkdir(parents=True,exist_ok=False)
     args.precision,args.reuse,args.worlds,args.max_iterations,args.depth,args.settlement=2,1,4,32,12,8
     args.turn_limit,args.decision_limit,args.opening_iterations=50,8000,128
@@ -53,6 +91,11 @@ def main():
     dll=bench.bind(str(args.library.resolve()))
     dll.cards_frontier_probe_size.argtypes=[]
     dll.cards_frontier_probe_size.restype=c.c_size_t
+    stages = STAGES
+    Work = work_type(stages)
+    if dll.cards_frontier_probe_size()!=c.sizeof(Work):
+        stages = STAGES + VIEW_STAGES
+        Work = work_type(stages)
     if dll.cards_frontier_probe_size()!=c.sizeof(Work):
         raise RuntimeError("Frontier profiling ABI size differs")
     dll.cards_frontier_probe_install.argtypes=[Callback]
@@ -60,12 +103,27 @@ def main():
     run=dll.cards_frontier_probe_run
     run.argtypes=[P,P,P,I,I,I,c.POINTER(Work),c.POINTER(bench.DepthWork),c.POINTER(U),c.POINTER(I),I]
     run.restype=I
+    if args.board_allocations:
+        tag = dll.cards_frontier_board_allocation_probe
+        tag.argtypes = [c.POINTER(BoardAllocationWork),c.c_size_t]
+        tag.restype = I
     handles=[bench.p44.load(dll,args) for _ in range(5)]
     rosters=json.loads(args.roster_summary.read_text())["rosters"]
     profile="infoset-cache-frontier"
     for m in handles:
         bench.p45.configure(dll,m,profile if m in handles[:2]+handles[4:] else bench.BASELINE)
+    if args.board_reuse is not None:
+        configure_board = dll.cards_native_model_configure_board_reuse
+        configure_board.argtypes = [P,I,I,U]
+        configure_board.restype = I
+        verify = (1 << 64)-1 if args.verify_board_reuse else 0
+        if not configure_board(handles[-1],args.board_reuse,int(args.verify_board_reuse),verify):
+            raise RuntimeError("Board reuse mode rejected")
     catalog,rows,errors=[],[],[]
+    audit = {}
+    if args.audit_only:
+        import audit_frontier_encoder
+        audit_frontier_encoder.bind(dll)
     specs=[dict(lane="arena",pair_id=i,id=i,colors=colors.split("/"),seed=4289500011+i,starter=i%2,candidate_seat=0)
            for i,colors in enumerate(("white/blue","red/green","black/white","blue/red"))]
     traces={}
@@ -91,13 +149,23 @@ def main():
                         if not replay: catalog.append(root); return
                         if identity not in selected: return
                         if selected[identity]!=root: raise ValueError("Root metadata changed")
-                        for iterations,ms in ((128,0),(512,0),(2048,0),(32768,25),(32768,100)):
+                        if args.audit_only:
+                            audit[identity] = audit_frontier_encoder.capture(dll,handles[-1],pos,config)
+                            return
+                        for iterations,ms in budgets:
                             pair=[]
                             for instrument in ((index%2,1-index%2) if not ms else (0,)):
                                 m=handles[-1]
                                 bench.p45.configure(dll,m,profile)
                                 work,depth,elapsed,visits=Work(),bench.DepthWork(),U(),(I*4096)()
-                                n=run(pos,config,m,iterations,ms,instrument,c.byref(work),c.byref(depth),c.byref(elapsed),visits,len(visits))
+                                allocation = BoardAllocationWork() if args.board_allocations and instrument else None
+                                if allocation is not None and not tag(c.byref(allocation),c.sizeof(allocation)):
+                                    raise RuntimeError("Board allocation ABI size differs")
+                                try:
+                                    n=run(pos,config,m,iterations,ms,instrument,c.byref(work),c.byref(depth),c.byref(elapsed),visits,len(visits))
+                                finally:
+                                    if allocation is not None:
+                                        tag(None,c.sizeof(allocation))
                                 if n<=0: raise ValueError(f"Probe rejected {identity} {iterations} {ms}")
                                 f=bench.p45.information_frontier_stats(dll,m)
                                 v=list(visits[:n])
@@ -106,9 +174,12 @@ def main():
                                 row=dict(root=identity,iterations=iterations,ms=ms,profiled=instrument,ns=elapsed.value,
                                          visits=v,frontier=f,depth={k:getattr(depth,k) for k in bench.DEPTH_FIELDS})
                                 if instrument:
-                                    row.update(stages={k:[work.calls[i],work.ns[i],work.allocations[i],work.bytes[i],work.inclusive[i]] for i,k in enumerate(STAGES)},
+                                    row.update(stages={k:[work.calls[i],work.ns[i],work.allocations[i],work.bytes[i],work.inclusive[i]] for i,k in enumerate(stages)},
                                                world_loads=list(work.loads[:4]),tree_vector_bytes=work.tree_bytes)
                                     if sum(work.ns)>elapsed.value or sum(work.loads)!=f["trajectories"]: raise ValueError("Invalid exclusive accounting")
+                                if allocation is not None:
+                                    row["board_allocations"]={name:[allocation.calls[i],allocation.bytes[i]]
+                                                              for i,name in enumerate(BOARD_ALLOCATION_SITES)}
                                 rows.append(row); pair.append((v,f))
                             if len(pair)==2 and pair[0]!=pair[1]: raise ValueError("Profiling changed fixed search")
                     except Exception as exc: errors.append(exc)
@@ -122,10 +193,35 @@ def main():
                     model_sha256=bench.p37.digest(args.model),library_sha256=bench.p37.digest(args.library)))
         if args.corpus:
             bench.p37.write_json(args.output/"corpus.json", frozen)
-        if len(rows)!=8*len(selected): raise ValueError("Missing searches")
+        if args.audit_only:
+            if audit.keys()!=selected.keys():
+                raise ValueError("Missing encoder audits")
+            bench.p37.write_json(args.output/"encoder-audit.json",audit)
+            if args.verify_board_reuse:
+                from benchmark_feature_cache import stats
+                getter = dll.cards_native_model_feature_cache_stats
+                getter.argtypes = [P,c.POINTER(U),c.c_size_t]
+                getter.restype = I
+                counts = stats(dll,handles[-1])
+                expected = counts["node_hits"] if args.board_reuse == 3 else counts["graph_hits"]+counts["topology_hits"]
+                exercised = counts["verified_boards"] > 0
+                complete = counts["verified_boards"] == expected if args.board_reuse != 3 else exercised
+                if not exercised or not complete or counts["verify_failures"]:
+                    raise ValueError(f"Incomplete or failed board audit: {counts}")
+                bench.p37.write_json(args.output/"board-audit.json",counts)
+            if args.audit_reference:
+                reference = json.loads(args.audit_reference.read_text())
+                if audit.keys()!=reference.keys():
+                    raise ValueError("Encoder audit schedules differ")
+                for root, actual in audit.items():
+                    different = [key for key, value in actual.items() if reference[root].get(key)!=value]
+                    if different:
+                        raise ValueError(f"{root}: encoder audit differs in {', '.join(different)}")
+            return
+        if len(rows)!=(2*len(args.iterations)+len(args.clock_ms))*len(selected): raise ValueError("Missing searches")
         bench.p37.write_json(args.output/"searches.json",rows)
         summary={}
-        for it,ms in ((128,0),(512,0),(2048,0),(32768,25),(32768,100)):
+        for it,ms in budgets:
             group=[r for r in rows if r["iterations"]==it and r["ms"]==ms]
             base=[r for r in group if not r["profiled"]]
             prof=[r for r in group if r["profiled"]]
@@ -143,10 +239,13 @@ def main():
                 out["instrumented_to_plain"]=pns/ns
                 out["mean_tree_vector_bytes"]=sum(r["tree_vector_bytes"] for r in prof)/len(prof)
                 out["stages"]={}
-                for k in STAGES:
+                for k in stages:
                     calls=sum(r["stages"][k][0] for r in prof)
                     t=sum(r["stages"][k][1] for r in prof)
                     out["stages"][k]=dict(allocations=sum(r["stages"][k][2] for r in prof),allocated_bytes=sum(r["stages"][k][3] for r in prof),inclusive_ns=sum(r["stages"][k][4] for r in prof),calls=calls,ns=t,ns_per_call=t/calls if calls else None,percent=100*t/pns)
+                if args.board_allocations:
+                    out["board_allocations"]={name:[sum(r["board_allocations"][name][i] for r in prof)
+                                                   for i in range(2)] for name in BOARD_ALLOCATION_SITES}
                 out["unattributed_percent"]=100-sum(x["percent"] for x in out["stages"].values())
             summary[f"{it}/{ms}"]=out
         bench.p37.write_json(args.output/"summary.json",summary)
@@ -154,7 +253,7 @@ def main():
             model_sha256=bench.p37.digest(args.model),script_sha256=bench.p37.digest(Path(__file__)),
             driver_iterations=args.max_iterations,opening_iterations=args.opening_iterations,worlds=args.worlds,
             depth=args.depth,settlement=args.settlement,precision=args.precision,reuse=args.reuse,profile=profile,
-            cache_mode="light",status="complete"))
+            cache_mode="light",board_reuse=args.board_reuse,cpu_mask=args.cpu_mask,status="complete"))
     finally:
         dll.cards_frontier_probe_install(Callback())
         for m in handles: dll.cards_pooled_model_destroy(m)

@@ -25,6 +25,14 @@ using namespace cards::detail;
 // Borrowed roots live only for the synchronous callback. The probe uses its own model.
 using FrontierProbe = void(*)(const PriorityPosition*, const SampledSearchConfig*, int, int, int, int, int, int);
 static thread_local FrontierProbe frontier_probe{};
+#ifdef CARDS_P58B_ALLOCATION_DIAGNOSTICS
+extern "C" CARDS_API int cards_frontier_board_allocation_probe(
+        p57::BoardAllocationWork* work, std::size_t bytes) noexcept {
+    if (bytes != sizeof(p57::BoardAllocationWork)) return 0;
+    p57::board_allocations = work;
+    return 1;
+}
+#endif
 extern "C" CARDS_API std::size_t cards_frontier_probe_size() { return sizeof(p57::Work); }
 extern "C" CARDS_API void cards_frontier_probe_install(FrontierProbe fn) { frontier_probe=fn; }
 extern "C" CARDS_API int cards_frontier_probe_run(const PriorityPosition* pos, const SampledSearchConfig* driver,
