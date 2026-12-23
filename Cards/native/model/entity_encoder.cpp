@@ -903,10 +903,11 @@ struct EntityEncoder {
             const auto group = (p.controller_of(slot) == viewer ? 0 : 5) + zone;
             fill_entity(slot, group, card_bundle(model, definition, granted ? entry.granted_trigger : entry.semantics[zone]));
             auto row = std::span(entities.values).last(entities.width);
+            const auto entity_row = entities.owner.size() - 1;
             for (auto flags = entry.subtypes; flags; flags &= flags - 1) {
-                row[node.size() + std::countr_zero(flags)] = one;
+                entities.set_feature(entity_row, node.size() + std::countr_zero(flags), one);
             }
-            row[entity_base_width - 6] = norm_integer(f[p.layout.counters + slot]);
+            entities.set_feature(entity_row, entity_base_width - 6, norm_integer(f[p.layout.counters + slot]));
             // Type-dependent base column: unused on physical cards, "resolves next"
             // on stack-item entities. Card identity/type and stack markers distinguish them.
             if (model.skip_untap_features && p.zone_of(slot) == Zone::battlefield
