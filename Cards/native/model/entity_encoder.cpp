@@ -274,6 +274,10 @@ struct Rows {
 
     void set_sparse_feature(std::size_t r, std::size_t c, double value) {
         auto& features = sparse_rows[r];
+        if (features.empty() || features.back().column < c) {
+            if (value != 0.) features.push_back({static_cast<std::uint16_t>(c), value});
+            return;
+        }
         auto it = std::lower_bound(features.begin(), features.end(), c,
             [](const SparseRelationFeature& f, std::size_t column) { return f.column < column; });
         if (it != features.end() && it->column == c) {
@@ -316,7 +320,10 @@ struct Rows {
         const auto offset = values.size();
         track_relation_growth(profile, values, [&] { values.resize(offset + width); });
         append_references(who, from, to, semantics, ancestor);
-        if (track_sparse) sparse_rows.resize(owner.size());
+        if (track_sparse) {
+            if (sparse_rows.size() < owner.size()) sparse_rows.resize(owner.size());
+            sparse_rows[owner.size() - 1].clear();
+        }
         if (track_nonzero) nonzero_masks.resize(owner.size() * mask_stride(), 0);
         return std::span(values).subspan(offset, width);
     }
@@ -332,7 +339,7 @@ struct Rows {
     void clear() {
         values.clear();
         nonzero_masks.clear();
-        sparse_rows.clear();
+        // Retain row buffers; append clears each row before reuse.
         owner.clear();
         source.clear();
         target.clear();
@@ -1084,7 +1091,7 @@ struct EntityEncoder {
         if (model.schema >= 3) encode_profiles(globals, reuse_decks);
         const char* audit_mode = std::getenv("CARDS_ENTITY_SPARSE_AUDIT");
         if (audit_mode && std::strcmp(audit_mode, "1") == 0) {
-            if (entities.sparse_rows.size() != entities.owner.size()) std::abort();
+            if (entities.sparse_rows.size() < entities.owner.size()) std::abort();
             for (std::size_t r = 0; r < entities.owner.size(); ++r) {
                 const auto& features = entities.sparse_rows[r];
                 std::size_t next = 0;
@@ -2049,7 +2056,7 @@ struct EntityEncoder {
         workspace.prediction.entity_mask_values = entities.values.data();
         const char* direct_mode = std::getenv("CARDS_ENTITY_DIRECT_SPARSE");
         workspace.prediction.entity_sparse_rows = direct_mode && std::strcmp(direct_mode, "1") == 0
-            ? std::span<const std::vector<SparseRelationFeature>>(entities.sparse_rows)
+            ? std::span<const std::vector<SparseRelationFeature>>(entities.sparse_rows).first(entities.owner.size())
             : std::span<const std::vector<SparseRelationFeature>>{};
 
         const auto bundles = legacy_bundle_count + (model.dynamic_decks ? std::size(ability_semantic_bundles) : 0)
