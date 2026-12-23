@@ -334,10 +334,42 @@ struct Rows {
         return std::span(values).subspan(offset, width);
     }
     bool exact(const Rows& other) const {
-        return width == other.width && owner == other.owner && source == other.source
-            && target == other.target && bundle == other.bundle && parent == other.parent
-            && values.size() == other.values.size()
-            && (values.empty() || !std::memcmp(values.data(), other.values.data(), values.size()*sizeof(double)));
+        if (width != other.width || owner != other.owner || source != other.source
+            || target != other.target || bundle != other.bundle || parent != other.parent) return false;
+        if (!sparse_first && !other.sparse_first)
+            return values.size() == other.values.size()
+                && (values.empty() || !std::memcmp(values.data(), other.values.data(), values.size()*sizeof(double)));
+        if (!sparse_first) return other.exact(*this);
+        if (sparse_rows.size() < owner.size()) return false;
+        if (other.sparse_first && other.sparse_rows.size() < owner.size()) return false;
+        if (!other.sparse_first && other.values.size() != owner.size()*width) return false;
+        for (std::size_t r=0; r<owner.size(); ++r) {
+            const auto& a=sparse_rows[r];
+            std::size_t next=0;
+            for (std::size_t c=0; c<width; ++c) {
+                double expected=0.;
+                if (other.sparse_first) {
+                    const auto& b=other.sparse_rows[r];
+                    if (next<b.size() && b[next].column==c) expected=b[next++].value;
+                } else expected=other.values[r*width+c];
+                if (expected==0.) continue;
+                // Compare nonzero features bitwise; sparse storage canonicalizes signed zero.
+                if (a.empty()) return false;
+                const auto it=std::lower_bound(a.begin(),a.end(),c,
+                    [](const SparseRelationFeature& f,std::size_t col){return f.column<col;});
+                if (it==a.end() || it->column!=c || std::memcmp(&it->value,&expected,sizeof(double))) return false;
+            }
+            if (other.sparse_first && next!=other.sparse_rows[r].size()) return false;
+            std::size_t previous=0;
+            bool first=true;
+            for (const auto& f:a) {
+                if (f.column>=width || f.value==0. || (!first && f.column<=previous)) return false;
+                if (!other.sparse_first && std::memcmp(&f.value,&other.values[r*width+f.column],sizeof(double))) return false;
+                previous=f.column; first=false;
+            }
+            if (other.sparse_first && a.size()!=other.sparse_rows[r].size()) return false;
+        }
+        return true;
     }
     PolicyValueRows view() const {
         return {owner.size(), width, values.data(), owner.data(), source.data(), target.data(), bundle.data(), parent.data()};
@@ -2202,6 +2234,21 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
                           (projection_options & neural_sparse_arguments) != 0,
                           (forward_options & neural_detailed_profile) ? forward_work : nullptr, cache_mode);
     if (!encoder.board(history, true)) return false;
+    const char* parity_mode = std::getenv("CARDS_ENTITY_SPARSE_FIRST_PARITY");
+    if (encoder.entities.sparse_first && parity_mode && std::strcmp(parity_mode,"1")==0) {
+        if (!workspace->feature_reference) workspace->feature_reference = std::make_unique<EntityWorkspace>();
+        EntityEncoder ref(model,position,viewer,knowledge,*workspace->feature_reference,
+                          dense,nullptr,(projection_options & neural_sparse_arguments)!=0);
+        ref.entities.sparse_first=false;
+        ref.entities.track_sparse=false;
+        ref.entities.track_nonzero=false;
+        if (!ref.board(history,true) || !encoder.state.exact(ref.state)
+            || !encoder.entities.exact(ref.entities) || !encoder.relations.exact(ref.relations)
+            || !encoder.relation_requirements.exact(ref.relation_requirements)
+            || encoder.visible!=ref.visible || encoder.links!=ref.links || encoder.checks!=ref.checks
+            || encoder.deck_relation_offset!=ref.deck_relation_offset || encoder.cached_decks!=ref.cached_decks)
+            std::abort();
+    }
     workspace->failure = LeafInferenceStatus::forward_rejected;
     if (search_work || measure) {
         const auto elapsed=finish();
