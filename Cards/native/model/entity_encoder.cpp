@@ -1991,6 +1991,9 @@ struct EntityEncoder {
     }
 
     PolicyValueBatch batch() const {
+        workspace.prediction.entity_masks = entities.nonzero_masks;
+        workspace.prediction.entity_mask_values = entities.values.data();
+
         const auto bundles = legacy_bundle_count + (model.dynamic_decks ? std::size(ability_semantic_bundles) : 0)
             + (model.identity_semantics ? identity_count : 0);
         return {state.view(), actions.view(), {}, entities.view(), relations.view(),

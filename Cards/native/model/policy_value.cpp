@@ -561,7 +561,13 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
             if (cache) {
                 const auto bundle = index(b.entities.bundle,i,b.bundles);
                 std::uint64_t hash;
-                const auto key = sparse_key(*cache,row(b.entities,i),hash,bundle);
+                const auto stride = (b.entities.width + 63) / 64;
+                const bool masked = stride && workspace.entity_mask_values == b.entities.values
+                    && workspace.entity_masks.size() == b.entities.count * stride;
+                const auto key = masked
+                    ? sparse_key_masked(*cache,row(b.entities,i),
+                        workspace.entity_masks.subspan(i * stride,stride),hash,bundle)
+                    : sparse_key(*cache,row(b.entities,i),hash,bundle);
                 cache->entity_ids[i] = cached_embedding(*cache,cache->entities,512,
                     key,bundle,0,encoded,
                     cards::detail::inc_entity_queries,cards::detail::inc_entity_hits,cards::detail::inc_entity_cross,compute,&hash);
