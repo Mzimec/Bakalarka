@@ -16,6 +16,7 @@
 #include <bit>
 #include <cstring>
 #include <cstdlib>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -2235,6 +2236,11 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
                           (forward_options & neural_detailed_profile) ? forward_work : nullptr, cache_mode);
     if (!encoder.board(history, true)) return false;
     const char* parity_mode = std::getenv("CARDS_ENTITY_SPARSE_FIRST_PARITY");
+    const char* inference_parity_mode = std::getenv("CARDS_ENTITY_INFERENCE_PARITY");
+    const bool inference_parity = encoder.entities.sparse_first && inference_parity_mode
+        && std::strcmp(inference_parity_mode,"1")==0;
+    std::unique_ptr<EntityWorkspace> parity_workspace;
+    std::unique_ptr<EntityEncoder> parity_encoder;
     if (encoder.entities.sparse_first && parity_mode && std::strcmp(parity_mode,"1")==0) {
         if (!workspace->feature_reference) workspace->feature_reference = std::make_unique<EntityWorkspace>();
         EntityEncoder ref(model,position,viewer,knowledge,*workspace->feature_reference,
@@ -2248,6 +2254,19 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
             || encoder.visible!=ref.visible || encoder.links!=ref.links || encoder.checks!=ref.checks
             || encoder.deck_relation_offset!=ref.deck_relation_offset || encoder.cached_decks!=ref.cached_decks)
             std::abort();
+    }
+    if (inference_parity) {
+        parity_workspace = std::make_unique<EntityWorkspace>();
+        parity_encoder = std::make_unique<EntityEncoder>(model,position,viewer,knowledge,*parity_workspace,
+                          dense,nullptr,(projection_options & neural_sparse_arguments)!=0);
+        auto& ref = *parity_encoder;
+        ref.entities.sparse_first = false;
+        ref.entities.track_sparse = false;
+        ref.entities.track_nonzero = false;
+        if (!ref.board(history,true) || !encoder.entities.exact(ref.entities)) {
+            std::fprintf(stderr,"P63c5b FAIL board\n"); std::abort();
+        }
+        information_cache = nullptr;
     }
     workspace->failure = LeafInferenceStatus::forward_rejected;
     if (search_work || measure) {
@@ -2543,6 +2562,29 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
                     for (std::size_t i=inc_entity_queries;i<=inc_evictions;++i) record(i,stats[i]);
                 }
             }
+        }
+        if (inference_parity) {
+            if (!ok || offload) { std::fprintf(stderr,"P63c5b FAIL production\n"); std::abort(); }
+            auto batch = encoder.batch();
+            batch.entities = parity_encoder->entities.view();
+            auto& ref = parity_workspace->prediction;
+            std::vector<double> reference_scores(batch.actions.count);
+            double reference_v = 0.;
+            MixedProjectionScope precision(model.storage.data(),model.packed_weights.data(),model.mixed_projection);
+            const bool ref_ok = predict_embedded(model.weights,batch,model.semantic_embeddings,
+                scores ? reference_scores.data() : nullptr,&reference_v,ref,decks,
+                encoder.deck_relation_offset,requirements,reuse_state,nullptr,projection_options,
+                argument_semantics,{workspace->argument_ends,workspace->argument_features},
+                model.relation_pooling,model.mean_entity_groups,model.stack_context,0,0);
+            const auto& actual = workspace->prediction.states;
+            if (!ref_ok || std::memcmp(&reference_v,&value,sizeof(double))
+                || ref.states.size()!=actual.size()
+                || (!actual.empty() && std::memcmp(ref.states.data(),actual.data(),actual.size()*sizeof(double)))
+                || (scores && !reference_scores.empty() && std::memcmp(scores,reference_scores.data(),reference_scores.size()*sizeof(double)))) {
+                std::fprintf(stderr,"P63c5b FAIL inference\n"); std::abort();
+            }
+            std::fprintf(stderr,"P63c5b PASS %s\n",reuse_state ? "chunk" : "board");
+            finish();
         }
         // Verify all chunks of a sampled board against the same encoded input,
         // with precisely the same arithmetic and order of aggregation.
