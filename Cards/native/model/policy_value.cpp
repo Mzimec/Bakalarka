@@ -672,13 +672,37 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         && (b.relations.count || !requirements.rows.empty());
     EndpointProjections endpoints(reuse_endpoints ? &workspace.relation_endpoints : nullptr,
                                   entities, entity_count, true, work, false);
+    static const bool sparse_context = [] {
+        const char* v = std::getenv("CARDS_RELATION_SPARSE_CONTEXT");
+        return v && v[0] == '1' && v[1] == 0;
+    }();
+    static const bool context_audit = [] {
+        const char* v = std::getenv("CARDS_RELATION_CONTEXT_AUDIT");
+        return v && v[0] == '1' && v[1] == 0;
+    }();
+    const bool sparse_context_available = sparse_context
+        && workspace.relation_sparse_values == b.relations.values
+        && workspace.relation_sparse_rows.size() == b.relations.count;
+    const auto relation_feature = [&](std::size_t i, std::size_t column) -> double {
+        if (!sparse_context_available) return row(b.relations, i)[column];
+        const auto& features = workspace.relation_sparse_rows[i];
+        const auto it = std::lower_bound(features.begin(), features.end(), column,
+            [](const auto& feature, std::size_t c) { return feature.column < c; });
+        const double value = it != features.end() && it->column == column ? it->value : 0.;
+        if (context_audit) {
+            const double reference = row(b.relations, i)[column];
+            if (value != reference) throw std::runtime_error("P64d1 context mismatch");
+            std::fprintf(stderr, "P64d1 PASS context\n");
+        }
+        return value;
+    };
     const bool contextual = stack_context == cards::detail::StackContext::entity_mean && b.relations.count;
     auto& stack_sources = workspace.stack_sources;
     auto& context_counts = workspace.stack_context_counts;
     if (contextual) {
         stack_sources.assign(entity_count, entity_count);
         for (std::size_t i = 0; i < b.relations.count; ++i) {
-            if (row(b.relations, i)[cards::detail::stack_source_column] == 0.) continue;
+            if (relation_feature(i, cards::detail::stack_source_column) == 0.) continue;
             const auto source = index(b.relations.source, i, entity_count);
             const auto spell = index(b.relations.target, i, entity_count);
             const auto group = index(b.entities.owner, spell, group_counts.size()) % b.groups;
@@ -761,7 +785,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
             const auto owner = index(b.relations.owner, i, state_count);
             add(relations.row(owner), scratch);
             ++relation_counts[owner];
-            if (contextual && row(b.relations, i)[cards::detail::stack_target_column] != 0.) {
+            if (contextual && relation_feature(i, cards::detail::stack_target_column) != 0.) {
                 const auto source = index(b.relations.source, i, entity_count);
                 const auto spell = stack_sources[source];
                 if (spell < entity_count) {
