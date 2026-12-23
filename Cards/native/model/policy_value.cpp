@@ -432,10 +432,25 @@ std::span<const SparseRelationFeature> sparse_key(IncrementalCache& c, ReadRow i
 }
 // Relations retain the original sparse-key path and endpoint-aware hashing.
 std::span<const SparseRelationFeature> sparse_key(IncrementalCache& c, ReadRow input) {
+    auto& diag = cache_diagnostics[1];
+    const bool enabled = CacheDiagnostic::enabled();
+    const bool sample = enabled && diag.queries % 64 == 0;
+    const auto start = sample ? CacheDiagnostic::Clock::now() : CacheDiagnostic::Clock::time_point{};
     c.key_scratch.clear();
     for (std::size_t i = 0; i < input.size(); ++i) {
         if (input[i] != 0.)
             c.key_scratch.push_back({static_cast<std::uint16_t>(i),input[i]});
+    }
+    if (sample) diag.key_ns += CacheDiagnostic::elapsed(start);
+    if (enabled) {
+        static thread_local std::uint64_t rows = 0, columns = 0, nonzeros = 0;
+        ++rows;
+        columns += input.size();
+        nonzeros += c.key_scratch.size();
+        if (rows % 4096 == 0)
+            std::fprintf(stderr, "P64a relation rows=%llu columns=%llu nonzeros=%llu key_ns=%llu\n",
+                (unsigned long long)rows, (unsigned long long)columns,
+                (unsigned long long)nonzeros, (unsigned long long)diag.key_ns);
     }
     return c.key_scratch;
 }
