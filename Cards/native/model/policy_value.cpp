@@ -13,6 +13,8 @@
 #include <chrono>
 #include <cmath>
 #include <ctime>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <set>
 #include <span>
@@ -375,10 +377,37 @@ using cards::detail::SparseRelationFeature;
 std::uint64_t mix_key(std::uint64_t h, std::uint64_t x) {
     return (h ^ x) * 1099511628211ULL;
 }
-std::span<const SparseRelationFeature> sparse_key(IncrementalCache& c, ReadRow input) {
+// Opt-in diagnostic only: cumulative sampled wall times, per thread.
+struct CacheDiagnostic {
+    std::uint64_t queries=0, samples=0, hits=0, misses=0;
+    std::uint64_t key_ns=0, hash_ns=0, lookup_ns=0, copy_ns=0, compute_ns=0, store_ns=0;
+    static bool enabled() {
+        static const bool on = [] { const auto* v=std::getenv("CARDS_EMBED_CACHE_DIAGNOSTICS"); return v && v[0]=='1'; }();
+        return on;
+    }
+    using Clock = std::chrono::steady_clock;
+    static std::uint64_t elapsed(Clock::time_point start) {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count());
+    }
+    void report(const char* kind) const {
+        std::fprintf(stderr,"embedding-cache %s queries=%llu samples=%llu hits=%llu misses=%llu key_ns=%llu hash_ns=%llu lookup_ns=%llu copy_ns=%llu compute_ns=%llu store_ns=%llu\n",
+            kind, (unsigned long long)queries,(unsigned long long)samples,(unsigned long long)hits,(unsigned long long)misses,
+            (unsigned long long)key_ns,(unsigned long long)hash_ns,(unsigned long long)lookup_ns,(unsigned long long)copy_ns,(unsigned long long)compute_ns,(unsigned long long)store_ns);
+    }
+};
+thread_local CacheDiagnostic cache_diagnostics[3];
+std::span<const SparseRelationFeature> sparse_key(IncrementalCache& c, ReadRow input, std::uint64_t& hash, std::uint64_t source) {
+    const bool sample = CacheDiagnostic::enabled() && (cache_diagnostics[0].queries % 64 == 0);
+    const auto start = sample ? CacheDiagnostic::Clock::now() : CacheDiagnostic::Clock::time_point{};
     c.key_scratch.clear();
-    for (std::size_t i = 0; i < input.size(); ++i)
-        if (input[i] != 0.) c.key_scratch.push_back({static_cast<std::uint16_t>(i),input[i]});
+    hash = mix_key(mix_key(14695981039346656037ULL,source),0);
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == 0.) continue;
+        c.key_scratch.push_back({static_cast<std::uint16_t>(i),input[i]});
+        hash = mix_key(hash,static_cast<std::uint16_t>(i));
+        hash = mix_key(hash,std::bit_cast<std::uint64_t>(input[i]));
+    }
+    if (sample) cache_diagnostics[0].key_ns += CacheDiagnostic::elapsed(start);
     return c.key_scratch;
 }
 bool equal_key(std::span<const SparseRelationFeature> a, std::span<const SparseRelationFeature> b) {
@@ -391,15 +420,25 @@ bool equal_key(std::span<const SparseRelationFeature> a, std::span<const SparseR
 template<class Compute>
 std::uint64_t cached_embedding(IncrementalCache& c, std::vector<IncrementalEntry>& table,
         std::size_t capacity, std::span<const SparseRelationFeature> key, std::uint64_t source,
-        std::uint64_t target, WriteRow output, std::size_t queries, std::size_t hits, std::size_t cross, Compute compute) {
+        std::uint64_t target, WriteRow output, std::size_t queries, std::size_t hits, std::size_t cross, Compute compute, const std::uint64_t* prehashed = nullptr) {
+    const auto kind = queries == cards::detail::inc_entity_queries ? 0 : queries == cards::detail::inc_relation_queries ? 1 : 2;
+    auto* diag = CacheDiagnostic::enabled() ? &cache_diagnostics[kind] : nullptr;
+    const bool sample = diag && (diag->queries++ % 64 == 0);
+    if (sample) ++diag->samples;
+    auto start = sample ? CacheDiagnostic::Clock::now() : CacheDiagnostic::Clock::time_point{};
+    const auto lap = [&](std::uint64_t CacheDiagnostic::* field) {
+        if (sample) { const auto now=CacheDiagnostic::Clock::now(); diag->*field += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count()); start=now; }
+    };
+    const auto report = [&] { if (diag && diag->queries % 65536 == 0) diag->report(kind==0 ? "entity" : kind==1 ? "relation" : "requirement"); };
     ++c.last[queries];
     if (table.empty()) table.resize(capacity);
-    auto hash = mix_key(mix_key(14695981039346656037ULL,source),target);
-    for (const auto& feature : key) {
+    auto hash = prehashed ? *prehashed : mix_key(mix_key(14695981039346656037ULL,source),target);
+    if (!prehashed) for (const auto& feature : key) {
         hash = mix_key(hash,feature.column);
         hash = mix_key(hash,std::bit_cast<std::uint64_t>(feature.value));
     }
     hash ^= hash >> 33; hash *= 0xff51afd7ed558ccdULL; hash ^= hash >> 33;
+    lap(&CacheDiagnostic::hash_ns);
     const auto offset = (hash & (capacity/2-1))*2;
     auto& a = table[offset]; auto& b = table[offset+1];
     ++c.age;
@@ -408,16 +447,25 @@ std::uint64_t cached_embedding(IncrementalCache& c, std::vector<IncrementalEntry
             ++c.last[hits];
             if (e->created_board != c.board) ++c.last[cross];
             e->age = c.age;
+            lap(&CacheDiagnostic::lookup_ns);
             std::copy(e->embedding.begin(),e->embedding.end(),output.begin());
+            lap(&CacheDiagnostic::copy_ns);
+            if (sample) ++diag->hits;
+            report();
             return e->identity;
         }
     }
     auto& e = !a.identity ? a : !b.identity ? b : (a.age < b.age ? a : b);
     if (e.identity) ++c.last[cards::detail::inc_evictions];
+    lap(&CacheDiagnostic::lookup_ns);
     compute();
+    lap(&CacheDiagnostic::compute_ns);
     e.key.assign(key.begin(),key.end());
     e.embedding.assign(output.begin(),output.end());
     e.hash=hash; e.source=source; e.target=target; e.age=c.age; e.identity=c.next_identity++; e.created_board=c.board;
+    lap(&CacheDiagnostic::store_ns);
+    if (sample) ++diag->misses;
+    report();
     return e.identity;
 }
 
@@ -461,9 +509,11 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
             };
             if (cache) {
                 const auto bundle = index(b.entities.bundle,i,b.bundles);
+                std::uint64_t hash;
+                const auto key = sparse_key(*cache,row(b.entities,i),hash,bundle);
                 cache->entity_ids[i] = cached_embedding(*cache,cache->entities,512,
-                    sparse_key(*cache,row(b.entities,i)),bundle,0,encoded,
-                    cards::detail::inc_entity_queries,cards::detail::inc_entity_hits,cards::detail::inc_entity_cross,compute);
+                    key,bundle,0,encoded,
+                    cards::detail::inc_entity_queries,cards::detail::inc_entity_hits,cards::detail::inc_entity_cross,compute,&hash);
             } else compute();
         }
         P57_SCOPE(nn_entity_pool);

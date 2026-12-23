@@ -65,6 +65,7 @@ def main():
     parser.add_argument("--audit-reference",type=Path,help="Require exact parity with this encoder-audit.json")
     parser.add_argument("--board-allocations",action="store_true",help="Attribute allocations in instrumented searches")
     parser.add_argument("--board-reuse",type=int,choices=range(5),help="Override the probe's feature-cache mode")
+    parser.add_argument("--incremental",type=int,choices=range(4),help="Override incremental inference on the probe only")
     parser.add_argument("--verify-board-reuse",action="store_true",
                         help="Independently verify every feature-cache hit in the audit")
     parser.add_argument("--clock-ms",type=int,nargs="+",default=[25,100])
@@ -146,6 +147,26 @@ def main():
         verify = (1 << 64)-1 if args.verify_board_reuse else 0
         if not configure_board(handles[-1],args.board_reuse,int(args.verify_board_reuse),verify):
             raise RuntimeError("Board reuse mode rejected")
+    get_config = dll.cards_native_model_inference_config
+    get_config.argtypes = [P,c.POINTER(I),c.c_size_t]
+    get_config.restype = I
+    def inference_config():
+        values = (I*5)()
+        if not get_config(handles[-1],values,len(values)):
+            raise RuntimeError("Inference config rejected")
+        return list(values)
+    original_inference = inference_config()
+    if args.incremental is not None:
+        setter = dll.cards_native_model_set_incremental
+        setter.argtypes = [P,I,U,I]
+        setter.restype = I
+        if not setter(handles[-1],args.incremental,0,0):
+            raise RuntimeError("Incremental mode rejected")
+    actual_inference = inference_config()
+    print("Probe inference config (precision, incremental, feature, incremental_measure, feature_measure):",
+          original_inference, "->", actual_inference, flush=True)
+    if args.incremental is not None and actual_inference[1] != args.incremental:
+        raise RuntimeError("Incremental override not applied")
     catalog,rows,errors=[],[],[]
     audit = {}
     if args.audit_only:
@@ -305,6 +326,8 @@ def main():
             driver_iterations=args.max_iterations,opening_iterations=args.opening_iterations,worlds=args.worlds,
             depth=args.depth,settlement=args.settlement,precision=args.precision,reuse=args.reuse,profile=profile,
             cache_mode="light",board_reuse=args.board_reuse,cpu_mask=args.cpu_mask,
+            original_inference=original_inference,actual_inference=inference_config(),
+            incremental=args.incremental,
             menu_cache_mib=os.environ.get("CARDS_FRONTIER_MENU_CACHE_MIB"),warmup=args.warmup,status="complete"))
     finally:
         dll.cards_frontier_probe_install(Callback())
