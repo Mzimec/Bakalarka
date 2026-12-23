@@ -3,6 +3,7 @@ import argparse
 import ctypes as c
 import json
 import os
+import time
 from pathlib import Path
 
 import benchmark_timed_search as bench
@@ -188,12 +189,19 @@ def main():
     try:
         for replay in ((True,) if args.corpus else (False,True)):
             for spec in specs:
+                if replay and not any(k.startswith(f"{spec['id']}/") for k in selected):
+                    print(f"Skip game {spec['id']}: no selected roots", flush=True)
+                    continue
+                game_started = time.perf_counter()
+                print(f"Game {spec['id']} START replay={replay}", flush=True)
                 index=0
                 @Callback
                 def observe(pos,config,turn,phase,decision,options,battlefield,stack):
                     nonlocal index
                     identity=f"{spec['id']}/{index}"
                     index+=1
+                    if index == 1 or index % 25 == 0 or identity in selected:
+                        print(f"Replay {identity} turn={turn} phase={phase} decision={decision} selected={identity in selected}", flush=True)
                     root=dict(id=identity,turn=turn,phase=phase,decision=decision,options=options,battlefield=battlefield,stack=stack)
                     if errors: return
                     try:
@@ -207,7 +215,9 @@ def main():
                             m=handles[-1]
                             bench.p45.configure(dll,m,profile)
                             w,d,e,v=Work(),bench.DepthWork(),U(),(I*4096)()
+                            print(f"Warmup {identity} START", flush=True)
                             n=run(pos,config,m,args.warmup,0,0,c.byref(w),c.byref(d),c.byref(e),v,len(v))
+                            print(f"Warmup {identity} END", flush=True)
                             if n<=0: raise ValueError(f"Warmup rejected {identity}")
                         for iterations,ms in budgets:
                             pair=[]
@@ -219,7 +229,9 @@ def main():
                                 if allocation is not None and not tag(c.byref(allocation),c.sizeof(allocation)):
                                     raise RuntimeError("Board allocation ABI size differs")
                                 try:
+                                    print(f"Probe {identity} START iterations={iterations} ms={ms} instrument={instrument}", flush=True)
                                     n=run(pos,config,m,iterations,ms,instrument,c.byref(work),c.byref(depth),c.byref(elapsed),visits,len(visits))
+                                    print(f"Probe {identity} END ns={elapsed.value}", flush=True)
                                 finally:
                                     if allocation is not None:
                                         tag(None,c.sizeof(allocation))
@@ -248,9 +260,12 @@ def main():
                                                               for i,name in enumerate(BOARD_ALLOCATION_SITES)}
                                 rows.append(row); pair.append((v,f))
                             if len(pair)==2 and pair[0]!=pair[1]: raise ValueError("Profiling changed fixed search")
+                        bench.p37.write_json(args.output/"partial-searches.json", rows)
+                        print(f"Root {identity} COMPLETE rows={len(rows)}", flush=True)
                     except Exception as exc: errors.append(exc)
                 dll.cards_frontier_probe_install(observe)
                 game=bench.run_game(dll,*handles[:2],rosters,spec,args,0,opening_models=handles[2:4])
+                print(f"Game {spec['id']} END wall_seconds={time.perf_counter()-game_started:.3f}", flush=True)
                 if errors: raise errors[0]
                 if traces.setdefault(spec["id"],game["action_trace"])!=game["action_trace"]: raise ValueError("Replay diverged")
             if not replay:
