@@ -708,7 +708,29 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                     } else embed_relation(scratch, w, b.relations, i, entities, entity_count);
                 };
                 if (cache && cache->mode == 2) {
-                    cached_embedding(*cache,cache->relations,2048,sparse_key(*cache,row(b.relations,i)),
+                    static const bool direct_relation = [] {
+                        const char* v = std::getenv("CARDS_RELATION_DIRECT_SPARSE");
+                        return v && v[0] == '1' && v[1] == 0;
+                    }();
+                    static const bool audit_relation = [] {
+                        const char* v = std::getenv("CARDS_RELATION_KEY_AUDIT");
+                        return v && v[0] == '1' && v[1] == 0;
+                    }();
+                    const bool available = workspace.relation_sparse_values == b.relations.values
+                        && workspace.relation_sparse_rows.size() == b.relations.count;
+                    const auto key = direct_relation && available
+                        ? std::span<const SparseRelationFeature>(workspace.relation_sparse_rows[i])
+                        : sparse_key(*cache,row(b.relations,i));
+                    if (direct_relation && available && audit_relation) {
+                        const auto reference = sparse_key(*cache,row(b.relations,i));
+                        if (key.size() != reference.size()) throw std::runtime_error("P64b2 key size mismatch");
+                        for (std::size_t k=0; k<key.size(); ++k)
+                            if (key[k].column != reference[k].column ||
+                                std::bit_cast<std::uint64_t>(key[k].value) != std::bit_cast<std::uint64_t>(reference[k].value))
+                                throw std::runtime_error("P64b2 key mismatch");
+                        std::fprintf(stderr,"P64b2 PASS key\n");
+                    }
+                    cached_embedding(*cache,cache->relations,2048,key,
                         endpoint_id(b.relations.source[i]),endpoint_id(b.relations.target[i]),scratch,
                         cards::detail::inc_relation_queries,cards::detail::inc_relation_hits,cards::detail::inc_relation_cross,compute);
                 } else compute();

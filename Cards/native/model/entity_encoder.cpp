@@ -2143,6 +2143,10 @@ struct EntityEncoder {
             ? std::span<const std::vector<SparseRelationFeature>>(entities.sparse_rows).first(entities.owner.size())
             : std::span<const std::vector<SparseRelationFeature>>{};
 
+        workspace.prediction.relation_sparse_rows = relations.track_sparse
+            ? std::span<const std::vector<SparseRelationFeature>>(relations.sparse_rows).first(relations.owner.size())
+            : std::span<const std::vector<SparseRelationFeature>>{};
+        workspace.prediction.relation_sparse_values = relations.values.data();
         const auto bundles = legacy_bundle_count + (model.dynamic_decks ? std::size(ability_semantic_bundles) : 0)
             + (model.identity_semantics ? identity_count : 0);
         auto entity_view = entities.view();
@@ -2253,7 +2257,8 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
                           (projection_options & neural_sparse_arguments) != 0,
                           (forward_options & neural_detailed_profile) ? forward_work : nullptr, cache_mode);
     if (!encoder.board(history, true)) return false;
-    if (encoder.relations.track_sparse) {
+    const char* relation_audit = std::getenv("CARDS_RELATION_KEY_AUDIT");
+    if (encoder.relations.track_sparse && relation_audit && std::strcmp(relation_audit, "1") == 0) {
         const auto& rows = encoder.relations;
         for (std::size_t r = 0; r < rows.owner.size(); ++r) {
             const auto& features = rows.sparse_rows[r];

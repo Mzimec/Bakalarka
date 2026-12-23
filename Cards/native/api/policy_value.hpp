@@ -153,6 +153,8 @@ struct PredictionWorkspace {
     std::span<const std::uint64_t> entity_masks{};
     const double* entity_mask_values = nullptr;
     std::span<const std::vector<SparseRelationFeature>> entity_sparse_rows{};
+    std::span<const std::vector<SparseRelationFeature>> relation_sparse_rows{};
+    const double* relation_sparse_values = nullptr;
     std::vector<double> states, actions, semantics, entities, groups, relations, arguments, children;
     std::vector<double> group_counts, relation_counts, row;
     std::vector<std::size_t> depths;
