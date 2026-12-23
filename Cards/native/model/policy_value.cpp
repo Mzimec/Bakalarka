@@ -554,9 +554,32 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         {
             P57_SCOPE(nn_entity);
             ForwardTimer timing(work, &NeuralForwardWork::entity, 1);
+            static const bool sparse_projection = [] {
+                const auto* mode = std::getenv("CARDS_ENTITY_SPARSE_PROJECTION");
+                return mode && mode[0] == '1' && mode[1] == '\0';
+            }();
+            static const bool projection_audit = [] {
+                const auto* mode = std::getenv("CARDS_ENTITY_PROJECTION_AUDIT");
+                return mode && mode[0] == '1' && mode[1] == '\0';
+            }();
+            const bool sparse_available = workspace.entity_mask_values == b.entities.values
+                && workspace.entity_sparse_rows.size() == b.entities.count;
             const auto compute = [&] {
-                encode<true>(encoded, w.entity, {row(b.entities, i),
-                    semantic_row(b.entities, i, b.bundles, hidden, embedded, semantic_pool)});
+                const auto semantic = semantic_row(b.entities, i, b.bundles, hidden, embedded, semantic_pool);
+                if (sparse_available && (sparse_projection || projection_audit)) {
+                    if (!w.entity.weights || !w.entity.bias) throw std::invalid_argument("model layer");
+                    encode_sparse(encoded, w.entity, workspace.entity_sparse_rows[i]);
+                    multiply_add<true>(encoded, semantic, w.entity.weights + b.entities.width * hidden);
+                    activate(encoded);
+                    if (projection_audit) {
+                        std::vector<double> reference(hidden);
+                        encode<true>(reference, w.entity, {row(b.entities, i), semantic});
+                        for (std::size_t j = 0; j < hidden; ++j)
+                            if (std::bit_cast<std::uint64_t>(reference[j]) !=
+                                std::bit_cast<std::uint64_t>(encoded[j]))
+                                throw std::runtime_error("sparse entity projection mismatch");
+                    }
+                } else encode<true>(encoded, w.entity, {row(b.entities, i), semantic});
             };
             if (cache) {
                 const auto bundle = index(b.entities.bundle,i,b.bundles);
