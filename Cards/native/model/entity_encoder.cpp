@@ -378,7 +378,8 @@ void append_ability_entities(const PooledModel& model, Rows& entities, Rows& rel
     for (int item = range.begin; item < range.end; ++item) {
         const auto to = static_cast<int>(entities.owner.size());
         const auto bundle = legacy_bundle_count + ability_group_members[item];
-        entities.append(group, -1, -1, card_bundle(model, definition, static_cast<int>(bundle)))[0] = -one;
+        entities.append(group, -1, -1, card_bundle(model, definition, static_cast<int>(bundle)));
+        entities.set_feature(static_cast<std::size_t>(to), 0, -one);
         // Negative marks the intrinsic card-to-ability edge.
         relations.append(0, from, to)[7] = -one;
     }
@@ -390,16 +391,16 @@ std::array<double, 15> append_deck_rows(const PooledModel& model, const DeckMode
     const int base = static_cast<int>(entities.owner.size());
     std::array<int, 15> summary{};
     for (const auto& card : deck.cards) {
-        auto row = entities.append(group, -1, -1, printed_semantics[model.schema - 3][card.kind]);
-        auto extra = row.subspan(entity_base_width);
-        extra[1] = one;
+        const auto entity = entities.owner.size();
+        entities.append(group, -1, -1, printed_semantics[model.schema - 3][card.kind]);
+        entities.set_feature(entity, entity_base_width + 1, one);
         for (std::size_t role = 0; role < card.roles.size(); ++role) {
-            extra[2 + role] = norm_integer(card.roles[role]);
+            entities.set_feature(entity, entity_base_width + 2 + role, norm_integer(card.roles[role]));
             summary[role] += card.copies * card.roles[role];
         }
-        extra[14] = norm_integer(card.copies);
-        extra[15] = norm_integer(card.unknowns);
-        extra[16] = norm_integer(card.missing);
+        entities.set_feature(entity, entity_base_width + 14, norm_integer(card.copies));
+        entities.set_feature(entity, entity_base_width + 15, norm_integer(card.unknowns));
+        entities.set_feature(entity, entity_base_width + 16, norm_integer(card.missing));
         summary[12] += card.copies;
         summary[13] += card.copies * card.unknowns;
     }
