@@ -268,6 +268,22 @@ struct Rows {
     std::vector<std::uint64_t> nonzero_masks;
     bool track_nonzero = false;
 
+    // P63b1: internal sparse row storage; not enabled by production paths yet.
+    std::vector<std::vector<SparseRelationFeature>> sparse_rows;
+    bool track_sparse = false;
+
+    void set_sparse_feature(std::size_t r, std::size_t c, double value) {
+        auto& features = sparse_rows[r];
+        auto it = std::lower_bound(features.begin(), features.end(), c,
+            [](const SparseRelationFeature& f, std::size_t column) { return f.column < column; });
+        if (it != features.end() && it->column == c) {
+            if (value == 0.) features.erase(it);
+            else it->value = value;
+        } else if (value != 0.) {
+            features.insert(it, {static_cast<std::uint16_t>(c), value});
+        }
+    }
+
     std::size_t mask_stride() const { return (width + 63) / 64; }
     void enable_nonzero_tracking() {
         track_nonzero = true;
@@ -279,6 +295,7 @@ struct Rows {
     }
     void set_feature(std::size_t r, std::size_t c, double value) {
         values[r * width + c] = value;
+        if (track_sparse) set_sparse_feature(r, c, value);
         if (track_nonzero) {
             auto& word = nonzero_masks[r * mask_stride() + c / 64];
             const auto bit = std::uint64_t{1} << (c % 64);
@@ -299,6 +316,7 @@ struct Rows {
         const auto offset = values.size();
         track_relation_growth(profile, values, [&] { values.resize(offset + width); });
         append_references(who, from, to, semantics, ancestor);
+        if (track_sparse) sparse_rows.resize(owner.size());
         if (track_nonzero) nonzero_masks.resize(owner.size() * mask_stride(), 0);
         return std::span(values).subspan(offset, width);
     }
@@ -314,6 +332,7 @@ struct Rows {
     void clear() {
         values.clear();
         nonzero_masks.clear();
+        sparse_rows.clear();
         owner.clear();
         source.clear();
         target.clear();
