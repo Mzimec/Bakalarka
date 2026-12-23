@@ -932,7 +932,7 @@ struct EntityEncoder {
             p.enumerate([&](PriorityAction move) {
                 if (move.kind != code(ActionKind::discard) && move.kind != code(ActionKind::sacrifice)) return;
                 const int index = entity(move.card);
-                if (index >= 0) entities.values[static_cast<std::size_t>(index) * entities.width + 55] = one;
+                if (index >= 0) entities.set_feature(static_cast<std::size_t>(index), 55, one);
             });
         }
         for (int relative = 0; relative < 2; ++relative) {
