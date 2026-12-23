@@ -23,11 +23,15 @@ class BoardAllocationWork(c.Structure):
 VIEW_STAGES = "observe_layout observe_layout_reused observe_public observe_private observe_journal".split()
 
 
-def work_type(stages):
+NN_STAGES = "nn_workspace nn_semantic nn_entity nn_entity_pool nn_relation nn_requirement nn_relation_pool nn_global nn_stack_context nn_argument nn_argument_tree nn_action nn_value nn_policy".split()
+CACHE_FIELDS = "menu_limit menu_charge menu_retained menu_normal menu_pass menu_denied menu_diagnostic_ns".split()
+
+
+def work_type(stages, cache=False):
     class Work(c.Structure):
         _fields_ = [("ns", U*len(stages)), ("calls", U*len(stages)), ("loads", U*64),
                     ("tree_bytes", U), ("allocations",U*len(stages)), ("bytes",U*len(stages)),
-                    ("inclusive",U*len(stages))]
+                    ("inclusive",U*len(stages))] + ([(name, U) for name in CACHE_FIELDS] if cache else [])
     return Work
 
 
@@ -66,6 +70,12 @@ def main():
     parser.add_argument("--clock-ms",type=int,nargs="+",default=[25,100])
     parser.add_argument("--iterations",type=int,nargs="+",default=[128,512,2048])
     parser.add_argument("--cpu-mask",type=int,help="Pin this Windows benchmark process to a logical CPU")
+    parser.add_argument("--menu-cache-mib",type=int,choices=range(1,257),metavar="1..256",
+                        help="Override the Frontier logical menu budget (P59)")
+    parser.add_argument("--timed-iterations",type=int,default=32768,choices=range(4,65537),
+                        metavar="4..65536",help="Safety ceiling for timed searches")
+    parser.add_argument("--max-roots",type=int,help="Replay only the first N frozen roots for a short screening run")
+    parser.add_argument("--warmup",type=int,default=0,help="Unrecorded fixed trajectories per root before measurement")
     args=parser.parse_args()
     if args.cpu_mask:
         kernel = c.WinDLL("kernel32",use_last_error=True)
@@ -74,9 +84,18 @@ def main():
         kernel.SetProcessAffinityMask.restype=I
         if not kernel.SetProcessAffinityMask(kernel.GetCurrentProcess(),args.cpu_mask):
             raise c.WinError(c.get_last_error())
-    if any(not 1<=clock<=1000 for clock in args.clock_ms):
-        parser.error("Clock budgets must be in 1..1000 ms")
-    budgets=[(it,0) for it in args.iterations]+[(32768,ms) for ms in args.clock_ms]
+    if any(not 1<=clock<=5000 for clock in args.clock_ms):
+        parser.error("Clock budgets must be in 1..5000 ms")
+    if len(set(args.clock_ms))!=len(args.clock_ms) or len(set(args.iterations))!=len(args.iterations):
+        parser.error("Duplicate budgets")
+    if not args.iterations or any(not 4<=it<=65536 for it in args.iterations):
+        parser.error("Fixed budgets must be in 4..65536")
+    if args.warmup and not 4<=args.warmup<=65536:
+        parser.error("Warmup must be zero or 4..65536 trajectories")
+    if args.max_roots is not None and (not args.corpus or args.max_roots<1 or args.audit_only):
+        parser.error("--max-roots requires a frozen corpus and a positive count, outside audit mode")
+    reference_iterations=max(args.iterations)
+    budgets=[(it,0) for it in args.iterations]+[(args.timed_iterations,ms) for ms in args.clock_ms]
     if args.verify_board_reuse and (not args.audit_only or args.board_reuse not in (1,3,4)):
         parser.error("--verify-board-reuse requires --audit-only and board mode 1, 3 or 4")
     if args.audit_reference and not args.audit_only:
@@ -88,6 +107,8 @@ def main():
     args.turn_limit,args.decision_limit,args.opening_iterations=50,8000,128
     os.environ["CARDS_INFORMATION_CACHE_LIGHT"]="1"
     os.environ.pop("CARDS_INFORMATION_CACHE_FAST",None)
+    if args.menu_cache_mib is not None:
+        os.environ["CARDS_FRONTIER_MENU_CACHE_MIB"]=str(args.menu_cache_mib)
     dll=bench.bind(str(args.library.resolve()))
     dll.cards_frontier_probe_size.argtypes=[]
     dll.cards_frontier_probe_size.restype=c.c_size_t
@@ -97,7 +118,13 @@ def main():
         stages = STAGES + VIEW_STAGES
         Work = work_type(stages)
     if dll.cards_frontier_probe_size()!=c.sizeof(Work):
+        stages = STAGES + VIEW_STAGES + NN_STAGES
+        Work = work_type(stages, cache=True)
+    if dll.cards_frontier_probe_size()!=c.sizeof(Work):
         raise RuntimeError("Frontier profiling ABI size differs")
+    has_cache_metrics = hasattr(Work, "menu_limit")
+    if not has_cache_metrics and (args.menu_cache_mib is not None or any(ms>1000 for ms in args.clock_ms)):
+        raise RuntimeError("Capacity override and >1000 ms budgets require a P59 library")
     dll.cards_frontier_probe_install.argtypes=[Callback]
     dll.cards_frontier_probe_install.restype=None
     run=dll.cards_frontier_probe_run
@@ -133,6 +160,9 @@ def main():
         if frozen["model_sha256"]!=bench.p37.digest(args.model) or frozen["rosters"]!=rosters:
             raise ValueError("Frozen driver model or rosters differ")
         specs,selected=frozen["specs"],frozen["roots"]
+        if args.max_roots is not None:
+            selected=dict(list(selected.items())[:args.max_roots])
+            frozen=dict(frozen, roots=selected)
         traces={int(k):v for k,v in frozen["traces"].items()}
     try:
         for replay in ((True,) if args.corpus else (False,True)):
@@ -152,6 +182,12 @@ def main():
                         if args.audit_only:
                             audit[identity] = audit_frontier_encoder.capture(dll,handles[-1],pos,config)
                             return
+                        if args.warmup:
+                            m=handles[-1]
+                            bench.p45.configure(dll,m,profile)
+                            w,d,e,v=Work(),bench.DepthWork(),U(),(I*4096)()
+                            n=run(pos,config,m,args.warmup,0,0,c.byref(w),c.byref(d),c.byref(e),v,len(v))
+                            if n<=0: raise ValueError(f"Warmup rejected {identity}")
                         for iterations,ms in budgets:
                             pair=[]
                             for instrument in ((index%2,1-index%2) if not ms else (0,)):
@@ -173,6 +209,15 @@ def main():
                                 if not sum(v): raise ValueError("Empty visit policy")
                                 row=dict(root=identity,iterations=iterations,ms=ms,profiled=instrument,ns=elapsed.value,
                                          visits=v,frontier=f,depth={k:getattr(depth,k) for k in bench.DEPTH_FIELDS})
+                                if has_cache_metrics:
+                                    row["menu_cache"]={k:getattr(work,k) for k in CACHE_FIELDS}
+                                    if not work.menu_limit or work.menu_charge>work.menu_limit:
+                                        raise ValueError("Invalid menu cache charge")
+                                    row["stop_reason"]=("cache" if depth.cache_limited_searches else
+                                                        "trajectory_limit" if f["trajectories"]==iterations else
+                                                        "deadline") if ms else "fixed"
+                                    if not ms and work.menu_denied:
+                                        raise ValueError("Fixed search exceeded the menu cache; increase capacity or reduce fixed budget")
                                 if instrument:
                                     row.update(stages={k:[work.calls[i],work.ns[i],work.allocations[i],work.bytes[i],work.inclusive[i]] for i,k in enumerate(stages)},
                                                world_loads=list(work.loads[:4]),tree_vector_bytes=work.tree_bytes)
@@ -228,12 +273,18 @@ def main():
             ns=sum(r["ns"] for r in base)
             def total(k): return sum(r["frontier"][k] for r in base)
             traj=total("trajectories")
-            comparison=[next(r for r in rows if r["root"]==b["root"] and not r["profiled"] and r["iterations"]==2048) for b in base]
+            comparison=[next(r for r in rows if r["root"]==b["root"] and not r["profiled"] and not r["ms"] and r["iterations"]==reference_iterations) for b in base]
             tv=[sum(abs(x/sum(b["visits"])-y/sum(ref["visits"])) for x,y in zip(b["visits"],ref["visits"],strict=True))/2 for b,ref in zip(base,comparison)]
             out=dict(roots=len(base),nodes_s=total("expansions")*1e9/ns,new_nodes=total("expansions")/len(base),
                      known_visits=(total("node_visits")-total("expansions"))/traj,expansions_per_trajectory=total("expansions")/traj,
                      mean_steps=total("macro_steps")/traj,max_steps=max(r["frontier"]["max_steps"] for r in base),
-                     mean_policy_tv_to_2048=sum(tv)/len(tv))
+                     **{f"mean_policy_tv_to_{reference_iterations}":sum(tv)/len(tv)})
+            if has_cache_metrics:
+                out["menu_cache"]={k:{"mean":sum(r["menu_cache"][k] for r in base)/len(base),
+                                      "max":max(r["menu_cache"][k] for r in base)} for k in CACHE_FIELDS}
+                out["stop_reasons"]={reason:sum(r["stop_reason"]==reason for r in base)
+                                     for reason in ("cache","deadline","trajectory_limit","fixed")}
+                out["mean_budget_utilization"]=ns/(len(base)*ms*1e6) if ms else None
             if prof:
                 pns=sum(r["ns"] for r in prof)
                 out["instrumented_to_plain"]=pns/ns
@@ -242,7 +293,7 @@ def main():
                 for k in stages:
                     calls=sum(r["stages"][k][0] for r in prof)
                     t=sum(r["stages"][k][1] for r in prof)
-                    out["stages"][k]=dict(allocations=sum(r["stages"][k][2] for r in prof),allocated_bytes=sum(r["stages"][k][3] for r in prof),inclusive_ns=sum(r["stages"][k][4] for r in prof),calls=calls,ns=t,ns_per_call=t/calls if calls else None,percent=100*t/pns)
+                    out["stages"][k]=dict(allocations=sum(r["stages"][k][2] for r in prof),allocated_bytes=sum(r["stages"][k][3] for r in prof),inclusive_ns=sum(r["stages"][k][4] for r in prof),calls=calls,ns=t,ns_per_call=t/calls if calls else None,ns_per_expansion=t/max(1,sum(r["frontier"]["expansions"] for r in prof)),percent=100*t/pns)
                 if args.board_allocations:
                     out["board_allocations"]={name:[sum(r["board_allocations"][name][i] for r in prof)
                                                    for i in range(2)] for name in BOARD_ALLOCATION_SITES}
@@ -253,7 +304,8 @@ def main():
             model_sha256=bench.p37.digest(args.model),script_sha256=bench.p37.digest(Path(__file__)),
             driver_iterations=args.max_iterations,opening_iterations=args.opening_iterations,worlds=args.worlds,
             depth=args.depth,settlement=args.settlement,precision=args.precision,reuse=args.reuse,profile=profile,
-            cache_mode="light",board_reuse=args.board_reuse,cpu_mask=args.cpu_mask,status="complete"))
+            cache_mode="light",board_reuse=args.board_reuse,cpu_mask=args.cpu_mask,
+            menu_cache_mib=os.environ.get("CARDS_FRONTIER_MENU_CACHE_MIB"),warmup=args.warmup,status="complete"))
     finally:
         dll.cards_frontier_probe_install(Callback())
         for m in handles: dll.cards_pooled_model_destroy(m)

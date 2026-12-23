@@ -1,3 +1,4 @@
+#include "../ai/frontier_cache_budget.hpp"
 /*!
  * @file priority_test.cpp
  * @brief Exercise native game snapshots, undo, search and interactions between rules.
@@ -2224,6 +2225,18 @@ void test_bound_provider_in_information_search() {
  * Run the native checks and report the first failed invariant to the test runner.
  */
 int main(int argc, char** argv) {
+    {
+        using namespace cards::detail;
+        std::size_t budget = 0;
+        require(frontier_menu_cache_budget(nullptr, budget) && budget == 8 * menu_cache_mib,
+                "P59: default menu cache budget");
+        require(frontier_menu_cache_budget("64", budget) && budget == 64 * menu_cache_mib,
+                "P59: configurable menu cache budget");
+        for (auto invalid : {"", "0", "257", "-1", "8junk", "99999999999"})
+            require(!frontier_menu_cache_budget(invalid, budget), "P59: reject invalid budget");
+        require(menu_cache_fits(10, 5, 15) && !menu_cache_fits(10, 6, 15)
+                && !menu_cache_fits(16, 0, 15), "P59: bounded cache admission");
+    }
     test_neural_candidate_product();
     test_root_gumbel();
     test_completed_q();

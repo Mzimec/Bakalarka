@@ -6,6 +6,7 @@
  * pooled representations feed a state-value head and a policy head for legal actions.
  */
 #include "policy_value.hpp"
+#include "../ai/frontier_profile.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -76,6 +77,7 @@ public:
 
 template<class T, class Modify>
 void use_workspace(std::vector<T>& buffer, NeuralForwardWork* work, Modify modify) {
+    P57_SCOPE(nn_workspace);
     const auto previous = buffer.capacity();
     modify();
     if (work && buffer.capacity() > previous) {
@@ -440,6 +442,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
     use_workspace(relation_counts, work, [&] { relation_counts.assign(state_count, 0.); });
     use_workspace(scratch, work, [&] { scratch.resize(hidden); });
     {
+        P57_SCOPE(nn_semantic);
         ForwardTimer timing(work, &NeuralForwardWork::semantic, b.semantics.count);
         for (std::size_t i = 0; i < b.semantics.count; ++i) {
             if (!embedded.empty()) throw std::invalid_argument("precomputed semantic bundles");
@@ -450,6 +453,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
     for (std::size_t i = 0; i < entity_count; ++i) {
         auto encoded = entities.row(i);
         {
+            P57_SCOPE(nn_entity);
             ForwardTimer timing(work, &NeuralForwardWork::entity, 1);
             const auto compute = [&] {
                 encode<true>(encoded, w.entity, {row(b.entities, i),
@@ -462,6 +466,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                     cards::detail::inc_entity_queries,cards::detail::inc_entity_hits,cards::detail::inc_entity_cross,compute);
             } else compute();
         }
+        P57_SCOPE(nn_entity_pool);
         ForwardTimer timing(work, &NeuralForwardWork::entity_pool, 1);
         const auto group = index(b.entities.owner, i, group_counts.size());
         add(groups.row(group), encoded);
@@ -495,6 +500,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
     const auto add_relations = [&](std::size_t begin, std::size_t end) {
         for (auto i = begin; i < end; ++i) {
             {
+                P57_SCOPE(nn_relation);
                 ForwardTimer timing(work, &NeuralForwardWork::relation, 1);
                 const auto compute = [&] {
                     if (reuse_endpoints) {
@@ -511,6 +517,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                         cards::detail::inc_relation_queries,cards::detail::inc_relation_hits,cards::detail::inc_relation_cross,compute);
                 } else compute();
             }
+            P57_SCOPE(nn_relation_pool);
             ForwardTimer timing(work, &NeuralForwardWork::relation_pool, 1);
             const auto owner = index(b.relations.owner, i, state_count);
             add(relations.row(owner), scratch);
@@ -532,11 +539,13 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
             // floating-point rounding and can change near ties in the search.
             const auto group = b.groups - decks.size() + seat;
             {
+                P57_SCOPE(nn_entity_pool);
                 ForwardTimer timing(work, &NeuralForwardWork::entity_pool, deck->entity_count);
                 add_each(groups.row(group), deck->entities);
                 group_counts[group] += static_cast<double>(deck->entity_count);
             }
             {
+                P57_SCOPE(nn_relation_pool);
                 ForwardTimer timing(work, &NeuralForwardWork::relation_pool, deck->relation_count);
                 add_each(relations.row(0), deck->relations);
                 relation_counts[0] += static_cast<double>(deck->relation_count);
@@ -561,6 +570,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
     }
     for (const auto& requirement : requirements.rows) {
         {
+            P57_SCOPE(nn_requirement);
             ForwardTimer timing(work, &NeuralForwardWork::requirement, 1);
             auto* sampled = detail && detail->requirement_feature_rows++ % sample_stride == 0 ? detail : nullptr;
             const auto compute = [&] {
@@ -573,10 +583,12 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                     cards::detail::inc_requirement_queries,cards::detail::inc_requirement_hits,cards::detail::inc_requirement_cross,compute);
             } else compute();
         }
+        P57_SCOPE(nn_relation_pool);
         ForwardTimer timing(work, &NeuralForwardWork::relation_pool, 1);
         add(relations.row(0), scratch);
         ++relation_counts[0];
     }
+    P57_SCOPE(nn_global);
     ForwardTimer timing(work, &NeuralForwardWork::global_state, state_count);
     for (std::size_t group = 0; group < group_counts.size(); ++group) {
         double& count = group_counts[group];
@@ -607,6 +619,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
     // Board and value projections have consumed base entities. The action
     // chunks share this one residual update over each spell's public targets.
     if (contextual) {
+        P57_SCOPE(nn_stack_context);
         for (std::size_t i = 0; i < entity_count; ++i) {
             const auto count = context_counts[i];
             if (!count) continue;
@@ -637,6 +650,7 @@ void encode_actions(const PolicyValueWeights& w, const PolicyValueBatch& b, Matr
     EndpointProjections endpoints(reuse_endpoints ? &workspace.argument_endpoints : nullptr,
                                   entities, entity_count, !reuse_state, work, true);
     auto encode_argument = [&](std::size_t item, WriteRow result, bool tanh) {
+        P57_SCOPE(nn_argument);
         ForwardTimer timing(work, &NeuralForwardWork::argument, 1);
         const bool sparse = !sparse_arguments.ends.empty();
         const auto features = sparse ? ReadRow{} : row(arguments, item);
@@ -716,6 +730,7 @@ void encode_actions(const PolicyValueWeights& w, const PolicyValueBatch& b, Matr
                     if (work) ++work->subtree_cache_hits;
                 } else {
                     encode_argument(i, scratch, false);
+                    P57_SCOPE(nn_argument_tree);
                     ForwardTimer timing(work, &NeuralForwardWork::argument_tree, 1);
                     {
                         const auto width = hidden * hidden;
@@ -746,6 +761,7 @@ void encode_actions(const PolicyValueWeights& w, const PolicyValueBatch& b, Matr
             add(argument_pool.row(index(arguments.owner, i, b.actions.count)), scratch);
         }
     }
+    P57_SCOPE(nn_action);
     ForwardTimer timing(work, &NeuralForwardWork::action, b.actions.count);
     for (std::size_t i = 0; i < b.actions.count; ++i) {
         encode<true>(actions.row(i), w.action, {row(b.actions, i), endpoint(entities, b.actions.source, i, entity_count),
@@ -859,11 +875,13 @@ bool cards::detail::predict_embedded(const PolicyValueWeights& w, const PolicyVa
     const auto scale = std::sqrt(static_cast<double>(w.hidden));
     const ReadRow value_head(w.value_head, w.hidden), policy_head(w.policy_head, w.hidden);
     if (!reuse_state) {
+        P57_SCOPE(nn_value);
         ForwardTimer timing(work, &NeuralForwardWork::value, b.states.count);
         for (std::size_t i = 0; i < b.states.count; ++i) {
             values[i] = std::tanh(dot(states.row(i), value_head) + w.value_bias);
         }
     }
+    P57_SCOPE(nn_policy);
     ForwardTimer timing(work, &NeuralForwardWork::policy, b.actions.count);
     for (std::size_t i = 0; i < b.actions.count; ++i) {
         const auto state = states.row(index(b.actions.owner, i, b.states.count));

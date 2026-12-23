@@ -4,9 +4,15 @@
 namespace p57 {
 enum Stage { sampling, image_copy, determinize, legal, key, lookup, selection, advance,
     policy, board, entity, relation, action, forward, expansion, backup, undo, cache_lookup, known_step, novel_step, forced_step, residual, observe_view, world_init,
-    observe_layout, observe_layout_reused, observe_public, observe_private, observe_journal, stage_count };
-struct Work { std::uint64_t ns[stage_count]{}, calls[stage_count]{}, loads[64]{}, tree_bytes{}, allocations[stage_count]{}, bytes[stage_count]{}, inclusive[stage_count]{}; };
+    observe_layout, observe_layout_reused, observe_public, observe_private, observe_journal,
+    nn_workspace, nn_semantic, nn_entity, nn_entity_pool, nn_relation, nn_requirement, nn_relation_pool,
+    nn_global, nn_stack_context, nn_argument, nn_argument_tree, nn_action, nn_value, nn_policy, stage_count };
+struct Work { std::uint64_t ns[stage_count]{}, calls[stage_count]{}, loads[64]{}, tree_bytes{}, allocations[stage_count]{}, bytes[stage_count]{}, inclusive[stage_count]{};
+    std::uint64_t menu_limit{}, menu_charge{}, menu_retained{}, menu_normal{}, menu_pass{}, menu_denied{}, menu_diagnostic_ns{};
+};
 inline thread_local Work* active{};
+// Cache occupancy is collected even on uninstrumented throughput probes.
+inline thread_local Work* cache_active{};
 // Optional allocation attribution for a separate diagnostic pass.
 enum BoardAllocation { ability_rows, deck_rows, live_topology, requirement_assessment,
     bound_requirements, board_allocation_count };

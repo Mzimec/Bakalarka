@@ -8,6 +8,8 @@ from compare_frontier_profiles import compare, load
 
 
 def distribution(numbers):
+    if len(numbers)==1:
+        return dict(p10=numbers[0], median=numbers[0], p90=numbers[0])
     p10, _, _, _, _, _, _, _, p90 = quantiles(numbers, n=10, method="inclusive")
     return dict(p10=p10, median=median(numbers), p90=p90)
 
@@ -53,6 +55,20 @@ def summarize(paths):
                 for name in summaries[0]["stages"] if summaries[0]["stages"][name]["calls"]}
         result["cache_limited_search_fraction"] = median(
             sum(r["depth"]["cache_limited_searches"] for r in p.values())/len(p) for p in plain)
+        if "menu_cache" in summaries[0]:
+            result["menu_cache"] = {
+                name:dict(mean=median(s["menu_cache"][name]["mean"] for s in summaries),
+                          max=max(s["menu_cache"][name]["max"] for s in summaries))
+                for name in summaries[0]["menu_cache"]}
+            result["stop_reason_fractions"] = {name:median(s["stop_reasons"][name]/s["roots"] for s in summaries)
+                                               for name in summaries[0]["stop_reasons"]}
+            if ms:
+                result["budget_utilization"] = median(s["mean_budget_utilization"] for s in summaries)
+            else:
+                result["stage_contribution"] = {
+                    name:dict(percent=median(s["stages"][name]["percent"] for s in summaries),
+                              ns_per_expansion=median(s["stages"][name]["ns_per_expansion"] for s in summaries))
+                    for name in summaries[0]["stages"]}
         by_budget[budget] = result
     return by_budget
 
@@ -75,6 +91,6 @@ if __name__ == "__main__":
         for budget,row in result[new_version].items():
             baseline = result[old_version][budget]
             paired = [100*(new/old-1) for new,old in zip(row["nodes_s_trials"],baseline["nodes_s_trials"],strict=True)]
-            row[f"paired_change_vs_{old_version}_pct"] = dict(trials=paired, median=median(paired))
+            row[f"paired_change_vs_{old_version}_pct"] = dict(trials=paired, **distribution(paired), minimum=min(paired), maximum=max(paired))
     with args.output.open("x",encoding="utf-8") as out:
         json.dump(result,out,indent=2)

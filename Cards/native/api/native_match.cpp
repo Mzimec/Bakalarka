@@ -39,7 +39,7 @@ extern "C" CARDS_API int cards_frontier_probe_run(const PriorityPosition* pos, c
         const PooledModel* model, int iterations, int ms, int instrument, p57::Work* work,
         NativeTimedDepthWork* depth, std::uint64_t* elapsed, int* visits, int capacity) noexcept {
     if (!pos || !driver || !model || !work || !depth || !elapsed || !visits || capacity<1
-        || iterations<driver->worlds || iterations>65536 || ms<0 || ms>1000 || driver->worlds>64) return 0;
+        || iterations<driver->worlds || iterations>65536 || ms<0 || ms>5000 || driver->worlds>64) return 0;
     try {
         auto cfg=*driver;
         cfg.model=model; cfg.iterations=iterations;
@@ -50,17 +50,19 @@ extern "C" CARDS_API int cards_frontier_probe_run(const PriorityPosition* pos, c
         *depth={}; *work={};
         const auto start=p57::Clock::now(), deadline=start+std::chrono::milliseconds(ms);
         p57::active=instrument ? work : nullptr;
+        p57::cache_active=work;
         const bool ok=information_search(*pos,cfg,result,&rows,SearchBackend::ismcts_final_neural_bounded,
             &sequence,nullptr,0,nullptr,nullptr,nullptr,ms ? &deadline : nullptr,true,nullptr,nullptr,nullptr,0,1,
             nullptr,nullptr,nullptr,default_ranked_random_candidates,nullptr,nullptr,{0,0,1},nullptr,nullptr,
             neural_default_forward,1.,nullptr,nullptr,nullptr,-1,1.,1.,true,4,nullptr,nullptr,nullptr,nullptr,
             1,nullptr,nullptr,nullptr,&exposure,nullptr,0,nullptr,depth);
         p57::active=nullptr;
+        p57::cache_active=nullptr;
         *elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(p57::Clock::now()-start).count();
         if (!ok || rows.empty() || rows.size()>static_cast<std::size_t>(capacity)) return 0;
         for (std::size_t i=0;i<rows.size();++i) visits[i]=rows[i].visits;
         return static_cast<int>(rows.size());
-    } catch (...) { p57::active=nullptr; return 0; }
+    } catch (...) { p57::active=nullptr; p57::cache_active=nullptr; return 0; }
 }
 #endif
 

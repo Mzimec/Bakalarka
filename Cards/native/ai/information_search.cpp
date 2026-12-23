@@ -1,4 +1,5 @@
 #include "frontier_profile.hpp"
+#include "frontier_cache_budget.hpp"
 /*!
  * @file information_search.cpp
  * @brief Run information-set search across reversible sampled positions.
@@ -2732,6 +2733,13 @@ public:
         return (*blocks[slot / block_size])[slot % block_size];
     }
 
+#ifdef CARDS_P57_PROFILE
+    std::size_t size() const noexcept { return count; }
+    std::size_t retained_bytes() const noexcept {
+        return blocks.capacity() * sizeof(std::unique_ptr<Block>) + blocks.size() * sizeof(Block);
+    }
+#endif
+
 private:
     static constexpr Index block_size = 64;
     using Block = std::array<CachedPass, block_size>;
@@ -4074,7 +4082,13 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
     std::vector<std::vector<Index>> root_children;
     std::vector<CachedMenu> cached_menus;
     ForcedPassMenus pass_menus;
-    constexpr std::size_t cache_limit = 8 * 1024 * 1024;
+    std::size_t cache_limit = default_menu_cache_bytes;
+    if (frontier_limit && !frontier_menu_cache_budget(std::getenv("CARDS_FRONTIER_MENU_CACHE_MIB"), cache_limit))
+        return false;
+#ifdef CARDS_P57_PROFILE
+    auto* cache_profile = p57::cache_active;
+    if (cache_profile) cache_profile->menu_limit = cache_limit;
+#endif
     std::size_t cached_bytes = 0;
     bool expansion_cache_limited = false;
     if (candidate_options.cache_menus) {
@@ -4264,7 +4278,7 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                 if (next_menu && !linked) {
                     std::size_t bytes = sizeof(CachedMenu) + menu.size() * (sizeof(Candidate) + sizeof(Index));
                     for (const auto& candidate : menu) bytes += candidate.continuation.size() * sizeof(PriorityAction);
-                    if (cached_bytes + bytes <= cache_limit) {
+                    if (menu_cache_fits(cached_bytes, bytes, cache_limit)) {
                         if (forced_pass) {
                             *next_menu = pass_menus.append(menu.front(), world.key);
                             auto& entry = pass_menus[*next_menu];
@@ -4281,11 +4295,15 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
                         // Preserve the original logical byte budget and stop
                         // point even though passes now have a smaller payload.
                         cached_bytes += bytes;
-                    } else if (expansion_leaf && deadline && timed_depth) {
-                        // Timed search can finish this last backup and return
-                        // rather than fail when the bounded menu store fills.
-                        // Never traverse another trajectory on a dropped menu.
-                        expansion_cache_limited = true;
+                    } else {
+#ifdef CARDS_P57_PROFILE
+                        if (cache_profile) ++cache_profile->menu_denied;
+#endif
+                        if (expansion_leaf && deadline && timed_depth) {
+                            // Finish this backup, then stop after the minimum
+                            // world coverage rather than lose a physical menu.
+                            expansion_cache_limited = true;
+                        }
                     }
                 }
                 if (expansion_leaf && !information_expansion && summary.neural_priors > prior_predictions) {
@@ -4620,6 +4638,27 @@ bool information_search(const PriorityPosition& position, const SampledSearchCon
             break;
         }
     }
+#ifdef CARDS_P57_PROFILE
+    if (cache_profile) {
+        const auto started = p57::Clock::now();
+        cache_profile->menu_charge = cached_bytes;
+        cache_profile->menu_normal = cached_menus.size();
+        cache_profile->menu_pass = pass_menus.size();
+        // Vector/block capacities, including spare slots and continuation
+        // buffers; excludes allocator metadata, other tree storage and RSS.
+        std::size_t retained = cached_menus.capacity() * sizeof(CachedMenu)
+            + pass_menus.retained_bytes() + root_children.capacity() * sizeof(std::vector<Index>);
+        for (const auto& children : root_children) retained += children.capacity() * sizeof(Index);
+        for (const auto& entry : cached_menus) {
+            retained += entry.menu.capacity() * sizeof(Candidate) + entry.children.capacity() * sizeof(Index);
+            for (const auto& candidate : entry.menu)
+                retained += candidate.continuation.capacity() * sizeof(PriorityAction);
+        }
+        cache_profile->menu_retained = retained;
+        cache_profile->menu_diagnostic_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            p57::Clock::now() - started).count();
+    }
+#endif
     if (candidate_work) {
         candidate_work->cache_entries = cached_menus.size();
         candidate_work->cache_payload_bytes = cached_bytes;
