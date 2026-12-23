@@ -2270,6 +2270,15 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
     }
     if (!encoder.board(history, true)) return false;
     if (encoder.relations.sparse_first && !encoder.relations.values.empty()) std::abort();
+    const char* coverage_mode = std::getenv("CARDS_RELATION_COVERAGE_AUDIT");
+    const bool coverage_audit = coverage_mode && std::strcmp(coverage_mode,"1")==0;
+    if (coverage_audit) {
+        if (!encoder.relations.sparse_first || !encoder.relations.values.empty()) {
+            std::fprintf(stderr,"P64d3 FAIL sparse-first coverage\n");
+            std::abort();
+        }
+        std::fprintf(stderr,"P64d3 PASS sparse-first rows=%zu\n",encoder.relations.owner.size());
+    }
     const char* relation_audit = std::getenv("CARDS_RELATION_KEY_AUDIT");
     if (!encoder.relations.sparse_first && encoder.relations.track_sparse && relation_audit && std::strcmp(relation_audit, "1") == 0) {
         const auto& rows = encoder.relations;
@@ -2628,7 +2637,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
             batch.relations = parity_encoder->relations.view();
             auto& ref = parity_workspace->prediction;
             std::vector<double> reference_scores(batch.actions.count);
-            double reference_v = 0.;
+            double reference_v = reuse_state ? value : 0.;
             MixedProjectionScope precision(model.storage.data(),model.packed_weights.data(),model.mixed_projection);
             const bool ref_ok = predict_embedded(model.weights,batch,model.semantic_embeddings,
                 scores ? reference_scores.data() : nullptr,&reference_v,ref,decks,
@@ -2640,7 +2649,11 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
                 || ref.states.size()!=actual.size()
                 || (!actual.empty() && std::memcmp(ref.states.data(),actual.data(),actual.size()*sizeof(double)))
                 || (scores && !reference_scores.empty() && std::memcmp(scores,reference_scores.data(),reference_scores.size()*sizeof(double)))) {
-                std::fprintf(stderr,"P63c5b FAIL inference\n"); std::abort();
+                std::fprintf(stderr,"P63c5b FAIL inference reuse=%d ref_ok=%d value=%.17g reference=%.17g states_equal=%d logits_equal=%d\n",
+                    int(reuse_state), int(ref_ok), value, reference_v,
+                    int(ref.states.size()==actual.size() && (actual.empty() || !std::memcmp(ref.states.data(),actual.data(),actual.size()*sizeof(double)))),
+                    int(!scores || reference_scores.empty() || !std::memcmp(scores,reference_scores.data(),reference_scores.size()*sizeof(double))));
+                std::abort();
             }
             std::fprintf(stderr,"P63c5b PASS %s\n",reuse_state ? "chunk" : "board");
             finish();
@@ -2674,7 +2687,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         return ok;
     }
     // Bound argument rows while sharing the board projection and value across action chunks.
-    const std::size_t action_chunk = offload ? model.sparse_max_actions : 32;
+    const std::size_t action_chunk = offload ? model.sparse_max_actions : (coverage_audit ? 1 : 32);
     for (std::size_t start = 0; start < menu.size(); start += action_chunk) {
         // The preflight already encoded this entire menu when it fits one chunk.
         if (!information_cache || !preflight_complete || menu.size()>action_chunk) {
