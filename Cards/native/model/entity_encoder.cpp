@@ -779,7 +779,13 @@ struct EntityEncoder {
                 std::transform(node.begin(), node.end(), cached.values.begin(), norm_integer);
                 cached.valid = true;
             }
-            std::copy(cached.values.begin(), cached.values.end(), row.begin());
+            if (entities.track_nonzero) {
+                for (std::size_t c = 0; c < cached.values.size(); ++c)
+                    entities.set_feature(indices[slot], c, cached.values[c]);
+            } else std::copy(cached.values.begin(), cached.values.end(), row.begin());
+        } else if (entities.track_nonzero) {
+            for (std::size_t c = 0; c < node.size(); ++c)
+                entities.set_feature(indices[slot], c, norm_integer(node[c]));
         } else std::transform(node.begin(), node.end(), row.begin(), norm_integer);
     }
 
