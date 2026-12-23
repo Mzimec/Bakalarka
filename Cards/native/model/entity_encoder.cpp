@@ -913,7 +913,7 @@ struct EntityEncoder {
             if (model.skip_untap_features && p.zone_of(slot) == Zone::battlefield
                     && p.layout.untap_storage && p.has_bit(p.layout.skip_untap, slot)) {
                 if (row[entity_base_width - 1] != 0.) return false;
-                row[entity_base_width - 1] = one;
+                entities.set_feature(entity_row, entity_base_width - 1, one);
             }
             if (opening && boundary == Decision::bottom && p.owner_of(slot) == viewer
                     && p.zone_of(slot) == Zone::hand) {
@@ -921,15 +921,15 @@ struct EntityEncoder {
                 // in the round is committed. Never reveal the opponent's draft.
                 const auto start = p.layout.bottom + viewer * f[opening_hand_size];
                 for (int i = 0; i < f[mulligans + viewer]; ++i) {
-                    if (f[start + i] == slot + 1) row[54] = norm_integer(i + 1);
+                    if (f[start + i] == slot + 1) entities.set_feature(entity_row, 54, norm_integer(i + 1));
                 }
             }
             if (compound_move) {
                 // Physical card rows do not use player-stat columns 54–67.
                 // Do not expose the other player's uncommitted selections to a value viewer.
-                row[54] = viewer == move_actor && p.has_bit(p.layout.discarded, slot) ? one : 0.;
+                entities.set_feature(entity_row, 54, viewer == move_actor && p.has_bit(p.layout.discarded, slot) ? one : 0.);
                 // A suspended source is encoded only if already visible in this view.
-                row[56] = effect_move && f[resolving_card] == slot + 1 ? one : 0.;
+                entities.set_feature(entity_row, 56, effect_move && f[resolving_card] == slot + 1 ? one : 0.);
             }
             if (model.schema >= 3 && model.live_features) insert_live(slot, zone + code(Zone::hand), granted);
             ability_entities(entity(slot), group, definition, granted ? 5 : zone);
