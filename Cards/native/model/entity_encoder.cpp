@@ -972,9 +972,10 @@ struct EntityEncoder {
                 constexpr auto history_column = std::tuple_size_v<PooledEncoder::Node>;
                 constexpr auto opponent_column = history_column + public_history_width;
                 static_assert(opponent_column + 12 <= entity_base_width);
-                auto row = std::span(entities.values).last(entities.width);
                 const auto& counts = history->player[seat];
-                std::transform(std::begin(counts), std::end(counts), row.begin() + history_column, norm_integer);
+                std::size_t column = history_column;
+                for (const auto count : counts)
+                    entities.set_feature(player_row, column++, norm_integer(count));
                 if (relative == 1 && model.opponent_features) {
                     // Counts describe observed actions, not the opponent's legal options.
                     const double main_actions = double(counts[0]) + counts[1] + counts[2];
@@ -988,7 +989,8 @@ struct EntityEncoder {
                         counts[8] / (open_mana_passes + 4), counts[9] / (open_mana_passes + 4),
                         open_mana_passes / (open_mana_passes + 8), counts[5] / (double(counts[5]) + 8),
                     };
-                    std::copy(profile.begin(), profile.end(), row.begin() + opponent_column);
+                    for (std::size_t i = 0; i < profile.size(); ++i)
+                        entities.set_feature(player_row, opponent_column + i, profile[i]);
                 }
             }
         }
