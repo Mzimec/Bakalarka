@@ -401,11 +401,62 @@ std::span<const SparseRelationFeature> sparse_key(IncrementalCache& c, ReadRow i
     const auto start = sample ? CacheDiagnostic::Clock::now() : CacheDiagnostic::Clock::time_point{};
     c.key_scratch.clear();
     hash = mix_key(mix_key(14695981039346656037ULL,source),0);
-    for (std::size_t i = 0; i < input.size(); ++i) {
-        if (input[i] == 0.) continue;
+    static const bool block_scan = [] {
+        const auto* v = std::getenv("CARDS_ENTITY_SPARSE_KEY");
+        return v && v[0] == '1';
+    }();
+    const auto append = [&](std::size_t i) {
         c.key_scratch.push_back({static_cast<std::uint16_t>(i),input[i]});
         hash = mix_key(hash,static_cast<std::uint16_t>(i));
         hash = mix_key(hash,std::bit_cast<std::uint64_t>(input[i]));
+    };
+    std::size_t i = 0;
+    if (block_scan) {
+        // Construct a nonzero mask for eight columns at a time. Preserve
+        // the scalar comparison semantics (including signed zero and NaN).
+        for (; input.size() - i >= 8; i += 8) {
+            unsigned mask = 0;
+            for (unsigned j = 0; j < 8; ++j)
+                mask |= static_cast<unsigned>(input[i+j] != 0.) << j;
+            while (mask) {
+                append(i + std::countr_zero(mask));
+                mask &= mask - 1;
+            }
+        }
+    }
+    for (; i < input.size(); ++i) {
+        if (input[i] != 0.) append(i);
+    }
+    if (sample) cache_diagnostics[0].key_ns += CacheDiagnostic::elapsed(start);
+    return c.key_scratch;
+}
+// Relations retain the original sparse-key path and endpoint-aware hashing.
+std::span<const SparseRelationFeature> sparse_key(IncrementalCache& c, ReadRow input) {
+    c.key_scratch.clear();
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        if (input[i] != 0.)
+            c.key_scratch.push_back({static_cast<std::uint16_t>(i),input[i]});
+    }
+    return c.key_scratch;
+}
+// P62c4a: consume encoder-maintained masks in ascending column order.
+std::span<const SparseRelationFeature> sparse_key_masked(IncrementalCache& c, ReadRow input,
+        std::span<const std::uint64_t> masks, std::uint64_t& hash, std::uint64_t source) {
+    if (masks.size() != (input.size() + 63) / 64)
+        return sparse_key(c,input,hash,source);
+    const bool sample = CacheDiagnostic::enabled() && (cache_diagnostics[0].queries % 64 == 0);
+    const auto start = sample ? CacheDiagnostic::Clock::now() : CacheDiagnostic::Clock::time_point{};
+    c.key_scratch.clear();
+    hash = mix_key(mix_key(14695981039346656037ULL,source),0);
+    for (std::size_t w = 0; w < masks.size(); ++w) {
+        for (auto bits = masks[w]; bits; bits &= bits - 1) {
+            const auto i = w * 64 + std::countr_zero(bits);
+            if (i >= input.size()) return sparse_key(c,input,hash,source);
+            const auto column = static_cast<std::uint16_t>(i);
+            c.key_scratch.push_back({column,input[i]});
+            hash = mix_key(hash,column);
+            hash = mix_key(hash,std::bit_cast<std::uint64_t>(input[i]));
+        }
     }
     if (sample) cache_diagnostics[0].key_ns += CacheDiagnostic::elapsed(start);
     return c.key_scratch;
