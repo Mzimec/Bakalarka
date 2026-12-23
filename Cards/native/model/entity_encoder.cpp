@@ -271,6 +271,7 @@ struct Rows {
     // P63b1: internal sparse row storage; not enabled by production paths yet.
     std::vector<std::vector<SparseRelationFeature>> sparse_rows;
     bool track_sparse = false;
+    bool sparse_first = false;
 
     void set_sparse_feature(std::size_t r, std::size_t c, double value) {
         auto& features = sparse_rows[r];
@@ -298,6 +299,10 @@ struct Rows {
                     nonzero_masks[r * mask_stride() + c / 64] |= std::uint64_t{1} << (c % 64);
     }
     void set_feature(std::size_t r, std::size_t c, double value) {
+        if (sparse_first) {
+            set_sparse_feature(r, c, value);
+            return;
+        }
         values[r * width + c] = value;
         if (track_nonzero) {
             auto& word = nonzero_masks[r * mask_stride() + c / 64];
@@ -317,13 +322,15 @@ struct Rows {
     }
     std::span<double> append(int who = 0, int from = -1, int to = -1, int semantics = 0, int ancestor = -1) {
         const auto offset = values.size();
-        track_relation_growth(profile, values, [&] { values.resize(offset + width); });
+        if (!sparse_first)
+            track_relation_growth(profile, values, [&] { values.resize(offset + width); });
         append_references(who, from, to, semantics, ancestor);
         if (track_sparse) {
             if (sparse_rows.size() < owner.size()) sparse_rows.resize(owner.size());
             sparse_rows[owner.size() - 1].clear();
         }
         if (track_nonzero) nonzero_masks.resize(owner.size() * mask_stride(), 0);
+        if (sparse_first) return {};
         return std::span(values).subspan(offset, width);
     }
     bool exact(const Rows& other) const {
@@ -684,8 +691,16 @@ struct EntityWorkspace {
         entities.track_sparse = (sparse_mode && std::strcmp(sparse_mode, "1") == 0)
             || (direct_mode && std::strcmp(direct_mode, "1") == 0);
         entities.track_nonzero = false;
-        if (entities.track_sparse || (mask_mode && (std::strcmp(mask_mode, "1") == 0 ||
-                          std::strcmp(mask_mode, "2") == 0))) {
+        const char* first_mode = std::getenv("CARDS_ENTITY_SPARSE_FIRST");
+        const char* only_mode = std::getenv("CARDS_ENTITY_SPARSE_ONLY_INPUT");
+        entities.sparse_first = first_mode && std::strcmp(first_mode, "1") == 0;
+        if (entities.sparse_first && (!direct_mode || std::strcmp(direct_mode, "1") != 0 ||
+                !only_mode || std::strcmp(only_mode, "1") != 0 ||
+                (sparse_mode && std::strcmp(sparse_mode, "1") == 0) ||
+                (mask_mode && std::strcmp(mask_mode, "2") == 0)))
+            throw std::invalid_argument("incompatible sparse-first configuration");
+        if (!entities.sparse_first && (entities.track_sparse || (mask_mode && (std::strcmp(mask_mode, "1") == 0 ||
+                          std::strcmp(mask_mode, "2") == 0)))) {
             entities.enable_nonzero_tracking();
         }
         relations.clear();
@@ -820,7 +835,10 @@ struct EntityEncoder {
                 }
                 cached.valid = true;
             }
-            std::copy(cached.values.begin(), cached.values.end(), row.begin());
+            if (entities.sparse_first) {
+                for (std::size_t c = 0; c < cached.values.size(); ++c)
+                    entities.set_feature(indices[slot], c, cached.values[c]);
+            } else std::copy(cached.values.begin(), cached.values.end(), row.begin());
             if (entities.track_nonzero) {
                 // The row was just appended and its mask words are zero.
                 // Later feature writes still update the mask through set_feature.
@@ -947,7 +965,6 @@ struct EntityEncoder {
                 && (model.schema >= 3 || entry.granted_trigger != entry.semantics[zone]);
             const auto group = (p.controller_of(slot) == viewer ? 0 : 5) + zone;
             fill_entity(slot, group, card_bundle(model, definition, granted ? entry.granted_trigger : entry.semantics[zone]));
-            auto row = std::span(entities.values).last(entities.width);
             const auto entity_row = entities.owner.size() - 1;
             for (auto flags = entry.subtypes; flags; flags &= flags - 1) {
                 entities.set_feature(entity_row, node.size() + std::countr_zero(flags), one);
@@ -957,7 +974,13 @@ struct EntityEncoder {
             // on stack-item entities. Card identity/type and stack markers distinguish them.
             if (model.skip_untap_features && p.zone_of(slot) == Zone::battlefield
                     && p.layout.untap_storage && p.has_bit(p.layout.skip_untap, slot)) {
-                if (row[entity_base_width - 1] != 0.) return false;
+                if (entities.sparse_first) {
+                    const auto& features = entities.sparse_rows[entity_row];
+                    if (std::any_of(features.begin(), features.end(), [](const auto& feature) {
+                        return feature.column == entity_base_width - 1;
+                    })) return false;
+                } else if (entities.values[entity_row * entities.width + entity_base_width - 1] != 0.)
+                    return false;
                 entities.set_feature(entity_row, entity_base_width - 1, one);
             }
             if (opening && boundary == Decision::bottom && p.owner_of(slot) == viewer
@@ -1083,7 +1106,7 @@ struct EntityEncoder {
             }
         }
         if (model.schema >= 3) encode_profiles(globals, reuse_decks);
-        if (entities.track_sparse) {
+        if (entities.track_sparse && !entities.sparse_first) {
             const auto stride = entities.mask_stride();
             for (std::size_t r = 0; r < entities.owner.size(); ++r) {
                 auto& features = entities.sparse_rows[r];
