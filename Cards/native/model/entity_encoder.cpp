@@ -17,6 +17,54 @@
 #include <bit>
 #include <cstring>
 #include <cstdlib>
+#include <string>
+namespace {
+inline bool p65f2c_enabled() {
+    static const bool enabled = [] { const char* p = std::getenv("CARDS_CACHED_RUNTIME_CONFIG"); return p && p[0] == '1' && p[1] == '\0'; }();
+    return enabled;
+}
+inline const char* p65f2c_cards_entity_mask_mode() {
+    if (!p65f2c_enabled()) return std::getenv("CARDS_ENTITY_MASK_MODE");
+    static const std::string value = [] { const char* p = std::getenv("CARDS_ENTITY_MASK_MODE"); return std::string(p ? p : ""); }();
+    return value.empty() ? nullptr : value.c_str();
+}
+inline const char* p65f2c_cards_entity_sparse_audit() {
+    if (!p65f2c_enabled()) return std::getenv("CARDS_ENTITY_SPARSE_AUDIT");
+    static const std::string value = [] { const char* p = std::getenv("CARDS_ENTITY_SPARSE_AUDIT"); return std::string(p ? p : ""); }();
+    return value.empty() ? nullptr : value.c_str();
+}
+inline const char* p65f2c_cards_relation_coverage_audit() {
+    if (!p65f2c_enabled()) return std::getenv("CARDS_RELATION_COVERAGE_AUDIT");
+    static const std::string value = [] { const char* p = std::getenv("CARDS_RELATION_COVERAGE_AUDIT"); return std::string(p ? p : ""); }();
+    return value.empty() ? nullptr : value.c_str();
+}
+inline const char* p65f2c_cards_relation_key_audit() {
+    if (!p65f2c_enabled()) return std::getenv("CARDS_RELATION_KEY_AUDIT");
+    static const std::string value = [] { const char* p = std::getenv("CARDS_RELATION_KEY_AUDIT"); return std::string(p ? p : ""); }();
+    return value.empty() ? nullptr : value.c_str();
+}
+inline const char* p65f2c_cards_entity_sparse_first_parity() {
+    if (!p65f2c_enabled()) return std::getenv("CARDS_ENTITY_SPARSE_FIRST_PARITY");
+    static const std::string value = [] { const char* p = std::getenv("CARDS_ENTITY_SPARSE_FIRST_PARITY"); return std::string(p ? p : ""); }();
+    return value.empty() ? nullptr : value.c_str();
+}
+inline const char* p65f2c_cards_entity_inference_parity() {
+    if (!p65f2c_enabled()) return std::getenv("CARDS_ENTITY_INFERENCE_PARITY");
+    static const std::string value = [] { const char* p = std::getenv("CARDS_ENTITY_INFERENCE_PARITY"); return std::string(p ? p : ""); }();
+    return value.empty() ? nullptr : value.c_str();
+}
+inline const char* p65f2c_cards_information_cache_light() {
+    if (!p65f2c_enabled()) return std::getenv("CARDS_INFORMATION_CACHE_LIGHT");
+    static const std::string value = [] { const char* p = std::getenv("CARDS_INFORMATION_CACHE_LIGHT"); return std::string(p ? p : ""); }();
+    return value.empty() ? nullptr : value.c_str();
+}
+inline const char* p65f2c_cards_information_cache_fast() {
+    if (!p65f2c_enabled()) return std::getenv("CARDS_INFORMATION_CACHE_FAST");
+    static const std::string value = [] { const char* p = std::getenv("CARDS_INFORMATION_CACHE_FAST"); return std::string(p ? p : ""); }();
+    return value.empty() ? nullptr : value.c_str();
+}
+}
+
 #include <cstdio>
 #include <limits>
 #include <map>
@@ -736,8 +784,8 @@ struct EntityWorkspace {
         entities.width = widths.entity;
         }
         { P57_SCOPE(reset_entity_flags);
-        const char* mask_mode = std::getenv("CARDS_ENTITY_MASK_MODE");
-        const char* sparse_mode = std::getenv("CARDS_ENTITY_SPARSE_AUDIT");
+        const char* mask_mode = p65f2c_cards_entity_mask_mode();
+        const char* sparse_mode = p65f2c_cards_entity_sparse_audit();
         const char* direct_mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_DIRECT_SPARSE");
         entities.track_sparse = (sparse_mode && std::strcmp(sparse_mode, "1") == 0)
             || (direct_mode && std::strcmp(direct_mode, "1") == 0);
@@ -1201,7 +1249,7 @@ struct EntityEncoder {
         }
         }
         { P57_SCOPE(finalize_sparse_audit);
-        const char* audit_mode = std::getenv("CARDS_ENTITY_SPARSE_AUDIT");
+        const char* audit_mode = p65f2c_cards_entity_sparse_audit();
         if (audit_mode && std::strcmp(audit_mode, "1") == 0) {
             if (entities.sparse_rows.size() < entities.owner.size()) std::abort();
             for (std::size_t r = 0; r < entities.owner.size(); ++r) {
@@ -1219,7 +1267,7 @@ struct EntityEncoder {
         }
         }
         { P57_SCOPE(finalize_mask_audit);
-        const char* mask_mode = std::getenv("CARDS_ENTITY_MASK_MODE");
+        const char* mask_mode = p65f2c_cards_entity_mask_mode();
         if (mask_mode && std::strcmp(mask_mode, "2") == 0) {
             const auto stride = entities.mask_stride();
             if (entities.nonzero_masks.size() != entities.owner.size() * stride)
@@ -2306,7 +2354,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
     }
     if (!encoder.board(history, true)) return false;
     if (encoder.relations.sparse_first && !encoder.relations.values.empty()) std::abort();
-    const char* coverage_mode = std::getenv("CARDS_RELATION_COVERAGE_AUDIT");
+    const char* coverage_mode = p65f2c_cards_relation_coverage_audit();
     const bool coverage_audit = coverage_mode && std::strcmp(coverage_mode,"1")==0;
     if (coverage_audit) {
         if (!encoder.relations.sparse_first || !encoder.relations.values.empty()) {
@@ -2315,7 +2363,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         }
         std::fprintf(stderr,"P64d3 PASS sparse-first rows=%zu\n",encoder.relations.owner.size());
     }
-    const char* relation_audit = std::getenv("CARDS_RELATION_KEY_AUDIT");
+    const char* relation_audit = p65f2c_cards_relation_key_audit();
     if (!encoder.relations.sparse_first && encoder.relations.track_sparse && relation_audit && std::strcmp(relation_audit, "1") == 0) {
         const auto& rows = encoder.relations;
         for (std::size_t r = 0; r < rows.owner.size(); ++r) {
@@ -2335,8 +2383,8 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         }
         std::fprintf(stderr, "P64b1 PASS board rows=%zu\n", rows.owner.size());
     }
-    const char* parity_mode = std::getenv("CARDS_ENTITY_SPARSE_FIRST_PARITY");
-    const char* inference_parity_mode = std::getenv("CARDS_ENTITY_INFERENCE_PARITY");
+    const char* parity_mode = p65f2c_cards_entity_sparse_first_parity();
+    const char* inference_parity_mode = p65f2c_cards_entity_inference_parity();
     const bool inference_parity = encoder.entities.sparse_first && inference_parity_mode
         && std::strcmp(inference_parity_mode,"1")==0;
     std::unique_ptr<EntityWorkspace> parity_workspace;
@@ -2818,7 +2866,7 @@ bool PooledInference::predict_information(const PooledModel& model, const Priori
             || model.replay_visitor || model.incremental_measure || model.feature_cache_measure) return false;
     // Lightweight entries are local to this search and contain only the exact
     // viewer/action prefix. Full verification always uses the original path.
-    const char* light = std::getenv("CARDS_INFORMATION_CACHE_LIGHT");
+    const char* light = p65f2c_cards_information_cache_light();
     if (light && std::strcmp(light, "1") == 0 && !model.information_cache_verify) {
         P57_SCOPE(policy_light_cache);
         const auto record = [&](std::size_t field) {
@@ -2875,7 +2923,7 @@ bool PooledInference::predict_information(const PooledModel& model, const Priori
         return true;
     }
     // Experimental: exact verification remains the default and overrides fast hits.
-    const char* fast = std::getenv("CARDS_INFORMATION_CACHE_FAST");
+    const char* fast = p65f2c_cards_information_cache_fast();
     if (fast && std::strcmp(fast, "1") == 0 && !model.information_cache_verify
             && entity_workspace) {
         const auto found = [&]{ P57_SCOPE(cache_lookup); return cache.entries.find(key); }();
