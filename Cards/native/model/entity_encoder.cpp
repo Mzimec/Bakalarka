@@ -832,12 +832,14 @@ struct EntityEncoder {
           arguments(workspace.arguments), relation_requirements(workspace.requirements), visible(workspace.visible),
           links(workspace.links), checks(workspace.checks), dense_requirements(dense), sparse_arguments(sparse),
           detailed_work(detail) {
-        workspace.reset(entity_widths[model.schema - 1]);
+        { P57_SCOPE(encoder_reset);
+        workspace.reset(entity_widths[model.schema - 1]); }
         relations.profile = profile;
         relation_requirements.profile = profile;
+        { P57_SCOPE(encoder_indices);
         indices.fill(-1);
         card_indices.fill(-1);
-        if (model.stack_context == StackContext::arguments) stack_spell_indices.fill(-1);
+        if (model.stack_context == StackContext::arguments) stack_spell_indices.fill(-1); }
         feature_mode = cache_mode;
         if (feature_mode) {
             if (!workspace.feature_cache || workspace.feature_cache->epoch != model.feature_cache_epoch) {
@@ -989,6 +991,7 @@ struct EntityEncoder {
         std::array<int, cards_capacity> ordered_slots;
         std::array<bool, cards_capacity> grants_trigger{};
         std::size_t ordered_count = 0;
+        { P57_SCOPE(board_order);
         for (int slot = 0; slot < f[card_count]; ++slot) {
             if (view.node(slot)[0]) ordered_slots[ordered_count++] = slot;
             const int target = f[p.layout.attached + slot] - 1;
@@ -1008,6 +1011,8 @@ struct EntityEncoder {
                 if (left != right) return left < right;
                 return std::tie(f[p.layout.counters + lhs], lhs) < std::tie(f[p.layout.counters + rhs], rhs);
             });
+        }
+        { P57_SCOPE(board_cards);
         for (std::size_t order = 0; order < ordered_count; ++order) {
             const int slot = ordered_slots[order];
             const auto& node = view.node(slot);
@@ -1064,6 +1069,8 @@ struct EntityEncoder {
                 if (index >= 0) entities.set_feature(static_cast<std::size_t>(index), 55, one);
             });
         }
+        }
+        { P57_SCOPE(board_players);
         for (int relative = 0; relative < 2; ++relative) {
             const int seat = relative == 0 ? viewer : 1 - viewer;
             fill_entity(first_player_target + seat, 10 + relative, 0);
@@ -1115,6 +1122,8 @@ struct EntityEncoder {
                 }
             }
         }
+        }
+        { P57_SCOPE(board_links);
         for (std::size_t order = 0; order < ordered_count; ++order) {
             const int slot = ordered_slots[order];
             if (const int from = entity(slot); from >= 0) {
@@ -1125,6 +1134,8 @@ struct EntityEncoder {
                 }
             }
         }
+        }
+        { P57_SCOPE(board_stack);
         for (int i = 0; i < f[stack_size]; ++i) {
             const int packed = f[p.layout.stack + i], source = p.stack_card(i);
             const auto kind = stack_kind(packed);
@@ -1158,7 +1169,11 @@ struct EntityEncoder {
                 if (selector >= 0 && entity(targets[selector]) >= 0) relation(stack_target_column, from, entity(targets[selector]), ordinal++);
             }
         }
+        }
+        { P57_SCOPE(board_profiles);
         if (model.schema >= 3) encode_profiles(globals, reuse_decks);
+        }
+        P57_SCOPE(board_finalize);
         if (entities.track_sparse && !entities.sparse_first) {
             const auto stride = entities.mask_stride();
             for (std::size_t r = 0; r < entities.owner.size(); ++r) {
