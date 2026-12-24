@@ -565,23 +565,33 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
             add(semantic_pool.row(index(b.semantics.owner, i, b.bundles)), scratch);
         }
     }
+    static const bool hoist_entity_config = [] {
+        const auto* v = std::getenv("CARDS_ENTITY_HOIST_CONFIG");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    const auto read_sparse_projection = [] {
+        const auto* mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_PROJECTION");
+        return mode && mode[0] == '1' && mode[1] == '\0';
+    };
+    static const bool projection_audit = [] {
+        const auto* mode = std::getenv("CARDS_ENTITY_PROJECTION_AUDIT");
+        return mode && mode[0] == '1' && mode[1] == '\0';
+    }();
+    const bool board_sparse_projection = hoist_entity_config && entity_count && read_sparse_projection();
+    const bool board_sparse_available = workspace.entity_mask_values == b.entities.values
+        && workspace.entity_sparse_rows.size() == b.entities.count;
+    const bool board_sparse_only = b.entities.values == nullptr;
+    if (hoist_entity_config && entity_count && board_sparse_only && (!board_sparse_available || projection_audit))
+        throw std::invalid_argument("sparse-only entity batch requires sparse rows without projection audit");
     for (std::size_t i = 0; i < entity_count; ++i) {
         auto encoded = entities.row(i);
         {
             P57_SCOPE(nn_entity);
             ForwardTimer timing(work, &NeuralForwardWork::entity, 1);
-            const bool sparse_projection = [] {
-                const auto* mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_PROJECTION");
-                return mode && mode[0] == '1' && mode[1] == '\0';
-            }();
-            static const bool projection_audit = [] {
-                const auto* mode = std::getenv("CARDS_ENTITY_PROJECTION_AUDIT");
-                return mode && mode[0] == '1' && mode[1] == '\0';
-            }();
-            const bool sparse_available = workspace.entity_mask_values == b.entities.values
-                && workspace.entity_sparse_rows.size() == b.entities.count;
-            const bool sparse_only = b.entities.values == nullptr;
-            if (sparse_only && (!sparse_available || projection_audit))
+            const bool sparse_projection = hoist_entity_config ? board_sparse_projection : read_sparse_projection();
+            const bool sparse_available = board_sparse_available;
+            const bool sparse_only = board_sparse_only;
+            if (!hoist_entity_config && sparse_only && (!sparse_available || projection_audit))
                 throw std::invalid_argument("sparse-only entity batch requires sparse rows without projection audit");
             const auto compute = [&] {
                 const auto semantic = semantic_row(b.entities, i, b.bundles, hidden, embedded, semantic_pool);
