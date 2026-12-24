@@ -1,3 +1,4 @@
+#include "arena_sparse_scope.hpp"
 #include "../ai/frontier_profile.hpp"
 /*!
  * @file entity_encoder.cpp
@@ -336,8 +337,8 @@ struct Rows {
             auto& sparse_row = sparse_rows[owner.size() - 1];
             sparse_row.clear();
             // P63c6: reserve once per retained row, only in the experimental mode.
-            static const bool reserve_sparse = [] {
-                const char* mode = std::getenv("CARDS_ENTITY_SPARSE_RESERVE");
+            const bool reserve_sparse = [] {
+                const char* mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_RESERVE");
                 return mode && std::strcmp(mode, "1") == 0;
             }();
             if (sparse_first && reserve_sparse && sparse_row.capacity() < 32)
@@ -734,12 +735,12 @@ struct EntityWorkspace {
         entities.width = widths.entity;
         const char* mask_mode = std::getenv("CARDS_ENTITY_MASK_MODE");
         const char* sparse_mode = std::getenv("CARDS_ENTITY_SPARSE_AUDIT");
-        const char* direct_mode = std::getenv("CARDS_ENTITY_DIRECT_SPARSE");
+        const char* direct_mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_DIRECT_SPARSE");
         entities.track_sparse = (sparse_mode && std::strcmp(sparse_mode, "1") == 0)
             || (direct_mode && std::strcmp(direct_mode, "1") == 0);
         entities.track_nonzero = false;
-        const char* first_mode = std::getenv("CARDS_ENTITY_SPARSE_FIRST");
-        const char* only_mode = std::getenv("CARDS_ENTITY_SPARSE_ONLY_INPUT");
+        const char* first_mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_FIRST");
+        const char* only_mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_ONLY_INPUT");
         entities.sparse_first = first_mode && std::strcmp(first_mode, "1") == 0;
         if (entities.sparse_first && (!direct_mode || std::strcmp(direct_mode, "1") != 0 ||
                 !only_mode || std::strcmp(only_mode, "1") != 0 ||
@@ -752,7 +753,7 @@ struct EntityWorkspace {
         }
         relations.clear();
         relations.sparse_first = false;
-        const char* relation_mode = std::getenv("CARDS_RELATION_SPARSE_TRACK");
+        const char* relation_mode = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_TRACK");
         relations.track_sparse = relation_mode && std::strcmp(relation_mode, "1") == 0;
         relations.width = widths.relation;
         actions.clear();
@@ -2139,7 +2140,7 @@ struct EntityEncoder {
     PolicyValueBatch batch() const {
         workspace.prediction.entity_masks = entities.nonzero_masks;
         workspace.prediction.entity_mask_values = entities.values.data();
-        const char* direct_mode = std::getenv("CARDS_ENTITY_DIRECT_SPARSE");
+        const char* direct_mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_DIRECT_SPARSE");
         workspace.prediction.entity_sparse_rows = direct_mode && std::strcmp(direct_mode, "1") == 0
             ? std::span<const std::vector<SparseRelationFeature>>(entities.sparse_rows).first(entities.owner.size())
             : std::span<const std::vector<SparseRelationFeature>>{};
@@ -2151,7 +2152,7 @@ struct EntityEncoder {
         const auto bundles = legacy_bundle_count + (model.dynamic_decks ? std::size(ability_semantic_bundles) : 0)
             + (model.identity_semantics ? identity_count : 0);
         auto entity_view = entities.view();
-        const char* sparse_only = std::getenv("CARDS_ENTITY_SPARSE_ONLY_INPUT");
+        const char* sparse_only = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_ONLY_INPUT");
         if (sparse_only && std::strcmp(sparse_only, "1") == 0) {
             if (!direct_mode || std::strcmp(direct_mode, "1") != 0)
                 throw std::invalid_argument("sparse-only input requires direct sparse rows");
@@ -2200,6 +2201,8 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         InformationInferenceCache* information_cache = nullptr,
         InformationInferenceCache::Key information_key = {},
         std::span<const std::int32_t> canonical_actions = {}) {
+    cards::detail::arena_sparse::Scope arena_scope(&model);
+    P57_SCOPE(policy_inference);
     using Clock = std::chrono::steady_clock;
     const bool measure = model.incremental_measure && !profile && !model.external_forward && !model.sparse_forward;
     const auto record = [&](std::size_t counter, std::uint64_t amount) {
@@ -2213,7 +2216,8 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         started = now;
         return static_cast<std::uint64_t>(elapsed);
     };
-    if (!workspace) workspace = std::make_unique<EntityWorkspace>();
+    { P57_SCOPE(policy_workspace);
+      if (!workspace) workspace = std::make_unique<EntityWorkspace>(); }
     if (model.external_forward && !profile) {
         // Start with the export representation, not a second feature schema.
         // Keep chunking to bound memory without dropping any legal action.
@@ -2262,7 +2266,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
     EntityEncoder encoder(model, position, viewer, knowledge, *workspace, dense, track_growth ? profile : nullptr,
                           (projection_options & neural_sparse_arguments) != 0,
                           (forward_options & neural_detailed_profile) ? forward_work : nullptr, cache_mode);
-    const char* relation_first = std::getenv("CARDS_RELATION_SPARSE_FIRST");
+    const char* relation_first = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_FIRST");
     if (relation_first && std::strcmp(relation_first,"1")==0 && !dense
         && !model.external_forward && !model.sparse_forward && !model.replay_visitor && !cache_mode) {
         encoder.relations.sparse_first = true;
@@ -2499,6 +2503,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
     int mismatch_section = -1;
     const InformationInferenceCache::Entry* information_entry = nullptr;
     if (information_cache) {
+        P57_SCOPE(policy_cache_lookup);
         cache_record(0);
         const auto found = information_cache->entries.find(information_key);
         if (found != information_cache->entries.end()) information_entry = &found->second;
@@ -2532,6 +2537,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         }
     };
     const auto append_action_input = [&] {
+        P57_SCOPE(policy_cache_action_input);
         input_rows(encoder.actions); input_rows(encoder.arguments);
         exact_input.add(workspace->argument_ends.size());
         for (auto end : workspace->argument_ends) exact_input.add(end);
@@ -2539,6 +2545,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         section(6);
     };
     if (information_cache) {
+        P57_SCOPE(policy_cache_input);
         auto& input = exact_input;
         input.add(viewer);
         section(7);
@@ -2581,6 +2588,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
                 information_hit = information_entry;
                 cache_record(1);
                 if (!model.information_cache_verify) {
+                    P57_SCOPE(policy_cache_hit);
                     logits = information_hit->logits;
                     value = information_hit->value;
                     workspace->prediction.states.clear(); // no stale borrowed embedding
@@ -2594,6 +2602,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         }
     }
     const auto predict_chunk = [&](double* scores, bool reuse_state) {
+        P57_SCOPE(policy_chunk);
         const auto encoding = finish();
         if (profile) profile->feature_ns += encoding;
         if (search_work) search_work->action_encoding_ns += encoding;
@@ -2726,6 +2735,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
         if (!predict_chunk(logits.data() + start, start != 0 && !(forward_options & neural_repeat_board))) return false;
     }
     if (information_cache) {
+        P57_SCOPE(policy_cache_store);
         if (information_hit) {
             cache_record(5);
             if (logits.size()!=information_hit->logits.size()
@@ -3183,3 +3193,17 @@ int cards_entity_semantic_bundle(std::size_t bundle, double* output, std::size_t
 }
 
 std::size_t cards_entity_identity_count() noexcept { return cards::detail::identity_count; }
+
+#ifdef _WIN32
+#define P65E_EXPORT __declspec(dllexport)
+#else
+#define P65E_EXPORT __attribute__((visibility("default")))
+#endif
+extern "C" P65E_EXPORT void cards_p65e_candidate(const void* model) {
+    cards::detail::arena_sparse::candidate = model;
+    cards::detail::arena_sparse::candidate_calls = 0;
+    cards::detail::arena_sparse::control_calls = 0;
+}
+extern "C" P65E_EXPORT unsigned long long cards_p65e_calls(int candidate) {
+    return candidate ? cards::detail::arena_sparse::candidate_calls : cards::detail::arena_sparse::control_calls;
+}
