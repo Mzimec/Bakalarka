@@ -132,6 +132,9 @@ def main():
         stages = STAGES + VIEW_STAGES + NN_STAGES + ['policy_inference', 'policy_workspace', 'policy_cache_lookup', 'policy_cache_input', 'policy_cache_action_input', 'policy_cache_hit', 'policy_cache_store', 'policy_chunk'] + ['policy_encoder_setup', 'policy_batch_view', 'policy_action_reset', 'policy_light_cache', 'policy_light_prefix'] + ['board_order', 'board_cards', 'board_players', 'board_links', 'board_stack', 'board_profiles', 'board_finalize', 'encoder_reset', 'encoder_indices'] + ['reset_entity_clear', 'reset_entity_flags', 'reset_relation_flags', 'reset_other', 'finalize_materialize', 'finalize_sparse_audit', 'finalize_mask_audit'] + ['forward_state_setup', 'forward_cache_setup', 'forward_board_other', 'forward_action_other', 'forward_tree_setup', 'forward_tree_other', 'forward_output_setup'] + ['forward_endpoint_setup', 'forward_context_scan', 'forward_context_config', 'forward_entity_config', 'forward_relation_config']
         Work = work_type(stages, cache=True)
     if dll.cards_frontier_probe_size()!=c.sizeof(Work):
+        stages = stages + ['profiles_decks', 'profiles_graph_lookup', 'profiles_topology', 'profiles_opportunities', 'profiles_writeback']
+        Work = work_type(stages, cache=True)
+    if dll.cards_frontier_probe_size()!=c.sizeof(Work):
         raise RuntimeError("Frontier profiling ABI size differs")
     has_cache_metrics = hasattr(Work, "menu_limit")
     if not has_cache_metrics and (args.menu_cache_mib is not None or any(ms>1000 for ms in args.clock_ms)):

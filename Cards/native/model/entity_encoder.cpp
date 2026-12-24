@@ -1159,7 +1159,7 @@ struct EntityEncoder {
                 }
             }
             if (compound_move) {
-                // Physical card rows do not use player-stat columns 54–67.
+                // Physical card rows do not use player-stat columns 54â€“67.
                 // Do not expose the other player's uncommitted selections to a value viewer.
                 entities.set_feature(entity_row, 54, viewer == move_actor && p.has_bit(p.layout.discarded, slot) ? one : 0.);
                 // A suspended source is encoded only if already visible in this view.
@@ -1195,7 +1195,7 @@ struct EntityEncoder {
                 entities.set_feature(player_row, 13, p.actor() == seat ? one : 0.);
             }
             if (compound_move) {
-                // Player rows do not use the card-stat columns 2–53.
+                // Player rows do not use the card-stat columns 2â€“53.
                 if (seat == move_actor) {
                     entities.set_feature(player_row, 2, norm_integer(f[decision_remaining]));
                     entities.set_feature(player_row, effect_move ? (sacrifice ? 5 : 4) : 3, one);
@@ -1372,6 +1372,7 @@ struct EntityEncoder {
             if (status >= 0) relations.set_relation_feature(8 + mechanic_width + status, one);
             relations.set_relation_feature(18, norm_integer(requirements));
         };
+        { P57_SCOPE(profiles_decks);
         deck_relation_offset = relations.owner.size();
         for (int seat : {viewer, 1-viewer}) {
             const auto* deck = deck_for(seat);
@@ -1386,9 +1387,11 @@ struct EntityEncoder {
                 std::ranges::copy(append_deck_rows(model, *deck, 10 + relative, entities, relations), destination.begin());
             }
         }
+        }
         if (!model.live_features) return;
         FeatureGraphEntry* selected = nullptr;
         if (feature_mode == 1 || feature_mode == 2 || feature_mode == 4) {
+            P57_SCOPE(profiles_graph_lookup);
             ++feature_stats[feature_graph_queries];
             auto& c = *feature_cache;
             auto& key = c.scratch;
@@ -1458,6 +1461,7 @@ struct EntityEncoder {
                 held_checks = checks.size();
             }
         }
+        P57_SCOPE(profiles_writeback);
         for (const auto& card : visible) {
             entities.set_feature(card.entity, entity_base_width, one);
             for (std::size_t role = 0; role < card.roles.size(); ++role)
@@ -1470,6 +1474,7 @@ struct EntityEncoder {
     // Structural inputs only. All resource-dependent checks stay in
     // add_opportunities(), so a topology hit can safely reassess them.
     void build_live_topology(const auto& encode_link, bool tactical) {
+        P57_SCOPE(profiles_topology);
         P58B_ALLOC_SCOPE(live_topology);
         auto& producers = workspace.producers;
         for (auto& bucket : producers) bucket.clear();
@@ -1802,6 +1807,7 @@ struct EntityEncoder {
      * Encode tactical links and their requirement results as relations between visible entities.
      */
     void add_opportunities() {
+        P57_SCOPE(profiles_opportunities);
         P58B_ALLOC_SCOPE(bound_requirements);
         // A per-card list keeps the assessment cache local and reuses a
         // single vector instead of allocating a hash node per recipe.
