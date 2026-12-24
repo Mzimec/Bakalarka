@@ -213,6 +213,22 @@ struct TacticalEffect {
 static_assert(std::size(cards_v2) == static_cast<int>(CardKind::count));
 static_assert(std::size(cards_v3) == std::size(cards_v2) && std::size(cards_v4) == std::size(cards_v2));
 static_assert(std::size(ability_groups) == std::size(cards_v4));
+
+static_assert(std::size(spell_v2) == std::size(cards_v2));
+static_assert(std::size(spell_v3) == std::size(cards_v3));
+static_assert(std::size(spell_v4) == std::size(cards_v4));
+
+static_assert(std::size(activation_v2) == std::size(cards_v2));
+static_assert(std::size(activation_v3) == std::size(cards_v3));
+static_assert(std::size(activation_v4) == std::size(cards_v4));
+
+static_assert(std::size(mana_v2) == std::size(cards_v2));
+static_assert(std::size(mana_v3) == std::size(cards_v3));
+static_assert(std::size(mana_v4) == std::size(cards_v4));
+
+static_assert(std::size(profiles_3) == std::size(cards_v3));
+static_assert(std::size(profiles_4) == std::size(cards_v4));
+
 constexpr auto legacy_bundle_count = std::size(semantic_bundles);
 constexpr auto identity_base = legacy_bundle_count + std::size(ability_semantic_bundles);
 constexpr auto identity_count = static_cast<std::size_t>(CardKind::count) - 1;
