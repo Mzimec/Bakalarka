@@ -543,6 +543,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                   cards::detail::SparseRelationView requirements, NeuralForwardWork* work, int forward_options,
                   cards::detail::RelationPooling pooling, bool mean_entity_groups, cards::detail::StackContext stack_context,
                   IncrementalCache* cache) {
+    P57_SCOPE(forward_board_other);
     const auto hidden = w.hidden;
     const auto state_count = b.states.count;
     const auto entity_count = b.entities.count;
@@ -577,7 +578,10 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         const auto* mode = std::getenv("CARDS_ENTITY_PROJECTION_AUDIT");
         return mode && mode[0] == '1' && mode[1] == '\0';
     }();
-    const bool board_sparse_projection = hoist_entity_config && entity_count && read_sparse_projection();
+    const bool board_sparse_projection = [&] {
+        P57_SCOPE(forward_entity_config);
+        return hoist_entity_config && entity_count && read_sparse_projection();
+    }();
     const bool board_sparse_available = workspace.entity_mask_values == b.entities.values
         && workspace.entity_sparse_rows.size() == b.entities.count;
     const bool board_sparse_only = b.entities.values == nullptr;
@@ -684,9 +688,13 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
     }
     const bool reuse_endpoints = (forward_options & neural_relation_endpoints)
         && (b.relations.count || !requirements.rows.empty());
-    EndpointProjections endpoints(reuse_endpoints ? &workspace.relation_endpoints : nullptr,
-                                  entities, entity_count, true, work, false);
+    auto endpoints = [&] {
+        P57_SCOPE(forward_endpoint_setup);
+        return EndpointProjections(reuse_endpoints ? &workspace.relation_endpoints : nullptr,
+                                   entities, entity_count, true, work, false);
+    }();
     const bool sparse_context = [] {
+        P57_SCOPE(forward_context_config);
         const char* v = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_CONTEXT");
         return v && v[0] == '1' && v[1] == 0;
     }();
@@ -718,6 +726,7 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
     auto& stack_sources = workspace.stack_sources;
     auto& context_counts = workspace.stack_context_counts;
     if (contextual) {
+        P57_SCOPE(forward_context_scan);
         stack_sources.assign(entity_count, entity_count);
         for (std::size_t i = 0; i < b.relations.count; ++i) {
             if (relation_feature(i, cards::detail::stack_source_column) == 0.) continue;
@@ -745,12 +754,18 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         const char* v = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_PROJECTION");
         return v && v[0] == '1' && v[1] == 0;
     };
-    const bool board_relation_sparse_projection = hoist_relation_config && b.relations.count && read_relation_sparse_projection();
+    const bool board_relation_sparse_projection = [&] {
+        P57_SCOPE(forward_relation_config);
+        return hoist_relation_config && b.relations.count && read_relation_sparse_projection();
+    }();
     const auto read_relation_direct_relation = [] {
         const char* v = cards::detail::arena_sparse::flag("CARDS_RELATION_DIRECT_SPARSE");
         return v && v[0] == '1' && v[1] == 0;
     };
-    const bool board_relation_direct_relation = hoist_relation_config && b.relations.count && read_relation_direct_relation();
+    const bool board_relation_direct_relation = [&] {
+        P57_SCOPE(forward_relation_config);
+        return hoist_relation_config && b.relations.count && read_relation_direct_relation();
+    }();
     const auto add_relations = [&](std::size_t begin, std::size_t end) {
         for (auto i = begin; i < end; ++i) {
             {
@@ -933,6 +948,7 @@ void encode_actions(const PolicyValueWeights& w, const PolicyValueBatch& b, Matr
                     Matrix& entities, ReadRow embedded, cards::detail::PredictionWorkspace& workspace,
                     NeuralForwardWork* work, int forward_options, bool reuse_state, ReadRow argument_semantics,
                     cards::detail::SparseArgumentView sparse_arguments) {
+    P57_SCOPE(forward_action_other);
     auto* detail = (forward_options & neural_detailed_profile) ? work : nullptr;
     const bool memoize = (forward_options & neural_cache_argument_subtrees) != 0;
     if ((detail || memoize) && !reuse_state) workspace.argument_subtrees.clear();
@@ -979,6 +995,7 @@ void encode_actions(const PolicyValueWeights& w, const PolicyValueBatch& b, Matr
         if (tanh) activate(result);
     };
     if (w.argument_tree) {
+        P57_SCOPE(forward_tree_other);
         Matrix children(workspace.children, arguments.count, hidden, work);
         auto& depths = workspace.depths;
         auto& levels = workspace.levels;
@@ -988,6 +1005,8 @@ void encode_actions(const PolicyValueWeights& w, const PolicyValueBatch& b, Matr
         const bool identify_subtrees = (detail || memoize) && !sparse_arguments.ends.empty();
         std::vector<std::vector<std::size_t>> child_identities(identify_subtrees ? arguments.count : 0);
         std::set<std::size_t> chunk_identities;
+        {
+        P57_SCOPE(forward_tree_setup);
         for (std::size_t i = 0; i < arguments.count; ++i) {
             if (!arguments.parent) throw std::invalid_argument("argument forest");
             if (arguments.parent[i] != -1) {
@@ -999,6 +1018,7 @@ void encode_actions(const PolicyValueWeights& w, const PolicyValueBatch& b, Matr
             auto& level = levels[depths[i]];
             use_workspace(level, work, [&] { level.push_back(i); });
             level_count = std::max(level_count, depths[i] + 1);
+        }
         }
         // Visit children before their parent so the parent combines completed child embeddings.
         while (level_count) {
@@ -1138,12 +1158,15 @@ bool cards::detail::predict_embedded(const PolicyValueWeights& w, const PolicyVa
         else ++work->state_batches;
     }
     if (!reuse_state) {
+        P57_SCOPE(forward_state_setup);
         if (b.entities.count == std::numeric_limits<std::size_t>::max()) throw std::length_error("model batch");
         Matrix states(workspace.states, b.states.count, w.hidden, work);
         Matrix entities(workspace.entities, b.entities.count + 1, w.hidden, work);
         Matrix semantic_pool(workspace.semantics, semantics.empty() ? b.bundles : 0, w.hidden, work);
         IncrementalCache* cache = nullptr;
         auto& c = workspace.incremental;
+        {
+        P57_SCOPE(forward_cache_setup);
         c.last = {};
         if (incremental_epoch && incremental_mode && !semantics.empty() && !b.semantics.count
                 && !(forward_options & neural_detailed_profile)
@@ -1160,6 +1183,7 @@ bool cards::detail::predict_embedded(const PolicyValueWeights& w, const PolicyVa
             c.entity_ids.resize(b.entities.count);
             cache=&c;
         }
+        }
         encode_board(w, b, states, semantic_pool, entities, semantics, workspace, decks, deck_relation_offset,
                      requirements, work, forward_options, pooling, mean_entity_groups, stack_context,cache);
     }
@@ -1169,7 +1193,7 @@ bool cards::detail::predict_embedded(const PolicyValueWeights& w, const PolicyVa
     Matrix actions(workspace.actions, b.actions.count, w.hidden, work);
     encode_actions(w, b, actions, semantic_pool, entities, semantics, workspace, work, forward_options, reuse_state,
                    argument_semantics, sparse_arguments);
-    const auto scale = std::sqrt(static_cast<double>(w.hidden));
+    const auto scale = [&] { P57_SCOPE(forward_output_setup); return std::sqrt(static_cast<double>(w.hidden)); }();
     const ReadRow value_head(w.value_head, w.hidden), policy_head(w.policy_head, w.hidden);
     if (!reuse_state) {
         P57_SCOPE(nn_value);
