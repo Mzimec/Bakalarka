@@ -729,10 +729,13 @@ struct EntityWorkspace {
 
     void reset(const EntityWidths& widths) {
         failure = LeafInferenceStatus::projection_rejected;
+        { P57_SCOPE(reset_entity_clear);
         state.clear();
         state.width = widths.globals;
         entities.clear();
         entities.width = widths.entity;
+        }
+        { P57_SCOPE(reset_entity_flags);
         const char* mask_mode = std::getenv("CARDS_ENTITY_MASK_MODE");
         const char* sparse_mode = std::getenv("CARDS_ENTITY_SPARSE_AUDIT");
         const char* direct_mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_DIRECT_SPARSE");
@@ -751,11 +754,15 @@ struct EntityWorkspace {
                           std::strcmp(mask_mode, "2") == 0)))) {
             entities.enable_nonzero_tracking();
         }
+        }
+        { P57_SCOPE(reset_relation_flags);
         relations.clear();
         relations.sparse_first = false;
         const char* relation_mode = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_TRACK");
         relations.track_sparse = relation_mode && std::strcmp(relation_mode, "1") == 0;
         relations.width = widths.relation;
+        }
+        { P57_SCOPE(reset_other);
         actions.clear();
         actions.width = action_width;
         clear_arguments();
@@ -764,6 +771,7 @@ struct EntityWorkspace {
         visible.clear();
         links.clear();
         checks.clear();
+        }
     }
 };
 
@@ -1174,6 +1182,7 @@ struct EntityEncoder {
         if (model.schema >= 3) encode_profiles(globals, reuse_decks);
         }
         P57_SCOPE(board_finalize);
+        { P57_SCOPE(finalize_materialize);
         if (entities.track_sparse && !entities.sparse_first) {
             const auto stride = entities.mask_stride();
             for (std::size_t r = 0; r < entities.owner.size(); ++r) {
@@ -1190,6 +1199,8 @@ struct EntityEncoder {
                 }
             }
         }
+        }
+        { P57_SCOPE(finalize_sparse_audit);
         const char* audit_mode = std::getenv("CARDS_ENTITY_SPARSE_AUDIT");
         if (audit_mode && std::strcmp(audit_mode, "1") == 0) {
             if (entities.sparse_rows.size() < entities.owner.size()) std::abort();
@@ -1206,6 +1217,8 @@ struct EntityEncoder {
                 if (next != features.size()) std::abort();
             }
         }
+        }
+        { P57_SCOPE(finalize_mask_audit);
         const char* mask_mode = std::getenv("CARDS_ENTITY_MASK_MODE");
         if (mask_mode && std::strcmp(mask_mode, "2") == 0) {
             const auto stride = entities.mask_stride();
@@ -1220,6 +1233,7 @@ struct EntityEncoder {
                     }
                 }
             }
+        }
         }
         return true;
     }
