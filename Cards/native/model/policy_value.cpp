@@ -1,3 +1,4 @@
+#include "arena_sparse_scope.hpp"
 /*!
  * @file policy_value.cpp
  * @brief Run the native pooled and entity policy-value forward passes.
@@ -569,8 +570,8 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         {
             P57_SCOPE(nn_entity);
             ForwardTimer timing(work, &NeuralForwardWork::entity, 1);
-            static const bool sparse_projection = [] {
-                const auto* mode = std::getenv("CARDS_ENTITY_SPARSE_PROJECTION");
+            const bool sparse_projection = [] {
+                const auto* mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_PROJECTION");
                 return mode && mode[0] == '1' && mode[1] == '\0';
             }();
             static const bool projection_audit = [] {
@@ -610,12 +611,15 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                     && workspace.entity_sparse_rows.size() == b.entities.count;
                 const auto build_key = [&]() {
                     if (direct) {
+                        const bool sample = CacheDiagnostic::enabled() && (cache_diagnostics[0].queries % 64 == 0);
+                        const auto start = sample ? CacheDiagnostic::Clock::now() : CacheDiagnostic::Clock::time_point{};
                         const std::span<const SparseRelationFeature> features = workspace.entity_sparse_rows[i];
                         hash = mix_key(mix_key(14695981039346656037ULL,bundle),0);
                         for (const auto& feature : features) {
                             hash = mix_key(hash,feature.column);
                             hash = mix_key(hash,std::bit_cast<std::uint64_t>(feature.value));
                         }
+                        if (sample) cache_diagnostics[0].key_ns += CacheDiagnostic::elapsed(start);
                         return features;
                     }
                     return masked
@@ -672,8 +676,8 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
         && (b.relations.count || !requirements.rows.empty());
     EndpointProjections endpoints(reuse_endpoints ? &workspace.relation_endpoints : nullptr,
                                   entities, entity_count, true, work, false);
-    static const bool sparse_context = [] {
-        const char* v = std::getenv("CARDS_RELATION_SPARSE_CONTEXT");
+    const bool sparse_context = [] {
+        const char* v = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_CONTEXT");
         return v && v[0] == '1' && v[1] == 0;
     }();
     static const bool context_audit = [] {
@@ -728,8 +732,8 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                 ForwardTimer timing(work, &NeuralForwardWork::relation, 1);
                 const auto compute = [&] {
                     if (reuse_endpoints) {
-                        static const bool sparse_projection = [] {
-                            const char* v = std::getenv("CARDS_RELATION_SPARSE_PROJECTION");
+                        const bool sparse_projection = [] {
+                            const char* v = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_PROJECTION");
                             return v && v[0] == '1' && v[1] == 0;
                         }();
                         static const bool projection_audit = [] {
@@ -765,8 +769,8 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                     } else embed_relation(scratch, w, b.relations, i, entities, entity_count);
                 };
                 if (cache && cache->mode == 2) {
-                    static const bool direct_relation = [] {
-                        const char* v = std::getenv("CARDS_RELATION_DIRECT_SPARSE");
+                    const bool direct_relation = [] {
+                        const char* v = cards::detail::arena_sparse::flag("CARDS_RELATION_DIRECT_SPARSE");
                         return v && v[0] == '1' && v[1] == 0;
                     }();
                     static const bool audit_relation = [] {
