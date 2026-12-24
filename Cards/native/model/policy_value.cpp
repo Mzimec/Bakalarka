@@ -735,6 +735,22 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
             throw std::out_of_range("incremental entity reference");
         return cache->entity_ids[static_cast<std::size_t>(ref)];
     };
+    static const bool hoist_relation_config = [] {
+        const char* v = std::getenv("CARDS_RELATION_HOIST_CONFIG");
+        return v && v[0] == '1' && v[1] == 0;
+    }();
+    const bool board_relation_available = workspace.relation_sparse_values == b.relations.values
+        && workspace.relation_sparse_rows.size() == b.relations.count;
+    const auto read_relation_sparse_projection = [] {
+        const char* v = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_PROJECTION");
+        return v && v[0] == '1' && v[1] == 0;
+    };
+    const bool board_relation_sparse_projection = hoist_relation_config && b.relations.count && read_relation_sparse_projection();
+    const auto read_relation_direct_relation = [] {
+        const char* v = cards::detail::arena_sparse::flag("CARDS_RELATION_DIRECT_SPARSE");
+        return v && v[0] == '1' && v[1] == 0;
+    };
+    const bool board_relation_direct_relation = hoist_relation_config && b.relations.count && read_relation_direct_relation();
     const auto add_relations = [&](std::size_t begin, std::size_t end) {
         for (auto i = begin; i < end; ++i) {
             {
@@ -742,17 +758,13 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                 ForwardTimer timing(work, &NeuralForwardWork::relation, 1);
                 const auto compute = [&] {
                     if (reuse_endpoints) {
-                        const bool sparse_projection = [] {
-                            const char* v = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_PROJECTION");
-                            return v && v[0] == '1' && v[1] == 0;
-                        }();
+                        const bool sparse_projection = hoist_relation_config ? board_relation_sparse_projection : read_relation_sparse_projection();
                         static const bool projection_audit = [] {
                             const char* v = std::getenv("CARDS_RELATION_PROJECTION_AUDIT");
                             return v && v[0] == '1' && v[1] == 0;
                         }();
                         const bool sparse = (sparse_projection || relation_only)
-                            && workspace.relation_sparse_values == b.relations.values
-                            && workspace.relation_sparse_rows.size() == b.relations.count;
+                            && board_relation_available;
                         if (sparse) {
                             encode_sparse(scratch, w.relation, workspace.relation_sparse_rows[i]);
                             if (projection_audit && !relation_only) {
@@ -779,16 +791,12 @@ void encode_board(const PolicyValueWeights& w, const PolicyValueBatch& b, Matrix
                     } else embed_relation(scratch, w, b.relations, i, entities, entity_count);
                 };
                 if (cache && cache->mode == 2) {
-                    const bool direct_relation = [] {
-                        const char* v = cards::detail::arena_sparse::flag("CARDS_RELATION_DIRECT_SPARSE");
-                        return v && v[0] == '1' && v[1] == 0;
-                    }();
+                    const bool direct_relation = hoist_relation_config ? board_relation_direct_relation : read_relation_direct_relation();
                     static const bool audit_relation = [] {
                         const char* v = std::getenv("CARDS_RELATION_KEY_AUDIT");
                         return v && v[0] == '1' && v[1] == 0;
                     }();
-                    const bool available = workspace.relation_sparse_values == b.relations.values
-                        && workspace.relation_sparse_rows.size() == b.relations.count;
+                    const bool available = board_relation_available;
                     const auto key = (direct_relation || relation_only) && available
                         ? std::span<const SparseRelationFeature>(workspace.relation_sparse_rows[i])
                         : sparse_key(*cache,row(b.relations,i));
