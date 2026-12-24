@@ -123,7 +123,7 @@ def main():
         stages = STAGES + VIEW_STAGES + NN_STAGES
         Work = work_type(stages, cache=True)
     if dll.cards_frontier_probe_size()!=c.sizeof(Work):
-        stages = STAGES + VIEW_STAGES + NN_STAGES + ['policy_inference', 'policy_workspace', 'policy_cache_lookup', 'policy_cache_input', 'policy_cache_action_input', 'policy_cache_hit', 'policy_cache_store', 'policy_chunk']
+        stages = STAGES + VIEW_STAGES + NN_STAGES + ['policy_inference', 'policy_workspace', 'policy_cache_lookup', 'policy_cache_input', 'policy_cache_action_input', 'policy_cache_hit', 'policy_cache_store', 'policy_chunk'] + ['policy_encoder_setup', 'policy_batch_view', 'policy_action_reset', 'policy_light_cache', 'policy_light_prefix']
         Work = work_type(stages, cache=True)
     if dll.cards_frontier_probe_size()!=c.sizeof(Work):
         raise RuntimeError("Frontier profiling ABI size differs")

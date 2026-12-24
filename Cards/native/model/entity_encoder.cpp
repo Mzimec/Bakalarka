@@ -2263,9 +2263,12 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
     const int cache_mode = !dense && !profile && !forward_work && !model.external_forward
         && !model.sparse_forward && !model.replay_visitor && cards_native_model_schema(&model) == 5
         ? model.feature_cache_mode : 0;
-    EntityEncoder encoder(model, position, viewer, knowledge, *workspace, dense, track_growth ? profile : nullptr,
+    auto encoder = [&]() {
+        P57_SCOPE(policy_encoder_setup);
+        return EntityEncoder(model, position, viewer, knowledge, *workspace, dense, track_growth ? profile : nullptr,
                           (projection_options & neural_sparse_arguments) != 0,
                           (forward_options & neural_detailed_profile) ? forward_work : nullptr, cache_mode);
+    }();
     const char* relation_first = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_FIRST");
     if (relation_first && std::strcmp(relation_first,"1")==0 && !dense
         && !model.external_forward && !model.sparse_forward && !model.replay_visitor && !cache_mode) {
@@ -2394,7 +2397,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
                              bool reuse_state, int mode, NeuralForwardWork* work, bool incremental = false) {
         P57_SCOPE(forward);
         MixedProjectionScope precision(model.storage.data(), model.packed_weights.data(), mode);
-        const auto batch = encoder.batch();
+        const auto batch = [&]() { P57_SCOPE(policy_batch_view); return encoder.batch(); }();
         prediction.relation_sparse_rows = workspace->prediction.relation_sparse_rows;
         prediction.relation_sparse_values = workspace->prediction.relation_sparse_values;
         return predict_embedded(model.weights, batch, model.semantic_embeddings, scores, &v,
@@ -2700,9 +2703,10 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
     for (std::size_t start = 0; start < menu.size(); start += action_chunk) {
         // The preflight already encoded this entire menu when it fits one chunk.
         if (!information_cache || !preflight_complete || menu.size()>action_chunk) {
-            encoder.actions.clear();
-            workspace->clear_arguments();
-            encoder.checks.resize(board_checks);
+            { P57_SCOPE(policy_action_reset);
+              encoder.actions.clear();
+              workspace->clear_arguments();
+              encoder.checks.resize(board_checks); }
             for (const auto move : menu.subspan(start, std::min(action_chunk, menu.size() - start))) {
                 if (!encoder.action(move)) return false;
                 if (search_work) ++search_work->encoded_actions;
@@ -2787,20 +2791,23 @@ bool PooledInference::predict_information(const PooledModel& model, const Priori
     // viewer/action prefix. Full verification always uses the original path.
     const char* light = std::getenv("CARDS_INFORMATION_CACHE_LIGHT");
     if (light && std::strcmp(light, "1") == 0 && !model.information_cache_verify) {
+        P57_SCOPE(policy_light_cache);
         const auto record = [&](std::size_t field) {
             model.information_cache_stats[field].fetch_add(1, std::memory_order_relaxed);
         };
         record(0);
-        const auto found = [&]{ P57_SCOPE(cache_lookup); return cache.entries.find(key); }();
+        const auto found = [&]{ P57_SCOPE(policy_cache_lookup); return cache.entries.find(key); }();
         const bool existing = found != cache.entries.end();
         if (existing && entity_workspace) {
             const auto& entry = found->second;
             ExactInferenceInput prefix;
-            prefix.compare(entry.input);
-            prefix.add(viewer);
-            prefix.add(canonical_actions.size());
-            for (auto k : canonical_actions) prefix.i32(k);
+            { P57_SCOPE(policy_light_prefix);
+              prefix.compare(entry.input);
+              prefix.add(viewer);
+              prefix.add(canonical_actions.size());
+              for (auto k : canonical_actions) prefix.i32(k); }
             if (prefix.complete() && entry.logits.size() == menu.size()) {
+                P57_SCOPE(policy_cache_hit);
                 logits = entry.logits;
                 value = entry.value;
                 entity_workspace->prediction.states.clear();
@@ -2813,6 +2820,7 @@ bool PooledInference::predict_information(const PooledModel& model, const Priori
         }
         if (!predict_entities_impl(model,position,viewer,knowledge,menu,logits,value,history,entity_workspace,
                 false,nullptr,false,nullptr,nullptr,neural_default_forward)) return false;
+        P57_SCOPE(policy_cache_store);
         if (existing) return true;
         if (cache.saturated) { record(4); return true; }
         if (!std::isfinite(value) || std::abs(value)>1.
