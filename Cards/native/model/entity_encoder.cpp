@@ -1,4 +1,56 @@
 #include "arena_sparse_scope.hpp"
+#include <cstdlib>
+#include <string>
+
+namespace {
+inline bool p65f2c2_enabled() {
+    static const bool enabled = [] { const char* p = std::getenv("CARDS_CACHED_ARENA_FLAGS"); return p && p[0]=='1' && p[1]=='\0'; }();
+    return enabled;
+}
+inline const char* p65f2c2_cards_entity_direct_sparse() {
+    if (!p65f2c2_enabled() || cards::detail::arena_sparse::candidate != nullptr)
+        return cards::detail::arena_sparse::flag("CARDS_ENTITY_DIRECT_SPARSE");
+    struct Saved { bool present; std::string value; };
+    static const Saved saved = [] { const char* p = cards::detail::arena_sparse::flag("CARDS_ENTITY_DIRECT_SPARSE"); return Saved{p != nullptr, p ? p : ""}; }();
+    return saved.present ? saved.value.c_str() : nullptr;
+}
+inline const char* p65f2c2_cards_entity_sparse_first() {
+    if (!p65f2c2_enabled() || cards::detail::arena_sparse::candidate != nullptr)
+        return cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_FIRST");
+    struct Saved { bool present; std::string value; };
+    static const Saved saved = [] { const char* p = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_FIRST"); return Saved{p != nullptr, p ? p : ""}; }();
+    return saved.present ? saved.value.c_str() : nullptr;
+}
+inline const char* p65f2c2_cards_entity_sparse_only_input() {
+    if (!p65f2c2_enabled() || cards::detail::arena_sparse::candidate != nullptr)
+        return cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_ONLY_INPUT");
+    struct Saved { bool present; std::string value; };
+    static const Saved saved = [] { const char* p = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_ONLY_INPUT"); return Saved{p != nullptr, p ? p : ""}; }();
+    return saved.present ? saved.value.c_str() : nullptr;
+}
+inline const char* p65f2c2_cards_entity_sparse_reserve() {
+    if (!p65f2c2_enabled() || cards::detail::arena_sparse::candidate != nullptr)
+        return cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_RESERVE");
+    struct Saved { bool present; std::string value; };
+    static const Saved saved = [] { const char* p = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_RESERVE"); return Saved{p != nullptr, p ? p : ""}; }();
+    return saved.present ? saved.value.c_str() : nullptr;
+}
+inline const char* p65f2c2_cards_relation_sparse_first() {
+    if (!p65f2c2_enabled() || cards::detail::arena_sparse::candidate != nullptr)
+        return cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_FIRST");
+    struct Saved { bool present; std::string value; };
+    static const Saved saved = [] { const char* p = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_FIRST"); return Saved{p != nullptr, p ? p : ""}; }();
+    return saved.present ? saved.value.c_str() : nullptr;
+}
+inline const char* p65f2c2_cards_relation_sparse_track() {
+    if (!p65f2c2_enabled() || cards::detail::arena_sparse::candidate != nullptr)
+        return cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_TRACK");
+    struct Saved { bool present; std::string value; };
+    static const Saved saved = [] { const char* p = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_TRACK"); return Saved{p != nullptr, p ? p : ""}; }();
+    return saved.present ? saved.value.c_str() : nullptr;
+}
+}
+
 #include "../ai/frontier_profile.hpp"
 /*!
  * @file entity_encoder.cpp
@@ -386,7 +438,7 @@ struct Rows {
             sparse_row.clear();
             // P63c6: reserve once per retained row, only in the experimental mode.
             const bool reserve_sparse = [] {
-                const char* mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_RESERVE");
+                const char* mode = p65f2c2_cards_entity_sparse_reserve();
                 return mode && std::strcmp(mode, "1") == 0;
             }();
             if (sparse_first && reserve_sparse && sparse_row.capacity() < 32)
@@ -786,12 +838,12 @@ struct EntityWorkspace {
         { P57_SCOPE(reset_entity_flags);
         const char* mask_mode = p65f2c_cards_entity_mask_mode();
         const char* sparse_mode = p65f2c_cards_entity_sparse_audit();
-        const char* direct_mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_DIRECT_SPARSE");
+        const char* direct_mode = p65f2c2_cards_entity_direct_sparse();
         entities.track_sparse = (sparse_mode && std::strcmp(sparse_mode, "1") == 0)
             || (direct_mode && std::strcmp(direct_mode, "1") == 0);
         entities.track_nonzero = false;
-        const char* first_mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_FIRST");
-        const char* only_mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_ONLY_INPUT");
+        const char* first_mode = p65f2c2_cards_entity_sparse_first();
+        const char* only_mode = p65f2c2_cards_entity_sparse_only_input();
         entities.sparse_first = first_mode && std::strcmp(first_mode, "1") == 0;
         if (entities.sparse_first && (!direct_mode || std::strcmp(direct_mode, "1") != 0 ||
                 !only_mode || std::strcmp(only_mode, "1") != 0 ||
@@ -806,7 +858,7 @@ struct EntityWorkspace {
         { P57_SCOPE(reset_relation_flags);
         relations.clear();
         relations.sparse_first = false;
-        const char* relation_mode = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_TRACK");
+        const char* relation_mode = p65f2c2_cards_relation_sparse_track();
         relations.track_sparse = relation_mode && std::strcmp(relation_mode, "1") == 0;
         relations.width = widths.relation;
         }
@@ -2217,7 +2269,7 @@ struct EntityEncoder {
     PolicyValueBatch batch() const {
         workspace.prediction.entity_masks = entities.nonzero_masks;
         workspace.prediction.entity_mask_values = entities.values.data();
-        const char* direct_mode = cards::detail::arena_sparse::flag("CARDS_ENTITY_DIRECT_SPARSE");
+        const char* direct_mode = p65f2c2_cards_entity_direct_sparse();
         workspace.prediction.entity_sparse_rows = direct_mode && std::strcmp(direct_mode, "1") == 0
             ? std::span<const std::vector<SparseRelationFeature>>(entities.sparse_rows).first(entities.owner.size())
             : std::span<const std::vector<SparseRelationFeature>>{};
@@ -2229,7 +2281,7 @@ struct EntityEncoder {
         const auto bundles = legacy_bundle_count + (model.dynamic_decks ? std::size(ability_semantic_bundles) : 0)
             + (model.identity_semantics ? identity_count : 0);
         auto entity_view = entities.view();
-        const char* sparse_only = cards::detail::arena_sparse::flag("CARDS_ENTITY_SPARSE_ONLY_INPUT");
+        const char* sparse_only = p65f2c2_cards_entity_sparse_only_input();
         if (sparse_only && std::strcmp(sparse_only, "1") == 0) {
             if (!direct_mode || std::strcmp(direct_mode, "1") != 0)
                 throw std::invalid_argument("sparse-only input requires direct sparse rows");
@@ -2346,7 +2398,7 @@ static bool predict_entities_impl(const PooledModel& model, const PriorityPositi
                           (projection_options & neural_sparse_arguments) != 0,
                           (forward_options & neural_detailed_profile) ? forward_work : nullptr, cache_mode);
     }();
-    const char* relation_first = cards::detail::arena_sparse::flag("CARDS_RELATION_SPARSE_FIRST");
+    const char* relation_first = p65f2c2_cards_relation_sparse_first();
     if (relation_first && std::strcmp(relation_first,"1")==0 && !dense
         && !model.external_forward && !model.sparse_forward && !model.replay_visitor && !cache_mode) {
         encoder.relations.sparse_first = true;
