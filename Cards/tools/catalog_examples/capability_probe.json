@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "batch": "synthetic capability screening (includes intentional blockers)",
+  "cards": [
+    {
+      "id": "capability_fixed",
+      "name": "Capability Fixed",
+      "kind": "CREATURE",
+      "mana": "{2}{G}",
+      "power": 2,
+      "toughness": 3,
+      "subtypes": ["ELF"],
+      "keywords": ["reach"]
+    },
+    {
+      "id": "capability_rule_only",
+      "name": "Capability Rule Only",
+      "kind": "SORCERY",
+      "mana": "{3}{W}",
+      "modes": [
+        {"label": "Choose reset", "program": {"commands": [{"op": "DESTROY_ALL_CREATURES"}]}},
+        {"label": "Choose a draw", "program": {"commands": [{"op": "DRAW", "amount": 1}]}}
+      ]
+    },
+    {
+      "id": "capability_bad_kind",
+      "name": "Capability Bad Kind",
+      "kind": "LAND",
+      "mana": "{0}"
+    },
+    {
+      "id": "capability_bad_operation",
+      "name": "Capability Bad Operation",
+      "kind": "SORCERY",
+      "mana": "{2}{G}",
+      "program": {"commands": [{"op": "SYNTHETIC_UNSUPPORTED_OPERATION"}]}
+    },
+    {
+      "id": "capability_bad_keyword",
+      "name": "Capability Bad Keyword",
+      "kind": "CREATURE",
+      "mana": "{1}{G}",
+      "power": 2,
+      "toughness": 2,
+      "keywords": ["synthetic unsupported keyword"]
+    }
+  ]
+}

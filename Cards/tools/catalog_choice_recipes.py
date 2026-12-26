@@ -129,12 +129,18 @@ def collect_samples(rule, gen, request, builder, source, action_type, policy):
     return [(mode, found[mode][1], x_roles) for mode in sorted(found)]
 
 
+def supports_entity_choices(rule):
+    """Static choice subset only; actual menu/feature witnesses are separate."""
+    return not getattr(rule, "modes", ()) or all(
+        len(mode.program.commands) == 1
+        and mode.program.commands[0].op.name in ("DRAW", "GAIN_LIFE", "DAMAGE")
+        for mode in rule.modes)
+
+
 def generate(gen, rules):
     """Extend the reference generator while retaining its shared bundle pools."""
     for rule in rules:
-        if rule.modes and any(len(mode.program.commands) != 1
-                              or mode.program.commands[0].op.name not in ("DRAW", "GAIN_LIFE", "DAMAGE")
-                              for mode in rule.modes):
+        if not supports_entity_choices(rule):
             raise ValueError(f"{rule.name}: entity choices currently require single draw/life/damage modes")
     original = gen.compile_actions
 

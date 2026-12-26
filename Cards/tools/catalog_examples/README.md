@@ -129,3 +129,32 @@ with subtype ID 65. It checks strict rejection, byte-identical extended
 baseline regeneration, explicit unknown-category encoding, per-card loss,
 preserved known membership masks and native compile-time membership, then
 runs native build and CTest. No live catalog is installed.
+
+### Capability inventory and batch screening (C10)
+
+`catalog_capabilities.py` inventories the authored input subset, the Python
+rule IR, the native operation/target/event enums, keyword mappings and neural
+subtype vocabulary separately. An enum name existing in the native engine
+does not by itself mean it is authorable or neural-ready.
+
+Pass one or more `--definitions` files in catalog order. Each card is screened
+using the current authored decoder, native rule declaration compiler and Python
+definition constructor. File-level errors and the first blocking failure per
+card are collected without aborting the rest of the batch. Duplicate IDs/names
+are checked across batches against the base and reference catalog. No card is
+installed or run. Structured demand counts group mechanics on both blocked and
+candidate cards; descriptions and free-form rules text are never interpreted.
+
+A `rule_candidate` is **not** a tested playable card: full staging, action
+recipe generation, native build and runtime semantics are still required.
+Choice flags indicate the static subset, not a proof of legal menu witnesses.
+The global projection flag is required when the reference enum is extended,
+even when a specific card uses only known subtypes. Review the per-card
+projection loss separately. Use `--fail-on-blocked` for CI exit status; without
+it a completed screening report succeeds even when some requests are blocked.
+
+For the synthetic smoke screen pass `probe.json`, `choice_probe.json`, and
+`capability_probe.json` in that order. Expect nine cards: six rule candidates
+(three fixed, two entity-choice, one rules-only) and three intentional
+blockers (unsupported kind, operation and native keyword). The inventory
+can also be generated without any definition inputs.
