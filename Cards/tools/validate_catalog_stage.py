@@ -1,0 +1,123 @@
+"""Build and test a staged catalog without changing the live native sources."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+from build_catalogs import FILES, digest, read_catalogs
+
+
+PROBE_IDS = ("catalog_probe_creature", "catalog_probe_program")
+
+
+def verify_stage(stage: Path, native: Path) -> dict:
+    report = json.loads((stage / "summary.json").read_text(encoding="utf-8-sig"))
+    if report.get("status") != "passed":
+        raise ValueError("catalog staging did not pass")
+    staged = read_catalogs(stage / "generated")
+    baseline = read_catalogs(native / "generated")
+    for filename in FILES:
+        item = report["files"][filename]
+        if digest(staged[filename]) != item["generated_sha256"]:
+            raise ValueError(f"staged hash mismatch: {filename}")
+        if digest(baseline[filename]) != item["baseline_sha256"]:
+            raise ValueError(f"live baseline changed: {filename}")
+    return report
+
+
+def copy_native(native: Path, stage: Path, target: Path) -> None:
+    target.mkdir()
+    shutil.copy2(native / "CMakeLists.txt", target / "CMakeLists.txt")
+    for name in ("api", "engine", "rules", "ai", "model", "checks", "cli"):
+        shutil.copytree(native / name, target / name,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    (target / "generated").mkdir()
+    for name in FILES:
+        shutil.copy2(stage / "generated" / name, target / "generated" / name)
+
+
+def run(command: list[str], output: Path, steps: dict, label: str) -> None:
+    log = output / (label + ".log")
+    start = time.perf_counter()
+    print(f"{label}: {' '.join(command)}", flush=True)
+    with log.open("w", encoding="utf-8") as stream:
+        result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=False)
+    steps[label] = {"exit_code": result.returncode, "seconds": time.perf_counter() - start,
+                    "log": str(log)}
+    if result.returncode:
+        raise ValueError(f"{label} failed; see {log}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", type=Path, required=True)
+    parser.add_argument("--native-root", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "native")
+    parser.add_argument("--config", default="Release")
+    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--generator", help="Optional CMake generator name")
+    parser.add_argument("--probe", action="store_true", help="Run the C02 synthetic behavior fixture")
+    args = parser.parse_args()
+    stage, native = args.stage.resolve(), args.native_root.resolve()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if not stage.is_dir() or stage == native or native in stage.parents:
+        parser.error("stage must be a separate existing artifact directory")
+    output = stage / "validation"
+    if output.exists():
+        parser.error("validation directory exists; rename it before retrying")
+    output.mkdir()
+    report = {"status": "failed", "stage": str(stage), "config": args.config,
+              "native_build": "not_run", "ctest": "not_run",
+              "runtime_semantics": "not_validated", "steps": {}}
+    try:
+        staged = verify_stage(stage, native)
+        report["catalog_stage"] = staged
+        source, build = output / "native", output / "build"
+        copy_native(native, stage, source)
+        if args.probe:
+            if tuple(row["id"] for row in staged["overlay"]) != PROBE_IDS:
+                raise ValueError("--probe requires exactly the C02 synthetic overlay")
+            shutil.copy2(Path(__file__).with_name("catalog_examples") / "probe_test.cpp",
+                         source / "checks/catalog_probe_test.cpp")
+            with (source / "CMakeLists.txt").open("a", encoding="utf-8") as stream:
+                stream.write("""
+add_executable(cards_catalog_probe_test checks/catalog_probe_test.cpp)
+target_link_libraries(cards_catalog_probe_test PRIVATE cards_priority)
+if(MSVC)
+    target_link_options(cards_catalog_probe_test PRIVATE /STACK:33554432)
+endif()
+add_test(NAME cards_catalog_probe_test COMMAND cards_catalog_probe_test)
+""")
+        configure = ["cmake", "-S", str(source), "-B", str(build),
+                     "-DBUILD_TESTING=ON", f"-DCMAKE_BUILD_TYPE={args.config}"]
+        if args.generator:
+            configure += ["-G", args.generator]
+        run(configure, output, report["steps"], "configure")
+        run(["cmake", "--build", str(build), "--config", args.config,
+             "--parallel", str(args.jobs)], output, report["steps"], "build")
+        report["native_build"] = "passed"
+        run(["ctest", "--test-dir", str(build), "-C", args.config, "--output-on-failure"],
+            output, report["steps"], "ctest")
+        report["ctest"] = "passed"
+        if args.probe:
+            report["runtime_semantics"] = "synthetic_probe_passed"
+        # Ensure nothing overwrote the staged or live generated files.
+        verify_stage(stage, native)
+        report["status"] = "passed"
+    except (OSError, ValueError, KeyError) as error:
+        report["error"] = str(error)
+        print(error, file=sys.stderr)
+    finally:
+        (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(output / "summary.json")
+    return 0 if report["status"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
