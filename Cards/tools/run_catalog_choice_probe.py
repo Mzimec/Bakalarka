@@ -13,6 +13,7 @@ def main():
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--entity-choices", action="store_true", help="Run C07 entity feature validation")
     args = parser.parse_args()
     output, reference = args.output.resolve(), args.reference.resolve()
     tools = Path(__file__).resolve().parent
@@ -43,10 +44,19 @@ def main():
             raise ValueError("strict rejection staged a catalog")
         report["strict_neural_gate"] = "passed"
         stage = output / "stage"
-        run("stage", [*build, "--definitions", str(definitions), "--output", str(stage), "--allow-rules-only"])
+        mode = "--allow-entity-choices" if args.entity_choices else "--allow-rules-only"
+        run("stage", [*build, "--definitions", str(definitions), "--output", str(stage), mode])
         report["catalog_stage"] = json.loads((stage / "summary.json").read_text(encoding="utf-8"))
+        if args.entity_choices:
+            from run_catalog_capacity_probe import width_contract
+            native = tools.parent / "native"
+            report["model_dimensions_unchanged"] = (
+                width_contract(native, stage / "generated") == width_contract(native, native / "generated"))
+            if not report["model_dimensions_unchanged"]:
+                raise ValueError("entity choice stage changed model dimensions")
+        fixture = "--entity-choice-probe" if args.entity_choices else "--choice-probe"
         run("native", [sys.executable, str(tools / "validate_catalog_stage.py"), "--stage", str(stage),
-                       "--jobs", str(args.jobs), "--choice-probe"])
+                       "--jobs", str(args.jobs), fixture])
         report["native_validation"] = json.loads((stage / "validation/summary.json").read_text(encoding="utf-8"))
         report["status"] = "passed"
     except (OSError, ValueError, KeyError) as error:

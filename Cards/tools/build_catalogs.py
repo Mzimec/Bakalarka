@@ -213,15 +213,17 @@ def native_subtype_names(native: Path) -> list[str]:
 
 
 def check_overlay_recipes(catalogs: dict[str, str], overlay: list[dict], *,
-                          allow_rules_only=False) -> None:
+                          allow_rules_only=False, allow_entity_choices=False) -> None:
     """Check that the fixed-plan overlay has nonempty generated action recipes."""
     if not overlay:
         return
     labels = [card["name"] for card in overlay]
     dynamic = [card["name"] for card in overlay if card.get("requires_dynamic_recipe")]
-    if dynamic and not allow_rules_only:
+    if dynamic and not (allow_rules_only or allow_entity_choices):
         raise ValueError("dynamic action recipes are not neural-ready: " + ", ".join(dynamic)
                          + "; use --allow-rules-only for isolated rules testing")
+    if allow_entity_choices and dynamic:
+        check_choice_recipes(catalogs["entity_catalog.inc"], overlay)
     fixed = [label for label in labels if label not in dynamic]
     ids = [card["id"] for card in overlay]
     if names(catalogs["encoder_catalog.inc"])[-len(labels):] != labels or shared_ids(
@@ -249,6 +251,27 @@ def check_overlay_recipes(catalogs: dict[str, str], overlay: list[dict], *,
                     for label in dynamic:
                         if not re.fullmatch(r"\{\s*\}\s*,", rows.get(label, "")):
                             raise ValueError(f"{filename}:{table} unexpected dynamic recipe for {label!r}")
+
+
+def check_choice_recipes(source, overlay):
+    expected = [(card["id"], mode, "false" if card["choice_modes"] else "true")
+                for card in overlay if card.get("requires_dynamic_recipe")
+                for mode in (range(1, card["choice_modes"] + 1) if card["choice_modes"] else (0,))]
+    if not expected or "#define CARDS_AUTHORED_CHOICE_RECIPES 1" not in source:
+        raise ValueError("missing authored entity choice table")
+    for schema in (2, 3, 4):
+        rows = array_body(source, f"choice_v{schema}").splitlines()
+        actual = []
+        for row in rows:
+            match = re.match(r"^\s*\{CardKind::(\w+), (\d+), (true|false), ([0-3]), \{true,", row)
+            if not match:
+                raise ValueError(f"invalid choice recipe in schema {schema}")
+            key, mode, variable, roles = match.groups()
+            if (variable == "true") != (int(roles) != 0):
+                raise ValueError(f"invalid X role mask in schema {schema}")
+            actual.append((key, int(mode), variable))
+        if actual != expected:
+            raise ValueError(f"incomplete or reordered choice recipes in schema {schema}")
 
 
 # Start a fresh interpreter to avoid importing native modules from this branch
@@ -285,7 +308,7 @@ if manifest["native_subtypes"]:
         subtype: subtype.name.lower() for subtype in CardSubtype if subtype.name.lower() in allowed
     }
 from native.tools.catalog.generate_encoder_catalog import catalog
-from native.tools.catalog.generate_entity_catalog import catalogue
+from native.tools.catalog import generate_entity_catalog as entity_generator
 
 def write(name, content):
     (output / name).write_text(content, encoding="utf-8", newline="\n")
@@ -295,7 +318,15 @@ for name, content in generated_files().items():
         raise ValueError("unexpected rule generator output: " + name)
     write(name, content)
 write("encoder_catalog.inc", "\n".join(catalog()) + "\n")
-write("entity_catalog.inc", "\n".join(catalogue()) + "\n")
+if manifest.get("entity_choices") and any(card.get("requires_dynamic_recipe") for card in overlay):
+    from game.cards.rule_catalog import RULE_CARDS
+    ids = {card["id"] for card in overlay if card.get("requires_dynamic_recipe")}
+    rules = [rule for rule in RULE_CARDS if rule.id in ids]
+    choices = runpy.run_path(str(bundles.with_name("catalog_choice_recipes.py")), run_name="catalog_choice_recipes")
+    entity_lines = choices["generate"](entity_generator, rules)
+else:
+    entity_lines = entity_generator.catalogue()
+write("entity_catalog.inc", "\n".join(entity_lines) + "\n")
 module = runpy.run_path(str(bundles), run_name="catalog_build_bundles")
 write("ability_bundles.inc", "\n".join(module["catalogue"]()) + "\n")
 write("overlay.json", json.dumps(overlay, indent=2) + "\n")
@@ -304,7 +335,7 @@ write("overlay.json", json.dumps(overlay, indent=2) + "\n")
 
 def compile_reference(reference: Path, bundles: Path, output: Path, *,
                       definitions=(), reserved_ids=(), reserved_names=(),
-                      native_subtypes=()) -> list[dict]:
+                      native_subtypes=(), entity_choices=False) -> list[dict]:
     for name in ("generate_rule_catalog.py", "generate_encoder_catalog.py",
                  "generate_entity_catalog.py"):
         if not (reference / "native/tools/catalog" / name).is_file():
@@ -314,6 +345,7 @@ def compile_reference(reference: Path, bundles: Path, output: Path, *,
         "reserved_ids": list(reserved_ids),
         "reserved_names": list(reserved_names),
         "native_subtypes": list(native_subtypes),
+        "entity_choices": entity_choices,
     })
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", WORKER, str(reference), str(bundles), str(output), manifest],
@@ -337,9 +369,12 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True,
                         help="New artifact directory; live catalogs are never changed")
     parser.add_argument("--definitions", type=Path, action="append", default=[],
-                        help="Authored schema-1 JSON batch; repeat in stable catalog order")
-    parser.add_argument("--allow-rules-only", action="store_true",
+                        help="Authored schema-1/2 JSON batch; repeat in stable catalog order")
+    choices = parser.add_mutually_exclusive_group()
+    choices.add_argument("--allow-rules-only", action="store_true",
                         help="Stage dynamic-rule definitions for isolated native testing, not neural search")
+    choices.add_argument("--allow-entity-choices", action="store_true",
+                        help="Stage authored X/modal recipes for entity models only (not pooled schema 1)")
     parser.add_argument("--check", action="store_true",
                         help="Require all five regenerated files to equal the baseline")
     args = parser.parse_args()
@@ -381,15 +416,19 @@ def main() -> int:
                 reference, bundles, temporary, definitions=definitions,
                 reserved_ids=reserved_ids, reserved_names=reserved_names,
                 native_subtypes=subtypes if definitions else (),
+                entity_choices=args.allow_entity_choices,
             )
             new = read_catalogs(temporary)
             report.update(audit(old, new))
             dynamic = [card["name"] for card in report["overlay"] if card.get("requires_dynamic_recipe")]
-            report["rules_only_definitions"] = dynamic
+            report["rules_only_definitions"] = dynamic if not args.allow_entity_choices else []
+            report["entity_only_definitions"] = dynamic if args.allow_entity_choices else []
             report["overlay_neural_ready"] = not dynamic
-            check_overlay_recipes(new, report["overlay"], allow_rules_only=args.allow_rules_only)
+            check_overlay_recipes(new, report["overlay"], allow_rules_only=args.allow_rules_only,
+                                  allow_entity_choices=args.allow_entity_choices)
+            report["overlay_entity_ready"] = not dynamic or args.allow_entity_choices
             if definitions:
-                report["overlay_action_recipes"] = "rules_only" if dynamic else "passed"
+                report["overlay_action_recipes"] = ("entity_only" if args.allow_entity_choices else "rules_only") if dynamic else "passed"
             changed = [name for name in FILES if report["files"][name]["changed"]]
             if args.check and changed:
                 raise ValueError("baseline differs: " + ", ".join(changed))

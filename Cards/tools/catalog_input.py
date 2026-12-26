@@ -335,6 +335,7 @@ def install(paths, *, reserved_ids=(), reserved_names=()):
     return [
         {"id": card.id, "name": card.name, "kind": card.kind.name,
          "has_activation": bool(card.activations), "has_trigger": bool(card.triggers),
-         **({"requires_dynamic_recipe": True} if "{X}" in card.mana or getattr(card, "modes", ()) else {})}
+         **({"requires_dynamic_recipe": True, "choice_modes": len(getattr(card, "modes", ()))}
+            if "{X}" in card.mana or getattr(card, "modes", ()) else {})}
         for card in cards
     ]

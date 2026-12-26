@@ -72,3 +72,18 @@ The compiler rejects this overlay by default. For diagnostic purposes only,
 `overlay_neural_ready: false` and `rules_only_definitions` in the report.
 Do not install these staged catalogs in production neural experiments.
 Schema 1 remains accepted unchanged.
+
+### Entity choice recipes (C07)
+
+Use `run_catalog_choice_probe.py --entity-choices` to compile the authored
+X/choose-one synthetic batch via the existing reference entity projector, then
+test schema-5 full legal menus, numeric X arguments, chosen-mode semantic
+bundles and stack features. The compiler deliberately requires
+`--allow-entity-choices` to generate these recipes. Schema 1 pooled and
+identity-only models are not supported for these actions; normal staging still
+rejects them. The subset is a single variable damage command or fixed-cost
+single-command draw, life gain or damage modes. Other modes, combinations,
+payment forms and drafted targets are not enabled. Existing fixed recipes use
+the original indexed path. Model widths are unchanged, but generated bundle
+indices may change with catalog content; regenerate data and model embeddings
+together. The fixture checks structural semantics, not learned policy strength.

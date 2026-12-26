@@ -158,6 +158,13 @@ struct EntityActionTemplate {
     Range effects;
     bool has_mana;
 };
+struct ChoiceActionTemplate {
+    CardKind definition;
+    int mode;
+    bool variable;
+    unsigned x_roles;
+    EntityActionTemplate recipe;
+};
 struct ArgumentTemplate { int role, group, order, selector, semantics; };
 enum SignalSubject { any_subject, source_subject, another_subject, controlled_subject,
                      another_controlled_subject, created_subject, controller_subject,
@@ -210,6 +217,25 @@ struct TacticalEffect {
 };
 #include "generated/entity_catalog.inc"
 #include "generated/ability_bundles.inc"
+
+// Generated only for explicitly enabled authored choice definitions.
+// Ordinary casts keep the direct indexed static recipe path.
+const ChoiceActionTemplate* authored_choice(int schema, int definition, int key) noexcept {
+#ifdef CARDS_AUTHORED_CHOICE_RECIPES
+    const auto table = schema == 2 ? std::span<const ChoiceActionTemplate>(choice_v2)
+        : schema == 3 ? std::span<const ChoiceActionTemplate>(choice_v3)
+        : std::span<const ChoiceActionTemplate>(choice_v4);
+    if (key < 0 || cards::payment_form(cards::cast_payment(key)) != 0) return nullptr;
+    for (const auto& entry : table) {
+        if (static_cast<int>(entry.definition) == definition && entry.mode == cards::cast_mode(key)
+                && (entry.variable || cards::cast_payment(key) == 0)) return &entry;
+    }
+#else
+    (void)schema; (void)definition; (void)key;
+#endif
+    return nullptr;
+}
+
 static_assert(std::size(cards_v2) == static_cast<int>(CardKind::count));
 static_assert(std::size(cards_v3) == std::size(cards_v2) && std::size(cards_v4) == std::size(cards_v2));
 static_assert(std::size(ability_groups) == std::size(cards_v4));
@@ -1271,9 +1297,21 @@ struct EntityEncoder {
             const auto kind = stack_kind(packed);
             const int definition = p.definition_id(source);
             int bundle = unknown_semantics;
+            const EntityActionTemplate* spell_recipe = nullptr;
             if (definition && entity(source) >= 0) {
-                if (kind == StackKind::spell) bundle = spell_entities[model.schema - 2][definition].stack_semantics;
-                else if (kind == StackKind::activated) bundle = activation_entities[model.schema - 2][definition].stack_semantics;
+                if (kind == StackKind::spell) {
+                    spell_recipe = &spell_entities[model.schema - 2][definition];
+                    if (!spell_recipe->supported && p.layout.stores_sources()) {
+                        const int key = f[p.layout.stack_sources + i];
+                        if (const auto* choice = authored_choice(model.schema, definition, key)) {
+                            spell_recipe = &choice->recipe;
+                            // Existing chosen-X numeric card feature (node column 16).
+                            if (choice->variable) entities.set_feature(entity(source), 16,
+                                norm_integer(cards::payment_x(key)));
+                        }
+                    }
+                    bundle = spell_recipe->stack_semantics;
+                } else if (kind == StackKind::activated) bundle = activation_entities[model.schema - 2][definition].stack_semantics;
                 else {
                     const auto& entry = card_entities[model.schema - 2][definition];
                     const auto ability = stack_ability(packed);
@@ -1292,8 +1330,9 @@ struct EntityEncoder {
             }
             const int second = p.layout.stores_second_targets() ? (f[p.layout.stack_second + i] & target_mask) - 1 : -1;
             const std::array targets{unpack_target(packed), second};
-            const auto order = kind == StackKind::spell && definition ? spell_entities[model.schema - 2][definition].stack_targets
-                                                                     : std::array{0, 1};
+            const auto order = spell_recipe ? spell_recipe->stack_targets
+                : kind == StackKind::spell && definition ? spell_entities[model.schema - 2][definition].stack_targets
+                                                        : std::array{0, 1};
             int ordinal = 0;
             for (const int selector : order) {
                 if (selector >= 0 && entity(targets[selector]) >= 0) relation(stack_target_column, from, entity(targets[selector]), ordinal++);
@@ -1935,13 +1974,14 @@ struct EntityEncoder {
         }
     }
 
-    void argument(int owner, int kind, int role, int group, int order, int to = -1, int bundle = 0) {
+    void argument(int owner, int kind, int role, int group, int order, int to = -1, int bundle = 0, int value = 0) {
         emit_argument(owner, -1, to, bundle, -1, [&](const auto& write) {
             write(kind, one);
             write(4 + role, one);
             write(7, norm_integer(group));
             write(8, norm_integer(order));
             write(9, one);
+            if (value) write(10, norm_integer(value));
         });
     }
 
@@ -2267,9 +2307,22 @@ struct EntityEncoder {
         const int card_kind = p.definition_id(move.card);
         const bool mana_move = kind == ActionKind::tap_mana || (kind == ActionKind::activate
             && p.definition(move.card).activations[cards::activation_index(move.ability)].mana);
-        const auto& recipe = mana_move ? mana_entities[schema_index][card_kind][cards::activation_index(move.ability)]
-            : (kind == ActionKind::cast ? spell_entities : activation_entities)[schema_index][card_kind];
-        if (!recipe.supported || (!mana_move && move.ability != 0)) return false;
+        const auto* selected = &(mana_move ? mana_entities[schema_index][card_kind][cards::activation_index(move.ability)]
+            : (kind == ActionKind::cast ? spell_entities : activation_entities)[schema_index][card_kind]);
+        int chosen_x = 0;
+        unsigned x_roles = 0;
+        if (!selected->supported || (!mana_move && move.ability != 0)) {
+            if (kind != ActionKind::cast || model.identity_semantics
+                    || !p.definition(move.card).accepts_cast(move.ability)) return false;
+            const auto* choice = authored_choice(model.schema, card_kind, move.ability);
+            if (!choice || !choice->recipe.supported) return false;
+            selected = &choice->recipe;
+            if (choice->variable) {
+                chosen_x = cards::payment_x(move.ability);
+                x_roles = choice->x_roles;
+            }
+        }
+        const auto& recipe = *selected;
         auto row = actions.append(0, entity(move.card), -1, card_bundle(model, card_kind, recipe.semantics));
         row[mana_move ? 1 : 0] = 1.;
         row[21] = mana_move ? 0. : 1.;
@@ -2286,7 +2339,7 @@ struct EntityEncoder {
         }
         for (int i = 0; i < static_cast<int>(row[23]); ++i) argument(owner, 1, 0, 0, i, entity(sources[i]));
         for (int role = 0; role < 2; ++role) {
-            for (int i = 0; i < recipe.x_counts[role]; ++i) argument(owner, 2, role, i, 0);
+            for (int i = 0; i < recipe.x_counts[role]; ++i) argument(owner, 2, role, i, 0, -1, 0, x_roles & (1u << role) ? chosen_x : 0);
         }
         if (model.schema == 4 && model.live_features) action_tactics(owner, move, &recipe, row,
             std::span(sources).first(static_cast<std::size_t>(row[23])));
