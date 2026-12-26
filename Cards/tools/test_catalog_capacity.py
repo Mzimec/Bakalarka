@@ -4,6 +4,7 @@ from pathlib import Path
 import unittest
 
 from run_catalog_capacity_probe import width_contract, write_model, padding_count, previous_coverage
+from validate_catalog_stage import boundary_probe_ids
 
 
 class CapacityProbeTests(unittest.TestCase):
@@ -38,6 +39,16 @@ class CapacityProbeTests(unittest.TestCase):
             self.assertTrue(any(struct.unpack("<" + "d" * ((len(data)-16)//8), data[16:])))
             write_model(patterned, contract, 6, nonzero=True)
             self.assertEqual(patterned.read_bytes(), data)
+
+    def test_boundary_ids_are_synthetic_only(self):
+        rows = [{"id": f"catalog_capacity_probe_{i:04d}", "native_id": n}
+                for i, n in enumerate((255, 256, 336, 337))]
+        self.assertEqual(boundary_probe_ids({"appended": rows}, 336), [255, 256, 336, 337])
+        self.assertEqual(boundary_probe_ids({"appended": rows[2:]}, 336), [336, 337])
+        with self.assertRaises(ValueError):
+            boundary_probe_ids({"appended": rows[:-1]}, 336)
+        rows[0]["id"] = "production_card"
+        self.assertEqual(boundary_probe_ids({"appended": rows}, 336), [256, 336, 337])
 
     def test_padding_and_previous_case_coverage(self):
         self.assertEqual(padding_count(237, 336), 100)

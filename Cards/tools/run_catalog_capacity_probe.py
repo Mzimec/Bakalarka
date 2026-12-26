@@ -160,14 +160,21 @@ def main():
                 raise ValueError("capacity manifest changed earlier identities")
             report["manifest"] = str(manifest_path)
 
-        def run(label, command):
+        def run(label, command, summary, report_key):
             path = output / (label + ".log")
             print(f"{label}: {path}", flush=True)
             with path.open("w", encoding="utf-8") as log:
                 result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
             report["steps"][label] = {"exit_code": result.returncode, "log": str(path)}
+            # Keep diagnostics even if the child exits nonzero.
+            if summary.is_file():
+                report[report_key] = json_file(summary)
             if result.returncode:
+                report["steps"][label]["log_tail"] = path.read_text(
+                    encoding="utf-8", errors="replace").splitlines()[-80:]
                 raise ValueError(f"{label} failed; see {path}")
+            if report_key not in report:
+                raise ValueError(f"{label} did not write its summary")
 
         stage_command = [sys.executable, str(tools / "build_catalogs.py"), "--reference", str(reference),
                          "--output", str(stage)]
@@ -175,8 +182,7 @@ def main():
             stage_command += ["--definitions", str(definitions)]
         else:
             stage_command += ["--manifest", str(manifest_path), "--allow-entity-choices"]
-        run("stage", stage_command)
-        report["catalog_stage"] = json.loads((stage / "summary.json").read_text(encoding="utf-8"))
+        run("stage", stage_command, stage / "summary.json", "catalog_stage")
         staged = read_catalogs(stage / "generated")
         if (width_contract(native, stage / "generated") != contract
                 or feature_width_contract(staged["entity_catalog.inc"]) != feature_width_contract(live["entity_catalog.inc"])):
@@ -194,8 +200,7 @@ def main():
                           "--jobs", str(args.jobs), "--identity-boundary-probe"]
         for path in args.semantic_cases:
             native_command += ["--semantic-cases", str(path.resolve())]
-        run("native", native_command)
-        report["native_validation"] = json.loads((stage / "validation/summary.json").read_text(encoding="utf-8"))
+        run("native", native_command, stage / "validation/summary.json", "native_validation")
         if args.semantic_cases:
             coverage = previous_coverage(before, previous, report["native_validation"])
             report["previous_case_coverage"] = coverage

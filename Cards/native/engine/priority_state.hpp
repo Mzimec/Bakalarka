@@ -2064,7 +2064,12 @@ public:
     std::vector<Word> fields;
 
 private:
-    std::array<std::uint8_t, cards_capacity> definitions{};
+    // Card slots are 8-bit, but catalog definition IDs are independent of slots.
+    // Keep the roster compact without narrowing expanded catalog identities.
+    static_assert(static_cast<std::uint64_t>(CardKind::count)
+                  <= static_cast<std::uint64_t>(std::numeric_limits<std::uint16_t>::max()) + 1,
+                  "catalog exceeds immutable roster definition ID storage");
+    std::array<std::uint16_t, cards_capacity> definitions{};
     std::array<std::uint16_t, cards_capacity> damage_rows{};
     std::array<Masks, 2> owners{};
     std::array<Masks, color_count> land_masks{};

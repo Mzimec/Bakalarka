@@ -334,3 +334,21 @@ policy or model-quality comparison. Optional repeated `--semantic-cases`
 rerun the previous authored scenarios; the capacity runner requires
 action-source coverage of all previous overlay IDs when they are supplied.
 The synthetic padding only receives the two explicit boundary tests.
+
+### Native roster definition width (C16b)
+
+The first C16 run exposed a separate native storage limit: the immutable
+physical roster used an eight-bit definition ID even though the public
+position image already uses a 32-bit definition ID. Importing any ID above
+255 silently truncated it. This is unrelated to the 336-column one-hot
+ablation. The internal roster now uses unsigned 16-bit definition IDs
+with a compile-time guard against exceeding the representable range.
+Physical card slots, public image layout, action packing and model widths
+are unchanged. At a 256-slot roster the extra storage is 256 bytes.
+
+The boundary test now casts each synthetic definition in its own root,
+checks exact exported identities in hand, on the stack, on the battlefield
+and after undo, and validates actual permanent facts. It also exercises
+IDs 255 and 256 when they belong to the temporary padding. On the C15
+manifest all four boundary IDs (255, 256, 336, 337) are covered.
+Failure summaries retain the child report and log tail.

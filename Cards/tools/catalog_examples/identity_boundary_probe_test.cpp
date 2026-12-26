@@ -57,7 +57,7 @@ void apply(PriorityPosition* position, PriorityAction action) {
 }
 
 int main(int argc, char** argv) {
-    require(argc == 4, "expected semantic model, identity model, and semantic width");
+    require(argc >= 6, "expected semantic model, identity model, semantic width and boundary IDs");
     const auto width = static_cast<std::size_t>(std::strtoul(argv[3], nullptr, 10));
     const auto count = cards_entity_identity_count();
     require(width > 1 && count == width + 1 && !cards_entity_identity_supported(),
@@ -67,36 +67,65 @@ int main(int argc, char** argv) {
     Model identity(cards_pooled_model_load(argv[2]), &cards_pooled_model_destroy);
     require(!identity, "identity ablation must fail closed above its width");
 
-    PositionImage root{};
-    root.life[0] = root.life[1] = 20;
-    root.main_phase = 1;
-    root.phase = static_cast<int>(Phase::precombat_main);
-    root.turn = 2;
-    root.card_count = 3;
-    root.library_top[0] = root.library_top[1] = no_target;
-    root.cards[0] = {static_cast<int>(count), 0, static_cast<int>(Zone::hand), 0, 1, 0, no_target, no_target};
-    root.cards[1] = {static_cast<int>(width), 0, static_cast<int>(Zone::hand), 0, 1, 0, no_target, no_target};
-    root.cards[2] = {static_cast<int>(count), 1, static_cast<int>(Zone::battlefield), 0, 1, 0, no_target, no_target};
-    root.mana[static_cast<int>(Color::green)][0] = 10;
-    Position position(cards_priority_create(&root), &cards_priority_destroy);
-    require(static_cast<bool>(position), "high-ID root rejected");
-    const auto hash = cards_priority_hash(position.get());
-    const auto menu = predict(model.get(), position.get());
-    for (int slot : {0, 1}) {
-        const auto it = std::find_if(menu.begin(), menu.end(), [slot](const PriorityAction& a) {
-            return a.kind == static_cast<int>(ActionKind::cast) && a.card == slot;
+    // One cast source per root avoids ambiguity between equivalent hand cards.
+    // Verify the exact physical definition before any action or inference.
+    for (int arg = 4; arg < argc; ++arg) {
+        const auto definition = static_cast<int>(std::strtoul(argv[arg], nullptr, 10));
+        require(definition > 0 && static_cast<std::size_t>(definition) <= count, "invalid boundary ID");
+        std::cerr << "testing roster definition " << definition << std::endl;
+        PositionImage root{};
+        root.life[0] = root.life[1] = 20;
+        root.main_phase = 1;
+        root.phase = static_cast<int>(Phase::precombat_main);
+        root.turn = 2;
+        root.card_count = 2;
+        root.library_top[0] = root.library_top[1] = no_target;
+        root.cards[0] = {definition, 0, static_cast<int>(Zone::hand), 0, 1, 0, no_target, no_target};
+        root.cards[1] = {definition, 1, static_cast<int>(Zone::battlefield), 0, 1, 0, no_target, no_target};
+        root.mana[static_cast<int>(Color::green)][0] = 10;
+        Position position(cards_priority_create(&root), &cards_priority_destroy);
+        require(static_cast<bool>(position), "boundary root rejected");
+        const auto hash = cards_priority_hash(position.get());
+        const auto verify = [&](Zone zone) {
+            PositionImage image{};
+            cards_priority_image(position.get(), &image);
+            if (image.cards[0].kind != definition || image.cards[1].kind != definition)
+                std::cerr << "expected " << definition << ", exported "
+                          << image.cards[0].kind << " and " << image.cards[1].kind << std::endl;
+            require(image.cards[0].kind == definition && image.cards[1].kind == definition,
+                    "definition ID truncated during image round trip");
+            require(image.cards[0].zone == static_cast<int>(zone), "unexpected cast source zone");
+            require(image.cards[1].zone == static_cast<int>(Zone::battlefield), "opponent witness moved");
+            TriggerFacts facts{};
+            require(cards_priority_permanent_facts(position.get(), 1, &facts)
+                    && facts.kind == definition && facts.power == 2 && facts.toughness == 3,
+                    "opponent witness definition or stats corrupted");
+            if (zone == Zone::battlefield) {
+                require(cards_priority_permanent_facts(position.get(), 0, &facts)
+                        && facts.kind == definition && facts.power == 2 && facts.toughness == 3,
+                        "resolved definition or stats corrupted");
+            }
+        };
+        verify(Zone::hand);
+        const auto menu = predict(model.get(), position.get());
+        const auto it = std::find_if(menu.begin(), menu.end(), [](const PriorityAction& a) {
+            return a.kind == static_cast<int>(ActionKind::cast) && a.card == 0;
         });
+        if (it == menu.end()) {
+            for (const auto& action : menu)
+                std::cerr << "menu: " << action.kind << ' ' << action.card << ' '
+                          << action.target << ' ' << action.ability << std::endl;
+        }
         require(it != menu.end(), "missing boundary card cast");
         apply(position.get(), *it);
-        predict(model.get(), position.get()); // high definition on stack
+        verify(Zone::stack);
+        predict(model.get(), position.get());
         apply(position.get(), pass);
         apply(position.get(), pass);
-        PositionImage image{};
-        cards_priority_image(position.get(), &image);
-        require(image.cards[slot].zone == static_cast<int>(Zone::battlefield), "high-ID creature did not resolve");
-        predict(model.get(), position.get()); // high definition on battlefield
+        verify(Zone::battlefield);
+        predict(model.get(), position.get());
         require(cards_priority_undo(position.get(), 0) && cards_priority_hash(position.get()) == hash, "undo failed");
+        verify(Zone::hand);
     }
-    std::cout << "Semantic full-menu inference, feature bounds and undo passed at IDs "
-              << width << " and " << count << "; identity model rejected.\n";
+    std::cout << "Semantic full-menu inference, exact roster IDs and undo passed; identity model rejected.\n";
 }

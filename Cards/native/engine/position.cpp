@@ -1044,7 +1044,7 @@ PriorityPosition::PriorityPosition(const PositionImage& image)
         if (row.zone == code(Zone::absent)) continue;
         const auto& def = cards::definition(cards::detail::effective_definition(row));
         if (card < layout.roster) {
-            definitions[card] = static_cast<std::uint8_t>(row.kind);
+            definitions[card] = static_cast<std::uint16_t>(row.kind);
             owners[row.owner][block(card)] |= bit(card);
             immutable_key ^= random_word(layout.words + card, 2 * row.kind + row.owner);
         } else {

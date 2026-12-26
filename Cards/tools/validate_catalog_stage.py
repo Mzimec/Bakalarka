@@ -73,6 +73,16 @@ def run(command: list[str], output: Path, steps: dict, label: str) -> None:
         raise ValueError(f"{label} failed; see {log}")
 
 
+def boundary_probe_ids(staged, width):
+    """Only choose IDs that are known temporary creatures with the probe cost."""
+    synthetic = {row["native_id"] for row in staged.get("appended", [])
+                 if row["id"].startswith("catalog_capacity_probe_")}
+    required = {width, width + 1}
+    if not required <= synthetic:
+        raise ValueError("boundary fixture needs the final two temporary capacity cards")
+    return sorted(required | ({255, 256} & synthetic))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", type=Path, required=True)
@@ -221,11 +231,10 @@ add_test(NAME cards_catalog_choice_probe_test COMMAND cards_catalog_choice_probe
                     or staged.get("generated_count") != contract[4] + 1
                     or staged.get("overlay_entity_ready") is not True):
                 raise ValueError("boundary fixture needs an entity-ready catalog just above identity width")
-            # The test casts the final two synthetic creatures, not arbitrary
-            # production definitions with unknown costs/effects.
-            last = staged.get("appended", [])[-2:]
-            if len(last) != 2 or any(not row["id"].startswith("catalog_capacity_probe_") for row in last):
-                raise ValueError("boundary fixture needs the final two temporary capacity cards")
+            # Exercise both native roster and neural capacity boundaries where
+            # those IDs are temporary creatures with known costs/effects.
+            probe_ids = boundary_probe_ids(staged, contract[4])
+            report["identity_boundary_ids"] = probe_ids
             write_model(source / "checks/boundary-semantic.bin", contract, 6, nonzero=True)
             write_model(source / "checks/boundary-identity.bin", contract, 6 | 128, nonzero=True)
             shutil.copy2(Path(__file__).with_name("catalog_examples") / "identity_boundary_probe_test.cpp",
@@ -240,8 +249,8 @@ if(MSVC)
 endif()
 add_test(NAME cards_catalog_identity_boundary_test COMMAND cards_catalog_identity_boundary_test
     "${CMAKE_CURRENT_SOURCE_DIR}/checks/boundary-semantic.bin"
-    "${CMAKE_CURRENT_SOURCE_DIR}/checks/boundary-identity.bin" @WIDTH@)
-""".replace("@WIDTH@", str(contract[4])))
+    "${CMAKE_CURRENT_SOURCE_DIR}/checks/boundary-identity.bin" @WIDTH@ @IDS@)
+""".replace("@WIDTH@", str(contract[4])).replace("@IDS@", " ".join(map(str, probe_ids))))
         configure = ["cmake", "-S", str(source), "-B", str(build),
                      "-DBUILD_TESTING=ON", f"-DCMAKE_BUILD_TYPE={args.config}"]
         if args.generator:
