@@ -14,15 +14,16 @@ from game.cards.rule_catalog import (
 from game.cards.starter_cards import (
     DamageTargetEffect, DestroyEffect, DrawCardsEffect, TemporaryModifierEffect, TemporaryModifierOperation,
     _activated_ability, _creature, _slot, _spell, _trigger,
+    AttackCondition, LifeGainCondition, OneOrMoreAttackCondition, PutCounterEffect,
 )
 from game.cards.starter_support import ScryEffect, targets
-from game.enums import CardType, CounterType, SAVariableType, ZoneType
+from game.enums import CardType, CounterType, SAVariableType, TurnPhase, ZoneType
 from game.game_actions.control_effects import CounterSpellEffect, DestroyAllCreaturesEffect, SpellTargetSpec
 from game.game_actions.data_structs.ability import CastSpellAbilityDefinition
 from game.game_actions.data_structs.action_node import EffectActionNode, ImmutableEffectToSlotMap, OrActionNode
 from game.game_actions.data_structs.effect import Effect
 from game.game_actions.life_effects import GainLifeOperation
-from game.game_actions.triggers.trigger_condition import DiesCondition, EntersBattlefieldCondition
+from game.game_actions.triggers.trigger_condition import DiesCondition, EntersBattlefieldCondition, StepCondition
 from game.game_state.layers import SwitchPowerToughness, lose_all_abilities_modifiers
 from game.game_state.modifier import (
     AddIntModifier, AddSetModifier, DynamicTargetingStrategy, MultiplyIntModifier, RemoveSetModifier, SetModifier,
@@ -308,6 +309,10 @@ def _unconditional_command(spec, key, slot):
             return _LayerEffect(key, slot, spec.layers, spec.type_selector)
         case Op.GAIN_LIFE:
             return _GainLife(key, spec.amount, spec.source_amount)
+        case Op.PLUS_COUNTER:
+            if slot is not None or not 1 <= spec.amount <= 127:
+                raise ValueError("PLUS_COUNTER requires a positive self counter amount")
+            return PutCounterEffect(key, counter=CounterType.PLUS_ONE, amount=spec.amount)
         case _:
             raise ValueError(f"unsupported operation {spec.op!r}")
 
@@ -330,6 +335,31 @@ def _program(spec):
     return _SequenceEffect(spec.key, steps, slot, spec.description), slots
 
 
+def _trigger_condition(event):
+    """Lower generic source/controller-scoped events; no card-specific predicates."""
+    match event:
+        case Event.SELF_ENTERS:
+            return EntersBattlefieldCondition(source_only=True)
+        case Event.SELF_DIES:
+            return DiesCondition(source_only=True)
+        case Event.OTHER_CREATURE_ENTERS:
+            return EntersBattlefieldCondition(another=True, controlled_only=True, card_type=CardType.CREATURE)
+        case Event.LIFE_GAINED:
+            return LifeGainCondition()
+        case Event.ATTACKS:
+            return AttackCondition(source_only=True, controlled_only=True)
+        case Event.OWN_CREATURE_ATTACKS:
+            return AttackCondition(controlled_only=True)
+        case Event.OWN_ATTACK_GROUP:
+            return OneOrMoreAttackCondition()
+        case Event.UPKEEP:
+            return StepCondition(TurnPhase.UPKEEP, controller_turn_only=True)
+        case Event.END_STEP:
+            return StepCondition(TurnPhase.END_STEP, controller_turn_only=True)
+        case _:
+            raise ValueError(f"unsupported trigger event {event!r}")
+
+
 def _build_card(rule):
     try:
         if rule.kind is CardType.CREATURE:
@@ -342,9 +372,9 @@ def _build_card(rule):
                 ))
             triggers = []
             for trigger in rule.triggers:
-                condition = {Event.SELF_ENTERS: EntersBattlefieldCondition, Event.SELF_DIES: DiesCondition}[trigger.event]
+                condition = _trigger_condition(trigger.event)
                 effect, slots = _program(trigger.program)
-                triggers.append(_trigger(trigger.program.key, condition(source_only=True), (effect,), slots))
+                triggers.append(_trigger(trigger.program.key, condition, (effect,), slots))
             card = _creature(
                 rule.name, rule.mana, rule.subtypes, rule.power, rule.toughness,
                 keywords=rule.keywords, abilities=activations, triggers=triggers, color=rule.color, oracle_text=rule.oracle,

@@ -30,11 +30,19 @@ class Op(Enum):
     DESTROY_ALL_CREATURES = auto()
     APPLY_LAYERS = auto()
     GAIN_LIFE = auto()
+    PLUS_COUNTER = auto()
 
 
 class Event(Enum):
     SELF_ENTERS = auto()
     SELF_DIES = auto()
+    OTHER_CREATURE_ENTERS = auto()
+    LIFE_GAINED = auto()
+    ATTACKS = auto()
+    OWN_CREATURE_ATTACKS = auto()
+    OWN_ATTACK_GROUP = auto()
+    UPKEEP = auto()
+    END_STEP = auto()
 
 
 class Duration(Enum):

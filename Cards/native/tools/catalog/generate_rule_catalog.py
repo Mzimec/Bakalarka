@@ -192,6 +192,8 @@ def command_literal(step, target):
         case Op.ADJUST_STATS if target in (None, Target.CREATURE) and step.duration is Duration.UNTIL_CLEANUP:
             name = "modify_self" if target is None else "modify_target"
             return f"{{.op = Op::{name}, .amount = {step.amount}, .toughness_delta = {step.toughness}}}"
+        case Op.PLUS_COUNTER if target is None and 1 <= step.amount <= 127:
+            return f"{{Op::plus_counter, {step.amount}}}"
         case Op.DESTROY if target in (Target.ARTIFACT, Target.ENCHANTMENT, Target.CREATURE):
             return "{Op::destroy_permanent}"
         case Op.EXILE if target is Target.GRAVEYARD_CARD:
@@ -277,6 +279,10 @@ def _compile_card(rule):
             raise ValueError("unsupported creature cast instructions or stats")
         fields.update(effect="Effect::creature", power=rule.power, toughness=rule.toughness)
     elif rule.kind in (CardType.INSTANT, CardType.SORCERY):
+        programs = [rule.program] if rule.program is not None else []
+        programs.extend(mode.program for mode in rule.modes)
+        if any(command.op is Op.PLUS_COUNTER for program in programs for command in program.commands):
+            raise ValueError("PLUS_COUNTER is only supported for permanent activations and triggers")
         if rule.activations or rule.triggers or rule.artifact or rule.subtypes or rule.power or rule.toughness:
             raise ValueError("printed permanent properties on a spell")
         if rule.modes:
@@ -378,7 +384,12 @@ def _compile_card(rule):
         rows = []
         for index, trigger in enumerate(rule.triggers):
             program = trigger.program
-            if program.target is not None or any(command.op not in (Op.DRAW, Op.GAIN_LIFE) for command in program.commands):
+            allowed = (Op.DRAW, Op.GAIN_LIFE)
+            if trigger.event is not Event.SELF_DIES:
+                allowed += (Op.ADJUST_STATS, Op.PLUS_COUNTER)
+            if trigger.event is Event.LIFE_GAINED:
+                allowed = tuple(op for op in allowed if op is not Op.GAIN_LIFE)
+            if program.target is not None or any(command.op not in allowed for command in program.commands):
                 raise ValueError(f"unsupported trigger {trigger.event!r} / {program.key!r}")
             key = f"{rule.id}_trigger_{index}"
             command, *continuation = program_literals(program, output, key,
