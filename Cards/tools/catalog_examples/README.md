@@ -305,3 +305,32 @@ countering a live spell and interactions across the prior batches.
 Cumulatively there are 144 cases with action-source coverage for 124 overlay
 IDs. They check explicit state outcomes, incremental hashes and undo, but
 do not exhaust the rules or measure network accuracy.
+
+### Semantic identity boundary regression (C16)
+
+The 336-column limit is for the explicit one-hot identity-only ablation,
+not for the shared semantic encoder. Do not silently hash identities into
+colliding columns, change the semantic vocabulary width, or train/load an
+identity-only checkpoint on a catalog larger than its dedicated input width.
+
+`run_catalog_capacity_probe.py --previous <reviewed manifest> --output
+Cards/artifacts/catalog-16 --reference <reference Cards>` temporarily
+extends the supplied manifest to the first over-capacity definition. On
+the validated 237-card C15 catalog this adds 100 synthetic test records,
+so the final two are IDs 336 and 337. These records and the temporary
+manifest stay in artifacts: never use them as a production manifest or
+commit them. The original source catalog and authored input files remain
+unchanged. All earlier identities and all entity schema dimensions are
+checked against the baseline. The original no-manifest C04 path remains
+available.
+
+Native CTest now loads a deterministic nonzero-weight schema-5 semantic
+model, rejects the identity-only checkpoint, and exercises complete
+legal menus and actual casting/undo for the final two boundary cards.
+Dense entity/action bundle references are checked, and finite repeatable
+inference is required with those definitions in hand, on the stack and
+on the battlefield. This is a compatibility smoke test, not a trained
+policy or model-quality comparison. Optional repeated `--semantic-cases`
+rerun the previous authored scenarios; the capacity runner requires
+action-source coverage of all previous overlay IDs when they are supplied.
+The synthetic padding only receives the two explicit boundary tests.

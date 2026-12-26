@@ -3,7 +3,7 @@ import tempfile
 from pathlib import Path
 import unittest
 
-from run_catalog_capacity_probe import width_contract, write_model
+from run_catalog_capacity_probe import width_contract, write_model, padding_count, previous_coverage
 
 
 class CapacityProbeTests(unittest.TestCase):
@@ -30,6 +30,25 @@ class CapacityProbeTests(unittest.TestCase):
             self.assertEqual(struct.unpack("<II", identity[8:16]), (1, 134))
             self.assertEqual(semantic[16:], identity[16:])
             self.assertEqual(len(semantic), 9848)
+            patterned = root / "patterned.bin"
+            write_model(patterned, contract, 6, nonzero=True)
+            data = patterned.read_bytes()
+            self.assertEqual(data[:16], semantic[:16])
+            self.assertEqual(len(data), len(semantic))
+            self.assertTrue(any(struct.unpack("<" + "d" * ((len(data)-16)//8), data[16:])))
+            write_model(patterned, contract, 6, nonzero=True)
+            self.assertEqual(patterned.read_bytes(), data)
+
+    def test_padding_and_previous_case_coverage(self):
+        self.assertEqual(padding_count(237, 336), 100)
+        self.assertEqual(padding_count(335, 336), 2)
+        for count in (0, 336, 337):
+            with self.assertRaises(ValueError):
+                padding_count(count, 336)
+        before = [{"id": name} for name in ("base", "a", "b")]
+        result = previous_coverage(before, {"base_count": 1}, {"semantic_cases": {
+            "exercised_overlay_ids": ["a", "padding"]}})
+        self.assertEqual(result, {"required": 2, "covered": 1, "missing": ["b"]})
 
 
 if __name__ == "__main__":

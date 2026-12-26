@@ -89,6 +89,8 @@ def main() -> int:
     fixtures.add_argument("--wide-subtype-probe", action="store_true", help="Run C05 and synthetic high-ID subtype tests")
     fixtures.add_argument("--projected-subtype-probe", action="store_true", help="Run C09 extension membership fixture")
     fixtures.add_argument("--combined-probe", action="store_true", help="Run the combined C02/C07 synthetic overlay")
+    parser.add_argument("--identity-boundary-probe", action="store_true",
+                        help="Test actual entity inference at the first one-hot overflow boundary")
     parser.add_argument("--semantic-cases", type=Path, action="append", default=[],
                         help="Authored runtime scenario JSON (repeatable)")
     parser.add_argument("--require-case-coverage", action="store_true",
@@ -212,6 +214,34 @@ endif()
 add_test(NAME cards_catalog_choice_probe_test COMMAND cards_catalog_choice_probe_test
     "${CMAKE_CURRENT_SOURCE_DIR}/checks/choice-probe-model.bin"@EXTRA@)
 """.replace("@EXTRA@", extra))
+        if args.identity_boundary_probe:
+            from run_catalog_capacity_probe import width_contract, write_model
+            contract = width_contract(native, stage / "generated")
+            if (staged.get("identity_supported") is not False
+                    or staged.get("generated_count") != contract[4] + 1
+                    or staged.get("overlay_entity_ready") is not True):
+                raise ValueError("boundary fixture needs an entity-ready catalog just above identity width")
+            # The test casts the final two synthetic creatures, not arbitrary
+            # production definitions with unknown costs/effects.
+            last = staged.get("appended", [])[-2:]
+            if len(last) != 2 or any(not row["id"].startswith("catalog_capacity_probe_") for row in last):
+                raise ValueError("boundary fixture needs the final two temporary capacity cards")
+            write_model(source / "checks/boundary-semantic.bin", contract, 6, nonzero=True)
+            write_model(source / "checks/boundary-identity.bin", contract, 6 | 128, nonzero=True)
+            shutil.copy2(Path(__file__).with_name("catalog_examples") / "identity_boundary_probe_test.cpp",
+                         source / "checks/catalog_identity_boundary_test.cpp")
+            with (source / "CMakeLists.txt").open("a", encoding="utf-8") as stream:
+                stream.write("""
+add_executable(cards_catalog_identity_boundary_test checks/catalog_identity_boundary_test.cpp)
+target_include_directories(cards_catalog_identity_boundary_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(cards_catalog_identity_boundary_test PRIVATE cards_priority)
+if(MSVC)
+    target_link_options(cards_catalog_identity_boundary_test PRIVATE /STACK:33554432)
+endif()
+add_test(NAME cards_catalog_identity_boundary_test COMMAND cards_catalog_identity_boundary_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/checks/boundary-semantic.bin"
+    "${CMAKE_CURRENT_SOURCE_DIR}/checks/boundary-identity.bin" @WIDTH@)
+""".replace("@WIDTH@", str(contract[4])))
         configure = ["cmake", "-S", str(source), "-B", str(build),
                      "-DBUILD_TESTING=ON", f"-DCMAKE_BUILD_TYPE={args.config}"]
         if args.generator:
@@ -249,6 +279,8 @@ add_test(NAME cards_catalog_choice_probe_test COMMAND cards_catalog_choice_probe
             report["semantic_cases"]["status"] = "passed"
             if not args.combined_probe:
                 report["runtime_semantics"] = "authored_cases_passed"
+        if args.identity_boundary_probe:
+            report["identity_boundary_inference"] = "passed"
         # Ensure nothing overwrote the staged or live generated files.
         verify_stage(stage, native)
         report["status"] = "passed"

@@ -1,4 +1,4 @@
-"""Cross the identity-only capacity with synthetic cards, then build and load models."""
+"""Cross the identity-only capacity, optionally retaining an authored manifest."""
 from __future__ import annotations
 
 import argparse
@@ -10,7 +10,8 @@ import struct
 import subprocess
 import sys
 
-from build_catalogs import names
+from build_catalogs import names, read_catalogs, feature_width_contract
+from catalog_manifest import load_manifest, identity_rows, extend_manifest, json_file
 
 
 def constant(source, name):
@@ -35,15 +36,17 @@ def width_contract(native, generated):
     return globals_, entity_, relation, argument, semantic, groups, actions
 
 
-def write_model(path, contract, flags):
-    # Minimal finite zero-weight schema-7 file, which maps to the native
-    # factorized (schema-5) encoder. H=1 keeps loading inexpensive.
+def write_model(path, contract, flags, *, nonzero=False):
+    # Minimal schema-7 file, which maps to the native factorized (schema-5)
+    # encoder. H=1 keeps loading inexpensive; nonzero is deterministic.
     g, e, r, a, semantic, groups, actions = contract
     hidden = 1
     widths = (g + groups * (hidden + 1) + hidden + 1, actions + 3 * hidden,
               semantic, e + hidden, r + 2 * hidden, a + 3 * hidden)
     count = 2 * hidden + 1 + sum((width + 1) * hidden for width in widths) + hidden * hidden
-    path.write_bytes(b"CARDPV07" + struct.pack("<II", hidden, flags) + bytes(count * 8))
+    payload = (struct.pack(f"<{count}d", *((i % 17 - 8) * 0.0005 for i in range(count)))
+               if nonzero else bytes(count * 8))
+    path.write_bytes(b"CARDPV07" + struct.pack("<II", hidden, flags) + payload)
 
 
 def lookup_library(build):
@@ -88,26 +91,55 @@ def check_models(library, output, contract, expected_count, last_name):
     return result
 
 
+def padding_count(prior_count, semantic_width):
+    if not 0 < prior_count < semantic_width:
+        raise ValueError("previous catalog must leave room for both boundary fixtures")
+    return semantic_width + 1 - prior_count
+
+
+def previous_coverage(before, previous, native_validation):
+    required = {row["id"] for row in before[previous["base_count"]:]}
+    covered = set(native_validation.get("semantic_cases", {}).get("exercised_overlay_ids", []))
+    missing = sorted(required - covered)
+    return {"required": len(required), "covered": len(required & covered), "missing": missing}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--previous", type=Path,
+                        help="Extend a verified authored manifest with temporary capacity fixtures")
+    parser.add_argument("--semantic-cases", type=Path, action="append", default=[],
+                        help="Optionally rerun authored runtime cases (repeatable)")
     args = parser.parse_args()
     output, reference = args.output.resolve(), args.reference.resolve()
     tools = Path(__file__).resolve().parent
     native = tools.parent / "native"
-    if output.exists():
-        parser.error("output already exists")
+    if output.exists() or output == native or native in output.parents or output == reference or reference in output.parents:
+        parser.error("output must be fresh and outside the native/reference trees")
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if args.previous and native.parent.resolve() not in output.parents:
+        parser.error("--previous requires output inside Cards, for the temporary manifest")
+    if args.semantic_cases and not args.previous:
+        parser.error("--semantic-cases requires --previous")
     output.mkdir(parents=True)
     report = {"status": "failed", "steps": {}}
     try:
         baseline = native / "generated"
-        existing = len(names((baseline / "encoder_catalog.inc").read_text(encoding="utf-8")))
+        live = read_catalogs(baseline)
+        existing = len(names(live["encoder_catalog.inc"]))
+        old_identities = identity_rows(native, live)
+        previous = None
+        before = old_identities
+        if args.previous:
+            _, before = load_manifest(args.previous.resolve(), native, live)
+            previous = json_file(args.previous.resolve())
+        prior_count = len(before)
         contract = width_contract(native, baseline)
-        if existing > contract[4]:
-            raise ValueError("baseline already exceeds identity capacity; use a pre-expansion baseline")
-        count = contract[4] + 1 - existing
+        count = padding_count(prior_count, contract[4])
         cards = [{"id": f"catalog_capacity_probe_{i:04d}", "name": f"Catalog Capacity Probe {i:04d}",
                   "kind": "CREATURE", "mana": "{2}{G}", "power": 2, "toughness": 3}
                  for i in range(count)]
@@ -115,8 +147,18 @@ def main():
         definitions.write_text(json.dumps({"schema_version": 1, "cards": cards}, indent=2) + "\n",
                                encoding="utf-8")
         stage = output / "stage"
-        report.update(existing_count=existing, added_synthetic=count,
-                      expected_count=existing + count, semantic_width=contract[4])
+        report.update(existing_count=existing, previous_count=prior_count, added_synthetic=count,
+                      expected_count=prior_count + count, semantic_width=contract[4],
+                      temporary_padding=True, installed=False,
+                      identity_policy="strict_one_hot_ablation")
+        if previous is not None:
+            manifest = extend_manifest(native.parent, old_identities, [definitions], previous)
+            manifest_path = output / "capacity-manifest.json"
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            _, expected = load_manifest(manifest_path, native, live)
+            if expected[:prior_count] != before:
+                raise ValueError("capacity manifest changed earlier identities")
+            report["manifest"] = str(manifest_path)
 
         def run(label, command):
             path = output / (label + ".log")
@@ -127,19 +169,46 @@ def main():
             if result.returncode:
                 raise ValueError(f"{label} failed; see {path}")
 
-        run("stage", [sys.executable, str(tools / "build_catalogs.py"), "--reference", str(reference),
-                      "--definitions", str(definitions), "--output", str(stage)])
+        stage_command = [sys.executable, str(tools / "build_catalogs.py"), "--reference", str(reference),
+                         "--output", str(stage)]
+        if previous is None:
+            stage_command += ["--definitions", str(definitions)]
+        else:
+            stage_command += ["--manifest", str(manifest_path), "--allow-entity-choices"]
+        run("stage", stage_command)
         report["catalog_stage"] = json.loads((stage / "summary.json").read_text(encoding="utf-8"))
-        if width_contract(native, stage / "generated") != contract:
+        staged = read_catalogs(stage / "generated")
+        if (width_contract(native, stage / "generated") != contract
+                or feature_width_contract(staged["entity_catalog.inc"]) != feature_width_contract(live["entity_catalog.inc"])):
             raise ValueError("semantic model dimensions changed during expansion")
-        run("native", [sys.executable, str(tools / "validate_catalog_stage.py"), "--stage", str(stage),
-                       "--jobs", str(args.jobs)])
+        report["model_dimensions_unchanged"] = True
+        staged_ids = identity_rows(native, staged)
+        if staged_ids[:prior_count] != before:
+            raise ValueError("capacity stage changed earlier identities")
+        if len(staged_ids) != prior_count + count:
+            raise ValueError("unexpected expanded definition count")
+        report["previous_identity_order"] = "passed"
+        if report["catalog_stage"].get("overlay_entity_ready") is not True:
+            raise ValueError("capacity stage not entity-ready")
+        native_command = [sys.executable, str(tools / "validate_catalog_stage.py"), "--stage", str(stage),
+                          "--jobs", str(args.jobs), "--identity-boundary-probe"]
+        for path in args.semantic_cases:
+            native_command += ["--semantic-cases", str(path.resolve())]
+        run("native", native_command)
         report["native_validation"] = json.loads((stage / "validation/summary.json").read_text(encoding="utf-8"))
+        if args.semantic_cases:
+            coverage = previous_coverage(before, previous, report["native_validation"])
+            report["previous_case_coverage"] = coverage
+            if coverage["missing"]:
+                raise ValueError("runtime cases did not exercise all previous overlay IDs")
         library = lookup_library(stage / "validation/build")
         report["model_compatibility"] = check_models(
-            library, output, contract, existing + count, cards[-1]["name"])
+            library, output, contract, prior_count + count, cards[-1]["name"])
         if not report["model_compatibility"]["passed"]:
             raise ValueError("model compatibility checks failed")
+        if report["native_validation"].get("identity_boundary_inference") != "passed":
+            raise ValueError("missing high-ID inference validation")
+        report["identity_boundary_inference"] = "passed"
         report["status"] = "passed"
     except (OSError, ValueError, KeyError) as error:
         report["error"] = str(error)
