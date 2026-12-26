@@ -193,3 +193,37 @@ the extended manifest, stage both versions, compare IDs and run a native
 build/CTest on the combined stage. The synthetic choices still require the
 entity-choice compilation option. All artifacts are isolated in the requested
 output directory.
+
+### Batch validation and authored runtime scenarios (C12)
+
+`run_catalog_batch.py --manifest <manifest.json> --reference <reference Cards>
+--output <fresh directory>` runs capability screening with blockers as errors,
+manifest staging, native build and CTest. The default `--policy fixed` rejects
+dynamic choices. Select `--policy entity` for the supported X/choose-one subset
+or `--policy rules-only` for isolated rule tests. Lossy subtype extensions also
+require explicit `--allow-subtype-projection`. Nothing is installed into the
+live native directory.
+
+Supply `--semantic-cases <file.json>` (repeatable) for authored scenarios.
+Version 1 accepts initial hand/battlefield/library/graveyard/exile slots (library
+order is ascending slot order per owner), player mana, and explicit cast,
+default activation, and pass actions. Cast keys may specify payment form,
+X, choose-one mode and one card or player target. Expected observations are
+life totals, zones, battlefield power/toughness, mana and stack size. See
+`batch_runtime_cases.json`. Scenario expectations are written by the author,
+not derived from the compiled effect; each run checks action acceptance,
+incremental hashes and undo to the starting position.
+
+`--require-case-coverage` gates on every overlay ID appearing as a cast or
+activation source in at least one scenario. This is **action-source coverage,
+not branch coverage or formal proof of card semantics**. Other abilities,
+multi-target declarations and more general state setups are not yet exposed
+by this initial scenario format. Without scenarios the batch report leaves
+runtime semantics unvalidated, even if the native regression suite passes.
+
+Run `run_catalog_batch.py --probe` on the original baseline to generate the
+combined synthetic manifest and validate its four definitions with five
+authored scenarios plus the existing C02 fixed-program and C07 X/modal
+neural-menu/stack-feature tests. The parent summary includes all steps,
+generated identity count, readiness and scenario coverage. This is a
+synthetic validation only; production batches still require authored tests.

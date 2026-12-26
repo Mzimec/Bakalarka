@@ -88,6 +88,11 @@ def main() -> int:
     fixtures.add_argument("--entity-choice-probe", action="store_true", help="Run C07 semantic choice fixture")
     fixtures.add_argument("--wide-subtype-probe", action="store_true", help="Run C05 and synthetic high-ID subtype tests")
     fixtures.add_argument("--projected-subtype-probe", action="store_true", help="Run C09 extension membership fixture")
+    fixtures.add_argument("--combined-probe", action="store_true", help="Run the combined C02/C07 synthetic overlay")
+    parser.add_argument("--semantic-cases", type=Path, action="append", default=[],
+                        help="Authored runtime scenario JSON (repeatable)")
+    parser.add_argument("--require-case-coverage", action="store_true",
+                        help="Require every authored overlay ID as a scenario action source")
     args = parser.parse_args()
     stage, native = args.stage.resolve(), args.native_root.resolve()
     if args.jobs < 1:
@@ -106,8 +111,32 @@ def main() -> int:
         report["catalog_stage"] = staged
         source, build = output / "native", output / "build"
         copy_native(native, stage, source)
-        if args.probe:
-            if tuple(row["id"] for row in staged["overlay"]) != PROBE_IDS:
+        if args.require_case_coverage and not args.semantic_cases:
+            raise ValueError("--require-case-coverage requires --semantic-cases")
+        if args.semantic_cases:
+            from catalog_runtime_cases import generate_cases
+            from catalog_manifest import identity_rows, text_sha256
+            identities = identity_rows(native, read_catalogs(stage / "generated"))
+            paths = [path.resolve() for path in args.semantic_cases]
+            hashes = [text_sha256(path) for path in paths]
+            code, coverage = generate_cases(paths, identities, [row["id"] for row in staged["overlay"]],
+                                            require_coverage=args.require_case_coverage)
+            report["semantic_cases"] = dict(coverage, status="not_run",
+                inputs=[{"path": str(path), "normalized_sha256": digest} for path, digest in zip(paths, hashes)])
+            (source / "checks/catalog_runtime_cases.cpp").write_text(code, encoding="utf-8")
+            with (source / "CMakeLists.txt").open("a", encoding="utf-8") as stream:
+                stream.write("""
+add_executable(cards_catalog_runtime_cases checks/catalog_runtime_cases.cpp)
+target_include_directories(cards_catalog_runtime_cases PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(cards_catalog_runtime_cases PRIVATE cards_priority)
+if(MSVC)
+    target_link_options(cards_catalog_runtime_cases PRIVATE /STACK:33554432)
+endif()
+add_test(NAME cards_catalog_runtime_cases COMMAND cards_catalog_runtime_cases)
+""")
+        combined_ids = PROBE_IDS + ("catalog_variable_probe", "catalog_modal_probe")
+        if args.probe or args.combined_probe:
+            if tuple(row["id"] for row in staged["overlay"]) != (combined_ids if args.combined_probe else PROBE_IDS):
                 raise ValueError("--probe requires exactly the C02 synthetic overlay")
             shutil.copy2(Path(__file__).with_name("catalog_examples") / "probe_test.cpp",
                          source / "checks/catalog_probe_test.cpp")
@@ -158,12 +187,12 @@ target_link_libraries(cards_catalog_projected_subtype_probe_test PRIVATE cards_p
 add_test(NAME cards_catalog_projected_subtype_probe_test COMMAND cards_catalog_projected_subtype_probe_test)
 """)
 
-        if args.choice_probe or args.entity_choice_probe:
-            if tuple(row["id"] for row in staged["overlay"]) != ("catalog_variable_probe", "catalog_modal_probe"):
+        if args.choice_probe or args.entity_choice_probe or args.combined_probe:
+            if tuple(row["id"] for row in staged["overlay"]) != (combined_ids if args.combined_probe else ("catalog_variable_probe", "catalog_modal_probe")):
                 raise ValueError("--choice-probe requires exactly the C06 synthetic overlay")
             if staged.get("overlay_neural_ready") is not False:
                 raise ValueError("choice stage must not claim pooled encoder compatibility")
-            if args.entity_choice_probe and staged.get("overlay_entity_ready") is not True:
+            if (args.entity_choice_probe or args.combined_probe) and staged.get("overlay_entity_ready") is not True:
                 raise ValueError("C07 requires authored entity choice recipes")
             if args.choice_probe and staged.get("overlay_entity_ready") is True:
                 raise ValueError("C06 requires rules-only recipes")
@@ -172,7 +201,7 @@ add_test(NAME cards_catalog_projected_subtype_probe_test COMMAND cards_catalog_p
             shutil.copy2(Path(__file__).with_name("catalog_examples") / "choice_probe_test.cpp",
                          source / "checks/catalog_choice_probe_test.cpp")
             with (source / "CMakeLists.txt").open("a", encoding="utf-8") as stream:
-                extra = " entity" if args.entity_choice_probe else ""
+                extra = " entity" if args.entity_choice_probe or args.combined_probe else ""
                 stream.write("""
 add_executable(cards_catalog_choice_probe_test checks/catalog_choice_probe_test.cpp)
 target_include_directories(cards_catalog_choice_probe_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -210,6 +239,16 @@ add_test(NAME cards_catalog_choice_probe_test COMMAND cards_catalog_choice_probe
             report["runtime_semantics"] = "synthetic_choice_probe_passed"
             report["entity_choice_features"] = "passed"
             report["full_legal_menu_inference"] = "passed"
+        if args.combined_probe:
+            report["runtime_semantics"] = "combined_synthetic_probes_passed"
+            report["entity_choice_features"] = "passed"
+            report["full_legal_menu_inference"] = "passed"
+        if args.semantic_cases:
+            if [text_sha256(path) for path in paths] != hashes:
+                raise ValueError("semantic case inputs changed during validation")
+            report["semantic_cases"]["status"] = "passed"
+            if not args.combined_probe:
+                report["runtime_semantics"] = "authored_cases_passed"
         # Ensure nothing overwrote the staged or live generated files.
         verify_stage(stage, native)
         report["status"] = "passed"

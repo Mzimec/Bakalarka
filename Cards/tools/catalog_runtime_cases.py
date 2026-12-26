@@ -1,0 +1,195 @@
+"""Generate bounded native runtime assertions from authored JSON scenarios.
+
+No rule expectations are inferred from the compiler. Scenario authors supply
+initial cards, action sequences and expected observations. The generated test
+checks application, incremental hashes and undo in addition to those assertions.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+
+from catalog_input import obj, sequence, int_range, string, reject_duplicate_keys
+
+ZONES = {"hand", "battlefield", "library", "graveyard", "exile"}
+COLORS = {"white", "blue", "black", "red", "green"}
+
+
+def enum(value, allowed, where):
+    value = string(value, where)
+    if value not in allowed:
+        raise ValueError(f"{where}: unsupported value {value!r}")
+    return value
+
+
+def scalar(value, where, low=0, high=32767):
+    return int_range(value, where, low, high)
+
+
+def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
+    """Return C++ fixture and explicit action-source coverage metadata."""
+    lookup = {row["id"]: row["native_id"] for row in identities}
+    overlay_ids = set(overlay_ids)
+    seen, exercised, descriptions, functions = set(), set(), [], []
+    for path in paths:
+        document = json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=reject_duplicate_keys)
+        batch = obj(document, "runtime cases", required=("schema_version", "cases"))
+        if type(batch["schema_version"]) is not int or batch["schema_version"] != 1:
+            raise ValueError("runtime cases: expected schema_version 1")
+        for raw in sequence(batch["cases"], "cases"):
+            case = obj(raw, "case", required=("id", "cards", "actions", "expect"), optional=("mana",))
+            key = string(case["id"], "case.id")
+            if not re.fullmatch(r"[a-z][a-z0-9_]*", key) or key in seen:
+                raise ValueError("invalid or duplicate runtime case ID")
+            seen.add(key)
+            rows = sequence(case["cards"], key + ".cards")
+            if not 1 <= len(rows) <= 64:
+                raise ValueError("runtime cases require 1–64 slots")
+            slots, libraries = [], [[], []]
+            for i, raw_card in enumerate(rows):
+                card = obj(raw_card, "slot", required=("id", "zone"), optional=("owner",))
+                card_id = string(card["id"], "slot.id")
+                if card_id not in lookup:
+                    raise ValueError(f"unknown staged card ID: {card_id}")
+                zone = enum(card["zone"], ZONES, "slot.zone")
+                owner = scalar(card.get("owner", 0), "slot.owner", 0, 1)
+                slots.append((card_id, zone, owner))
+                if zone == "library":
+                    libraries[owner].append(i)
+            links = {a: b for library in libraries for a, b in zip(library, library[1:])}
+            lines = [f"void test_{key}() {{", "    auto root = base();", f"    root.card_count = {len(slots)};"]
+            for owner, library in enumerate(libraries):
+                if library:
+                    lines.append(f"    root.library_top[{owner}] = {library[0]};")
+            for i, (card_id, zone, owner) in enumerate(slots):
+                nxt = links.get(i, "no_target")
+                lines.append(f"    root.cards[{i}] = {{{lookup[card_id]}, {owner}, static_cast<int>(Zone::{zone}), "
+                             f"0, 1, 0, no_target, {nxt}}};")
+            seen_mana = set()
+            for item in sequence(case.get("mana", []), "mana"):
+                mana = obj(item, "mana", required=("color", "amount"), optional=("player",))
+                color = enum(mana["color"], COLORS, "mana.color")
+                player = scalar(mana.get("player", 0), "mana.player", 0, 1)
+                amount = scalar(mana["amount"], "mana.amount", 0, 255)
+                if (color, player) in seen_mana:
+                    raise ValueError("duplicate mana entry")
+                seen_mana.add((color, player))
+                lines.append(f"    root.mana[static_cast<int>(Color::{color})][{player}] = {amount};")
+            lines += ["    Position position(cards_priority_create(&root), &cards_priority_destroy);",
+                      f'    require(static_cast<bool>(position), "{key}: root");',
+                      "    const auto initial_hash = cards_priority_hash(position.get());"]
+            steps = sequence(case["actions"], "actions")
+            if not 1 <= len(steps) <= 128:
+                raise ValueError("runtime cases require 1–128 actions")
+            sources = set()
+            for index, raw_action in enumerate(steps):
+                action = obj(raw_action, "action", required=("kind",),
+                             optional=("source", "target_slot", "target_player", "payment", "x", "mode"))
+                kind = enum(action["kind"], {"cast", "activate", "pass"}, "action.kind")
+                if kind == "pass":
+                    obj(action, "pass", required=("kind",))
+                    code = "{static_cast<int>(ActionKind::pass), no_target, no_target}"
+                else:
+                    if "source" not in action:
+                        raise ValueError("cast/activate requires source")
+                    source = scalar(action["source"], "action.source", 0, len(slots)-1)
+                    if "target_slot" in action and "target_player" in action:
+                        raise ValueError("ambiguous action target")
+                    target = "no_target"
+                    if "target_slot" in action:
+                        target = scalar(action["target_slot"], "target_slot", 0, len(slots)-1)
+                    if "target_player" in action:
+                        target = f"first_player_target + {scalar(action['target_player'], 'target_player', 0, 1)}"
+                    payment = scalar(action.get("payment", 0), "payment", 0, 31)
+                    x = scalar(action.get("x", 0), "x", 0, 2047)
+                    mode = scalar(action.get("mode", 0), "mode", 0, 8)
+                    if kind == "activate" and any(field in action for field in ("payment", "x", "mode")):
+                        raise ValueError("only default activation key is supported")
+                    ability = f"cards::cast_key({mode}, cards::payment_key({payment}, {x}))" if kind == "cast" else "0"
+                    code = f"{{static_cast<int>(ActionKind::{kind}), {source}, {target}, {ability}}}"
+                    sources.add(slots[source][0])
+                lines.append(f'    apply(position.get(), {code}, "{key}: action {index}");')
+            if not sources:
+                raise ValueError("case must exercise a cast or activation")
+            expected = obj(case["expect"], "expect", optional=("life", "zones", "stats", "mana", "stack_size"))
+            if not expected:
+                raise ValueError("case needs explicit postconditions")
+            lines.append("    const auto end = view(position.get());")
+            checks = []
+            if "life" in expected:
+                life = sequence(expected["life"], "expect.life")
+                if len(life) != 2:
+                    raise ValueError("expect.life needs both player totals")
+                for i, value in enumerate(life):
+                    checks.append(f"end.life[{i}] == {scalar(value, 'life', -32768, 32767)}")
+            if "stack_size" in expected:
+                checks.append(f"end.stack_size == {scalar(expected['stack_size'], 'stack_size', 0, 64)}")
+            for raw_zone in sequence(expected.get("zones", []), "expect.zones"):
+                zone = obj(raw_zone, "zone assertion", required=("slot", "zone"))
+                slot = scalar(zone["slot"], "zone.slot", 0, len(slots)-1)
+                name = enum(zone["zone"], ZONES, "zone")
+                checks.append(f"end.cards[{slot}].zone == static_cast<int>(Zone::{name})")
+            for raw_mana in sequence(expected.get("mana", []), "expect.mana"):
+                mana = obj(raw_mana, "mana assertion", required=("color", "amount"), optional=("player",))
+                color = enum(mana["color"], COLORS, "mana.color")
+                player = scalar(mana.get("player", 0), "mana.player", 0, 1)
+                checks.append(f"end.mana[static_cast<int>(Color::{color})][{player}] == {scalar(mana['amount'], 'mana.amount', 0, 255)}")
+            for index, raw_stats in enumerate(sequence(expected.get("stats", []), "expect.stats")):
+                stats = obj(raw_stats, "stats assertion", required=("slot", "power", "toughness"))
+                slot = scalar(stats["slot"], "stats.slot", 0, len(slots)-1)
+                power = scalar(stats["power"], "stats.power", -32768, 32767)
+                toughness = scalar(stats["toughness"], "stats.toughness", -32768, 32767)
+                lines.append(f"    TriggerFacts stats_{index}{{}};")
+                checks.append(f"cards_priority_permanent_facts(position.get(), {slot}, &stats_{index}) "
+                              f"&& stats_{index}.power == {power} && stats_{index}.toughness == {toughness}")
+            if not checks:
+                raise ValueError("case needs nonempty postconditions")
+            for index, check in enumerate(checks):
+                lines.append(f'    require({check}, "{key}: assertion {index}");')
+            lines += [f'    require(cards_priority_undo(position.get(), 0) && cards_priority_hash(position.get()) == initial_hash, "{key}: undo");',
+                      "}"]
+            exercised.update(sources & overlay_ids)
+            descriptions.append({"id": key, "action_sources": sorted(sources), "assertions": len(checks)})
+            functions.append("\n".join(lines))
+    if not descriptions:
+        raise ValueError("no runtime cases supplied")
+    missing = sorted(overlay_ids - exercised)
+    if require_coverage and missing:
+        raise ValueError("runtime cases do not exercise overlay IDs: " + ", ".join(missing))
+    source = HEADER + "\n".join(functions) + "\n} // namespace\nint main() {\n"
+    source += "".join(f"    test_{case['id']}();\n" for case in descriptions) + "}\n"
+    return source, {"cases": descriptions, "exercised_overlay_ids": sorted(exercised),
+                    "unexercised_overlay_ids": missing, "coverage_kind": "action_source_only"}
+
+
+HEADER = """// Generated runtime scenario fixture; expectations are authored, not inferred.
+#include "priority.hpp"
+#include "../rules/card_rules.hpp"
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+namespace {
+using Position = std::unique_ptr<PriorityPosition, decltype(&cards_priority_destroy)>;
+void require(bool ok, const char* message) {
+    if (!ok) { std::cerr << message << '\\n'; std::exit(EXIT_FAILURE); }
+}
+PositionImage base() {
+    PositionImage image{};
+    image.life[0] = image.life[1] = 20;
+    image.main_phase = 1;
+    image.phase = static_cast<int>(Phase::precombat_main);
+    image.turn = 2;
+    image.library_top[0] = image.library_top[1] = no_target;
+    return image;
+}
+PositionImage view(PriorityPosition* position) {
+    PositionImage image{};
+    cards_priority_image(position, &image);
+    return image;
+}
+void apply(PriorityPosition* position, PriorityAction action, const char* message) {
+    require(cards_priority_apply(position, action), message);
+    require(cards_priority_hash(position) == cards_priority_recompute_hash(position), "incremental hash");
+}
+"""

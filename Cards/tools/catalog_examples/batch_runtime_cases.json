@@ -1,0 +1,263 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "fixed_creature",
+      "cards": [
+        {
+          "id": "catalog_probe_creature",
+          "zone": "hand"
+        }
+      ],
+      "mana": [
+        {
+          "color": "green",
+          "amount": 8
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "activate",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          22,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 4,
+            "toughness": 8
+          }
+        ],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "fixed_program",
+      "cards": [
+        {
+          "id": "catalog_probe_program",
+          "zone": "hand"
+        },
+        {
+          "id": "catalog_probe_creature",
+          "zone": "library"
+        }
+      ],
+      "mana": [
+        {
+          "color": "white",
+          "amount": 3
+        },
+        {
+          "color": "blue",
+          "amount": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          23,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "hand"
+          }
+        ],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "variable_damage",
+      "cards": [
+        {
+          "id": "catalog_variable_probe",
+          "zone": "hand"
+        }
+      ],
+      "mana": [
+        {
+          "color": "red",
+          "amount": 4
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "x": 3,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          20,
+          15
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          }
+        ],
+        "mana": [
+          {
+            "color": "red",
+            "amount": 0
+          }
+        ]
+      }
+    },
+    {
+      "id": "modal_draw",
+      "cards": [
+        {
+          "id": "catalog_modal_probe",
+          "zone": "hand"
+        },
+        {
+          "id": "catalog_variable_probe",
+          "zone": "library"
+        }
+      ],
+      "mana": [
+        {
+          "color": "white",
+          "amount": 3
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "mode": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          20,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "hand"
+          }
+        ]
+      }
+    },
+    {
+      "id": "modal_recovery",
+      "cards": [
+        {
+          "id": "catalog_modal_probe",
+          "zone": "hand"
+        },
+        {
+          "id": "catalog_variable_probe",
+          "zone": "library"
+        }
+      ],
+      "mana": [
+        {
+          "color": "white",
+          "amount": 3
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "mode": 2
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          24,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "library"
+          }
+        ]
+      }
+    }
+  ]
+}
