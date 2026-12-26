@@ -275,3 +275,33 @@ Cards/tools/catalog_batches/core_lab_02.json --output <fresh directory>`.
 The expected count remains 157 when the reference baseline is 113.
 Pass both runtime case files to `run_catalog_batch.py` with
 `--require-case-coverage` for cumulative coverage of all 44 overlay IDs.
+
+### Choices and additional target witnesses (C15)
+
+The third original laboratory batch adds 80 fixed or supported entity-choice
+definitions (40 creatures, 26 fixed spells, six X spells and eight modal
+spells). It appends to the reviewed C14 manifest rather than replacing it.
+The expected total is 237 (113 reference cards plus 124 authored definitions).
+
+Run the batch with `--policy entity` and all three runtime case files.
+The 14 dynamic definitions deliberately have no pooled legacy action
+template; entity-choice tables must contain every mode and variable recipe.
+The native model ABI is unchanged. Generated recipe checks are not a
+guarantee that every selected effect has a distinctive semantic embedding.
+
+Eight fixed spell definitions require new target witnesses. The isolated
+worker routes only authored fixed programs with artifact, enchantment,
+graveyard or stack targets to a dedicated probe. For ordinary actions the
+unchanged reference probe is used. The stack witness uses the reference
+differential counterspell position, adds the authored spell to the actual
+priority holder's hand and enumerates freshly legal actions. No templates
+are guessed from text. These witness paths require validation against the
+full reference checkout; stand-in unit tests test routing, not that checkout.
+
+The 101 new authored cases cover zero and positive X, every modal branch
+(including both creature and player witnesses for damage modes), targeted
+activations, death-source stats, artifact destruction, graveyard exile,
+countering a live spell and interactions across the prior batches.
+Cumulatively there are 144 cases with action-source coverage for 124 overlay
+IDs. They check explicit state outcomes, incremental hashes and undo, but
+do not exhaust the rules or measure network accuracy.

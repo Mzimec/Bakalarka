@@ -347,9 +347,16 @@ def install(paths, *, reserved_ids=(), reserved_names=()):
     # by value and caches its compiled runtime definitions.
     control.RULE_CARDS = rules.RULE_CARDS
     control._static_control_catalog.cache_clear()
+    def special_targets(card):
+        programs = [("spell", getattr(card, "program", None))] + [
+            ("activation", ability.program) for ability in card.activations]
+        return {role: program.target.name for role, program in programs
+                if program is not None and getattr(program, "target", None) is not None
+                and program.target.name in ("GRAVEYARD_CARD", "ARTIFACT", "ENCHANTMENT", "SPELL")}
     return [
         {"id": card.id, "name": card.name, "kind": card.kind.name,
          "has_activation": bool(card.activations), "has_trigger": bool(card.triggers),
+         **({"special_probe_targets": targets} if (targets := special_targets(card)) else {}),
          **({"requires_dynamic_recipe": True, "choice_modes": len(getattr(card, "modes", ()))}
             if "{X}" in card.mana or getattr(card, "modes", ()) else {})}
         for card in cards
