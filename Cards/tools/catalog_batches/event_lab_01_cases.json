@@ -1,0 +1,1270 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "event_entry_own",
+      "cards": [
+        {
+          "id": "event_lab_entry",
+          "zone": "hand"
+        },
+        {
+          "id": "nest_robber",
+          "zone": "hand"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "cast",
+          "source": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 4,
+            "toughness": 7,
+            "counters": 2
+          }
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 1,
+            "zone": "battlefield"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 16
+        },
+        {
+          "color": "blue",
+          "amount": 16
+        },
+        {
+          "color": "black",
+          "amount": 16
+        },
+        {
+          "color": "red",
+          "amount": 16
+        },
+        {
+          "color": "green",
+          "amount": 16
+        }
+      ]
+    },
+    {
+      "id": "event_entry_not_self",
+      "cards": [
+        {
+          "id": "event_lab_entry",
+          "zone": "hand"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 2,
+            "toughness": 5,
+            "counters": 0
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 16
+        },
+        {
+          "color": "blue",
+          "amount": 16
+        },
+        {
+          "color": "black",
+          "amount": 16
+        },
+        {
+          "color": "red",
+          "amount": 16
+        },
+        {
+          "color": "green",
+          "amount": 16
+        }
+      ]
+    },
+    {
+      "id": "event_entry_not_opponent",
+      "cards": [
+        {
+          "id": "event_lab_entry",
+          "zone": "battlefield"
+        },
+        {
+          "id": "nest_robber",
+          "zone": "hand",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 2,
+            "toughness": 5,
+            "counters": 0
+          }
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "battlefield"
+          }
+        ]
+      },
+      "initial": {
+        "phase": "precombat_main",
+        "active": 1
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 16,
+          "player": 1
+        },
+        {
+          "color": "blue",
+          "amount": 16,
+          "player": 1
+        },
+        {
+          "color": "black",
+          "amount": 16,
+          "player": 1
+        },
+        {
+          "color": "red",
+          "amount": 16,
+          "player": 1
+        },
+        {
+          "color": "green",
+          "amount": 16,
+          "player": 1
+        }
+      ]
+    },
+    {
+      "id": "event_life_own",
+      "cards": [
+        {
+          "id": "event_lab_life",
+          "zone": "hand"
+        },
+        {
+          "id": "event_lab_pulse",
+          "zone": "hand"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "cast",
+          "source": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 3,
+            "toughness": 7,
+            "counters": 2
+          }
+        ],
+        "life": [
+          23,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 16
+        },
+        {
+          "color": "blue",
+          "amount": 16
+        },
+        {
+          "color": "black",
+          "amount": 16
+        },
+        {
+          "color": "red",
+          "amount": 16
+        },
+        {
+          "color": "green",
+          "amount": 16
+        }
+      ]
+    },
+    {
+      "id": "event_life_not_opponent",
+      "cards": [
+        {
+          "id": "event_lab_life",
+          "zone": "battlefield"
+        },
+        {
+          "id": "event_lab_pulse",
+          "zone": "hand",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 1,
+            "toughness": 5,
+            "counters": 0
+          }
+        ],
+        "life": [
+          20,
+          23
+        ]
+      },
+      "initial": {
+        "phase": "precombat_main",
+        "active": 1
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 16,
+          "player": 1
+        },
+        {
+          "color": "blue",
+          "amount": 16,
+          "player": 1
+        },
+        {
+          "color": "black",
+          "amount": 16,
+          "player": 1
+        },
+        {
+          "color": "red",
+          "amount": 16,
+          "player": 1
+        },
+        {
+          "color": "green",
+          "amount": 16,
+          "player": 1
+        }
+      ]
+    },
+    {
+      "id": "event_life_zero",
+      "cards": [
+        {
+          "id": "event_lab_life",
+          "zone": "battlefield"
+        },
+        {
+          "id": "event_lab_zero",
+          "zone": "hand"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 1,
+            "toughness": 5,
+            "counters": 0
+          }
+        ],
+        "life": [
+          20,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 16
+        },
+        {
+          "color": "blue",
+          "amount": 16
+        },
+        {
+          "color": "black",
+          "amount": 16
+        },
+        {
+          "color": "red",
+          "amount": 16
+        },
+        {
+          "color": "green",
+          "amount": 16
+        }
+      ]
+    },
+    {
+      "id": "event_self_attack_positive",
+      "cards": [
+        {
+          "id": "event_lab_self_attack",
+          "zone": "hand"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "attack",
+          "source": 0,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 4,
+            "toughness": 5,
+            "counters": 0,
+            "tapped": true
+          }
+        ],
+        "phase": "declare_attackers"
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 16
+        },
+        {
+          "color": "blue",
+          "amount": 16
+        },
+        {
+          "color": "black",
+          "amount": 16
+        },
+        {
+          "color": "red",
+          "amount": 16
+        },
+        {
+          "color": "green",
+          "amount": 16
+        }
+      ]
+    },
+    {
+      "id": "event_self_attack_other",
+      "cards": [
+        {
+          "id": "event_lab_self_attack",
+          "zone": "battlefield"
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "skip_combat_card",
+          "source": 0
+        },
+        {
+          "kind": "attack",
+          "source": 1,
+          "target_player": 1
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 2,
+            "toughness": 4,
+            "counters": 0,
+            "tapped": false
+          }
+        ],
+        "phase": "declare_attackers"
+      },
+      "initial": {
+        "phase": "begin_combat",
+        "active": 0
+      }
+    },
+    {
+      "id": "event_each_attack_twice",
+      "cards": [
+        {
+          "id": "event_lab_each_attack",
+          "zone": "battlefield"
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield"
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "skip_combat_card",
+          "source": 0
+        },
+        {
+          "kind": "attack",
+          "source": 1,
+          "target_player": 1
+        },
+        {
+          "kind": "attack",
+          "source": 2,
+          "target_player": 1
+        },
+        {
+          "kind": "order_trigger",
+          "source": 0,
+          "pending_index": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "life": [
+          22,
+          20
+        ],
+        "phase": "declare_attackers"
+      },
+      "initial": {
+        "phase": "begin_combat",
+        "active": 0
+      }
+    },
+    {
+      "id": "event_each_attack_includes_source",
+      "cards": [
+        {
+          "id": "event_lab_each_attack",
+          "zone": "battlefield"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "attack",
+          "source": 0,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "life": [
+          21,
+          20
+        ],
+        "phase": "declare_attackers"
+      },
+      "initial": {
+        "phase": "begin_combat",
+        "active": 0
+      }
+    },
+    {
+      "id": "event_group_once",
+      "cards": [
+        {
+          "id": "event_lab_attack_group",
+          "zone": "battlefield"
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield"
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "skip_combat_card",
+          "source": 0
+        },
+        {
+          "kind": "attack",
+          "source": 1,
+          "target_player": 1
+        },
+        {
+          "kind": "attack",
+          "source": 2,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 4,
+            "toughness": 6,
+            "counters": 2
+          }
+        ],
+        "phase": "declare_attackers"
+      },
+      "initial": {
+        "phase": "begin_combat",
+        "active": 0
+      }
+    },
+    {
+      "id": "event_group_empty",
+      "cards": [
+        {
+          "id": "event_lab_attack_group",
+          "zone": "battlefield"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "skip_combat_card",
+          "source": 0
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 2,
+            "toughness": 4,
+            "counters": 0
+          }
+        ],
+        "phase": "declare_attackers"
+      },
+      "initial": {
+        "phase": "begin_combat",
+        "active": 0
+      }
+    },
+    {
+      "id": "event_upkeep_own",
+      "cards": [
+        {
+          "id": "event_lab_upkeep",
+          "zone": "battlefield"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 3,
+            "toughness": 6,
+            "counters": 1
+          }
+        ],
+        "phase": "upkeep",
+        "active": 0
+      },
+      "initial": {
+        "phase": "end_step",
+        "active": 1
+      }
+    },
+    {
+      "id": "event_upkeep_opponent",
+      "cards": [
+        {
+          "id": "event_lab_upkeep",
+          "zone": "battlefield"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 2,
+            "toughness": 5,
+            "counters": 0
+          }
+        ],
+        "phase": "upkeep",
+        "active": 1
+      },
+      "initial": {
+        "phase": "end_step",
+        "active": 0
+      }
+    },
+    {
+      "id": "event_end_own",
+      "cards": [
+        {
+          "id": "event_lab_end_step",
+          "zone": "hand"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "life": [
+          22,
+          20
+        ],
+        "phase": "end_step"
+      },
+      "initial": {
+        "phase": "postcombat_main",
+        "active": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 16
+        },
+        {
+          "color": "blue",
+          "amount": 16
+        },
+        {
+          "color": "black",
+          "amount": 16
+        },
+        {
+          "color": "red",
+          "amount": 16
+        },
+        {
+          "color": "green",
+          "amount": 16
+        }
+      ]
+    },
+    {
+      "id": "event_end_opponent",
+      "cards": [
+        {
+          "id": "event_lab_end_step",
+          "zone": "battlefield"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "life": [
+          20,
+          20
+        ],
+        "phase": "end_step"
+      },
+      "initial": {
+        "phase": "postcombat_main",
+        "active": 1
+      }
+    },
+    {
+      "id": "event_counter_activation",
+      "cards": [
+        {
+          "id": "event_lab_calibrator",
+          "zone": "hand"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "activate",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 4,
+            "toughness": 7,
+            "counters": 2
+          }
+        ],
+        "life": [
+          20,
+          20
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 16
+        },
+        {
+          "color": "blue",
+          "amount": 16
+        },
+        {
+          "color": "black",
+          "amount": 16
+        },
+        {
+          "color": "red",
+          "amount": 16
+        },
+        {
+          "color": "green",
+          "amount": 16
+        }
+      ]
+    },
+    {
+      "id": "event_each_attack_cast",
+      "cards": [
+        {
+          "id": "event_lab_each_attack",
+          "zone": "hand"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 2,
+            "toughness": 4,
+            "counters": 0
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 16
+        },
+        {
+          "color": "blue",
+          "amount": 16
+        },
+        {
+          "color": "black",
+          "amount": 16
+        },
+        {
+          "color": "red",
+          "amount": 16
+        },
+        {
+          "color": "green",
+          "amount": 16
+        }
+      ]
+    },
+    {
+      "id": "event_attack_group_cast",
+      "cards": [
+        {
+          "id": "event_lab_attack_group",
+          "zone": "hand"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 2,
+            "toughness": 4,
+            "counters": 0
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 16
+        },
+        {
+          "color": "blue",
+          "amount": 16
+        },
+        {
+          "color": "black",
+          "amount": 16
+        },
+        {
+          "color": "red",
+          "amount": 16
+        },
+        {
+          "color": "green",
+          "amount": 16
+        }
+      ]
+    },
+    {
+      "id": "event_upkeep_cast",
+      "cards": [
+        {
+          "id": "event_lab_upkeep",
+          "zone": "hand"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 2,
+            "toughness": 5,
+            "counters": 0
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 16
+        },
+        {
+          "color": "blue",
+          "amount": 16
+        },
+        {
+          "color": "black",
+          "amount": 16
+        },
+        {
+          "color": "red",
+          "amount": 16
+        },
+        {
+          "color": "green",
+          "amount": 16
+        }
+      ]
+    },
+    {
+      "id": "event_counter_cleanup",
+      "cards": [
+        {
+          "id": "event_lab_calibrator",
+          "zone": "hand"
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "activate",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 3,
+            "toughness": 5,
+            "counters": 2
+          }
+        ],
+        "life": [
+          20,
+          20
+        ],
+        "phase": "upkeep",
+        "active": 1
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 16
+        },
+        {
+          "color": "blue",
+          "amount": 16
+        },
+        {
+          "color": "black",
+          "amount": 16
+        },
+        {
+          "color": "red",
+          "amount": 16
+        },
+        {
+          "color": "green",
+          "amount": 16
+        }
+      ],
+      "initial": {
+        "phase": "postcombat_main"
+      }
+    }
+  ]
+}

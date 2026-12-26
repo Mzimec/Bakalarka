@@ -14,6 +14,10 @@ from catalog_input import obj, sequence, int_range, string, reject_duplicate_key
 
 ZONES = {"hand", "battlefield", "library", "graveyard", "exile"}
 COLORS = {"white", "blue", "black", "red", "green"}
+# Start only at ordinary priority windows, not during an unfinished choice.
+INITIAL_PHASES = {"precombat_main", "begin_combat", "postcombat_main", "end_step"}
+PHASES = INITIAL_PHASES | {"upkeep", "draw", "declare_attackers", "declare_blockers",
+                           "first_combat_damage", "combat_damage", "end_combat", "cleanup"}
 # Explicit C++ enum names, never interpolate unrestricted authored strings.
 KEYWORDS = {"flying", "reach", "vigilance", "haste", "first_strike", "double_strike",
             "deathtouch", "trample", "lifelink", "defender", "unblockable", "indestructible",
@@ -42,7 +46,7 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
         if type(batch["schema_version"]) is not int or batch["schema_version"] != 1:
             raise ValueError("runtime cases: expected schema_version 1")
         for raw in sequence(batch["cases"], "cases"):
-            case = obj(raw, "case", required=("id", "cards", "actions", "expect"), optional=("mana",))
+            case = obj(raw, "case", required=("id", "cards", "actions", "expect"), optional=("mana", "initial"))
             key = string(case["id"], "case.id")
             if not re.fullmatch(r"[a-z][a-z0-9_]*", key) or key in seen:
                 raise ValueError("invalid or duplicate runtime case ID")
@@ -63,6 +67,14 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                     libraries[owner].append(i)
             links = {a: b for library in libraries for a, b in zip(library, library[1:])}
             lines = [f"void test_{key}() {{", "    auto root = base();", f"    root.card_count = {len(slots)};"]
+            initial = obj(case.get("initial", {}), "initial", optional=("phase", "active", "priority"))
+            phase = enum(initial.get("phase", "precombat_main"), INITIAL_PHASES, "initial.phase")
+            active = scalar(initial.get("active", 0), "initial.active", 0, 1)
+            priority = scalar(initial.get("priority", active), "initial.priority", 0, 1)
+            if initial:
+                lines += [f"    root.phase = static_cast<int>(Phase::{phase});",
+                          f"    root.main_phase = {int(phase in ('precombat_main', 'postcombat_main'))};",
+                          f"    root.active = {active}; root.priority = {priority};"]
             for owner, library in enumerate(libraries):
                 if library:
                     lines.append(f"    root.library_top[{owner}] = {library[0]};")
@@ -89,12 +101,29 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
             sources = set()
             for index, raw_action in enumerate(steps):
                 action = obj(raw_action, "action", required=("kind",),
-                             optional=("source", "target_slot", "target_player", "payment", "x", "mode"))
-                kind = enum(action["kind"], {"cast", "activate", "pass"}, "action.kind")
+                             optional=("source", "target_slot", "target_player", "payment", "x", "mode", "pending_index"))
+                kind = enum(action["kind"], {"cast", "activate", "pass", "attack",
+                                             "skip_combat_card", "order_trigger"}, "action.kind")
                 if kind == "pass":
                     obj(action, "pass", required=("kind",))
                     code = "{static_cast<int>(ActionKind::pass), no_target, no_target}"
+                elif kind in ("attack", "skip_combat_card", "order_trigger"):
+                    # These are decisions, not casts/activations; do not mark action-source coverage.
+                    required = {"kind", "source"}
+                    if kind == "attack":
+                        required.add("target_player")
+                    elif kind == "order_trigger":
+                        required.add("pending_index")
+                    obj(action, "combat/trigger decision", required=required)
+                    source = scalar(action["source"], "action.source", 0, len(slots)-1)
+                    target = (f"first_player_target + {scalar(action['target_player'], 'target_player', 0, 1)}"
+                              if kind == "attack" else
+                              str(scalar(action["pending_index"], "pending_index", 0, 63))
+                              if kind == "order_trigger" else "no_target")
+                    code = f"{{static_cast<int>(ActionKind::{kind}), {source}, {target}}}"
                 else:
+                    if "pending_index" in action:
+                        raise ValueError("pending_index only applies to order_trigger")
                     if "source" not in action:
                         raise ValueError("cast/activate requires source")
                     source = scalar(action["source"], "action.source", 0, len(slots)-1)
@@ -114,9 +143,10 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                     code = f"{{static_cast<int>(ActionKind::{kind}), {source}, {target}, {ability}}}"
                     sources.add(slots[source][0])
                 lines.append(f'    apply(position.get(), {code}, "{key}: action {index}");')
-            if not sources:
-                raise ValueError("case must exercise a cast or activation")
-            expected = obj(case["expect"], "expect", optional=("life", "zones", "stats", "mana", "stack_size"))
+            expected = obj(case["expect"], "expect",
+                           optional=("life", "zones", "stats", "mana", "stack_size", "phase", "active"))
+            if not sources and (not initial or "phase" not in expected):
+                raise ValueError("case must exercise a cast or activation, or specify initial and expected phase")
             if not expected:
                 raise ValueError("case needs explicit postconditions")
             lines.append("    const auto end = view(position.get());")
@@ -127,6 +157,11 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                     raise ValueError("expect.life needs both player totals")
                 for i, value in enumerate(life):
                     checks.append(f"end.life[{i}] == {scalar(value, 'life', -32768, 32767)}")
+            if "phase" in expected:
+                phase_name = enum(expected["phase"], PHASES, "expect.phase")
+                checks.append(f"end.phase == static_cast<int>(Phase::{phase_name})")
+            if "active" in expected:
+                checks.append(f"end.active == {scalar(expected['active'], 'active', 0, 1)}")
             if "stack_size" in expected:
                 checks.append(f"end.stack_size == {scalar(expected['stack_size'], 'stack_size', 0, 64)}")
             for raw_zone in sequence(expected.get("zones", []), "expect.zones"):
@@ -141,7 +176,7 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                 checks.append(f"end.mana[static_cast<int>(Color::{color})][{player}] == {scalar(mana['amount'], 'mana.amount', 0, 255)}")
             for index, raw_stats in enumerate(sequence(expected.get("stats", []), "expect.stats")):
                 stats = obj(raw_stats, "stats assertion", required=("slot", "power", "toughness"),
-                            optional=("keywords", "artifact", "damage"))
+                            optional=("keywords", "artifact", "damage", "counters", "tapped"))
                 slot = scalar(stats["slot"], "stats.slot", 0, len(slots)-1)
                 power = scalar(stats["power"], "stats.power", -32768, 32767)
                 toughness = scalar(stats["toughness"], "stats.toughness", -32768, 32767)
@@ -163,6 +198,12 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                                   (" | artifact_type)" if artifact else ")"))
                 if "damage" in stats:
                     checks.append(f"stats_{index}.damage == {scalar(stats['damage'], 'stats.damage')}")
+                if "counters" in stats:
+                    checks.append(f"stats_{index}.counters == {scalar(stats['counters'], 'stats.counters')}")
+                if "tapped" in stats:
+                    if type(stats["tapped"]) is not bool:
+                        raise ValueError("stats.tapped must be boolean")
+                    checks.append(f"stats_{index}.tapped == {int(stats['tapped'])}")
             if not checks:
                 raise ValueError("case needs nonempty postconditions")
             for index, check in enumerate(checks):

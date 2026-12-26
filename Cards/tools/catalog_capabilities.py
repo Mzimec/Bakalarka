@@ -39,7 +39,14 @@ def vocabulary(rules, enums, compiler, native):
             "kinds": ["CREATURE", "INSTANT", "SORCERY"],
             "operation_targets": {op: sorted("UNTARGETED" if t is None else t for t in targets)
                                   for op, targets in sorted(loader.OPS.items())},
-            "trigger_events": ["SELF_ENTERS", "SELF_DIES"],
+            "trigger_events": list(loader.EXTENDED_TRIGGER_EVENTS),
+            "schema_4_trigger_events": {
+                "other_creatures": "controller-scoped and excludes source",
+                "attack": "source, each own creature, or nonempty own declaration",
+                "phase": "controller upkeep/end step",
+                "life_gained": "controller positive life gain; no direct life-gain loop",
+            },
+            "schema_4_source_effects": ["ADJUST_STATS", "PLUS_COUNTER"],
             "source_amount": {"schema": 3, "operation": "GAIN_LIFE", "event": "SELF_DIES",
                               "characteristics": list(loader.SOURCE_AMOUNTS)},
             "max_activations_per_card": 1, "max_triggers_per_card": 1,

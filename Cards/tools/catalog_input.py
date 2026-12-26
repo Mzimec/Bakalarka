@@ -2,7 +2,8 @@
 
 Schema 1 accepts fixed-cost programs; schema 2 also supports explicit
 variable-X damage and fixed-cost choose-one modal spells. Schema 3 also
-accepts source-stat life gain in untargeted death triggers. Dynamic recipes
+accepts source-stat life gain in untargeted death triggers. Schema 4 adds
+controller-scoped events and source counter/stat trigger effects. Dynamic recipes
 require an explicit entity-choice or rules-only staging policy.
 There is no rules-text interpretation or external import.
 The reference compiler and encoder generators remain responsible for their
@@ -17,7 +18,11 @@ import re
 import sys
 from typing import Any
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+BASE_TRIGGER_EVENTS = ("SELF_ENTERS", "SELF_DIES")
+EXTENDED_TRIGGER_EVENTS = (*BASE_TRIGGER_EVENTS, "OTHER_CREATURE_ENTERS",
+                           "LIFE_GAINED", "ATTACKS", "OWN_CREATURE_ATTACKS",
+                           "OWN_ATTACK_GROUP", "UPKEEP", "END_STEP")
 SOURCE_AMOUNTS = ("POWER", "TOUGHNESS")
 COLOR_NAMES = dict(zip("WUBRG", ("WHITE", "BLUE", "BLACK", "RED", "GREEN")))
 CARD_ID = re.compile(r"[a-z][a-z0-9_]*\Z")
@@ -32,6 +37,7 @@ OPS = {
     "COUNTER": {"SPELL"},
     "DESTROY_ALL_CREATURES": {None},
     "GAIN_LIFE": {None},
+    "PLUS_COUNTER": {None},
 }
 
 
@@ -103,7 +109,7 @@ def mana(value: Any, where: str, *, allow_x=False) -> tuple[str, tuple[str, ...]
     return text, tuple(name for symbol, name in COLOR_NAMES.items() if symbol in tokens)
 
 
-def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=False, allow_source_amount=False):
+def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=False, allow_source_amount=False, version=1):
     optional = ("amount", "toughness", "duration") + (("adds_x",) if allow_x else ())
     if allow_source_amount:
         optional += ("source_amount",)
@@ -120,6 +126,11 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=F
             fail(where + ".source_amount", "expected POWER or TOUGHNESS")
         return rules.Command(rules.Op[op], source_amount=enum_value(
             rules.SourceCharacteristic, characteristic, where + ".source_amount"))
+    if op == "PLUS_COUNTER":
+        if version < 4:
+            fail(where, "PLUS_COUNTER requires schema 4")
+        obj(fields, where, required=("op", "amount"))
+        return rules.Command(rules.Op[op], amount=int_range(fields["amount"], where + ".amount", 1, 127))
     if op == "ADJUST_STATS":
         obj(fields, where, required=("op", "amount", "toughness", "duration"))
         if string(fields["duration"], where + ".duration").upper() != "UNTIL_CLEANUP":
@@ -145,14 +156,15 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=F
     return rules.Command(rules.Op[op])
 
 
-def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=False, allow_source_amount=False):
+def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=False, allow_source_amount=False,
+                   version=1, trigger_event=None):
     fields = obj(raw, where, required=("commands",), optional=("target", "description"))
     target = fields.get("target")
     if target is not None:
         target = string(target, where + ".target").upper()
     commands = tuple(
         decode_command(row, f"{where}.commands[{index}]", target, rules, allow_x=allow_x,
-                       allow_source_amount=allow_source_amount)
+                       allow_source_amount=allow_source_amount, version=version)
         for index, row in enumerate(sequence(fields["commands"], where + ".commands"))
     )
     if not commands:
@@ -162,12 +174,21 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
         fail(where, "counter requires a single spell instruction")
     if role == "mode" and "SCRY" in op_names:
         fail(where, "modal programs do not support SCRY continuations")
-    if role == "trigger" and (target is not None or any(op not in ("DRAW", "GAIN_LIFE") for op in op_names)):
-        fail(where, "schema 1 triggers support only untargeted DRAW/GAIN_LIFE programs")
+    if role == "trigger":
+        permitted = ("DRAW", "GAIN_LIFE")
+        if version >= 4 and trigger_event not in (None, "SELF_DIES"):
+            permitted += ("ADJUST_STATS", "PLUS_COUNTER")
+        if trigger_event == "LIFE_GAINED":
+            # A direct unbounded self-loop is not an authored program.
+            permitted = tuple(op for op in permitted if op != "GAIN_LIFE")
+        if target is not None or any(op not in permitted for op in op_names):
+            fail(where, "unsupported trigger operation for this event/schema")
     if role == "activation" and (len(commands) != 1 or "SCRY" in op_names):
         fail(where, "schema 1 activations require one immediate non-SCRY command")
-    if target is None and "ADJUST_STATS" in op_names and role != "activation":
-        fail(where, "self adjustment requires an activation")
+    if "PLUS_COUNTER" in op_names and role not in ("trigger", "activation"):
+        fail(where, "PLUS_COUNTER requires a permanent activation or trigger")
+    if target is None and "ADJUST_STATS" in op_names and role not in ("activation", "trigger"):
+        fail(where, "self adjustment requires an activation or trigger")
     options = {"slot": key + "_target"} if role == "mode" else {}
     return rules.Program(
         key, commands, target=enum_value(rules.Target, target, where + ".target") if target else None,
@@ -234,18 +255,19 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
             kwargs["activations"] = (rules.Activation(
                 activation_cost,
                 decode_program(row["program"], where + ".activations[0].program",
-                               key + "_activation", rules, role="activation"),
+                               key + "_activation", rules, role="activation", version=version),
             ),)
         if triggers:
             row = obj(triggers[0], where + ".triggers[0]", required=("event", "program"))
             event = string(row["event"], where + ".triggers[0].event").upper()
-            if event not in ("SELF_ENTERS", "SELF_DIES"):
+            if event not in (EXTENDED_TRIGGER_EVENTS if version >= 4 else BASE_TRIGGER_EVENTS):
                 fail(where + ".triggers[0].event", "unsupported trigger event")
             kwargs["triggers"] = (rules.Trigger(
                 rules.Event[event],
                 decode_program(row["program"], where + ".triggers[0].program",
                                key + "_trigger", rules, role="trigger",
-                               allow_source_amount=version >= 3 and event == "SELF_DIES"),
+                               allow_source_amount=version >= 3 and event == "SELF_DIES",
+                               version=version, trigger_event=event),
             ),)
     else:
         permanent_fields = set(fields) & {"power", "toughness", "subtypes", "artifact", "activations", "triggers"}
@@ -269,13 +291,13 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                 labels.add(label.casefold())
                 results.append(rules.Mode(
                     label, decode_program(row["program"], location + ".program",
-                                          f"{key}_mode_{index}", rules, role="mode")))
+                                          f"{key}_mode_{index}", rules, role="mode", version=version)))
             kwargs["modes"] = tuple(results)
         else:
             if "program" not in fields:
                 fail(where + ".program", "missing spell program")
             program = decode_program(fields["program"], where + ".program",
-                                     key + "_spell", rules, role="spell", allow_x=version >= 2)
+                                     key + "_spell", rules, role="spell", allow_x=version >= 2, version=version)
             uses_x = any(getattr(command, "adds_x", False) for command in program.commands)
             if variable != uses_x or (variable and len(program.commands) != 1):
                 fail(where, "X requires exactly one DAMAGE operation with adds_x=true and an X cost")

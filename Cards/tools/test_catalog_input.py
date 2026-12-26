@@ -27,7 +27,7 @@ def make_rules():
         Op=Enum("Op", " ".join(loader.OPS)),
         Duration=Enum("Duration", "UNTIL_CLEANUP"),
         SourceCharacteristic=Enum("SourceCharacteristic", "POWER TOUGHNESS COUNTERS"),
-        Event=Enum("Event", "SELF_ENTERS SELF_DIES"),
+        Event=Enum("Event", " ".join(loader.EXTENDED_TRIGGER_EVENTS)),
         Command=lambda op, **kwargs: record(op=op, **kwargs),
         Program=lambda key, commands, **kwargs: record(key=key, commands=commands, **kwargs),
         Mode=lambda label, program: record(label=label, program=program),
@@ -193,7 +193,8 @@ class IntegrationAuditTests(unittest.TestCase):
             shutil.copyfile(Path(loader.__file__), root / "catalog_input.py")
             ir = (
                 "from types import SimpleNamespace\nfrom enum import Enum\n"
-                + "loader = SimpleNamespace(OPS=" + repr(loader.OPS) + ")\n"
+                + "loader = SimpleNamespace(OPS=" + repr(loader.OPS)
+                + ", EXTENDED_TRIGGER_EVENTS=" + repr(loader.EXTENDED_TRIGGER_EVENTS) + ")\n"
                 + inspect.getsource(record) + "\n"
                 + inspect.getsource(make_rules) + "\n"
                 + "globals().update(vars(make_rules()))\n"

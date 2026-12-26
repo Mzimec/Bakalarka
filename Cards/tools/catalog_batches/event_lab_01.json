@@ -1,0 +1,246 @@
+{
+  "schema_version": 4,
+  "batch": "Original event laboratory witnesses; not production set definitions",
+  "cards": [
+    {
+      "id": "event_lab_entry",
+      "name": "Entry Lattice Observer",
+      "kind": "CREATURE",
+      "mana": "{2}{G}",
+      "power": 2,
+      "toughness": 5,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "OTHER_CREATURE_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "PLUS_COUNTER",
+                "amount": 2
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "event_lab_life",
+      "name": "Life Flux Observer",
+      "kind": "CREATURE",
+      "mana": "{2}{W}",
+      "power": 1,
+      "toughness": 5,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "LIFE_GAINED",
+          "program": {
+            "commands": [
+              {
+                "op": "PLUS_COUNTER",
+                "amount": 2
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "event_lab_self_attack",
+      "name": "Impulse Lattice",
+      "kind": "CREATURE",
+      "mana": "{2}{R}",
+      "power": 2,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "ATTACKS",
+          "program": {
+            "commands": [
+              {
+                "op": "ADJUST_STATS",
+                "toughness": 1,
+                "duration": "UNTIL_CLEANUP",
+                "amount": 2
+              }
+            ]
+          }
+        }
+      ],
+      "keywords": [
+        "haste"
+      ]
+    },
+    {
+      "id": "event_lab_each_attack",
+      "name": "Vector Ledger",
+      "kind": "CREATURE",
+      "mana": "{2}{R}",
+      "power": 2,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "OWN_CREATURE_ATTACKS",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 1
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "event_lab_attack_group",
+      "name": "Vector Centroid",
+      "kind": "CREATURE",
+      "mana": "{2}{G}",
+      "power": 2,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "OWN_ATTACK_GROUP",
+          "program": {
+            "commands": [
+              {
+                "op": "PLUS_COUNTER",
+                "amount": 2
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "event_lab_upkeep",
+      "name": "Cycle Indexer",
+      "kind": "CREATURE",
+      "mana": "{2}{U}",
+      "power": 2,
+      "toughness": 5,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "UPKEEP",
+          "program": {
+            "commands": [
+              {
+                "op": "PLUS_COUNTER",
+                "amount": 1
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "event_lab_end_step",
+      "name": "Evening Indexer",
+      "kind": "CREATURE",
+      "mana": "{2}{B}",
+      "power": 2,
+      "toughness": 5,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "END_STEP",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 2
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "event_lab_calibrator",
+      "name": "Counter Calibration Rig",
+      "kind": "CREATURE",
+      "mana": "{3}{W}",
+      "power": 1,
+      "toughness": 3,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "ADJUST_STATS",
+                "toughness": 2,
+                "duration": "UNTIL_CLEANUP",
+                "amount": 1
+              }
+            ]
+          }
+        }
+      ],
+      "activations": [
+        {
+          "mana": "{2}",
+          "program": {
+            "commands": [
+              {
+                "op": "PLUS_COUNTER",
+                "amount": 2
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "event_lab_pulse",
+      "name": "Measured Recovery Pulse",
+      "kind": "INSTANT",
+      "mana": "{2}{W}",
+      "program": {
+        "commands": [
+          {
+            "op": "GAIN_LIFE",
+            "amount": 3
+          }
+        ]
+      }
+    },
+    {
+      "id": "event_lab_zero",
+      "name": "Null Recovery Pulse",
+      "kind": "INSTANT",
+      "mana": "{1}{W}",
+      "program": {
+        "commands": [
+          {
+            "op": "GAIN_LIFE",
+            "amount": 0
+          }
+        ]
+      }
+    }
+  ]
+}

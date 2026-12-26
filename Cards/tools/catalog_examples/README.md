@@ -352,3 +352,53 @@ and after undo, and validates actual permanent facts. It also exercises
 IDs 255 and 256 when they belong to the temporary padding. On the C15
 manifest all four boundary IDs (255, 256, 336, 337) are covered.
 Failure summaries retain the child report and log tail.
+
+### Controller-scoped trigger and event lab (C18)
+
+The authored input schema (not the neural schema) advances to version 4.
+The coordinated reference patch appends seven event enum values and a
+self-counter operation to the shared IR; the existing native event and
+operation implementations are reused.
+
+* `OTHER_CREATURE_ENTERS`: another creature enters under the source controller.
+* `LIFE_GAINED`: positive life gain by the source controller.
+* `ATTACKS`: the source is declared as an attacker.
+* `OWN_CREATURE_ATTACKS`: one trigger per declared attacking creature the source controller controls.
+* `OWN_ATTACK_GROUP`: one trigger for a nonempty declaration by the source controller.
+* `UPKEEP` / `END_STEP`: the source controller's corresponding phase starts.
+* `PLUS_COUNTER`: positive +1/+1 counters on the source (1–127; only creature
+  activations or non-death triggers).
+* Source-relative `ADJUST_STATS` with `UNTIL_CLEANUP` is supported in
+  non-death triggers. Direct LIFE_GAINED-to-GAIN_LIFE trigger loops are
+  rejected. The existing one-activation / one-trigger input limits remain.
+
+`event_lab_01.json` contains 10 original test definitions, not published
+set records. Its 21 runtime cases include negative controller and source
+checks, zero life gain, per-attacker versus per-declaration behavior,
+explicit trigger ordering and persistence versus cleanup. The runtime
+case schema supports explicit initial priority/active player/phase, combat
+declaration actions, trigger order indices, and exact counter, tapped,
+phase and active-player expectations. Pure phase/combat scenarios must
+specify both initial and expected phases; they do not count as cast or
+activation coverage.
+
+Run the reference adapter's tests first, then execute
+`run_catalog_trigger_batch.py --reference <reference Cards> --output
+Cards/artifacts/catalog-18 --jobs 6`. Use `--previous <C15 manifest>`
+to verify a previously locked C15 manifest explicitly. If no manifest
+is supplied, the runner uses the default C15 artifact if present;
+otherwise it reconstructs the original three-batch order and reports
+that decision. It refuses to use temporary capacity-padding manifests.
+The expected dry-run catalog is 247 definitions (113 base + 134 authored),
+with complete cumulative action-source coverage, preserved IDs and
+unchanged entity model dimensions. All 165 cumulative scenarios are
+rerun. The parent summary retains child logs and reports; no generated
+tables are installed by this runner.
+
+The tactical semantic vocabulary already represents these trigger
+conditions; older feature schemas can represent some of them only as
+unknowns. This does not add feature columns or guarantee that a trained
+model distinguishes every mechanic. Noncreature-spell filtering,
+additional trigger slots, and new effect families are intentionally not
+included. Full reference generation and CTest are required before
+accepting the batch.
