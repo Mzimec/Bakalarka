@@ -130,8 +130,9 @@ def audit(old: dict[str, str], new: dict[str, str]) -> dict:
     check_tables(new, new_names)
     width = re.search(r"\bentity_semantic_width\s*=\s*(\d+)",
                       new["entity_catalog.inc"])
-    if width and len(new_names) > int(width.group(1)):
-        raise ValueError("card count exceeds the identity semantic feature width")
+    # The identity-only ablation cannot represent a larger catalog, but the
+    # semantic feature vocabulary and weights are independent of card count.
+    identity_capacity = int(width.group(1)) if width else None
     return {
         "existing_count": len(old_names),
         "generated_count": len(new_names),
@@ -144,6 +145,10 @@ def audit(old: dict[str, str], new: dict[str, str]) -> dict:
         ],
         "id_order": "passed",
         "table_alignment": "passed",
+        "identity_capacity": identity_capacity,
+        "identity_capacity_remaining": max(0, identity_capacity - len(new_names)) if width else None,
+        "identity_supported": len(new_names) <= identity_capacity if width else None,
+        "identity_overflow": max(0, len(new_names) - identity_capacity) if width else None,
         "files": {
             name: {
                 "changed": old[name] != new[name],
@@ -168,17 +173,81 @@ def inside(path: Path, parent: Path) -> bool:
     return path == parent or parent in path.parents
 
 
+def reserved_native_ids(native: Path, baseline: dict[str, str]) -> tuple[list[str], list[str]]:
+    """Reserve hand-written base IDs, not earlier authored overlay entries."""
+    header = (native / "api/priority.hpp").read_text(encoding="utf-8")
+    match = re.search(r"enum class CardKind[^\n]*\{(.*?)#define CARDS_SHARED_CARD", header, re.S)
+    if not match:
+        raise ValueError("unexpected native CardKind layout")
+    body = re.sub(r"//[^\n]*|/\*.*?\*/", "", match.group(1), flags=re.S)
+    ids = []
+    for row in body.split(","):
+        row = row.strip()
+        if not row:
+            continue
+        token = re.fullmatch(r"([a-z][a-z0-9_]*)(?:\s*=\s*\d+)?", row)
+        if not token:
+            raise ValueError(f"unrecognized base CardKind entry: {row!r}")
+        ids.append(token.group(1))
+    base_names = names(baseline["encoder_catalog.inc"])
+    suffix_count = len(shared_ids(baseline["rule_card_order.inc"]))
+    expected = len(base_names) - suffix_count
+    if len(ids) != expected or len(set(ids)) != len(ids):
+        raise ValueError("base CardKind count does not match current catalog")
+    return [*ids, "count"], base_names[:expected]
+
+
+def check_overlay_recipes(catalogs: dict[str, str], overlay: list[dict]) -> None:
+    """Check that the fixed-plan overlay has nonempty generated action recipes."""
+    if not overlay:
+        return
+    labels = [card["name"] for card in overlay]
+    ids = [card["id"] for card in overlay]
+    if names(catalogs["encoder_catalog.inc"])[-len(labels):] != labels or shared_ids(
+        catalogs["rule_card_order.inc"]
+    )[-len(ids):] != ids:
+        raise ValueError("authored overlay is not the final ordered catalog suffix")
+    for filename, families in (
+        ("encoder_catalog.inc", (("spell_templates", "activation_templates"),)),
+        ("entity_catalog.inc", tuple((f"spell_v{v}", f"activation_v{v}") for v in (2, 3, 4))),
+    ):
+        for spell_table, activation_table in families:
+            for table, required in (
+                (spell_table, labels),
+                (activation_table, [card["name"] for card in overlay if card["has_activation"]]),
+            ):
+                rows = {}
+                for line in array_body(catalogs[filename], table).splitlines():
+                    row, separator, label = line.rpartition("//")
+                    if separator:
+                        rows[label.strip()] = row.strip()
+                for label in required:
+                    if not re.match(r"\{\s*true(?:,|\s)", rows.get(label, "")):
+                        raise ValueError(f"{filename}:{table} has no supported action recipe for {label!r}")
+
+
 # Start a fresh interpreter to avoid importing native modules from this branch
 # and to keep the reference's mutable module globals out of the parent process.
 WORKER = r'''
+import json
 import os
 from pathlib import Path
 import runpy
 import sys
 
-reference, bundles, output = map(Path, sys.argv[1:])
+reference, bundles, output = map(Path, sys.argv[1:4])
+manifest = json.loads(sys.argv[4])
 sys.path.insert(0, str(reference))
 os.environ["CARDS_PYTHON_REFERENCE"] = str(reference)
+
+overlay = []
+if manifest["definitions"]:
+    loader = runpy.run_path(str(bundles.with_name("catalog_input.py")), run_name="catalog_input")
+    overlay = loader["install"](
+        manifest["definitions"],
+        reserved_ids=manifest["reserved_ids"],
+        reserved_names=manifest["reserved_names"],
+    )
 
 from native.tools.catalog.generate_rule_catalog import generated_files
 from native.tools.catalog.generate_encoder_catalog import catalog
@@ -195,18 +264,32 @@ write("encoder_catalog.inc", "\n".join(catalog()) + "\n")
 write("entity_catalog.inc", "\n".join(catalogue()) + "\n")
 module = runpy.run_path(str(bundles), run_name="catalog_build_bundles")
 write("ability_bundles.inc", "\n".join(module["catalogue"]()) + "\n")
+write("overlay.json", json.dumps(overlay, indent=2) + "\n")
 '''
 
 
-def compile_reference(reference: Path, bundles: Path, output: Path) -> None:
+def compile_reference(reference: Path, bundles: Path, output: Path, *,
+                      definitions=(), reserved_ids=(), reserved_names=()) -> list[dict]:
     for name in ("generate_rule_catalog.py", "generate_encoder_catalog.py",
                  "generate_entity_catalog.py"):
         if not (reference / "native/tools/catalog" / name).is_file():
             raise ValueError(f"missing reference generator: {name}")
-    subprocess.run(
-        [sys.executable, "-I", "-B", "-c", WORKER, str(reference), str(bundles), str(output)],
-        cwd=reference, check=True,
+    manifest = json.dumps({
+        "definitions": [str(path) for path in definitions],
+        "reserved_ids": list(reserved_ids),
+        "reserved_names": list(reserved_names),
+    })
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", WORKER, str(reference), str(bundles), str(output), manifest],
+        cwd=reference, capture_output=True, encoding="utf-8", errors="replace", check=False,
     )
+    if result.returncode:
+        raise ValueError("reference compilation failed:\n" + (result.stderr or result.stdout).strip())
+    if result.stdout:
+        print(result.stdout, end="")
+    if result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+    return json.loads((output / "overlay.json").read_text(encoding="utf-8"))
 
 
 def main() -> int:
@@ -217,6 +300,8 @@ def main() -> int:
                         default=Path(__file__).resolve().parents[1] / "native")
     parser.add_argument("--output", type=Path, required=True,
                         help="New artifact directory; live catalogs are never changed")
+    parser.add_argument("--definitions", type=Path, action="append", default=[],
+                        help="Authored schema-1 JSON batch; repeat in stable catalog order")
     parser.add_argument("--check", action="store_true",
                         help="Require all five regenerated files to equal the baseline")
     args = parser.parse_args()
@@ -235,15 +320,32 @@ def main() -> int:
         "status": "failed",
         "native_build": "not_run",
         "runtime_semantics": "not_validated",
+        "definition_inputs": [],
+        "overlay": [],
     }
     try:
         old = read_catalogs(baseline)
+        definitions = [path.resolve() for path in args.definitions]
+        if len(set(definitions)) != len(definitions):
+            raise ValueError("duplicate --definitions path")
+        for path in definitions:
+            report["definition_inputs"].append({
+                "path": str(path),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            })
+        reserved_ids, reserved_names = reserved_native_ids(native, old) if definitions else ([], [])
         bundles = native.parent / "tools/generate_ability_bundles.py"
         with tempfile.TemporaryDirectory(prefix="catalog-build-", dir=output) as temp:
             temporary = Path(temp)
-            compile_reference(reference, bundles, temporary)
+            report["overlay"] = compile_reference(
+                reference, bundles, temporary, definitions=definitions,
+                reserved_ids=reserved_ids, reserved_names=reserved_names,
+            )
             new = read_catalogs(temporary)
             report.update(audit(old, new))
+            check_overlay_recipes(new, report["overlay"])
+            if definitions:
+                report["overlay_action_recipes"] = "passed"
             changed = [name for name in FILES if report["files"][name]["changed"]]
             if args.check and changed:
                 raise ValueError("baseline differs: " + ", ".join(changed))

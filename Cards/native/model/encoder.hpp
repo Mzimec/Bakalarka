@@ -292,8 +292,10 @@ CARDS_API int cards_visit_entity_features_with_history(const PooledModel* model,
     std::size_t count, EntityFeatureVisitor visit, void* context) noexcept;
 /*! @brief Write the raw semantic rows of a generated bundle for training. Query count with a null buffer. */
 CARDS_API int cards_entity_semantic_bundle(std::size_t bundle, double* output, std::size_t rows, std::size_t* count) noexcept;
-/*! @brief Count additional one-hot identity bundles, in definition-id order (1..count). */
+/*! @brief Number of one-hot columns required by an identity-only model (1..count). */
 CARDS_API std::size_t cards_entity_identity_count() noexcept;
+/*! @brief Whether the current catalog fits the experimental identity-only feature width. */
+CARDS_API int cards_entity_identity_supported() noexcept;
 }
 
 namespace cards::detail {

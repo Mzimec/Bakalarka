@@ -449,6 +449,7 @@ PooledModel* cards_pooled_model_load(const char* path) noexcept {
             // Keep the ID control free of derived deck/live mechanical semantics.
             if ((flags & 128u) && (flags & 6u) != 6u) return nullptr;
             model->identity_semantics = (flags & 128u) != 0;
+            if (model->identity_semantics && !cards_entity_identity_supported()) return nullptr;
             model->skip_untap_features = (flags & 16u) != 0;
             model->compound_move_features = (flags & 32u) != 0;
             model->pregame_features = (flags & 64u) != 0;

@@ -97,8 +97,10 @@ class CatalogAuditTests(unittest.TestCase):
     def test_identity_width(self):
         self.expanded["entity_catalog.inc"] = self.expanded["entity_catalog.inc"].replace(
             "entity_semantic_width = 100", "entity_semantic_width = 1")
-        with self.assertRaisesRegex(ValueError, "identity semantic feature width"):
-            build.audit(self.base, self.expanded)
+        result = build.audit(self.base, self.expanded)
+        self.assertFalse(result["identity_supported"])
+        self.assertEqual(result["identity_overflow"], 1)
+        self.assertEqual(result["identity_capacity_remaining"], 0)
 
     def test_reference_worker(self):
         # Exercise the isolated import path and all five generator functions

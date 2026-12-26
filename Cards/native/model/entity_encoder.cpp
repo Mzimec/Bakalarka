@@ -232,8 +232,9 @@ static_assert(std::size(profiles_4) == std::size(cards_v4));
 constexpr auto legacy_bundle_count = std::size(semantic_bundles);
 constexpr auto identity_base = legacy_bundle_count + std::size(ability_semantic_bundles);
 constexpr auto identity_count = static_cast<std::size_t>(CardKind::count) - 1;
-static_assert(identity_count <= entity_semantic_width,
-              "Identity control requires a collision-free one-hot column for each definition");
+// Only the experimental identity-only model needs one dedicated input
+// column for every definition. The semantic encoder uses shared features.
+constexpr bool identity_supported = identity_count <= entity_semantic_width;
 
 int card_bundle(const PooledModel& model, int definition, int semantic) {
     if (!model.identity_semantics) return semantic;
@@ -748,12 +749,17 @@ void prepare_entity_model(PooledModel& model) {
         append(ability_semantic_rows, ability_semantic_entries, ability_semantic_bundles, ability_semantic_members);
     }
     if (model.identity_semantics) {
-        const auto offset = model.semantic_embeddings.size();
-        model.semantic_embeddings.resize(offset + identity_count * hidden);
-        for (std::size_t i = 0; i < identity_count; ++i) {
-            std::array<double, entity_semantic_width> row{};
-            row[i] = 1.;
-            semantic_embedding(model.weights, row, std::span(model.semantic_embeddings).subspan(offset + i * hidden, hidden));
+        if constexpr (identity_supported) {
+            const auto offset = model.semantic_embeddings.size();
+            model.semantic_embeddings.resize(offset + identity_count * hidden);
+            for (std::size_t i = 0; i < identity_count; ++i) {
+                std::array<double, entity_semantic_width> row{};
+                row[i] = 1.;
+                semantic_embedding(model.weights, row, std::span(model.semantic_embeddings).subspan(offset + i * hidden, hidden));
+            }
+        } else {
+            // Defensive guard for callers constructing a model outside the loader.
+            throw std::invalid_argument("identity model exceeds semantic input width");
         }
     }
     if (model.schema == 4) {
@@ -3352,6 +3358,7 @@ int cards_entity_semantic_bundle(std::size_t bundle, double* output, std::size_t
 }
 
 std::size_t cards_entity_identity_count() noexcept { return cards::detail::identity_count; }
+int cards_entity_identity_supported() noexcept { return cards::detail::identity_supported ? 1 : 0; }
 
 #ifdef _WIN32
 #define P65E_EXPORT __declspec(dllexport)
