@@ -14,6 +14,10 @@ from catalog_input import obj, sequence, int_range, string, reject_duplicate_key
 
 ZONES = {"hand", "battlefield", "library", "graveyard", "exile"}
 COLORS = {"white", "blue", "black", "red", "green"}
+# Explicit C++ enum names, never interpolate unrestricted authored strings.
+KEYWORDS = {"flying", "reach", "vigilance", "haste", "first_strike", "double_strike",
+            "deathtouch", "trample", "lifelink", "defender", "unblockable", "indestructible",
+            "hexproof", "cant_block", "forced_block"}
 
 
 def enum(value, allowed, where):
@@ -136,13 +140,29 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                 player = scalar(mana.get("player", 0), "mana.player", 0, 1)
                 checks.append(f"end.mana[static_cast<int>(Color::{color})][{player}] == {scalar(mana['amount'], 'mana.amount', 0, 255)}")
             for index, raw_stats in enumerate(sequence(expected.get("stats", []), "expect.stats")):
-                stats = obj(raw_stats, "stats assertion", required=("slot", "power", "toughness"))
+                stats = obj(raw_stats, "stats assertion", required=("slot", "power", "toughness"),
+                            optional=("keywords", "artifact", "damage"))
                 slot = scalar(stats["slot"], "stats.slot", 0, len(slots)-1)
                 power = scalar(stats["power"], "stats.power", -32768, 32767)
                 toughness = scalar(stats["toughness"], "stats.toughness", -32768, 32767)
                 lines.append(f"    TriggerFacts stats_{index}{{}};")
                 checks.append(f"cards_priority_permanent_facts(position.get(), {slot}, &stats_{index}) "
                               f"&& stats_{index}.power == {power} && stats_{index}.toughness == {toughness}")
+                if "keywords" in stats:
+                    keywords = [enum(k, KEYWORDS, "stats.keywords") for k in
+                                sequence(stats["keywords"], "stats.keywords")]
+                    if len(set(keywords)) != len(keywords):
+                        raise ValueError("duplicate expected keyword")
+                    mask = " | ".join("cards::" + k for k in keywords) or "0"
+                    checks.append(f"stats_{index}.keywords == ({mask})")
+                if "artifact" in stats:
+                    artifact = stats["artifact"]
+                    if type(artifact) is not bool:
+                        raise ValueError("stats.artifact must be boolean")
+                    checks.append(f"stats_{index}.types == (creature_type" +
+                                  (" | artifact_type)" if artifact else ")"))
+                if "damage" in stats:
+                    checks.append(f"stats_{index}.damage == {scalar(stats['damage'], 'stats.damage')}")
             if not checks:
                 raise ValueError("case needs nonempty postconditions")
             for index, check in enumerate(checks):

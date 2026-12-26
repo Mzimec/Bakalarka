@@ -251,3 +251,27 @@ cover every new ID as an action source, including a buffed creature whose
 death trigger must use its last-known toughness. These cases are not a
 complete keyword, timing or combat test suite. Keep the staged files
 isolated until the runtime checks and review pass.
+
+### Larger original research batch (C14)
+
+`catalog_batches/core_lab_02.json` appends 36 fixed-policy definitions
+(20 creatures, 16 spells) to the C13 manifest. It uses the existing schema
+3 and exercises a wider range of colors, subtypes, artifact creatures,
+keyword combinations, targeted and global effects, and ordered programs.
+It is an original laboratory card pool, not a reconstruction of a commercial
+set. The accompanying 36 authored runtime cases also interact with the
+previous batch; validate both case files against the extended manifest.
+
+Runtime scenario schema 1 now permits optional fields on an existing stats
+assertion: `keywords` (exact native keyword set, snake_case names),
+`artifact` (boolean: exact creature or artifact-creature type mask), and
+`damage` (nonnegative marked damage). These assert live permanent facts,
+not printed catalog rows. Older scenarios remain unchanged. Keyword
+presence does not prove keyword combat behavior.
+
+Starting from the reviewed C13 manifest, append C14 with
+`catalog_manifest.py --previous <C13 manifest> --definitions
+Cards/tools/catalog_batches/core_lab_02.json --output <fresh directory>`.
+The expected count remains 157 when the reference baseline is 113.
+Pass both runtime case files to `run_catalog_batch.py` with
+`--require-case-coverage` for cumulative coverage of all 44 overlay IDs.
