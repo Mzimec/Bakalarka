@@ -232,9 +232,26 @@ def reference_subtypes(reference: Path) -> list[str]:
     return result
 
 
-def require_neural_subtype_abi(reference: Path) -> None:
-    if tuple(reference_subtypes(reference)) != NEURAL_SUBTYPE_COLUMNS:
+def require_neural_subtype_abi(reference: Path, *, allow_projection=False) -> list[str]:
+    names = tuple(reference_subtypes(reference))
+    if names[:len(NEURAL_SUBTYPE_COLUMNS)] != NEURAL_SUBTYPE_COLUMNS:
         raise ValueError("reference subtype feature ABI changed; migrate the neural schema before staging")
+    extra = list(names[len(NEURAL_SUBTYPE_COLUMNS):])
+    if extra and not allow_projection:
+        raise ValueError("reference subtype feature ABI changed; explicitly allow subtype projection or migrate the neural schema")
+    return extra
+
+
+def feature_width_contract(source: str) -> tuple:
+    # Freeze all entity schema dimensions, not only the subtype mask width.
+    dimensions = re.search(r"entity_base_width\s*=\s*(\d+)\s*,\s*entity_semantic_width\s*=\s*(\d+)", source)
+    table = re.search(r"EntityWidths entity_widths\[\]\s*=\s*\{(.*?)\};", source, re.S)
+    if not dimensions or not table:
+        raise ValueError("unrecognized entity feature dimensions")
+    rows = re.findall(r"\{\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\}", table.group(1))
+    if len(rows) != 3:
+        raise ValueError("expected three entity schema width rows")
+    return dimensions.groups(), tuple(rows)
 
 
 def native_subtype_capacity(native: Path) -> int:
@@ -339,6 +356,12 @@ manifest = json.loads(sys.argv[4])
 sys.path.insert(0, str(reference))
 os.environ["CARDS_PYTHON_REFERENCE"] = str(reference)
 
+projection = None
+if manifest.get("subtype_projection"):
+    adapter = runpy.run_path(str(bundles.with_name("catalog_subtype_projection.py")),
+                             run_name="catalog_subtype_projection")
+    projection = adapter["install"](manifest["neural_subtype_columns"])
+
 overlay = []
 if manifest["definitions"]:
     loader = runpy.run_path(str(bundles.with_name("catalog_input.py")), run_name="catalog_input")
@@ -381,12 +404,19 @@ write("entity_catalog.inc", "\n".join(entity_lines) + "\n")
 module = runpy.run_path(str(bundles), run_name="catalog_build_bundles")
 write("ability_bundles.inc", "\n".join(module["catalogue"]()) + "\n")
 write("overlay.json", json.dumps(overlay, indent=2) + "\n")
+if projection:
+    from game.enums import CardSubtype
+    for subtype in CardSubtype:
+        if subtype.name not in manifest["neural_subtype_columns"]:
+            projection.verify_unknown_category(subtype.name)
+            projection.verify_unknown_tactical_category(subtype.name)
+    write("subtype_projection.json", json.dumps(projection.report(), indent=2) + "\n")
 '''
 
 
 def compile_reference(reference: Path, bundles: Path, output: Path, *,
                       definitions=(), reserved_ids=(), reserved_names=(),
-                      native_subtypes=(), entity_choices=False) -> list[dict]:
+                      native_subtypes=(), entity_choices=False, subtype_projection=False) -> list[dict]:
     for name in ("generate_rule_catalog.py", "generate_encoder_catalog.py",
                  "generate_entity_catalog.py"):
         if not (reference / "native/tools/catalog" / name).is_file():
@@ -397,6 +427,8 @@ def compile_reference(reference: Path, bundles: Path, output: Path, *,
         "reserved_names": list(reserved_names),
         "native_subtypes": list(native_subtypes),
         "entity_choices": entity_choices,
+        "subtype_projection": subtype_projection,
+        "neural_subtype_columns": list(NEURAL_SUBTYPE_COLUMNS),
     })
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", WORKER, str(reference), str(bundles), str(output), manifest],
@@ -426,6 +458,8 @@ def main() -> int:
                         help="Stage dynamic-rule definitions for isolated native testing, not neural search")
     choices.add_argument("--allow-entity-choices", action="store_true",
                         help="Stage authored X/modal recipes for entity models only (not pooled schema 1)")
+    parser.add_argument("--allow-subtype-projection", action="store_true",
+                        help="Allow appended rule subtype names, projecting them out of the frozen neural vocabulary")
     parser.add_argument("--check", action="store_true",
                         help="Require all five regenerated files to equal the baseline")
     args = parser.parse_args()
@@ -461,7 +495,11 @@ def main() -> int:
         subtypes = native_subtype_names(native)
         report["native_subtype_count"] = len(subtypes)
         report["native_subtype_capacity"] = native_subtype_capacity(native)
-        require_neural_subtype_abi(reference)
+        extra = require_neural_subtype_abi(reference, allow_projection=args.allow_subtype_projection)
+        if set(subtypes) != {name.lower() for name in reference_subtypes(reference)}:
+            raise ValueError("native and reference subtype vocabularies differ; append matching native names first")
+        report["neural_subtype_projection"] = "explicit_lossy" if extra else "not_needed"
+        report["unrepresented_neural_subtypes"] = extra
         report["neural_subtype_columns"] = len(NEURAL_SUBTYPE_COLUMNS)
         report["neural_subtype_abi"] = "passed"
         bundles = native.parent / "tools/generate_ability_bundles.py"
@@ -470,18 +508,34 @@ def main() -> int:
             report["overlay"] = compile_reference(
                 reference, bundles, temporary, definitions=definitions,
                 reserved_ids=reserved_ids, reserved_names=reserved_names,
-                native_subtypes=subtypes if definitions else (),
-                entity_choices=args.allow_entity_choices,
+                native_subtypes=subtypes if definitions or extra else (),
+                entity_choices=args.allow_entity_choices, subtype_projection=bool(extra),
             )
             new = read_catalogs(temporary)
+            if extra:
+                expected_widths = feature_width_contract(old["entity_catalog.inc"])
+                actual_widths = feature_width_contract(new["entity_catalog.inc"])
+                report["expected_feature_widths"] = expected_widths
+                report["generated_feature_widths"] = actual_widths
+                if expected_widths != actual_widths:
+                    raise ValueError("subtype projection changed entity feature dimensions: "
+                                     f"expected {expected_widths}, generated {actual_widths}")
+                report["projected_subtype_memberships"] = json.loads(
+                    (temporary / "subtype_projection.json").read_text(encoding="utf-8"))
+                report["model_dimensions_unchanged"] = True
+                report["semantic_unknown_subtype_marker"] = "passed"
+                report["tactical_unknown_subtype_marker"] = "passed"
             report.update(audit(old, new))
             dynamic = [card["name"] for card in report["overlay"] if card.get("requires_dynamic_recipe")]
             report["rules_only_definitions"] = dynamic if not args.allow_entity_choices else []
             report["entity_only_definitions"] = dynamic if args.allow_entity_choices else []
-            report["overlay_neural_ready"] = not dynamic
+            # A projected card is executable by existing models, but cannot
+            # be advertised as having a complete subtype representation.
+            report["overlay_neural_ready"] = not dynamic and not report.get("projected_subtype_memberships")
+            report["overlay_subtype_features_complete"] = not report.get("projected_subtype_memberships")
             check_overlay_recipes(new, report["overlay"], allow_rules_only=args.allow_rules_only,
                                   allow_entity_choices=args.allow_entity_choices)
-            report["overlay_entity_ready"] = not dynamic or args.allow_entity_choices
+            report["overlay_entity_ready"] = (not dynamic or args.allow_entity_choices) and report["overlay_subtype_features_complete"]
             if definitions:
                 report["overlay_action_recipes"] = ("entity_only" if args.allow_entity_choices else "rules_only") if dynamic else "passed"
             changed = [name for name in FILES if report["files"][name]["changed"]]

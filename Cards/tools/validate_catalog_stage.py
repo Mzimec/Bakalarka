@@ -87,6 +87,7 @@ def main() -> int:
     fixtures.add_argument("--choice-probe", action="store_true", help="Run C06 variable/modal rules-only fixture")
     fixtures.add_argument("--entity-choice-probe", action="store_true", help="Run C07 semantic choice fixture")
     fixtures.add_argument("--wide-subtype-probe", action="store_true", help="Run C05 and synthetic high-ID subtype tests")
+    fixtures.add_argument("--projected-subtype-probe", action="store_true", help="Run C09 extension membership fixture")
     args = parser.parse_args()
     stage, native = args.stage.resolve(), args.native_root.resolve()
     if args.jobs < 1:
@@ -143,6 +144,20 @@ target_link_libraries(cards_catalog_wide_subtype_probe_test PRIVATE cards_priori
 add_test(NAME cards_catalog_wide_subtype_probe_test COMMAND cards_catalog_wide_subtype_probe_test)
 """)
 
+        if args.projected_subtype_probe:
+            if staged.get("projected_subtype_memberships") != {
+                    "Catalog Subtype Probe": ["CATALOG_EXTENSION_17"]}:
+                raise ValueError("projected subtype fixture requires the C09 synthetic extension")
+            shutil.copy2(Path(__file__).with_name("catalog_examples") / "projected_subtype_probe_test.cpp",
+                         source / "checks/catalog_projected_subtype_probe_test.cpp")
+            with (source / "CMakeLists.txt").open("a", encoding="utf-8") as stream:
+                stream.write("""
+add_executable(cards_catalog_projected_subtype_probe_test checks/catalog_projected_subtype_probe_test.cpp)
+target_include_directories(cards_catalog_projected_subtype_probe_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(cards_catalog_projected_subtype_probe_test PRIVATE cards_priority)
+add_test(NAME cards_catalog_projected_subtype_probe_test COMMAND cards_catalog_projected_subtype_probe_test)
+""")
+
         if args.choice_probe or args.entity_choice_probe:
             if tuple(row["id"] for row in staged["overlay"]) != ("catalog_variable_probe", "catalog_modal_probe"):
                 raise ValueError("--choice-probe requires exactly the C06 synthetic overlay")
@@ -186,6 +201,8 @@ add_test(NAME cards_catalog_choice_probe_test COMMAND cards_catalog_choice_probe
         if args.wide_subtype_probe:
             report["wide_subtype_membership"] = "passed"
             report["wide_subtype_max_tested_id"] = native_subtype_capacity(source) - 1
+        if args.projected_subtype_probe:
+            report["projected_subtype_membership"] = "passed"
         if args.choice_probe:
             report["runtime_semantics"] = "synthetic_choice_probe_passed"
             report["dynamic_neural_rejection"] = "passed"

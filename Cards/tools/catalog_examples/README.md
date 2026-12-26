@@ -93,10 +93,39 @@ together. The fixture checks structural semantics, not learned policy strength.
 Native rule definitions reserve 512 bit positions (ID 0 is the none sentinel,
 so up to 511 named subtypes). This does not expand the frozen 48-column neural
 vocabulary or change the position image. Catalog staging rejects reordered or
-expanded reference subtype enums until a deliberate neural schema migration.
+expanded reference subtype enums by default.
 
 Run `run_catalog_subtype_probe.py --wide` to check current catalog parity and
 the existing subtype fixture, then build a separate high-ID fixture. The
 validator appends synthetic subtype names only to the copied native header,
 tests membership through ID 511 and checks all 512 indices at runtime. The
 installed catalogs and reference worktree are not modified.
+
+
+### Explicit legacy subtype projection (C09)
+
+Extend both the Python `CardSubtype` enum and native `Subtype` enum by
+appending matching names. Never reorder or remove existing IDs. The default
+compiler still rejects any reference vocabulary extension. With
+`--allow-subtype-projection`, the isolated worker freezes all three original
+subtype-dependent feature vocabularies (membership, semantic categories and
+schema-4 tactical requirement categories) and compiles
+the full native subtype mask. New names have no dedicated model membership
+column; semantic and tactical values outside the old category vocabularies use the
+existing unknown-category markers. This is intentionally lossy, not a new model schema.
+
+The report lists all added subtype names and each card with omitted membership
+features, and does not mark projected cards as fully neural-ready. All three
+entity schema width rows and the semantic width are checked. The adapter fails
+closed on changes to the three reviewed reference modules, never
+changes reference files, and does not affect the Python training runtime.
+For training/inference with new subtype distinctions, migrate the neural
+schema and regenerate data; do not mix the original Python feature encoder
+with projected native training samples.
+
+Run `run_catalog_projection_probe.py` to validate using isolated copies of the
+reference and native sources, appended synthetic names and a synthetic card
+with subtype ID 65. It checks strict rejection, byte-identical extended
+baseline regeneration, explicit unknown-category encoding, per-card loss,
+preserved known membership masks and native compile-time membership, then
+runs native build and CTest. No live catalog is installed.
