@@ -14,7 +14,7 @@ static_assert(probe.has_subtype(Subtype::elf));
 static_assert(probe.has_subtype(Subtype::beast));
 static_assert(!probe.has_subtype(Subtype::goblin));
 static_assert(!probe.has_subtype(Subtype::count));
-static_assert(cards::subtype_bit(Subtype::warrior) > 0xffffffffULL);
-static_assert(cards::subtype_bit(Subtype::count) == 0);
+static_assert(cards::subtype_bit(Subtype::warrior).contains(static_cast<unsigned>(Subtype::warrior)));
+static_assert(cards::subtype_bit(Subtype::count) == cards::SubtypeMask{});
 
 int main() { return 0; }

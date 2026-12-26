@@ -7,6 +7,7 @@ Run with the same Python environment that can import the reference engine.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -197,6 +198,56 @@ def reserved_native_ids(native: Path, baseline: dict[str, str]) -> tuple[list[st
     return [*ids, "count"], base_names[:expected]
 
 
+# Ordered neural feature ABI, not the native enum ID order. Any migration
+# of the reference vocabulary needs an explicit model-schema decision.
+NEURAL_SUBTYPE_COLUMNS = (
+    'ARCHER', 'BIRD', 'CENTAUR', 'DEMON', 'DJINN', 'DRAKE',
+    'DRUID', 'HORSE', 'MERFOLK', 'NIGHTMARE', 'OCTOPUS', 'ORC',
+    'PLANT', 'RAT', 'SCOUT', 'SERPENT', 'SHAMAN', 'SKELETON',
+    'SPHINX', 'SPIDER', 'UNICORN', 'VAMPIRE', 'HUMAN', 'ELF',
+    'WIZARD', 'SOLDIER', 'BEAST', 'CAT', 'ANGEL', 'DINOSAUR',
+    'SPIRIT', 'CLERIC', 'GOBLIN', 'WARRIOR', 'ROGUE', 'PHOENIX',
+    'ELEMENTAL', 'DRAGON', 'WALL', 'PLAINS', 'ISLAND', 'SWAMP',
+    'MOUNTAIN', 'FOREST', 'AURA', 'EQUIPMENT', 'THOPTER', 'GRIFFIN',
+)
+
+
+def reference_subtypes(reference: Path) -> list[str]:
+    module = ast.parse((reference / "game/enums.py").read_text(encoding="utf-8-sig"))
+    classes = [node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "CardSubtype"]
+    if len(classes) != 1:
+        raise ValueError("expected one reference CardSubtype enum")
+    result = []
+    for node in classes[0].body:
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            continue
+        if (not isinstance(node, ast.Assign) or len(node.targets) != 1
+                or not isinstance(node.targets[0], ast.Name)
+                or not isinstance(node.value, ast.Call)
+                or not isinstance(node.value.func, ast.Name) or node.value.func.id != "auto"):
+            raise ValueError("unexpected reference CardSubtype enum layout")
+        result.append(node.targets[0].id)
+    if not result or len(result) != len(set(result)):
+        raise ValueError("empty or duplicate reference subtypes")
+    return result
+
+
+def require_neural_subtype_abi(reference: Path) -> None:
+    if tuple(reference_subtypes(reference)) != NEURAL_SUBTYPE_COLUMNS:
+        raise ValueError("reference subtype feature ABI changed; migrate the neural schema before staging")
+
+
+def native_subtype_capacity(native: Path) -> int:
+    header = (native / "rules/card_rules.hpp").read_text(encoding="utf-8")
+    match = re.search(r"\bsubtype_capacity\s*=\s*(\d+)\s*;", header)
+    if not match:
+        raise ValueError("native subtype capacity constant missing")
+    capacity = int(match.group(1))
+    if capacity < 64 or capacity % 64 or capacity > 65535:
+        raise ValueError("invalid native subtype capacity")
+    return capacity
+
+
 def native_subtype_names(native: Path) -> list[str]:
     """Read the exact supported names, independently of neural column order."""
     header = (native / "rules/card_rules.hpp").read_text(encoding="utf-8")
@@ -206,7 +257,7 @@ def native_subtype_names(native: Path) -> list[str]:
     body = re.sub(r"//[^\n]*|/\*.*?\*/", "", match.group(1), flags=re.S)
     values = [value.strip() for value in body.split(",") if value.strip()]
     if (not values or values[0] != "none" or values[-1] != "count"
-            or len(values) != len(set(values)) or len(values) - 1 > 64
+            or len(values) != len(set(values)) or len(values) - 1 > native_subtype_capacity(native)
             or any(not re.fullmatch(r"[a-z][a-z0-9_]*", value) for value in values)):
         raise ValueError("invalid native Subtype layout")
     return values[1:-1]
@@ -409,6 +460,10 @@ def main() -> int:
         reserved_ids, reserved_names = reserved_native_ids(native, old) if definitions else ([], [])
         subtypes = native_subtype_names(native)
         report["native_subtype_count"] = len(subtypes)
+        report["native_subtype_capacity"] = native_subtype_capacity(native)
+        require_neural_subtype_abi(reference)
+        report["neural_subtype_columns"] = len(NEURAL_SUBTYPE_COLUMNS)
+        report["neural_subtype_abi"] = "passed"
         bundles = native.parent / "tools/generate_ability_bundles.py"
         with tempfile.TemporaryDirectory(prefix="catalog-build-", dir=output) as temp:
             temporary = Path(temp)

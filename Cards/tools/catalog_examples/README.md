@@ -87,3 +87,16 @@ payment forms and drafted targets are not enabled. Existing fixed recipes use
 the original indexed path. Model widths are unchanged, but generated bundle
 indices may change with catalog content; regenerate data and model embeddings
 together. The fixture checks structural semantics, not learned policy strength.
+
+### Wide native subtype storage (C08)
+
+Native rule definitions reserve 512 bit positions (ID 0 is the none sentinel,
+so up to 511 named subtypes). This does not expand the frozen 48-column neural
+vocabulary or change the position image. Catalog staging rejects reordered or
+expanded reference subtype enums until a deliberate neural schema migration.
+
+Run `run_catalog_subtype_probe.py --wide` to check current catalog parity and
+the existing subtype fixture, then build a separate high-ID fixture. The
+validator appends synthetic subtype names only to the copied native header,
+tests membership through ID 511 and checks all 512 indices at runtime. The
+installed catalogs and reference worktree are not modified.

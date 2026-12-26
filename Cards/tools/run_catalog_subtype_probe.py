@@ -2,33 +2,14 @@
 from __future__ import annotations
 
 import argparse
-import ast
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
 
-from build_catalogs import array_body, native_subtype_names
+from build_catalogs import array_body, native_subtype_names, native_subtype_capacity, reference_subtypes
 from run_catalog_capacity_probe import width_contract
-
-
-def reference_subtypes(reference: Path) -> list[str]:
-    module = ast.parse((reference / "game/enums.py").read_text(encoding="utf-8"))
-    cls, = (node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "CardSubtype")
-    result = []
-    for node in cls.body:
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
-            continue  # class docstring or description
-        if (not isinstance(node, ast.Assign) or len(node.targets) != 1
-                or not isinstance(node.targets[0], ast.Name)
-                or not isinstance(node.value, ast.Call)
-                or not isinstance(node.value.func, ast.Name) or node.value.func.id != "auto"):
-            raise ValueError("unexpected reference CardSubtype enum layout")
-        result.append(node.targets[0].id)
-    if not result or len(result) != len(set(result)):
-        raise ValueError("empty or duplicate reference subtypes")
-    return result
 
 
 def check_subtype_rows(generated: Path, vocabulary: list[str], card: dict) -> dict:
@@ -54,6 +35,7 @@ def main():
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--wide", action="store_true", help="Exercise high native IDs in an isolated header")
     args = parser.parse_args()
     output, reference = args.output.resolve(), args.reference.resolve()
     tools = Path(__file__).resolve().parent
@@ -67,7 +49,8 @@ def main():
         native_vocab = native_subtype_names(native)
         if set(native_vocab) != {name.lower() for name in vocab}:
             raise ValueError("native subtype vocabulary does not match the reference")
-        report.update(native_subtype_count=len(native_vocab), reference_subtype_count=len(vocab))
+        report.update(native_subtype_count=len(native_vocab), reference_subtype_count=len(vocab),
+                      native_subtype_capacity=native_subtype_capacity(native))
         definitions = tools / "catalog_examples/subtype_probe.json"
         card, = json.loads(definitions.read_text(encoding="utf-8"))["cards"]
         stage = output / "stage"
@@ -79,6 +62,15 @@ def main():
                 result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
             report["steps"][label] = {"exit_code": result.returncode, "log": str(path)}
             if result.returncode:
+                summary = output / label / "summary.json"
+                if label == "native":
+                    summary = output / "stage" / "validation" / "summary.json"
+                if summary.is_file():
+                    try:
+                        report["steps"][label]["failure_summary"] = json.loads(
+                            summary.read_text(encoding="utf-8-sig"))
+                    except (OSError, ValueError):
+                        pass
                 raise ValueError(f"{label} failed; see {path}")
 
         run("baseline", [sys.executable, str(tools / "build_catalogs.py"), "--reference", str(reference),
@@ -92,7 +84,7 @@ def main():
         report["model_dimensions_unchanged"] = True
         report["subtype_rows"] = check_subtype_rows(stage / "generated", vocab, card)
         run("native", [sys.executable, str(tools / "validate_catalog_stage.py"), "--stage", str(stage),
-                       "--jobs", str(args.jobs), "--subtype-probe"])
+                       "--jobs", str(args.jobs), "--wide-subtype-probe" if args.wide else "--subtype-probe"])
         report["native_validation"] = json.loads((stage / "validation/summary.json").read_text(encoding="utf-8"))
         report["status"] = "passed"
     except (OSError, ValueError, KeyError) as error:

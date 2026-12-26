@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import time
 
-from build_catalogs import FILES, digest, read_catalogs
+from build_catalogs import FILES, digest, read_catalogs, native_subtype_names, native_subtype_capacity
 
 
 PROBE_IDS = ("catalog_probe_creature", "catalog_probe_program")
@@ -41,6 +42,24 @@ def copy_native(native: Path, stage: Path, target: Path) -> None:
         shutil.copy2(stage / "generated" / name, target / "generated" / name)
 
 
+def widen_subtype_fixture(source: Path) -> None:
+    """Append synthetic IDs only in the copied native fixture header."""
+    header = source / "rules/card_rules.hpp"
+    names = native_subtype_names(source)
+    capacity = native_subtype_capacity(source)
+    first = len(names) + 1  # none has ID 0
+    if first >= 63 or capacity < 512:
+        raise ValueError("wide subtype fixture expects the pre-expansion native vocabulary")
+    text = header.read_text(encoding="utf-8")
+    match = re.search(r"(enum class Subtype[^\n]*\{)(.*?)(\bcount\s*\};)", text, re.S)
+    if not match:
+        raise ValueError("cannot locate the native subtype sentinel")
+    extra = "".join(f"catalog_wide_probe_{i},\n    " for i in range(first, capacity))
+    header.write_text(text[:match.start(3)] + extra + text[match.start(3):], encoding="utf-8")
+    if len(native_subtype_names(source)) != capacity - 1:
+        raise ValueError("wide subtype fixture capacity mismatch")
+
+
 def run(command: list[str], output: Path, steps: dict, label: str) -> None:
     log = output / (label + ".log")
     start = time.perf_counter()
@@ -50,6 +69,7 @@ def run(command: list[str], output: Path, steps: dict, label: str) -> None:
     steps[label] = {"exit_code": result.returncode, "seconds": time.perf_counter() - start,
                     "log": str(log)}
     if result.returncode:
+        steps[label]["log_tail"] = log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]
         raise ValueError(f"{label} failed; see {log}")
 
 
@@ -66,6 +86,7 @@ def main() -> int:
     fixtures.add_argument("--subtype-probe", action="store_true", help="Run the C05 synthetic subtype fixture")
     fixtures.add_argument("--choice-probe", action="store_true", help="Run C06 variable/modal rules-only fixture")
     fixtures.add_argument("--entity-choice-probe", action="store_true", help="Run C07 semantic choice fixture")
+    fixtures.add_argument("--wide-subtype-probe", action="store_true", help="Run C05 and synthetic high-ID subtype tests")
     args = parser.parse_args()
     stage, native = args.stage.resolve(), args.native_root.resolve()
     if args.jobs < 1:
@@ -98,7 +119,7 @@ if(MSVC)
 endif()
 add_test(NAME cards_catalog_probe_test COMMAND cards_catalog_probe_test)
 """)
-        if args.subtype_probe:
+        if args.subtype_probe or args.wide_subtype_probe:
             if tuple(row["id"] for row in staged["overlay"]) != ("catalog_subtype_probe",):
                 raise ValueError("--subtype-probe requires exactly the C05 synthetic overlay")
             shutil.copy2(Path(__file__).with_name("catalog_examples") / "subtype_probe_test.cpp",
@@ -110,6 +131,18 @@ target_include_directories(cards_catalog_subtype_probe_test PRIVATE "${CMAKE_CUR
 target_link_libraries(cards_catalog_subtype_probe_test PRIVATE cards_priority)
 add_test(NAME cards_catalog_subtype_probe_test COMMAND cards_catalog_subtype_probe_test)
 """)
+            if args.wide_subtype_probe:
+                widen_subtype_fixture(source)
+                shutil.copy2(Path(__file__).with_name("catalog_examples") / "wide_subtype_probe_test.cpp",
+                             source / "checks/catalog_wide_subtype_probe_test.cpp")
+                with (source / "CMakeLists.txt").open("a", encoding="utf-8") as stream:
+                    stream.write("""
+add_executable(cards_catalog_wide_subtype_probe_test checks/catalog_wide_subtype_probe_test.cpp)
+target_include_directories(cards_catalog_wide_subtype_probe_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(cards_catalog_wide_subtype_probe_test PRIVATE cards_priority)
+add_test(NAME cards_catalog_wide_subtype_probe_test COMMAND cards_catalog_wide_subtype_probe_test)
+""")
+
         if args.choice_probe or args.entity_choice_probe:
             if tuple(row["id"] for row in staged["overlay"]) != ("catalog_variable_probe", "catalog_modal_probe"):
                 raise ValueError("--choice-probe requires exactly the C06 synthetic overlay")
@@ -148,8 +181,11 @@ add_test(NAME cards_catalog_choice_probe_test COMMAND cards_catalog_choice_probe
         report["ctest"] = "passed"
         if args.probe:
             report["runtime_semantics"] = "synthetic_probe_passed"
-        if args.subtype_probe:
+        if args.subtype_probe or args.wide_subtype_probe:
             report["subtype_membership"] = "synthetic_probe_passed"
+        if args.wide_subtype_probe:
+            report["wide_subtype_membership"] = "passed"
+            report["wide_subtype_max_tested_id"] = native_subtype_capacity(source) - 1
         if args.choice_probe:
             report["runtime_semantics"] = "synthetic_choice_probe_passed"
             report["dynamic_neural_rejection"] = "passed"

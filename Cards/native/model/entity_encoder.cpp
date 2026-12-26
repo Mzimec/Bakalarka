@@ -238,6 +238,15 @@ const ChoiceActionTemplate* authored_choice(int schema, int definition, int key)
 
 static_assert(std::size(cards_v2) == static_cast<int>(CardKind::count));
 static_assert(std::size(cards_v3) == std::size(cards_v2) && std::size(cards_v4) == std::size(cards_v2));
+// The generated masks describe the legacy neural column ABI, not the
+// expanded rule subtype bitset. Reject any mask that overlaps later features.
+constexpr unsigned neural_subtype_columns = 48;
+static_assert([] {
+    for (const auto* table : {cards_v2, cards_v3, cards_v4})
+        for (std::size_t id = 0; id < std::size(cards_v2); ++id)
+            if (table[id].subtypes >> neural_subtype_columns) return false;
+    return true;
+}(), "generated neural subtype mask exceeds the frozen feature vocabulary");
 static_assert(std::size(ability_groups) == std::size(cards_v4));
 
 static_assert(std::size(spell_v2) == std::size(cards_v2));

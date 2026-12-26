@@ -57,7 +57,7 @@ enum class Event : std::uint8_t {
 };
 // Keep the original values stable; the remaining names mirror the reference
 // vocabulary without changing its independent neural feature column order.
-enum class Subtype : std::uint8_t {
+enum class Subtype : std::uint16_t {
     none, wall, goblin, soldier, dragon, thopter, griffin, elf, shaman,
     archer, bird, centaur, demon, djinn, drake, druid, horse, merfolk,
     nightmare, octopus, orc, plant, rat, scout, serpent, skeleton, sphinx,
@@ -66,12 +66,33 @@ enum class Subtype : std::uint8_t {
     swamp, mountain, forest, aura, equipment,
     count
 };
-using SubtypeMask = std::uint64_t;
-static_assert(static_cast<unsigned>(Subtype::count) <= 64,
+// Static definition metadata only; no per-position allocation or serialized
+// state change. Keep the neural subtype vocabulary independent of these IDs.
+inline constexpr unsigned subtype_capacity = 512;
+static_assert(static_cast<unsigned>(Subtype::count) <= subtype_capacity,
               "native subtype membership exceeds the mask capacity");
+
+struct SubtypeMask {
+    std::array<std::uint64_t, subtype_capacity / 64> words{};
+
+    constexpr bool contains(unsigned index) const noexcept {
+        return index < subtype_capacity && (words[index / 64] & (std::uint64_t{1} << (index % 64)));
+    }
+    static constexpr SubtypeMask single(unsigned index) noexcept {
+        SubtypeMask result{};
+        if (index < subtype_capacity) result.words[index / 64] = std::uint64_t{1} << (index % 64);
+        return result;
+    }
+    friend constexpr SubtypeMask operator|(SubtypeMask lhs, const SubtypeMask& rhs) noexcept {
+        for (std::size_t i = 0; i < lhs.words.size(); ++i) lhs.words[i] |= rhs.words[i];
+        return lhs;
+    }
+    constexpr bool operator==(const SubtypeMask&) const noexcept = default;
+};
+
 constexpr SubtypeMask subtype_bit(Subtype subtype) noexcept {
     const auto index = static_cast<unsigned>(subtype);
-    return index < static_cast<unsigned>(Subtype::count) ? SubtypeMask{1} << index : SubtypeMask{0};
+    return index < static_cast<unsigned>(Subtype::count) ? SubtypeMask::single(index) : SubtypeMask{};
 }
 enum class PlayerSelector : std::uint8_t { opponent, bound_player, controller, both };
 enum class EventBinding : std::uint8_t { none, player, creature };
@@ -401,7 +422,7 @@ struct Definition {
     std::span<const SpellMode> modes{};
     bool non_aura_enchantment = false;
     unsigned cast_zones = hand_zone;
-    SubtypeMask additional_subtypes = 0;
+    SubtypeMask additional_subtypes{};
     using ModeCombination = std::span<const std::uint16_t>;
     std::span<const ModeCombination> mode_combinations{};
     std::uint16_t minimum_targets = 0, maximum_targets = 0;
@@ -418,7 +439,9 @@ struct Definition {
     }
 
     constexpr bool has_subtype(Subtype value) const noexcept {
-        return subtype == value || (additional_subtypes & subtype_bit(value));
+        const auto index = static_cast<unsigned>(value);
+        return index < static_cast<unsigned>(Subtype::count)
+            && (subtype == value || additional_subtypes.contains(index));
     }
 
     /*!
