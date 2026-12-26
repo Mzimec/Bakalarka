@@ -1,0 +1,51 @@
+{
+  "schema_version": 3,
+  "batch": "Core laboratory 01 (original research definitions)",
+  "cards": [
+    {
+      "id": "core_lab_witness", "name": "Core Lab Witness", "kind": "CREATURE",
+      "mana": "{2}{W}{U}", "power": 2, "toughness": 4,
+      "triggers": [{"event": "SELF_ENTERS", "program": {"commands": [{"op": "DRAW", "amount": 1}]}}]
+    },
+    {
+      "id": "core_lab_relay", "name": "Core Lab Relay", "kind": "CREATURE",
+      "mana": "{3}{G}", "artifact": true, "power": 3, "toughness": 2,
+      "activations": [{"mana": "{2}", "program": {"commands": [
+        {"op": "ADJUST_STATS", "amount": 2, "toughness": 1, "duration": "UNTIL_CLEANUP"}
+      ]}}]
+    },
+    {
+      "id": "core_lab_sentinel", "name": "Core Lab Sentinel", "kind": "CREATURE",
+      "mana": "{1}{W}{G}", "power": 3, "toughness": 5, "keywords": ["vigilance", "reach"]
+    },
+    {
+      "id": "core_lab_cinder", "name": "Core Lab Cinder", "kind": "INSTANT",
+      "mana": "{1}{R}{G}", "program": {"target": "ANY_DAMAGEABLE", "commands": [{"op": "DAMAGE", "amount": 4}]}
+    },
+    {
+      "id": "core_lab_inventory", "name": "Core Lab Inventory", "kind": "SORCERY",
+      "mana": "{2}{U}{W}", "program": {"commands": [{"op": "DRAW", "amount": 2}, {"op": "GAIN_LIFE", "amount": 2}]}
+    },
+    {
+      "id": "core_lab_dismantle", "name": "Core Lab Dismantle", "kind": "INSTANT",
+      "mana": "{2}{B}{R}", "program": {"target": "CREATURE", "commands": [{"op": "DESTROY"}]}
+    },
+    {
+      "id": "core_lab_echo_power", "name": "Core Lab Echo Power", "kind": "CREATURE",
+      "mana": "{2}{B}{G}", "power": 3, "toughness": 4,
+      "triggers": [{"event": "SELF_DIES", "program": {"commands": [
+        {"op": "GAIN_LIFE", "source_amount": "POWER"}, {"op": "DRAW", "amount": 1}
+      ]}}]
+    },
+    {
+      "id": "core_lab_echo_toughness", "name": "Core Lab Echo Toughness", "kind": "CREATURE",
+      "mana": "{2}{W}{B}", "power": 2, "toughness": 5,
+      "activations": [{"mana": "{1}", "program": {"commands": [
+        {"op": "ADJUST_STATS", "amount": 1, "toughness": 2, "duration": "UNTIL_CLEANUP"}
+      ]}}],
+      "triggers": [{"event": "SELF_DIES", "program": {"commands": [
+        {"op": "GAIN_LIFE", "source_amount": "TOUGHNESS"}, {"op": "GAIN_LIFE", "amount": 1}
+      ]}}]
+    }
+  ]
+}

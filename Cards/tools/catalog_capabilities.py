@@ -40,6 +40,8 @@ def vocabulary(rules, enums, compiler, native):
             "operation_targets": {op: sorted("UNTARGETED" if t is None else t for t in targets)
                                   for op, targets in sorted(loader.OPS.items())},
             "trigger_events": ["SELF_ENTERS", "SELF_DIES"],
+            "source_amount": {"schema": 3, "operation": "GAIN_LIFE", "event": "SELF_DIES",
+                              "characteristics": list(loader.SOURCE_AMOUNTS)},
             "max_activations_per_card": 1, "max_triggers_per_card": 1,
             "mana": "fixed generic and single-color WUBRG; one X for schema-2 spells",
             "choice_subset": "one X damage or 2–8 choose-one modes; entity choices require single draw/life/damage modes",
@@ -90,6 +92,7 @@ def demands(raw):
                 op = command.get("op")
                 if isinstance(op, str) and isinstance(target, str):
                     add("operation_target", op + "/" + target)
+                add("source_amount", command.get("source_amount"))
                 if command.get("adds_x") is True:
                     add("choice", "X")
         add("program_role", role)

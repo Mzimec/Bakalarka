@@ -1,0 +1,451 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "witness_draw",
+      "cards": [
+        {
+          "id": "core_lab_witness",
+          "zone": "hand"
+        },
+        {
+          "id": "core_lab_sentinel",
+          "zone": "library"
+        }
+      ],
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10
+        },
+        {
+          "color": "blue",
+          "amount": 10
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          20,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 1,
+            "zone": "hand"
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 2,
+            "toughness": 4
+          }
+        ],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "relay_activation",
+      "cards": [
+        {
+          "id": "core_lab_relay",
+          "zone": "hand"
+        }
+      ],
+      "mana": [
+        {
+          "color": "green",
+          "amount": 10
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "activate",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          20,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 5,
+            "toughness": 3
+          }
+        ],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "sentinel_cast",
+      "cards": [
+        {
+          "id": "core_lab_sentinel",
+          "zone": "hand"
+        }
+      ],
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10
+        },
+        {
+          "color": "green",
+          "amount": 10
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          20,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 3,
+            "toughness": 5
+          }
+        ],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "cinder_damage",
+      "cards": [
+        {
+          "id": "core_lab_cinder",
+          "zone": "hand"
+        }
+      ],
+      "mana": [
+        {
+          "color": "red",
+          "amount": 10
+        },
+        {
+          "color": "green",
+          "amount": 10
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          20,
+          16
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          }
+        ],
+        "stats": [],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "inventory_draw",
+      "cards": [
+        {
+          "id": "core_lab_inventory",
+          "zone": "hand"
+        },
+        {
+          "id": "core_lab_sentinel",
+          "zone": "library"
+        },
+        {
+          "id": "core_lab_relay",
+          "zone": "library"
+        }
+      ],
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10
+        },
+        {
+          "color": "blue",
+          "amount": 10
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          22,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "hand"
+          },
+          {
+            "slot": 2,
+            "zone": "hand"
+          }
+        ],
+        "stats": [],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "echo_power_death",
+      "cards": [
+        {
+          "id": "core_lab_echo_power",
+          "zone": "hand"
+        },
+        {
+          "id": "core_lab_dismantle",
+          "zone": "hand"
+        },
+        {
+          "id": "core_lab_witness",
+          "zone": "library"
+        }
+      ],
+      "mana": [
+        {
+          "color": "black",
+          "amount": 10
+        },
+        {
+          "color": "red",
+          "amount": 10
+        },
+        {
+          "color": "green",
+          "amount": 10
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "cast",
+          "source": 1,
+          "target_slot": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          23,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "hand"
+          }
+        ],
+        "stats": [],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "echo_toughness_modified_death",
+      "cards": [
+        {
+          "id": "core_lab_echo_toughness",
+          "zone": "hand"
+        },
+        {
+          "id": "core_lab_dismantle",
+          "zone": "hand"
+        }
+      ],
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10
+        },
+        {
+          "color": "black",
+          "amount": 10
+        },
+        {
+          "color": "red",
+          "amount": 10
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "activate",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "cast",
+          "source": 1,
+          "target_slot": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          28,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "stats": [],
+        "stack_size": 0
+      }
+    }
+  ]
+}

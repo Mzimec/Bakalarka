@@ -1,8 +1,9 @@
 """Decode explicitly authored JSON definitions into the reference RuleCard IR.
 
 Schema 1 accepts fixed-cost programs; schema 2 also supports explicit
-variable-X damage and fixed-cost choose-one modal spells. Dynamic recipes
-require rules-only staging until neural action encoding is implemented.
+variable-X damage and fixed-cost choose-one modal spells. Schema 3 also
+accepts source-stat life gain in untargeted death triggers. Dynamic recipes
+require an explicit entity-choice or rules-only staging policy.
 There is no rules-text interpretation or external import.
 The reference compiler and encoder generators remain responsible for their
 own capability checks.
@@ -16,7 +17,8 @@ import re
 import sys
 from typing import Any
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+SOURCE_AMOUNTS = ("POWER", "TOUGHNESS")
 COLOR_NAMES = dict(zip("WUBRG", ("WHITE", "BLUE", "BLACK", "RED", "GREEN")))
 CARD_ID = re.compile(r"[a-z][a-z0-9_]*\Z")
 MANA_TOKEN = re.compile(r"\{([0-9]+|[WUBRGX])\}")
@@ -101,12 +103,23 @@ def mana(value: Any, where: str, *, allow_x=False) -> tuple[str, tuple[str, ...]
     return text, tuple(name for symbol, name in COLOR_NAMES.items() if symbol in tokens)
 
 
-def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=False):
+def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=False, allow_source_amount=False):
     optional = ("amount", "toughness", "duration") + (("adds_x",) if allow_x else ())
+    if allow_source_amount:
+        optional += ("source_amount",)
     fields = obj(raw, where, required=("op",), optional=optional)
     op = string(fields["op"], where + ".op").upper()
     if op not in OPS or target not in OPS[op]:
         fail(where, f"unsupported operation/target combination {op} / {target}")
+    if "source_amount" in fields:
+        if op != "GAIN_LIFE" or target is not None:
+            fail(where, "source_amount requires untargeted GAIN_LIFE")
+        obj(fields, where, required=("op", "source_amount"))
+        characteristic = string(fields["source_amount"], where + ".source_amount").upper()
+        if characteristic not in SOURCE_AMOUNTS:
+            fail(where + ".source_amount", "expected POWER or TOUGHNESS")
+        return rules.Command(rules.Op[op], source_amount=enum_value(
+            rules.SourceCharacteristic, characteristic, where + ".source_amount"))
     if op == "ADJUST_STATS":
         obj(fields, where, required=("op", "amount", "toughness", "duration"))
         if string(fields["duration"], where + ".duration").upper() != "UNTIL_CLEANUP":
@@ -132,13 +145,14 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=F
     return rules.Command(rules.Op[op])
 
 
-def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=False):
+def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=False, allow_source_amount=False):
     fields = obj(raw, where, required=("commands",), optional=("target", "description"))
     target = fields.get("target")
     if target is not None:
         target = string(target, where + ".target").upper()
     commands = tuple(
-        decode_command(row, f"{where}.commands[{index}]", target, rules, allow_x=allow_x)
+        decode_command(row, f"{where}.commands[{index}]", target, rules, allow_x=allow_x,
+                       allow_source_amount=allow_source_amount)
         for index, row in enumerate(sequence(fields["commands"], where + ".commands"))
     )
     if not commands:
@@ -230,7 +244,8 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
             kwargs["triggers"] = (rules.Trigger(
                 rules.Event[event],
                 decode_program(row["program"], where + ".triggers[0].program",
-                               key + "_trigger", rules, role="trigger"),
+                               key + "_trigger", rules, role="trigger",
+                               allow_source_amount=version >= 3 and event == "SELF_DIES"),
             ),)
     else:
         permanent_fields = set(fields) & {"power", "toughness", "subtypes", "artifact", "activations", "triggers"}

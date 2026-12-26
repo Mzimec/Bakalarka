@@ -26,6 +26,7 @@ def make_rules():
         Target=Enum("Target", "ANY_DAMAGEABLE CREATURE SPELL ARTIFACT ENCHANTMENT GRAVEYARD_CARD"),
         Op=Enum("Op", " ".join(loader.OPS)),
         Duration=Enum("Duration", "UNTIL_CLEANUP"),
+        SourceCharacteristic=Enum("SourceCharacteristic", "POWER TOUGHNESS COUNTERS"),
         Event=Enum("Event", "SELF_ENTERS SELF_DIES"),
         Command=lambda op, **kwargs: record(op=op, **kwargs),
         Program=lambda key, commands, **kwargs: record(key=key, commands=commands, **kwargs),

@@ -227,3 +227,27 @@ authored scenarios plus the existing C02 fixed-program and C07 X/modal
 neural-menu/stack-feature tests. The parent summary includes all steps,
 generated identity count, readiness and scenario coverage. This is a
 synthetic validation only; production batches still require authored tests.
+
+### Core laboratory batch (C13)
+
+`catalog_batches/core_lab_01.json` contains eight original research
+definitions, independent of any published commercial set. It exercises
+fixed-cost multi-color spells, artifact creatures, keywords, targeted
+damage and destruction, ordered commands, self-enter and self-dies
+triggers, and self-stat activations.
+
+Schema 3 additionally accepts an untargeted SELF_DIES trigger command
+`{"op": "GAIN_LIFE", "source_amount": "POWER"}` (or `"TOUGHNESS"`).
+The amount is read from the source facts rather than a fixed operand;
+`amount`, `adds_x`, non-death contexts and other operations are rejected.
+Schemas 1 and 2 are unchanged. The existing neural effect vocabulary is
+not extended; passing recipe checks does not prove that the model
+distinguishes source-dependent life gain from other effects.
+
+From the repository root, create a fresh manifest for this original batch
+against the 113-card reference-only baseline, then run the general batch
+validator with the accompanying `core_lab_01_cases.json`. The seven cases
+cover every new ID as an action source, including a buffed creature whose
+death trigger must use its last-known toughness. These cases are not a
+complete keyword, timing or combat test suite. Keep the staged files
+isolated until the runtime checks and review pass.
