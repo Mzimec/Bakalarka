@@ -2347,6 +2347,13 @@ struct EntityEncoder {
         return true;
     }
 
+    PolicyValueBatch dense_batch() const {
+        const auto bundles = legacy_bundle_count + (model.dynamic_decks ? std::size(ability_semantic_bundles) : 0)
+            + (model.identity_semantics ? identity_count : 0);
+        return {state.view(), actions.view(), {}, entities.view(), relations.view(),
+                arguments.view(), groups, bundles};
+    }
+
     PolicyValueBatch batch() const {
         workspace.prediction.entity_masks = entities.nonzero_masks;
         workspace.prediction.entity_mask_values = entities.values.data();
@@ -3374,12 +3381,20 @@ int cards_visit_entity_features_with_history(const PooledModel* model, const Pri
         using namespace cards::detail;
         EntityWorkspace workspace;
         EntityEncoder encoder(*model, *position, position->actor(), knowledge ? *knowledge : SearchKnowledge{}, workspace);
+        // The public visitor borrows dense row matrices. Inference-only sparse
+        // settings must not change its ABI or expose null numeric buffers.
+        encoder.entities.sparse_first = false;
+        // Retain explicit sparse/mask audits. Dense materialization of sparse
+        // rows needs the same nonzero tracking as the usual dense path.
+        if (encoder.entities.track_sparse && !encoder.entities.track_nonzero)
+            encoder.entities.enable_nonzero_tracking();
+        encoder.relations.sparse_first = false;
         if (!encoder.board(history)) return 0;
         for (std::size_t i = 0; i < count; ++i) {
             if (!position->legal(actions[i]) || !encoder.action(actions[i])) return 0;
         }
         encoder.relation_requirements.append_dense(encoder.relations);
-        const auto batch = encoder.batch();
+        const auto batch = encoder.dense_batch();
         visit(context, &batch, model->semantic_embeddings.data(), model->weights.hidden);
         return 1;
     } catch (...) {

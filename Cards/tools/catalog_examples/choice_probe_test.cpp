@@ -58,40 +58,57 @@ struct Features {
 void collect(void* context, const PolicyValueBatch* batch, const double*, std::size_t) {
     auto& out = *static_cast<Features*>(context);
     const auto& actions = batch->actions;
+    require(actions.count && actions.bundle && actions.values, "missing dense action buffer");
     out.bundles.assign(actions.bundle, actions.bundle + actions.count);
     out.x.assign(actions.count, 0.);
     const auto& args = batch->arguments;
+    require(!args.count || (args.values && args.owner && args.width > 10),
+            "missing dense argument buffer");
     for (std::size_t i = 0; i < args.count; ++i) {
+        require(args.owner[i] >= 0 && static_cast<std::size_t>(args.owner[i]) < actions.count,
+                "invalid argument owner");
         const auto* row = args.values + i * args.width;
         if (row[2] > 0.) out.x[args.owner[i]] = std::max(out.x[args.owner[i]], row[10]);
     }
     const auto& relations = batch->relations;
     const auto& entities = batch->entities;
+    require(!relations.count || (relations.values && relations.source && relations.target && relations.width > 7),
+            "missing dense relation buffer");
+    require(!entities.count || (entities.values && entities.bundle && entities.width > 16),
+            "missing dense entity buffer");
     for (std::size_t i = 0; i < relations.count; ++i) {
         const auto* row = relations.values + i * relations.width;
         if (row[cards::detail::stack_source_column] <= 0. || row[6] <= 0. || row[7] <= 0.
                 || relations.source[i] < 0 || relations.target[i] < 0) continue;
+        require(static_cast<std::size_t>(relations.source[i]) < entities.count
+                && static_cast<std::size_t>(relations.target[i]) < entities.count,
+                "invalid stack relation endpoint");
         out.stack_bundle = entities.bundle[relations.source[i]];
         out.stack_x = entities.values[relations.target[i] * entities.width + 16];
     }
 }
 Features features(const PooledModel* model, PriorityPosition* position,
                   const PriorityAction* actions, std::size_t count) {
+    std::cerr << "visit features: " << count << " actions" << std::endl;
     Features result;
     require(cards_visit_entity_features(model, position, nullptr, actions, count, collect, &result),
             "entity feature visitor rejected choice menu");
+    std::cerr << "visit features passed" << std::endl;
     return result;
 }
 void neural_menu(const PooledModel* model, PriorityPosition* position) {
+    std::cerr << "enumerate legal menu" << std::endl;
     std::vector<PriorityAction> menu(cards_priority_actions(position, nullptr, 0));
     require(!menu.empty() && cards_priority_actions(position, menu.data(), menu.size()) == menu.size(),
             "cannot enumerate legal menu");
     std::vector<double> logits(menu.size());
     double value = 0.;
+    std::cerr << "predict menu: " << menu.size() << " actions" << std::endl;
     require(cards_native_predict(model, position, nullptr, menu.data(), menu.size(), logits.data(), &value),
             "entity model rejected full legal choice menu");
     require(std::isfinite(value), "nonfinite choice value");
     for (double logit : logits) require(std::isfinite(logit), "nonfinite choice logit");
+    std::cerr << "predict menu passed" << std::endl;
 }
 void neural_variable(const PooledModel* model, PriorityPosition* position) {
     const std::array<PriorityAction, 3> choices{
@@ -190,7 +207,9 @@ int main(int argc, char** argv) {
         cards_pooled_model_load(argv[1]), &cards_pooled_model_destroy);
     require(static_cast<bool>(model) && cards_native_model_schema(model.get()) == 5,
             "semantic probe model failed to load");
+    std::cerr << "variable fixture" << std::endl;
     variable(model.get(), entity_choices);
+    std::cerr << "modal fixture" << std::endl;
     modal(model.get(), entity_choices);
     std::cout << (entity_choices ? "choice rules, full legal menus, X and modal stack features passed\n"
                                  : "choice rules passed; neural rejection confirmed\n");
