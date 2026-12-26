@@ -6,6 +6,7 @@ recipe or compound/draft ability is synthesized.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 
 
 def selected_key(rule, action):
@@ -81,32 +82,48 @@ def samples(rule, gen):
     player.mana_pool.add({color: 12 for color in COLORS})
     request = PriorityDecisionRequest(state, player)
     builder = PlayerActionBuilder(request)
+    return collect_samples(rule, gen, request, builder, source, AbilityAction, POLICY)
+
+
+def collect_samples(rule, gen, request, builder, source, action_type, policy):
+    """Probe explicit parameter proposals; the reference policy is not exhaustive in X."""
     found, x_roles = {}, 0
-    for option in request.option_space(POLICY):
-        if type(option) is not AbilityAction or option.source is not source:
-            continue
-        description = builder.action(option).describe()
-        mode, variable = selected_key(rule, description)
-        x, roles = x_binding(description)
-        if x:
-            if not variable:
-                raise ValueError(f"{rule.name}: unexpected X on modal spell")
-            if x_roles and x_roles != roles:
-                raise ValueError(f"{rule.name}: inconsistent X roles across witnesses")
-            x_roles = roles
-            continue
-        # All witnesses for a mode must have identical semantic/binding
-        # templates. Targets themselves are bound at runtime.
-        projected = gen.action_recipe(request, option)
-        recipe_identity = projected[:5]
-        if mode in found:
-            if found[mode][0] != recipe_identity:
-                raise ValueError(f"{rule.name}: choice recipe depends on target")
-        else:
-            found[mode] = (recipe_identity, projected)
+    requested_values = (0,) if rule.modes else (0, 1)
+    witnesses = {x: 0 for x in requested_values}
+    for requested_x in requested_values:
+        selected_policy = replace(
+            policy, ability_gp=replace(policy.ability_gp, x_value=requested_x,
+                                       parameter_strategy=None))
+        for option in request.option_space(selected_policy):
+            if type(option) is not action_type or option.source is not source:
+                continue
+            description = builder.action(option).describe()
+            mode, variable = selected_key(rule, description)
+            x, roles = x_binding(description)
+            if x != requested_x:
+                raise ValueError(f"{rule.name}: requested X={requested_x}, projected X={x}")
+            witnesses[requested_x] += 1
+            if x:
+                if not variable:
+                    raise ValueError(f"{rule.name}: unexpected X on modal spell")
+                if x_roles and x_roles != roles:
+                    raise ValueError(f"{rule.name}: inconsistent X roles across witnesses")
+                x_roles = roles
+                continue
+            # All zero-X witnesses for a mode must have identical semantic/binding
+            # templates. Targets themselves are bound at runtime.
+            projected = gen.action_recipe(request, option)
+            recipe_identity = projected[:5]
+            if mode in found:
+                if found[mode][0] != recipe_identity:
+                    raise ValueError(f"{rule.name}: choice recipe depends on target")
+            else:
+                found[mode] = (recipe_identity, projected)
     expected = set(range(1, len(rule.modes) + 1)) if rule.modes else {0}
     if set(found) != expected or (not rule.modes and not x_roles):
-        raise ValueError(f"{rule.name}: incomplete mode/X witnesses")
+        raise ValueError(f"{rule.name}: incomplete mode/X witnesses; "
+                         f"requested counts={witnesses}, modes={sorted(found)}, "
+                         f"expected modes={sorted(expected)}, X roles={x_roles}")
     if not rule.modes and any(role not in found[0][1][2] for role in range(2) if x_roles & (1 << role)):
         raise ValueError(f"{rule.name}: missing X parameter arguments")
     return [(mode, found[mode][1], x_roles) for mode in sorted(found)]

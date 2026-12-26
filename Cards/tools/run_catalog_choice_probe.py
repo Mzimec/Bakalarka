@@ -31,6 +31,17 @@ def main():
                 result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
             report["steps"][label] = {"exit_code": result.returncode, "log": str(path)}
             if result.returncode != expected:
+                # A failed compiler stage still writes its structured error.
+                # Preserve it in the parent report so one upload is sufficient.
+                summary = output / label / "summary.json"
+                if label == "native":
+                    summary = output / "stage" / "validation" / "summary.json"
+                if summary.is_file():
+                    try:
+                        report["steps"][label]["failure_summary"] = json.loads(
+                            summary.read_text(encoding="utf-8-sig"))
+                    except (OSError, ValueError):
+                        pass
                 raise ValueError(f"{label} failed; see {path}")
 
         build = [sys.executable, str(tools / "build_catalogs.py"), "--reference", str(reference)]
