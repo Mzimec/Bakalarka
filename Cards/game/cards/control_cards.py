@@ -9,15 +9,17 @@ from immutabledict import immutabledict
 
 from game.cards.rule_catalog import (
     CharacteristicLayer, Comparison, Duration, Event, Op, PredicateField, PredicateOp, RULE_CARDS,
-    RecipientController, SourceCharacteristic, Target,
+    RecipientController, SourceCharacteristic, Target, TokenKind,
 )
 from game.cards.starter_cards import (
     DamageTargetEffect, DestroyEffect, DrawCardsEffect, TemporaryModifierEffect, TemporaryModifierOperation,
     _activated_ability, _creature, _slot, _spell, _trigger,
     AttackCondition, LifeGainCondition, OneOrMoreAttackCondition, PutCounterEffect,
+    BlockedCondition, CreateTokensEffect, RED_GOBLIN, WHITE_CAT, WHITE_SPIRIT,
 )
 from game.cards.starter_support import ScryEffect, targets
 from game.enums import CardType, CounterType, SAVariableType, TurnPhase, ZoneType
+from game.game_actions.card_effects import TapSourceEffect
 from game.game_actions.control_effects import CounterSpellEffect, DestroyAllCreaturesEffect, SpellTargetSpec
 from game.game_actions.data_structs.ability import CastSpellAbilityDefinition
 from game.game_actions.data_structs.action_node import EffectActionNode, ImmutableEffectToSlotMap, OrActionNode
@@ -309,6 +311,12 @@ def _unconditional_command(spec, key, slot):
             return _LayerEffect(key, slot, spec.layers, spec.type_selector)
         case Op.GAIN_LIFE:
             return _GainLife(key, spec.amount, spec.source_amount)
+        case Op.CREATE_TOKENS:
+            if slot is not None or not 1 <= spec.amount <= 8 or spec.token is None:
+                raise ValueError("CREATE_TOKENS requires an untargeted, bounded token definition")
+            definition = {TokenKind.GOBLIN: RED_GOBLIN, TokenKind.SPIRIT: WHITE_SPIRIT,
+                          TokenKind.CAT: WHITE_CAT}[spec.token]
+            return CreateTokensEffect(key, definition, spec.amount)
         case Op.PLUS_COUNTER:
             if slot is not None or not 1 <= spec.amount <= 127:
                 raise ValueError("PLUS_COUNTER requires a positive self counter amount")
@@ -352,6 +360,10 @@ def _trigger_condition(event):
             return AttackCondition(controlled_only=True)
         case Event.OWN_ATTACK_GROUP:
             return OneOrMoreAttackCondition()
+        case Event.BECOMES_BLOCKED:
+            return BlockedCondition()
+        case Event.ANY_CREATURE_ATTACKS:
+            return AttackCondition(controlled_only=False)
         case Event.UPKEEP:
             return StepCondition(TurnPhase.UPKEEP, controller_turn_only=True)
         case Event.END_STEP:
@@ -368,6 +380,7 @@ def _build_card(rule):
                 effect, slots = _program(activation.program)
                 activations.append(_activated_ability(
                     activation.program.key, mana_cost=ImmutableManaValue(activation.mana),
+                    cost_effects=(TapSourceEffect(activation.program.key + ":tap"),) if activation.tap else (),
                     action_effects=(effect,), slots=slots,
                 ))
             triggers = []

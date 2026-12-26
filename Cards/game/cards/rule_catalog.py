@@ -31,6 +31,13 @@ class Op(Enum):
     APPLY_LAYERS = auto()
     GAIN_LIFE = auto()
     PLUS_COUNTER = auto()
+    CREATE_TOKENS = auto()
+
+
+class TokenKind(Enum):
+    GOBLIN = auto()
+    SPIRIT = auto()
+    CAT = auto()
 
 
 class Event(Enum):
@@ -43,6 +50,8 @@ class Event(Enum):
     OWN_ATTACK_GROUP = auto()
     UPKEEP = auto()
     END_STEP = auto()
+    BECOMES_BLOCKED = auto()
+    ANY_CREATURE_ATTACKS = auto()
 
 
 class Duration(Enum):
@@ -173,6 +182,7 @@ class Command:
     condition: Predicate | None = None
     source_amount: SourceCharacteristic | None = None
     type_selector: TypeSelector | None = None
+    token: TokenKind | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +207,7 @@ class Mode:
 class Activation:
     mana: str
     program: Program
+    tap: bool = False
 
 
 @dataclass(frozen=True, slots=True)

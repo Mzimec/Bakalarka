@@ -7,7 +7,7 @@ import re
 
 from native import generated_catalog_dir
 from game.cards.rule_catalog import (
-    APPENDED_RULE_CARDS, RULE_CARDS, CharacteristicLayer, Duration, Event, Op, PredicateOp, Target,
+    APPENDED_RULE_CARDS, RULE_CARDS, CharacteristicLayer, Duration, Event, Op, PredicateOp, Target, TokenKind,
 )
 from game.enums import CardSubtype, CardType, ManaType, ZoneType
 from game.mana.mana_value import ALL_MANA, ImmutableManaValue, VariableSymbol
@@ -186,12 +186,16 @@ def command_literal(step, target):
         raise ValueError("duration and toughness require a stat instruction")
     if not -32768 <= step.amount <= 32767 or not -128 <= step.toughness <= 127:
         raise ValueError(f"instruction amount outside native limits: {step!r}")
+    if step.token is not None and step.op is not Op.CREATE_TOKENS:
+        raise ValueError("token identity requires CREATE_TOKENS")
     match step.op:
         case Op.DAMAGE if target in (Target.ANY_DAMAGEABLE, Target.CREATURE) and step.amount >= 0:
             return f"{{Op::damage, {step.amount}}}"
         case Op.ADJUST_STATS if target in (None, Target.CREATURE) and step.duration is Duration.UNTIL_CLEANUP:
             name = "modify_self" if target is None else "modify_target"
             return f"{{.op = Op::{name}, .amount = {step.amount}, .toughness_delta = {step.toughness}}}"
+        case Op.CREATE_TOKENS if target is None and 1 <= step.amount <= 8 and isinstance(step.token, TokenKind):
+            return f"{{Op::create_tokens, {step.amount}, CardKind::{step.token.name.lower()}_token}}"
         case Op.PLUS_COUNTER if target is None and 1 <= step.amount <= 127:
             return f"{{Op::plus_counter, {step.amount}}}"
         case Op.DESTROY if target in (Target.ARTIFACT, Target.ENCHANTMENT, Target.CREATURE):
@@ -368,6 +372,8 @@ def _compile_card(rule):
             row = [f".cost = {options[0].initializer(color)}", f".command = {commands[0]}"]
             if program.target is not None:
                 row.append(f".target = {TARGETS[program.target]}")
+            if activation.tap:
+                row.append(".tap = true")
             if len(options) > 1 or options[0].life or options[0].per_x:
                 table = f"{rule.id}_activation_{index}_payments"
                 output.append(payments(table, [(form, 0) for form in options], color))
@@ -385,17 +391,27 @@ def _compile_card(rule):
         for index, trigger in enumerate(rule.triggers):
             program = trigger.program
             allowed = (Op.DRAW, Op.GAIN_LIFE)
+            if trigger.event is not Event.OTHER_CREATURE_ENTERS:
+                allowed += (Op.CREATE_TOKENS,)
             if trigger.event is not Event.SELF_DIES:
                 allowed += (Op.ADJUST_STATS, Op.PLUS_COUNTER)
             if trigger.event is Event.LIFE_GAINED:
                 allowed = tuple(op for op in allowed if op is not Op.GAIN_LIFE)
-            if program.target is not None or any(command.op not in allowed for command in program.commands):
+            if program.target is not None:
+                # Targeted mandatory triggers use the existing native target decision.
+                allowed = (Op.DAMAGE, Op.ADJUST_STATS, Op.DESTROY, Op.EXILE)
+                if (trigger.event is not Event.SELF_ENTERS or len(program.commands) != 1
+                        or program.target_range is not None):
+                    raise ValueError("targeted trigger requires one mandatory SELF_ENTERS instruction")
+            if any(command.op not in allowed for command in program.commands):
                 raise ValueError(f"unsupported trigger {trigger.event!r} / {program.key!r}")
             key = f"{rule.id}_trigger_{index}"
             command, *continuation = program_literals(program, output, key,
                                                       reads_source_facts=trigger.event is Event.SELF_DIES)
             event = f"Event::{trigger.event.name.lower()}"
-            if continuation:
+            if program.target is not None:
+                rows.append(braces((f".event = {event}", f".command = {command}", f".target = {TARGETS[program.target]}")))
+            elif continuation:
                 output.append(f"inline constexpr Command {key}_steps[]{braces(continuation)};")
                 rows.append(braces((f".event = {event}", f".command = {command}", f".continuation = {key}_steps")))
             else:
