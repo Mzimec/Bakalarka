@@ -232,7 +232,9 @@ def main():
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--native-root", type=Path, default=Path(__file__).resolve().parents[1] / "native")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--definitions", type=Path, action="append", default=[])
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--definitions", type=Path, action="append", default=[])
+    inputs.add_argument("--manifest", type=Path, help="Screen a verified ordered catalog manifest")
     parser.add_argument("--fail-on-blocked", action="store_true", help="Exit 1 when any card or input batch is blocked")
     args = parser.parse_args()
     output, reference, native = (p.resolve() for p in (args.output, args.reference, args.native_root))
@@ -243,6 +245,14 @@ def main():
               "runtime_semantics": "not_validated", "definition_inputs": []}
     try:
         paths = [p.resolve() for p in args.definitions]
+        if args.manifest:
+            from catalog_manifest import load_manifest, text_sha256
+            manifest_path = args.manifest.resolve()
+            manifest_hash = text_sha256(manifest_path)
+            baseline = read_catalogs(native / "generated")
+            paths, expected = load_manifest(manifest_path, native, baseline)
+            report["manifest"] = {"path": str(manifest_path), "normalized_sha256": manifest_hash,
+                                  "expected_count": len(expected)}
         if len(set(paths)) != len(paths):
             raise ValueError("duplicate --definitions path")
         for path in paths:
@@ -259,6 +269,11 @@ def main():
             raise ValueError("capability worker failed; see worker.log")
         # Reference import diagnostics can precede the final structured line.
         report.update(json.loads(process.stdout.splitlines()[-1]))
+        if args.manifest:
+            if text_sha256(manifest_path) != manifest_hash:
+                raise ValueError("manifest changed during screening")
+            load_manifest(manifest_path, native, baseline)
+            report["manifest_verified"] = True
         counts = report["counts"]
         report["all_rule_candidates"] = not (counts["blocked"] or counts["input_issues"])
         report["status"] = "passed"

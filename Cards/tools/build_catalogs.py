@@ -451,8 +451,10 @@ def main() -> int:
                         default=Path(__file__).resolve().parents[1] / "native")
     parser.add_argument("--output", type=Path, required=True,
                         help="New artifact directory; live catalogs are never changed")
-    parser.add_argument("--definitions", type=Path, action="append", default=[],
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--definitions", type=Path, action="append", default=[],
                         help="Authored schema-1/2 JSON batch; repeat in stable catalog order")
+    inputs.add_argument("--manifest", type=Path, help="Verified ordered catalog manifest, anchored at Cards root")
     choices = parser.add_mutually_exclusive_group()
     choices.add_argument("--allow-rules-only", action="store_true",
                         help="Stage dynamic-rule definitions for isolated native testing, not neural search")
@@ -484,6 +486,14 @@ def main() -> int:
     try:
         old = read_catalogs(baseline)
         definitions = [path.resolve() for path in args.definitions]
+        manifest_expected = None
+        if args.manifest:
+            from catalog_manifest import load_manifest, text_sha256
+            manifest_path = args.manifest.resolve()
+            manifest_hash = text_sha256(manifest_path)
+            definitions, manifest_expected = load_manifest(manifest_path, native, old)
+            report["manifest"] = {"path": str(manifest_path), "normalized_sha256": manifest_hash,
+                                  "expected_count": len(manifest_expected)}
         if len(set(definitions)) != len(definitions):
             raise ValueError("duplicate --definitions path")
         for path in definitions:
@@ -526,6 +536,14 @@ def main() -> int:
                 report["semantic_unknown_subtype_marker"] = "passed"
                 report["tactical_unknown_subtype_marker"] = "passed"
             report.update(audit(old, new))
+            if manifest_expected is not None:
+                from catalog_manifest import identity_rows
+                if text_sha256(manifest_path) != manifest_hash:
+                    raise ValueError("manifest changed during generation")
+                _, final_expected = load_manifest(manifest_path, native, old)
+                if final_expected != manifest_expected or identity_rows(native, new) != manifest_expected:
+                    raise ValueError("generated catalog does not match manifest identity order")
+                report["manifest_identity_order"] = "passed"
             dynamic = [card["name"] for card in report["overlay"] if card.get("requires_dynamic_recipe")]
             report["rules_only_definitions"] = dynamic if not args.allow_entity_choices else []
             report["entity_only_definitions"] = dynamic if args.allow_entity_choices else []

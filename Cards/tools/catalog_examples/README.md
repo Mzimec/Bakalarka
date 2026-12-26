@@ -158,3 +158,38 @@ For the synthetic smoke screen pass `probe.json`, `choice_probe.json`, and
 (three fixed, two entity-choice, one rules-only) and three intentional
 blockers (unsupported kind, operation and native keyword). The inventory
 can also be generated without any definition inputs.
+
+### Ordered authored manifests (C11)
+
+Use a manifest to lock the identity order of an authored catalog. Create the
+first manifest against the reference-only native baseline, then extend that
+manifest when adding another batch. Paths are relative to the `Cards` root,
+so the manifest can be committed and used from different machine locations.
+The manifest stores the base identity digest, ordered batch paths, normalized
+UTF-8 content hashes and each card's expected native ID. Normalization allows
+Git/Windows newline and BOM differences but does not ignore real content edits.
+
+`catalog_manifest.py --definitions <file> --output <new directory>` creates a
+candidate `manifest.json`. To append a batch, also pass
+`--previous <earlier manifest.json>`; supply only the new batch files.
+Old paths, hashes and identities are retained. The live catalog must be the
+original base or a complete-batch prefix of the manifest. No live files are
+written. Copy the reviewed manifest to a tracked location under Cards and
+commit the authored batches alongside it. Do not start a new manifest from
+a live catalog that already contains authored overlays; use its previous
+manifest instead.
+
+Both `build_catalogs.py` and `catalog_capabilities.py` accept
+`--manifest <manifest.json>` in place of all `--definitions` arguments.
+Staging verifies the input hashes and resulting ID order; screening verifies
+the same input lock. These checks do not install generated outputs, validate
+runtime semantics, or guarantee every definition has a supported recipe.
+Changing a previously locked file is deliberately rejected by this initial
+append-only workflow; a future controlled revision workflow can allow edits
+while preserving card IDs. Do not work around the lock by dropping batches.
+
+Use `run_catalog_manifest_probe.py` to create two synthetic manifests, screen
+the extended manifest, stage both versions, compare IDs and run a native
+build/CTest on the combined stage. The synthetic choices still require the
+entity-choice compilation option. All artifacts are isolated in the requested
+output directory.
