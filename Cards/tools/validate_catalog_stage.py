@@ -61,7 +61,9 @@ def main() -> int:
     parser.add_argument("--config", default="Release")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--generator", help="Optional CMake generator name")
-    parser.add_argument("--probe", action="store_true", help="Run the C02 synthetic behavior fixture")
+    fixtures = parser.add_mutually_exclusive_group()
+    fixtures.add_argument("--probe", action="store_true", help="Run the C02 synthetic behavior fixture")
+    fixtures.add_argument("--subtype-probe", action="store_true", help="Run the C05 synthetic subtype fixture")
     args = parser.parse_args()
     stage, native = args.stage.resolve(), args.native_root.resolve()
     if args.jobs < 1:
@@ -94,6 +96,18 @@ if(MSVC)
 endif()
 add_test(NAME cards_catalog_probe_test COMMAND cards_catalog_probe_test)
 """)
+        if args.subtype_probe:
+            if tuple(row["id"] for row in staged["overlay"]) != ("catalog_subtype_probe",):
+                raise ValueError("--subtype-probe requires exactly the C05 synthetic overlay")
+            shutil.copy2(Path(__file__).with_name("catalog_examples") / "subtype_probe_test.cpp",
+                         source / "checks/catalog_subtype_probe_test.cpp")
+            with (source / "CMakeLists.txt").open("a", encoding="utf-8") as stream:
+                stream.write("""
+add_executable(cards_catalog_subtype_probe_test checks/catalog_subtype_probe_test.cpp)
+target_include_directories(cards_catalog_subtype_probe_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(cards_catalog_subtype_probe_test PRIVATE cards_priority)
+add_test(NAME cards_catalog_subtype_probe_test COMMAND cards_catalog_subtype_probe_test)
+""")
         configure = ["cmake", "-S", str(source), "-B", str(build),
                      "-DBUILD_TESTING=ON", f"-DCMAKE_BUILD_TYPE={args.config}"]
         if args.generator:
@@ -107,6 +121,8 @@ add_test(NAME cards_catalog_probe_test COMMAND cards_catalog_probe_test)
         report["ctest"] = "passed"
         if args.probe:
             report["runtime_semantics"] = "synthetic_probe_passed"
+        if args.subtype_probe:
+            report["subtype_membership"] = "synthetic_probe_passed"
         # Ensure nothing overwrote the staged or live generated files.
         verify_stage(stage, native)
         report["status"] = "passed"

@@ -55,8 +55,24 @@ enum class Event : std::uint8_t {
     self_dies, opposing_creature_dies, upkeep, end_step, noncreature_cast, own_attack_group, any_creature_attacks,
     combat_damage_player, damaged_creature_dies
 };
-enum class Subtype : std::uint8_t { none, wall, goblin, soldier, dragon, thopter, griffin, elf, shaman };
-constexpr unsigned subtype_bit(Subtype subtype) noexcept { return 1U << static_cast<unsigned>(subtype); }
+// Keep the original values stable; the remaining names mirror the reference
+// vocabulary without changing its independent neural feature column order.
+enum class Subtype : std::uint8_t {
+    none, wall, goblin, soldier, dragon, thopter, griffin, elf, shaman,
+    archer, bird, centaur, demon, djinn, drake, druid, horse, merfolk,
+    nightmare, octopus, orc, plant, rat, scout, serpent, skeleton, sphinx,
+    spider, unicorn, vampire, human, wizard, beast, cat, angel, dinosaur,
+    spirit, cleric, warrior, rogue, phoenix, elemental, plains, island,
+    swamp, mountain, forest, aura, equipment,
+    count
+};
+using SubtypeMask = std::uint64_t;
+static_assert(static_cast<unsigned>(Subtype::count) <= 64,
+              "native subtype membership exceeds the mask capacity");
+constexpr SubtypeMask subtype_bit(Subtype subtype) noexcept {
+    const auto index = static_cast<unsigned>(subtype);
+    return index < static_cast<unsigned>(Subtype::count) ? SubtypeMask{1} << index : SubtypeMask{0};
+}
 enum class PlayerSelector : std::uint8_t { opponent, bound_player, controller, both };
 enum class EventBinding : std::uint8_t { none, player, creature };
 enum class Op : std::uint8_t {
@@ -385,7 +401,7 @@ struct Definition {
     std::span<const SpellMode> modes{};
     bool non_aura_enchantment = false;
     unsigned cast_zones = hand_zone;
-    unsigned additional_subtypes = 0;
+    SubtypeMask additional_subtypes = 0;
     using ModeCombination = std::span<const std::uint16_t>;
     std::span<const ModeCombination> mode_combinations{};
     std::uint16_t minimum_targets = 0, maximum_targets = 0;

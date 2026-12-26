@@ -197,6 +197,21 @@ def reserved_native_ids(native: Path, baseline: dict[str, str]) -> tuple[list[st
     return [*ids, "count"], base_names[:expected]
 
 
+def native_subtype_names(native: Path) -> list[str]:
+    """Read the exact supported names, independently of neural column order."""
+    header = (native / "rules/card_rules.hpp").read_text(encoding="utf-8")
+    match = re.search(r"enum class Subtype[^\n]*\{(.*?)\};", header, re.S)
+    if not match:
+        raise ValueError("unexpected native Subtype layout")
+    body = re.sub(r"//[^\n]*|/\*.*?\*/", "", match.group(1), flags=re.S)
+    values = [value.strip() for value in body.split(",") if value.strip()]
+    if (not values or values[0] != "none" or values[-1] != "count"
+            or len(values) != len(set(values)) or len(values) - 1 > 64
+            or any(not re.fullmatch(r"[a-z][a-z0-9_]*", value) for value in values)):
+        raise ValueError("invalid native Subtype layout")
+    return values[1:-1]
+
+
 def check_overlay_recipes(catalogs: dict[str, str], overlay: list[dict]) -> None:
     """Check that the fixed-plan overlay has nonempty generated action recipes."""
     if not overlay:
@@ -250,6 +265,15 @@ if manifest["definitions"]:
     )
 
 from native.tools.catalog.generate_rule_catalog import generated_files
+if manifest["native_subtypes"]:
+    # The legacy compiler only listed a small subset of the reference enum.
+    # Extend its mapping in the isolated process, not in the reference worktree.
+    from game.enums import CardSubtype
+    rule_module = sys.modules["native.tools.catalog.generate_rule_catalog"]
+    allowed = set(manifest["native_subtypes"])
+    rule_module.SUBTYPES = {
+        subtype: subtype.name.lower() for subtype in CardSubtype if subtype.name.lower() in allowed
+    }
 from native.tools.catalog.generate_encoder_catalog import catalog
 from native.tools.catalog.generate_entity_catalog import catalogue
 
@@ -269,7 +293,8 @@ write("overlay.json", json.dumps(overlay, indent=2) + "\n")
 
 
 def compile_reference(reference: Path, bundles: Path, output: Path, *,
-                      definitions=(), reserved_ids=(), reserved_names=()) -> list[dict]:
+                      definitions=(), reserved_ids=(), reserved_names=(),
+                      native_subtypes=()) -> list[dict]:
     for name in ("generate_rule_catalog.py", "generate_encoder_catalog.py",
                  "generate_entity_catalog.py"):
         if not (reference / "native/tools/catalog" / name).is_file():
@@ -278,6 +303,7 @@ def compile_reference(reference: Path, bundles: Path, output: Path, *,
         "definitions": [str(path) for path in definitions],
         "reserved_ids": list(reserved_ids),
         "reserved_names": list(reserved_names),
+        "native_subtypes": list(native_subtypes),
     })
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", WORKER, str(reference), str(bundles), str(output), manifest],
@@ -334,12 +360,15 @@ def main() -> int:
                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             })
         reserved_ids, reserved_names = reserved_native_ids(native, old) if definitions else ([], [])
+        subtypes = native_subtype_names(native)
+        report["native_subtype_count"] = len(subtypes)
         bundles = native.parent / "tools/generate_ability_bundles.py"
         with tempfile.TemporaryDirectory(prefix="catalog-build-", dir=output) as temp:
             temporary = Path(temp)
             report["overlay"] = compile_reference(
                 reference, bundles, temporary, definitions=definitions,
                 reserved_ids=reserved_ids, reserved_names=reserved_names,
+                native_subtypes=subtypes if definitions else (),
             )
             new = read_catalogs(temporary)
             report.update(audit(old, new))
