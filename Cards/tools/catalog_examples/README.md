@@ -1,0 +1,74 @@
+# Authored catalog input (schema 1)
+
+The JSON overlay is a separate source of truth for authored definitions. It is
+installed only inside the isolated Python reference compiler process; the
+reference worktree and live native catalogs are not modified.
+
+Run the synthetic smoke batch:
+
+```powershell
+python Cards/tools/build_catalogs.py `
+    --reference ../Bakalarka-python/Cards `
+    --definitions Cards/tools/catalog_examples/probe.json `
+    --output Cards/artifacts/catalog-02-probe
+```
+
+The example is only a compiler test, not a production catalog. Inspect
+`summary.json` in the output directory and review the staged generated files.
+A successful catalog compile is not a proof of runtime rule correctness or
+model compatibility. Native build and semantic regression tests are separate.
+
+## Schema
+
+Each file has `schema_version: 1` and an ordered `cards` array, plus an optional
+`batch` label. Every definition requires a stable lower-case `id`, a unique
+`name`, a `kind` and a fixed `mana` cost. The compiler derives the printed
+color set from the cost; an optional `primary_color` selects which of those
+colors is the native primary color.
+
+| Field | Meaning |
+|---|---|
+| `description` | Optional authored descriptive text; not executable |
+| `kind` | CREATURE, INSTANT or SORCERY |
+| `mana` | Fixed generic and single-color brace tokens |
+| `power`, `toughness` | Required for creatures |
+| `subtypes`, `keywords` | Optional arrays of supported reference/native names |
+| `artifact` | Optional boolean for creature definitions |
+| `program` | Required for noncreature spells; optional target and ordered commands |
+| `activations` | Up to one creature activation, with mana and program |
+| `triggers` | Up to one creature trigger, with event and program |
+
+Allowed operations and target combinations are checked in `catalog_input.py`
+and then by the existing reference/native compilers. A stat modification
+requires an explicit UNTIL_CLEANUP duration and both stat deltas. Unsupported
+fields are errors, never silently dropped. This version excludes variable
+costs, modal choices, other permanent types, target ranges, advanced layers,
+and multi-activation or multi-trigger recipes. The actual native subtype and
+keyword capabilities remain narrower than the complete reference enum.
+
+IDs are appended only. To reproduce an installed catalog, pass **all** of
+its authored JSON batches in their original order with `--check`. To append a
+new batch, pass the old batches in the same order, then the new one. Do not
+reorder existing records or reuse IDs. The hand-written base catalog and
+reference RuleCards are reserved. Name validation is intentionally restricted
+to printable unambiguous ASCII until the existing C++ text emitters have a
+shared string-escaping implementation.
+
+The generated action recipes are checked for presence for every authored spell
+and supported activation. The schema does not parse rules text, fetch external
+card definitions or automatically translate unsupported mechanics.
+
+## Schema 2: variable damage and choose-one modes
+
+Version 2 additionally accepts a spell with one X mana symbol and exactly
+one DAMAGE command with `adds_x: true`, or a fixed-cost spell with 2–8
+independently selectable `modes` (label and program). See
+`choice_probe.json` for synthetic examples. These choices compile into
+native rule programs, but the existing neural encoders reject parameterized
+actions. They are **not ready for neural search**.
+
+The compiler rejects this overlay by default. For diagnostic purposes only,
+`--allow-rules-only` permits isolated staging, with
+`overlay_neural_ready: false` and `rules_only_definitions` in the report.
+Do not install these staged catalogs in production neural experiments.
+Schema 1 remains accepted unchanged.

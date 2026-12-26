@@ -212,11 +212,17 @@ def native_subtype_names(native: Path) -> list[str]:
     return values[1:-1]
 
 
-def check_overlay_recipes(catalogs: dict[str, str], overlay: list[dict]) -> None:
+def check_overlay_recipes(catalogs: dict[str, str], overlay: list[dict], *,
+                          allow_rules_only=False) -> None:
     """Check that the fixed-plan overlay has nonempty generated action recipes."""
     if not overlay:
         return
     labels = [card["name"] for card in overlay]
+    dynamic = [card["name"] for card in overlay if card.get("requires_dynamic_recipe")]
+    if dynamic and not allow_rules_only:
+        raise ValueError("dynamic action recipes are not neural-ready: " + ", ".join(dynamic)
+                         + "; use --allow-rules-only for isolated rules testing")
+    fixed = [label for label in labels if label not in dynamic]
     ids = [card["id"] for card in overlay]
     if names(catalogs["encoder_catalog.inc"])[-len(labels):] != labels or shared_ids(
         catalogs["rule_card_order.inc"]
@@ -228,7 +234,7 @@ def check_overlay_recipes(catalogs: dict[str, str], overlay: list[dict]) -> None
     ):
         for spell_table, activation_table in families:
             for table, required in (
-                (spell_table, labels),
+                (spell_table, fixed),
                 (activation_table, [card["name"] for card in overlay if card["has_activation"]]),
             ):
                 rows = {}
@@ -239,6 +245,10 @@ def check_overlay_recipes(catalogs: dict[str, str], overlay: list[dict]) -> None
                 for label in required:
                     if not re.match(r"\{\s*true(?:,|\s)", rows.get(label, "")):
                         raise ValueError(f"{filename}:{table} has no supported action recipe for {label!r}")
+                if table == spell_table:
+                    for label in dynamic:
+                        if not re.fullmatch(r"\{\s*\}\s*,", rows.get(label, "")):
+                            raise ValueError(f"{filename}:{table} unexpected dynamic recipe for {label!r}")
 
 
 # Start a fresh interpreter to avoid importing native modules from this branch
@@ -328,6 +338,8 @@ def main() -> int:
                         help="New artifact directory; live catalogs are never changed")
     parser.add_argument("--definitions", type=Path, action="append", default=[],
                         help="Authored schema-1 JSON batch; repeat in stable catalog order")
+    parser.add_argument("--allow-rules-only", action="store_true",
+                        help="Stage dynamic-rule definitions for isolated native testing, not neural search")
     parser.add_argument("--check", action="store_true",
                         help="Require all five regenerated files to equal the baseline")
     args = parser.parse_args()
@@ -372,9 +384,12 @@ def main() -> int:
             )
             new = read_catalogs(temporary)
             report.update(audit(old, new))
-            check_overlay_recipes(new, report["overlay"])
+            dynamic = [card["name"] for card in report["overlay"] if card.get("requires_dynamic_recipe")]
+            report["rules_only_definitions"] = dynamic
+            report["overlay_neural_ready"] = not dynamic
+            check_overlay_recipes(new, report["overlay"], allow_rules_only=args.allow_rules_only)
             if definitions:
-                report["overlay_action_recipes"] = "passed"
+                report["overlay_action_recipes"] = "rules_only" if dynamic else "passed"
             changed = [name for name in FILES if report["files"][name]["changed"]]
             if args.check and changed:
                 raise ValueError("baseline differs: " + ", ".join(changed))

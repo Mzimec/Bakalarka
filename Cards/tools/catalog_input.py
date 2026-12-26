@@ -1,0 +1,340 @@
+"""Decode explicitly authored JSON definitions into the reference RuleCard IR.
+
+Schema 1 accepts fixed-cost programs; schema 2 also supports explicit
+variable-X damage and fixed-cost choose-one modal spells. Dynamic recipes
+require rules-only staging until neural action encoding is implemented.
+There is no rules-text interpretation or external import.
+The reference compiler and encoder generators remain responsible for their
+own capability checks.
+"""
+from __future__ import annotations
+
+import importlib
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+SCHEMA_VERSION = 2
+COLOR_NAMES = dict(zip("WUBRG", ("WHITE", "BLUE", "BLACK", "RED", "GREEN")))
+CARD_ID = re.compile(r"[a-z][a-z0-9_]*\Z")
+MANA_TOKEN = re.compile(r"\{([0-9]+|[WUBRGX])\}")
+OPS = {
+    "DAMAGE": {"ANY_DAMAGEABLE", "CREATURE"},
+    "ADJUST_STATS": {"CREATURE", None},
+    "DESTROY": {"ARTIFACT", "ENCHANTMENT", "CREATURE"},
+    "EXILE": {"GRAVEYARD_CARD"},
+    "SCRY": {None},
+    "DRAW": {None},
+    "COUNTER": {"SPELL"},
+    "DESTROY_ALL_CREATURES": {None},
+    "GAIN_LIFE": {None},
+}
+
+
+class InputError(ValueError):
+    """Invalid or unsupported authored definition."""
+
+
+def fail(where: str, message: str) -> None:
+    raise InputError(f"{where}: {message}")
+
+
+def obj(value: Any, where: str, *, required=(), optional=()) -> dict:
+    if not isinstance(value, dict):
+        fail(where, "expected an object")
+    missing = set(required) - value.keys()
+    unknown = value.keys() - set(required) - set(optional)
+    if missing:
+        fail(where, "missing fields: " + ", ".join(sorted(missing)))
+    if unknown:
+        fail(where, "unsupported fields: " + ", ".join(sorted(unknown)))
+    return value
+
+
+def sequence(value: Any, where: str) -> list:
+    if not isinstance(value, list):
+        fail(where, "expected an array")
+    return value
+
+
+def string(value: Any, where: str, *, allow_empty=False) -> str:
+    if not isinstance(value, str) or (not allow_empty and not value.strip()):
+        fail(where, "expected a non-empty string" if not allow_empty else "expected a string")
+    return value
+
+
+def int_range(value: Any, where: str, low: int, high: int) -> int:
+    if type(value) is not int or not low <= value <= high:
+        fail(where, f"expected integer in [{low}, {high}]")
+    return value
+
+
+def unique_strings(value: Any, where: str, *, normalize=lambda s: s) -> tuple:
+    result = tuple(normalize(string(item, f"{where}[{i}]"))
+                   for i, item in enumerate(sequence(value, where)))
+    if len(set(result)) != len(result):
+        fail(where, "duplicate values")
+    return result
+
+
+def enum_value(enum: type, value: str, where: str):
+    try:
+        return enum[value]
+    except (KeyError, TypeError):
+        fail(where, f"unsupported {enum.__name__} value {value!r}")
+
+
+def mana(value: Any, where: str, *, allow_x=False) -> tuple[str, tuple[str, ...]]:
+    text = string(value, where)
+    tokens = MANA_TOKEN.findall(text)
+    if not tokens or "".join("{" + token + "}" for token in tokens) != text:
+        fail(where, "only fixed generic and single-color mana symbols, plus optional X, are supported")
+    if tokens.count("X") > (1 if allow_x else 0):
+        fail(where, "schema 1 supports only fixed generic and single-color mana symbols; schema 2 allows one X in a spell")
+    generic = [token for token in tokens if token.isdigit()]
+    if len(generic) > 1 or any(len(token) > 3 or int(token) > 255 for token in generic):
+        fail(where, "invalid generic mana requirement")
+    if len(tokens) > 256 or any(tokens.count(symbol) > 255 for symbol in COLOR_NAMES):
+        fail(where, "mana cost exceeds native limits")
+    return text, tuple(name for symbol, name in COLOR_NAMES.items() if symbol in tokens)
+
+
+def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=False):
+    optional = ("amount", "toughness", "duration") + (("adds_x",) if allow_x else ())
+    fields = obj(raw, where, required=("op",), optional=optional)
+    op = string(fields["op"], where + ".op").upper()
+    if op not in OPS or target not in OPS[op]:
+        fail(where, f"unsupported operation/target combination {op} / {target}")
+    if op == "ADJUST_STATS":
+        obj(fields, where, required=("op", "amount", "toughness", "duration"))
+        if string(fields["duration"], where + ".duration").upper() != "UNTIL_CLEANUP":
+            fail(where + ".duration", "only UNTIL_CLEANUP is supported")
+        amount = int_range(fields["amount"], where + ".amount", -32768, 32767)
+        toughness = int_range(fields["toughness"], where + ".toughness", -128, 127)
+        if not (amount or toughness):
+            fail(where, "empty stat adjustment")
+        return rules.Command(rules.Op[op], amount=amount, toughness=toughness,
+                             duration=rules.Duration.UNTIL_CLEANUP)
+    if op in ("DAMAGE", "GAIN_LIFE", "DRAW", "SCRY"):
+        obj(fields, where, required=("op", "amount"),
+            optional=("adds_x",) if allow_x and op == "DAMAGE" else ())
+        adds_x = fields.get("adds_x", False)
+        if type(adds_x) is not bool:
+            fail(where + ".adds_x", "expected boolean")
+        low = 1 if op in ("DRAW", "SCRY") else 0
+        high = 4 if op == "SCRY" else 32767 - (2047 if adds_x else 0)
+        amount = int_range(fields["amount"], where + ".amount", low, high)
+        return rules.Command(rules.Op[op], amount=amount, adds_x=True) if adds_x else rules.Command(rules.Op[op], amount=amount)
+    # Commands with no operand must not accidentally discard input operands.
+    obj(fields, where, required=("op",))
+    return rules.Command(rules.Op[op])
+
+
+def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=False):
+    fields = obj(raw, where, required=("commands",), optional=("target", "description"))
+    target = fields.get("target")
+    if target is not None:
+        target = string(target, where + ".target").upper()
+    commands = tuple(
+        decode_command(row, f"{where}.commands[{index}]", target, rules, allow_x=allow_x)
+        for index, row in enumerate(sequence(fields["commands"], where + ".commands"))
+    )
+    if not commands:
+        fail(where + ".commands", "at least one command is required")
+    op_names = tuple(command.op.name for command in commands)
+    if "COUNTER" in op_names and (role != "spell" or op_names != ("COUNTER",)):
+        fail(where, "counter requires a single spell instruction")
+    if role == "mode" and "SCRY" in op_names:
+        fail(where, "modal programs do not support SCRY continuations")
+    if role == "trigger" and (target is not None or any(op not in ("DRAW", "GAIN_LIFE") for op in op_names)):
+        fail(where, "schema 1 triggers support only untargeted DRAW/GAIN_LIFE programs")
+    if role == "activation" and (len(commands) != 1 or "SCRY" in op_names):
+        fail(where, "schema 1 activations require one immediate non-SCRY command")
+    if target is None and "ADJUST_STATS" in op_names and role != "activation":
+        fail(where, "self adjustment requires an activation")
+    options = {"slot": key + "_target"} if role == "mode" else {}
+    return rules.Program(
+        key, commands, target=enum_value(rules.Target, target, where + ".target") if target else None,
+        description=string(fields.get("description", ""), where + ".description", allow_empty=True),
+        **options,
+    )
+
+
+def decode_card(raw: Any, where: str, rules, enums, *, version=1):
+    fields = obj(raw, where, required=("id", "name", "kind", "mana"), optional=(
+        "description", "primary_color", "power", "toughness", "subtypes",
+        "keywords", "artifact", "program", "activations", "triggers",
+    ) + (("modes",) if version >= 2 else ()))
+    key = string(fields["id"], where + ".id")
+    if not CARD_ID.fullmatch(key) or key == "count":
+        fail(where + ".id", "expected a non-reserved lower-case C++ identifier")
+    name = string(fields["name"], where + ".name")
+    # The existing C++ text emitters interpolate names directly into quotes and
+    # row comments. Refuse ambiguous literals until their escaping is unified.
+    if name != name.strip() or not name.isascii() or any(not 32 <= ord(ch) < 127 for ch in name) or any(
+        marker in name for marker in ('"', "\\", "//")
+    ):
+        fail(where + ".name", "name must be printable ASCII without quotes, backslashes or //")
+    kind = string(fields["kind"], where + ".kind").upper()
+    if kind not in ("CREATURE", "INSTANT", "SORCERY"):
+        fail(where + ".kind", f"unsupported card type {kind}")
+    cost, colors = mana(fields["mana"], where + ".mana", allow_x=version >= 2 and kind != "CREATURE")
+    variable = "{X}" in cost
+    primary = string(fields.get("primary_color", colors[0] if colors else "COLORLESS"),
+                     where + ".primary_color").upper()
+    if primary not in (colors or ("COLORLESS",)):
+        fail(where + ".primary_color", "primary color must agree with the fixed mana cost")
+    keywords = unique_strings(fields.get("keywords", []), where + ".keywords", normalize=str.lower)
+    description = string(fields.get("description", ""), where + ".description", allow_empty=True)
+    artifact = fields.get("artifact", False)
+    if type(artifact) is not bool:
+        fail(where + ".artifact", "expected boolean")
+    kwargs = {
+        "id": key, "name": name, "kind": enums.CardType[kind], "mana": cost,
+        "color": enums.ManaType[primary], "colors": tuple(enums.ManaType[c] for c in colors),
+        "oracle": description, "keywords": keywords,
+    }
+    if kind == "CREATURE":
+        if "program" in fields or "modes" in fields:
+            fail(where, "creature spell programs are not supported")
+        for stat in ("power", "toughness"):
+            if stat not in fields:
+                fail(where, f"missing field: {stat}")
+        kwargs.update(
+            power=int_range(fields["power"], where + ".power", 0, 255),
+            toughness=int_range(fields["toughness"], where + ".toughness", 1, 255),
+            artifact=artifact,
+            subtypes=tuple(enum_value(enums.CardSubtype, subtype, where + ".subtypes")
+                           for subtype in unique_strings(fields.get("subtypes", []), where + ".subtypes",
+                                                         normalize=str.upper)),
+        )
+        activations = sequence(fields.get("activations", []), where + ".activations")
+        triggers = sequence(fields.get("triggers", []), where + ".triggers")
+        if len(activations) > 1 or len(triggers) > 1:
+            fail(where, "schema 1 permits at most one activation and one trigger")
+        if activations:
+            row = obj(activations[0], where + ".activations[0]", required=("mana", "program"))
+            activation_cost, _ = mana(row["mana"], where + ".activations[0].mana")
+            kwargs["activations"] = (rules.Activation(
+                activation_cost,
+                decode_program(row["program"], where + ".activations[0].program",
+                               key + "_activation", rules, role="activation"),
+            ),)
+        if triggers:
+            row = obj(triggers[0], where + ".triggers[0]", required=("event", "program"))
+            event = string(row["event"], where + ".triggers[0].event").upper()
+            if event not in ("SELF_ENTERS", "SELF_DIES"):
+                fail(where + ".triggers[0].event", "unsupported trigger event")
+            kwargs["triggers"] = (rules.Trigger(
+                rules.Event[event],
+                decode_program(row["program"], where + ".triggers[0].program",
+                               key + "_trigger", rules, role="trigger"),
+            ),)
+    else:
+        permanent_fields = set(fields) & {"power", "toughness", "subtypes", "artifact", "activations", "triggers"}
+        if permanent_fields:
+            fail(where, "permanent fields on a spell: " + ", ".join(sorted(permanent_fields)))
+        if any(keyword != "can't be countered" for keyword in keywords):
+            fail(where + ".keywords", "schema 1 supports only uncounterability on noncreature spells")
+        if "modes" in fields:
+            if "program" in fields or variable:
+                fail(where, "modal spells require a fixed cost and no separate program")
+            modes = sequence(fields["modes"], where + ".modes")
+            if not 2 <= len(modes) <= 8:
+                fail(where + ".modes", "expected 2 to 8 independently selectable modes")
+            results, labels = [], set()
+            for index, row in enumerate(modes):
+                location = f"{where}.modes[{index}]"
+                row = obj(row, location, required=("label", "program"))
+                label = string(row["label"], location + ".label")
+                if label.casefold() in labels or not label.isascii() or any(not 32 <= ord(ch) < 127 for ch in label):
+                    fail(location + ".label", "expected unique printable ASCII mode label")
+                labels.add(label.casefold())
+                results.append(rules.Mode(
+                    label, decode_program(row["program"], location + ".program",
+                                          f"{key}_mode_{index}", rules, role="mode")))
+            kwargs["modes"] = tuple(results)
+        else:
+            if "program" not in fields:
+                fail(where + ".program", "missing spell program")
+            program = decode_program(fields["program"], where + ".program",
+                                     key + "_spell", rules, role="spell", allow_x=version >= 2)
+            uses_x = any(getattr(command, "adds_x", False) for command in program.commands)
+            if variable != uses_x or (variable and len(program.commands) != 1):
+                fail(where, "X requires exactly one DAMAGE operation with adds_x=true and an X cost")
+            kwargs["program"] = program
+    return rules.RuleCard(**kwargs)
+
+
+def reject_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise InputError(f"duplicate JSON field: {key}")
+        result[key] = value
+    return result
+
+
+def load_cards(paths, rules, enums, *, reserved_ids=(), reserved_names=()):
+    ids = set(reserved_ids) | {rule.id for rule in rules.RULE_CARDS}
+    names = {name.casefold() for name in reserved_names} | {rule.name.casefold() for rule in rules.RULE_CARDS}
+    cards = []
+    for path in map(Path, paths):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=reject_duplicate_keys)
+        except (OSError, ValueError) as error:
+            fail(str(path), str(error))
+        fields = obj(data, str(path), required=("schema_version", "cards"), optional=("batch",))
+        version = fields["schema_version"]
+        if type(version) is not int or not 1 <= version <= SCHEMA_VERSION:
+            fail(str(path), f"expected schema_version 1 through {SCHEMA_VERSION}")
+        if "batch" in fields:
+            string(fields["batch"], str(path) + ".batch")
+        rows = sequence(fields["cards"], str(path) + ".cards")
+        for index, raw in enumerate(rows):
+            where = f"{path}:cards[{index}]"
+            card = decode_card(raw, where, rules, enums, version=version)
+            if card.id in ids:
+                fail(where + ".id", f"duplicate or reserved native ID {card.id!r}")
+            if card.name.casefold() in names:
+                fail(where + ".name", f"duplicate card name {card.name!r}")
+            ids.add(card.id)
+            names.add(card.name.casefold())
+            cards.append(card)
+    if not cards:
+        fail("definitions", "no cards supplied")
+    return tuple(cards)
+
+
+def install(paths, *, reserved_ids=(), reserved_names=()):
+    """Install an in-process overlay before catalog generators capture globals.
+
+    Only called inside the isolated compiler worker. Never changes the source
+    worktree. No external data or rules are fetched or inferred.
+    """
+    rules = importlib.import_module("game.cards.rule_catalog")
+    enums = importlib.import_module("game.enums")
+    control = importlib.import_module("game.cards.control_cards")
+    captured = (
+        "native.tools.catalog.generate_rule_catalog",
+        "native.tools.catalog.generate_encoder_catalog",
+        "native.tools.catalog.generate_entity_catalog",
+        "native.checks.differential",
+    )
+    if any(module in sys.modules for module in captured):
+        fail("reference", "catalog generators imported before the authored overlay; refuse stale globals")
+    cards = load_cards(paths, rules, enums, reserved_ids=reserved_ids, reserved_names=reserved_names)
+    rules.APPENDED_RULE_CARDS += cards
+    rules.RULE_CARDS += cards
+    # game.__init__ may have imported control_cards early. It copied RULE_CARDS
+    # by value and caches its compiled runtime definitions.
+    control.RULE_CARDS = rules.RULE_CARDS
+    control._static_control_catalog.cache_clear()
+    return [
+        {"id": card.id, "name": card.name, "kind": card.kind.name,
+         "has_activation": bool(card.activations), "has_trigger": bool(card.triggers),
+         **({"requires_dynamic_recipe": True} if "{X}" in card.mana or getattr(card, "modes", ()) else {})}
+        for card in cards
+    ]

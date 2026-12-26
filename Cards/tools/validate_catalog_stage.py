@@ -64,6 +64,7 @@ def main() -> int:
     fixtures = parser.add_mutually_exclusive_group()
     fixtures.add_argument("--probe", action="store_true", help="Run the C02 synthetic behavior fixture")
     fixtures.add_argument("--subtype-probe", action="store_true", help="Run the C05 synthetic subtype fixture")
+    fixtures.add_argument("--choice-probe", action="store_true", help="Run C06 variable/modal rules-only fixture")
     args = parser.parse_args()
     stage, native = args.stage.resolve(), args.native_root.resolve()
     if args.jobs < 1:
@@ -108,6 +109,26 @@ target_include_directories(cards_catalog_subtype_probe_test PRIVATE "${CMAKE_CUR
 target_link_libraries(cards_catalog_subtype_probe_test PRIVATE cards_priority)
 add_test(NAME cards_catalog_subtype_probe_test COMMAND cards_catalog_subtype_probe_test)
 """)
+        if args.choice_probe:
+            if tuple(row["id"] for row in staged["overlay"]) != ("catalog_variable_probe", "catalog_modal_probe"):
+                raise ValueError("--choice-probe requires exactly the C06 synthetic overlay")
+            if staged.get("overlay_neural_ready") is not False:
+                raise ValueError("C06 choice stage must be marked rules-only")
+            from run_catalog_capacity_probe import width_contract, write_model
+            write_model(source / "checks/choice-probe-model.bin", width_contract(native, stage / "generated"), 6)
+            shutil.copy2(Path(__file__).with_name("catalog_examples") / "choice_probe_test.cpp",
+                         source / "checks/catalog_choice_probe_test.cpp")
+            with (source / "CMakeLists.txt").open("a", encoding="utf-8") as stream:
+                stream.write("""
+add_executable(cards_catalog_choice_probe_test checks/catalog_choice_probe_test.cpp)
+target_include_directories(cards_catalog_choice_probe_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(cards_catalog_choice_probe_test PRIVATE cards_priority)
+if(MSVC)
+    target_link_options(cards_catalog_choice_probe_test PRIVATE /STACK:33554432)
+endif()
+add_test(NAME cards_catalog_choice_probe_test COMMAND cards_catalog_choice_probe_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/checks/choice-probe-model.bin")
+""")
         configure = ["cmake", "-S", str(source), "-B", str(build),
                      "-DBUILD_TESTING=ON", f"-DCMAKE_BUILD_TYPE={args.config}"]
         if args.generator:
@@ -123,6 +144,9 @@ add_test(NAME cards_catalog_subtype_probe_test COMMAND cards_catalog_subtype_pro
             report["runtime_semantics"] = "synthetic_probe_passed"
         if args.subtype_probe:
             report["subtype_membership"] = "synthetic_probe_passed"
+        if args.choice_probe:
+            report["runtime_semantics"] = "synthetic_choice_probe_passed"
+            report["dynamic_neural_rejection"] = "passed"
         # Ensure nothing overwrote the staged or live generated files.
         verify_stage(stage, native)
         report["status"] = "passed"

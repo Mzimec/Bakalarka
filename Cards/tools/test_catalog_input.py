@@ -29,6 +29,7 @@ def make_rules():
         Event=Enum("Event", "SELF_ENTERS SELF_DIES"),
         Command=lambda op, **kwargs: record(op=op, **kwargs),
         Program=lambda key, commands, **kwargs: record(key=key, commands=commands, **kwargs),
+        Mode=lambda label, program: record(label=label, program=program),
         Activation=lambda mana, program: record(mana=mana, program=program),
         Trigger=lambda event, program: record(event=event, program=program),
         RuleCard=lambda **kwargs: record(activations=kwargs.pop("activations", ()),

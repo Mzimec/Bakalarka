@@ -1,0 +1,26 @@
+{
+  "schema_version": 2,
+  "batch": "synthetic variable and modal spell test",
+  "cards": [
+    {
+      "id": "catalog_variable_probe",
+      "name": "Catalog Variable Probe",
+      "kind": "SORCERY",
+      "mana": "{X}{R}",
+      "program": {
+        "target": "ANY_DAMAGEABLE",
+        "commands": [{"op": "DAMAGE", "amount": 2, "adds_x": true}]
+      }
+    },
+    {
+      "id": "catalog_modal_probe",
+      "name": "Catalog Modal Probe",
+      "kind": "SORCERY",
+      "mana": "{2}{W}",
+      "modes": [
+        {"label": "Choose a draw", "program": {"commands": [{"op": "DRAW", "amount": 1}]}},
+        {"label": "Choose recovery", "program": {"commands": [{"op": "GAIN_LIFE", "amount": 4}]}}
+      ]
+    }
+  ]
+}
