@@ -103,21 +103,29 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                 action = obj(raw_action, "action", required=("kind",),
                              optional=("source", "target_slot", "target_player", "payment", "x", "mode", "pending_index"))
                 kind = enum(action["kind"], {"cast", "activate", "pass", "attack",
-                                             "skip_combat_card", "order_trigger"}, "action.kind")
+                                             "skip_combat_card", "order_trigger", "target_trigger", "block"}, "action.kind")
                 if kind == "pass":
                     obj(action, "pass", required=("kind",))
                     code = "{static_cast<int>(ActionKind::pass), no_target, no_target}"
-                elif kind in ("attack", "skip_combat_card", "order_trigger"):
+                elif kind in ("attack", "skip_combat_card", "order_trigger", "target_trigger", "block"):
                     # These are decisions, not casts/activations; do not mark action-source coverage.
                     required = {"kind", "source"}
                     if kind == "attack":
                         required.add("target_player")
                     elif kind == "order_trigger":
                         required.add("pending_index")
+                    elif kind == "block":
+                        required.add("target_slot")
+                    elif kind == "target_trigger":
+                        if ("target_slot" in action) == ("target_player" in action):
+                            raise ValueError("target_trigger requires exactly one target")
+                        required.add("target_slot" if "target_slot" in action else "target_player")
                     obj(action, "combat/trigger decision", required=required)
                     source = scalar(action["source"], "action.source", 0, len(slots)-1)
                     target = (f"first_player_target + {scalar(action['target_player'], 'target_player', 0, 1)}"
-                              if kind == "attack" else
+                              if "target_player" in action else
+                              str(scalar(action["target_slot"], "target_slot", 0, len(slots)-1))
+                              if "target_slot" in action else
                               str(scalar(action["pending_index"], "pending_index", 0, 63))
                               if kind == "order_trigger" else "no_target")
                     code = f"{{static_cast<int>(ActionKind::{kind}), {source}, {target}}}"
@@ -144,7 +152,8 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                     sources.add(slots[source][0])
                 lines.append(f'    apply(position.get(), {code}, "{key}: action {index}");')
             expected = obj(case["expect"], "expect",
-                           optional=("life", "zones", "stats", "mana", "stack_size", "phase", "active"))
+                           optional=("life", "zones", "stats", "mana", "stack_size", "phase", "active",
+                                     "token_counts", "activation_available"))
             if not sources and (not initial or "phase" not in expected):
                 raise ValueError("case must exercise a cast or activation, or specify initial and expected phase")
             if not expected:
@@ -204,6 +213,22 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                     if type(stats["tapped"]) is not bool:
                         raise ValueError("stats.tapped must be boolean")
                     checks.append(f"stats_{index}.tapped == {int(stats['tapped'])}")
+            seen_counts = set()
+            for raw_count in sequence(expected.get("token_counts", []), "expect.token_counts"):
+                token = obj(raw_count, "token count", required=("id", "amount"), optional=("owner",))
+                key_token = enum(token["id"], {"goblin_token", "spirit_token", "cat_token"}, "token.id")
+                owner = scalar(token.get("owner", 0), "token.owner", 0, 1)
+                amount = scalar(token["amount"], "token.amount", 0, 256)
+                if key_token not in lookup or (key_token, owner) in seen_counts:
+                    raise ValueError("unknown or duplicate token count")
+                seen_counts.add((key_token, owner))
+                checks.append(f"count_tokens(end, {lookup[key_token]}, {owner}) == {amount}")
+            for raw_activation in sequence(expected.get("activation_available", []), "expect.activation_available"):
+                availability = obj(raw_activation, "activation availability", required=("slot", "available"))
+                slot = scalar(availability["slot"], "activation.slot", 0, len(slots)-1)
+                if type(availability["available"]) is not bool:
+                    raise ValueError("activation.available must be boolean")
+                checks.append(f"has_activation(position.get(), {slot}) == {str(availability['available']).lower()}")
             if not checks:
                 raise ValueError("case needs nonempty postconditions")
             for index, check in enumerate(checks):
@@ -227,6 +252,8 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
 HEADER = """// Generated runtime scenario fixture; expectations are authored, not inferred.
 #include "priority.hpp"
 #include "../rules/card_rules.hpp"
+#include <algorithm>
+#include <vector>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -248,6 +275,18 @@ PositionImage view(PriorityPosition* position) {
     PositionImage image{};
     cards_priority_image(position, &image);
     return image;
+}
+int count_tokens(const PositionImage& image, int kind, int owner) {
+    return static_cast<int>(std::count_if(image.cards, image.cards + image.card_count,
+        [&](const CardRow& row) { return row.kind == kind && row.owner == owner
+            && row.zone == static_cast<int>(Zone::battlefield); }));
+}
+bool has_activation(PriorityPosition* position, int slot) {
+    std::vector<PriorityAction> menu(cards_priority_actions(position, nullptr, 0));
+    cards_priority_actions(position, menu.data(), menu.size());
+    return std::any_of(menu.begin(), menu.end(), [&](PriorityAction action) {
+        return action.kind == static_cast<int>(ActionKind::activate) && action.card == slot;
+    });
 }
 void apply(PriorityPosition* position, PriorityAction action, const char* message) {
     require(cards_priority_apply(position, action), message);

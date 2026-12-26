@@ -39,7 +39,10 @@ def vocabulary(rules, enums, compiler, native):
             "kinds": ["CREATURE", "INSTANT", "SORCERY"],
             "operation_targets": {op: sorted("UNTARGETED" if t is None else t for t in targets)
                                   for op, targets in sorted(loader.OPS.items())},
-            "trigger_events": list(loader.EXTENDED_TRIGGER_EVENTS),
+            "trigger_events": list(loader.TOKEN_TRIGGER_EVENTS),
+            "schema_5_token_kinds": list(loader.TOKEN_KINDS),
+            "schema_5_tap_cost": True,
+            "schema_5_targeted_triggers": "single mandatory SELF_ENTERS instruction",
             "schema_4_trigger_events": {
                 "other_creatures": "controller-scoped and excludes source",
                 "attack": "source, each own creature, or nonempty own declaration",
@@ -100,6 +103,7 @@ def demands(raw):
                 if isinstance(op, str) and isinstance(target, str):
                     add("operation_target", op + "/" + target)
                 add("source_amount", command.get("source_amount"))
+                add("token", command.get("token"))
                 if command.get("adds_x") is True:
                     add("choice", "X")
         add("program_role", role)
@@ -116,6 +120,8 @@ def demands(raw):
     for row in array(raw.get("activations")):
         if isinstance(row, dict):
             program(row.get("program"), "activation")
+            if row.get("tap") is True:
+                add("cost", "TAP_SOURCE")
     for row in array(raw.get("triggers")):
         if isinstance(row, dict):
             add("trigger", row.get("event"))

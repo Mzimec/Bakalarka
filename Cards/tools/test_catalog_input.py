@@ -27,11 +27,12 @@ def make_rules():
         Op=Enum("Op", " ".join(loader.OPS)),
         Duration=Enum("Duration", "UNTIL_CLEANUP"),
         SourceCharacteristic=Enum("SourceCharacteristic", "POWER TOUGHNESS COUNTERS"),
-        Event=Enum("Event", " ".join(loader.EXTENDED_TRIGGER_EVENTS)),
+        Event=Enum("Event", " ".join(loader.TOKEN_TRIGGER_EVENTS)),
+        TokenKind=Enum("TokenKind", " ".join(loader.TOKEN_KINDS)),
         Command=lambda op, **kwargs: record(op=op, **kwargs),
         Program=lambda key, commands, **kwargs: record(key=key, commands=commands, **kwargs),
         Mode=lambda label, program: record(label=label, program=program),
-        Activation=lambda mana, program: record(mana=mana, program=program),
+        Activation=lambda mana, program, **kwargs: record(mana=mana, program=program, **kwargs),
         Trigger=lambda event, program: record(event=event, program=program),
         RuleCard=lambda **kwargs: record(activations=kwargs.pop("activations", ()),
                                         triggers=kwargs.pop("triggers", ()), **kwargs),
@@ -194,7 +195,8 @@ class IntegrationAuditTests(unittest.TestCase):
             ir = (
                 "from types import SimpleNamespace\nfrom enum import Enum\n"
                 + "loader = SimpleNamespace(OPS=" + repr(loader.OPS)
-                + ", EXTENDED_TRIGGER_EVENTS=" + repr(loader.EXTENDED_TRIGGER_EVENTS) + ")\n"
+                + ", TOKEN_TRIGGER_EVENTS=" + repr(loader.TOKEN_TRIGGER_EVENTS)
+                + ", TOKEN_KINDS=" + repr(loader.TOKEN_KINDS) + ")\n"
                 + inspect.getsource(record) + "\n"
                 + inspect.getsource(make_rules) + "\n"
                 + "globals().update(vars(make_rules()))\n"

@@ -1,0 +1,1287 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "token_goblin_spell",
+      "cards": [
+        {
+          "id": "token_lab_goblin",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "token_counts": [
+          {
+            "id": "goblin_token",
+            "amount": 2,
+            "owner": 0
+          },
+          {
+            "id": "goblin_token",
+            "amount": 0,
+            "owner": 1
+          }
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 2,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_spirit_spell",
+      "cards": [
+        {
+          "id": "token_lab_spirit",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "token_counts": [
+          {
+            "id": "spirit_token",
+            "amount": 2,
+            "owner": 0
+          },
+          {
+            "id": "spirit_token",
+            "amount": 0,
+            "owner": 1
+          }
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_cat_spell",
+      "cards": [
+        {
+          "id": "token_lab_cat",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "token_counts": [
+          {
+            "id": "cat_token",
+            "amount": 3,
+            "owner": 0
+          },
+          {
+            "id": "cat_token",
+            "amount": 0,
+            "owner": 1
+          }
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 4,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_spirit_opponent",
+      "cards": [
+        {
+          "id": "token_lab_spirit",
+          "zone": "hand",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "token_counts": [
+          {
+            "id": "spirit_token",
+            "amount": 0,
+            "owner": 0
+          },
+          {
+            "id": "spirit_token",
+            "amount": 2,
+            "owner": 1
+          }
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 3,
+          "player": 1
+        }
+      ],
+      "initial": {
+        "phase": "precombat_main",
+        "active": 1
+      }
+    },
+    {
+      "id": "token_sequence",
+      "cards": [
+        {
+          "id": "token_lab_sequence",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "library",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "token_counts": [
+          {
+            "id": "goblin_token",
+            "amount": 1,
+            "owner": 0
+          }
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "hand"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_entry",
+      "cards": [
+        {
+          "id": "token_lab_entry",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "token_counts": [
+          {
+            "id": "cat_token",
+            "amount": 1,
+            "owner": 0
+          }
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_death",
+      "cards": [
+        {
+          "id": "token_lab_death",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "murder",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "cast",
+          "source": 1,
+          "target_slot": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "token_counts": [
+          {
+            "id": "goblin_token",
+            "amount": 2,
+            "owner": 0
+          }
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 8,
+          "player": 0
+        },
+        {
+          "color": "black",
+          "amount": 8,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_tap_token_sick",
+      "cards": [
+        {
+          "id": "token_lab_tap_token",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "activation_available": [
+          {
+            "slot": 0,
+            "available": false
+          }
+        ],
+        "token_counts": [
+          {
+            "id": "spirit_token",
+            "amount": 0,
+            "owner": 0
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 1,
+            "toughness": 4,
+            "tapped": false
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_tap_token_activation",
+      "cards": [
+        {
+          "id": "token_lab_tap_token",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "activation_available": [
+          {
+            "slot": 0,
+            "available": false
+          }
+        ],
+        "token_counts": [
+          {
+            "id": "spirit_token",
+            "amount": 1,
+            "owner": 0
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 1,
+            "toughness": 4,
+            "tapped": true
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_tap_damage",
+      "cards": [
+        {
+          "id": "token_lab_tap_damage",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "activation_available": [
+          {
+            "slot": 0,
+            "available": false
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 2,
+            "toughness": 4,
+            "tapped": true
+          },
+          {
+            "slot": 1,
+            "power": 1,
+            "toughness": 3,
+            "damage": 2
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_damage_player",
+      "cards": [
+        {
+          "id": "token_lab_damage",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "target_trigger",
+          "source": 0,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          20,
+          17
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 4,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_damage_creature",
+      "cards": [
+        {
+          "id": "token_lab_damage",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "target_trigger",
+          "source": 0,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 4,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_damage_target_removed",
+      "cards": [
+        {
+          "id": "token_lab_damage",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "murder",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "target_trigger",
+          "source": 0,
+          "target_slot": 1
+        },
+        {
+          "kind": "cast",
+          "source": 2,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "graveyard"
+          }
+        ],
+        "life": [
+          20,
+          20
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 8,
+          "player": 0
+        },
+        {
+          "color": "black",
+          "amount": 8,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_buff",
+      "cards": [
+        {
+          "id": "token_lab_buff",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "target_trigger",
+          "source": 0,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stats": [
+          {
+            "slot": 0,
+            "power": 1,
+            "toughness": 3
+          },
+          {
+            "slot": 1,
+            "power": 4,
+            "toughness": 4
+          }
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "green",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_artifact_target",
+      "cards": [
+        {
+          "id": "token_lab_artifact",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_relay",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "target_trigger",
+          "source": 0,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "green",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_artifact_no_target",
+      "cards": [
+        {
+          "id": "token_lab_artifact",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "green",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_exile",
+      "cards": [
+        {
+          "id": "token_lab_exile",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "graveyard",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "target_trigger",
+          "source": 0,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 1,
+            "zone": "exile"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 2,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_blocked_cast",
+      "cards": [
+        {
+          "id": "token_lab_blocked",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "token_counts": [
+          {
+            "id": "goblin_token",
+            "amount": 0,
+            "owner": 0
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_blocked_positive",
+      "cards": [
+        {
+          "id": "token_lab_blocked",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "attack",
+          "source": 0,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "block",
+          "source": 1,
+          "target_slot": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "token_counts": [
+          {
+            "id": "goblin_token",
+            "amount": 1,
+            "owner": 0
+          }
+        ],
+        "phase": "declare_blockers",
+        "stack_size": 0
+      },
+      "mana": [],
+      "initial": {
+        "phase": "begin_combat",
+        "active": 0
+      }
+    },
+    {
+      "id": "token_global_cast",
+      "cards": [
+        {
+          "id": "token_lab_global_attack",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "life": [
+          20,
+          20
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "token_global_own",
+      "cards": [
+        {
+          "id": "token_lab_global_attack",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "skip_combat_card",
+          "source": 0
+        },
+        {
+          "kind": "attack",
+          "source": 1,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          22,
+          20
+        ],
+        "phase": "declare_attackers",
+        "stack_size": 0
+      },
+      "mana": [],
+      "initial": {
+        "phase": "begin_combat",
+        "active": 0
+      }
+    },
+    {
+      "id": "token_global_opposing",
+      "cards": [
+        {
+          "id": "token_lab_global_attack",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "attack",
+          "source": 1,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          20,
+          22
+        ],
+        "phase": "declare_attackers",
+        "stack_size": 0
+      },
+      "mana": [],
+      "initial": {
+        "phase": "begin_combat",
+        "active": 0
+      }
+    },
+    {
+      "id": "token_token_entry_observer",
+      "cards": [
+        {
+          "id": "event_lab_entry",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "token_lab_goblin",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "order_trigger",
+          "source": 0,
+          "pending_index": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "token_counts": [
+          {
+            "id": "goblin_token",
+            "amount": 2,
+            "owner": 0
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 6,
+            "toughness": 9,
+            "counters": 4
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 2,
+          "player": 0
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,321 @@
+{
+  "schema_version": 5,
+  "batch": "Original token, tap-cost and targeted trigger witnesses",
+  "cards": [
+    {
+      "id": "token_lab_goblin",
+      "name": "Copper Array",
+      "kind": "SORCERY",
+      "mana": "{1}{R}",
+      "program": {
+        "commands": [
+          {
+            "op": "CREATE_TOKENS",
+            "amount": 2,
+            "token": "GOBLIN"
+          }
+        ]
+      }
+    },
+    {
+      "id": "token_lab_spirit",
+      "name": "Luminous Arrangement",
+      "kind": "INSTANT",
+      "mana": "{2}{W}",
+      "program": {
+        "commands": [
+          {
+            "op": "CREATE_TOKENS",
+            "amount": 2,
+            "token": "SPIRIT"
+          }
+        ]
+      }
+    },
+    {
+      "id": "token_lab_cat",
+      "name": "Feline Assembly",
+      "kind": "SORCERY",
+      "mana": "{3}{W}",
+      "program": {
+        "commands": [
+          {
+            "op": "CREATE_TOKENS",
+            "amount": 3,
+            "token": "CAT"
+          }
+        ]
+      }
+    },
+    {
+      "id": "token_lab_sequence",
+      "name": "Afterimage Process",
+      "kind": "SORCERY",
+      "mana": "{2}{R}",
+      "program": {
+        "commands": [
+          {
+            "op": "CREATE_TOKENS",
+            "amount": 1,
+            "token": "GOBLIN"
+          },
+          {
+            "op": "DRAW",
+            "amount": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "token_lab_entry",
+      "name": "Formation Architect",
+      "kind": "CREATURE",
+      "mana": "{2}{W}",
+      "power": 2,
+      "toughness": 3,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "CREATE_TOKENS",
+                "amount": 1,
+                "token": "CAT"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "token_lab_death",
+      "name": "Residual Signal",
+      "kind": "CREATURE",
+      "mana": "{2}{R}",
+      "power": 3,
+      "toughness": 2,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "SELF_DIES",
+          "program": {
+            "commands": [
+              {
+                "op": "CREATE_TOKENS",
+                "amount": 2,
+                "token": "GOBLIN"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "token_lab_tap_token",
+      "name": "Relay Fabricator",
+      "kind": "CREATURE",
+      "mana": "{1}{W}",
+      "power": 1,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "activations": [
+        {
+          "mana": "{1}",
+          "tap": true,
+          "program": {
+            "commands": [
+              {
+                "op": "CREATE_TOKENS",
+                "amount": 1,
+                "token": "SPIRIT"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "token_lab_tap_damage",
+      "name": "Flux Emitter",
+      "kind": "CREATURE",
+      "mana": "{2}{R}",
+      "power": 2,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "activations": [
+        {
+          "mana": "{1}",
+          "tap": true,
+          "program": {
+            "commands": [
+              {
+                "op": "DAMAGE",
+                "amount": 2
+              }
+            ],
+            "target": "ANY_DAMAGEABLE"
+          }
+        }
+      ]
+    },
+    {
+      "id": "token_lab_damage",
+      "name": "Impact Instrument",
+      "kind": "CREATURE",
+      "mana": "{3}{R}",
+      "power": 2,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "DAMAGE",
+                "amount": 3
+              }
+            ],
+            "target": "ANY_DAMAGEABLE"
+          }
+        }
+      ]
+    },
+    {
+      "id": "token_lab_buff",
+      "name": "Vector Amplifier",
+      "kind": "CREATURE",
+      "mana": "{2}{G}",
+      "power": 1,
+      "toughness": 3,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "ADJUST_STATS",
+                "amount": 2,
+                "toughness": 3,
+                "duration": "UNTIL_CLEANUP"
+              }
+            ],
+            "target": "CREATURE"
+          }
+        }
+      ]
+    },
+    {
+      "id": "token_lab_artifact",
+      "name": "Corrosion Instrument",
+      "kind": "CREATURE",
+      "mana": "{2}{G}",
+      "power": 3,
+      "toughness": 3,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "DESTROY"
+              }
+            ],
+            "target": "ARTIFACT"
+          }
+        }
+      ]
+    },
+    {
+      "id": "token_lab_exile",
+      "name": "Archive Isolator",
+      "kind": "CREATURE",
+      "mana": "{1}{B}",
+      "power": 1,
+      "toughness": 3,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "EXILE"
+              }
+            ],
+            "target": "GRAVEYARD_CARD"
+          }
+        }
+      ]
+    },
+    {
+      "id": "token_lab_blocked",
+      "name": "Collision Recorder",
+      "kind": "CREATURE",
+      "mana": "{2}{R}",
+      "power": 3,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "BECOMES_BLOCKED",
+          "program": {
+            "commands": [
+              {
+                "op": "CREATE_TOKENS",
+                "amount": 1,
+                "token": "GOBLIN"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "token_lab_global_attack",
+      "name": "Motion Observatory",
+      "kind": "CREATURE",
+      "mana": "{2}{W}",
+      "power": 1,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "ANY_CREATURE_ATTACKS",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 2
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

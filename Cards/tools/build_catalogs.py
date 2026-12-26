@@ -462,7 +462,7 @@ def main() -> int:
                         help="New artifact directory; live catalogs are never changed")
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--definitions", type=Path, action="append", default=[],
-                        help="Authored schema-1–4 JSON batch; repeat in stable catalog order")
+                        help="Authored schema-1–5 JSON batch; repeat in stable catalog order")
     inputs.add_argument("--manifest", type=Path, help="Verified ordered catalog manifest, anchored at Cards root")
     choices = parser.add_mutually_exclusive_group()
     choices.add_argument("--allow-rules-only", action="store_true",

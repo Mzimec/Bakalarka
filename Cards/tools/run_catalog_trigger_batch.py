@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from dataclasses import dataclass
 import subprocess
 import sys
 
@@ -19,27 +20,42 @@ EXPECTED_COUNT = 247
 EXPECTED_CASES = 165
 
 
-def stage_manifest(root, live, previous=None):
+@dataclass(frozen=True)
+class BatchPlan:
+    label: str
+    prior_batches: tuple[str, ...]
+    new_batch: str
+    prior_count: int
+    expected_count: int
+    expected_cases: int
+    previous_manifest: str
+
+
+C18_PLAN = BatchPlan("C18", PRIOR_BATCHES, NEW_BATCH, PRIOR_COUNT, EXPECTED_COUNT,
+                     EXPECTED_CASES, "artifacts/catalog-15/manifest/manifest.json")
+
+
+def stage_manifest(root, live, previous=None, *, plan=C18_PLAN):
     batches = root / "tools/catalog_batches"
-    prior_paths = [batches / (name + ".json") for name in PRIOR_BATCHES]
+    prior_paths = [batches / (name + ".json") for name in plan.prior_batches]
     if previous is None:
         previous = extend_manifest(root, live, prior_paths)
     paths, before = verify_manifest(previous, root, live)
-    if (previous["base_count"] != BASE_COUNT or len(before) != PRIOR_COUNT
+    if (previous["base_count"] != BASE_COUNT or len(before) != plan.prior_count
             or paths != [p.resolve() for p in prior_paths]):
-        raise ValueError("expected the reviewed C15 three-batch manifest, not temporary capacity padding")
-    manifest = extend_manifest(root, live, [batches / (NEW_BATCH + ".json")], previous)
+        raise ValueError(f"{plan.label}: expected the reviewed prior batch manifest, not temporary capacity padding")
+    manifest = extend_manifest(root, live, [batches / (plan.new_batch + ".json")], previous)
     _, expected = verify_manifest(manifest, root, live)
-    if len(expected) != EXPECTED_COUNT or expected[:len(before)] != before:
-        raise ValueError("unexpected C18 identity sequence")
+    if len(expected) != plan.expected_count or expected[:len(before)] != before:
+        raise ValueError(f"unexpected {plan.label} identity sequence")
     return previous, before, manifest, expected
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(plan=C18_PLAN):
+    parser = argparse.ArgumentParser(description=f"Stage the cumulative {plan.label} authored lab without installing it.")
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--previous", type=Path, help="Reviewed C15 manifest; default reconstructs the fixed C13–C15 input order")
+    parser.add_argument("--previous", type=Path, help="Reviewed prior manifest; default uses the previous artifact or reconstructs the fixed input order")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
     output, reference = args.output.resolve(), args.reference.resolve()
@@ -50,7 +66,7 @@ def main():
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     output.mkdir(parents=True)
-    report = {"status": "failed", "steps": {}, "installed": False, "expected_count": EXPECTED_COUNT,
+    report = {"status": "failed", "steps": {}, "installed": False, "expected_count": plan.expected_count,
               "native_build": "not_run", "ctest": "not_run", "runtime_semantics": "not_validated"}
     try:
         def run(label, command, summary):
@@ -72,20 +88,20 @@ def main():
         current = read_catalogs(native / "generated")
         live = identity_rows(native, current)
         if len(live) != BASE_COUNT:
-            raise ValueError("C18 expects the original 113-card live catalog; do not install staged tables")
+            raise ValueError(f"{plan.label} expects the original 113-card live catalog; do not install staged tables")
         previous_path = args.previous
         if previous_path is None:
-            candidate = tools.parent / "artifacts/catalog-15/manifest/manifest.json"
+            candidate = tools.parent / plan.previous_manifest
             if candidate.is_file():
                 previous_path = candidate
-        report["previous_manifest_source"] = str(previous_path.resolve()) if previous_path else "reconstructed_C13_C14_C15"
+        report["previous_manifest_source"] = str(previous_path.resolve()) if previous_path else "reconstructed_" + "_".join(plan.prior_batches)
         previous, before, manifest, expected = stage_manifest(tools.parent, live,
-                                                              json_file(previous_path) if previous_path else None)
+                                                              json_file(previous_path) if previous_path else None, plan=plan)
         manifest_path = output / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         command = [tools / "run_catalog_batch.py", "--reference", reference, "--output", output / "batch",
                    "--manifest", manifest_path, "--policy", "entity", "--require-case-coverage", "--jobs", args.jobs]
-        for name in (*PRIOR_BATCHES, NEW_BATCH):
+        for name in (*plan.prior_batches, plan.new_batch):
             command.extend(("--semantic-cases", tools / "catalog_batches" / (name + "_cases.json")))
         batch = run("batch", command, output / "batch/summary.json")
         for key in ("native_build", "ctest", "runtime_semantics", "generated_count", "overlay_entity_ready",
@@ -93,7 +109,7 @@ def main():
             report[key] = batch[key]
         generated = output / "batch/stage/generated"
         staged = read_catalogs(generated)
-        if identity_rows(native, staged) != expected or batch["generated_count"] != EXPECTED_COUNT:
+        if identity_rows(native, staged) != expected or batch["generated_count"] != plan.expected_count:
             raise ValueError("staged IDs differ from the locked cumulative manifest")
         report["previous_identity_order"] = "passed"
         if (width_contract(native, generated) != width_contract(native, native / "generated")
@@ -103,7 +119,7 @@ def main():
         coverage = previous_coverage(before, previous, batch)
         report["previous_case_coverage"] = coverage
         report["runtime_case_count"] = len(batch["semantic_cases"]["cases"])
-        if report["runtime_case_count"] != EXPECTED_CASES:
+        if report["runtime_case_count"] != plan.expected_cases:
             raise ValueError("unexpected cumulative runtime case count")
         covered = set(batch["semantic_cases"]["exercised_overlay_ids"])
         required = {row["id"] for row in expected[BASE_COUNT:]}

@@ -402,3 +402,51 @@ model distinguishes every mechanic. Noncreature-spell filtering,
 additional trigger slots, and new effect families are intentionally not
 included. Full reference generation and CTest are required before
 accepting the batch.
+
+### Fixed tokens, tap costs and mandatory target decisions (C19)
+
+Authored input schema 5 (independent of neural schema numbering) adds:
+
+* `CREATE_TOKENS` with `token` in `GOBLIN`, `SPIRIT`, `CAT` and an integer
+  `amount` from 1 through 8. The adapter references the existing immutable
+  token definitions; no new token identities, token-definition compiler,
+  dynamic token counts, or attacking-token placement are introduced.
+  Supported in spells, activations and untargeted triggers, except
+  `OTHER_CREATURE_ENTERS` which would directly repeat its own event.
+* `tap: true` on a creature activation, using the existing source tap
+  payment and summoning-sickness policy, combined with the authored mana
+  cost. No new mana-ability or sacrifice-cost recipe is introduced.
+* One mandatory targeted `SELF_ENTERS` instruction: DAMAGE, ADJUST_STATS,
+  DESTROY or EXILE, using the existing supported target kinds. The target
+  is selected when the triggered ability is placed on the stack, then
+  revalidated at resolution. Other targeted trigger events, multi-target
+  or optional triggers are not included.
+* `BECOMES_BLOCKED` and `ANY_CREATURE_ATTACKS` with their existing native
+  event scopes. The latter is not controller-restricted.
+
+The runtime case generator accepts explicit `target_trigger` and `block`
+decisions (neither counts as cast/activation coverage), exact counts of
+the three existing token definitions on the battlefield by owner, and
+whether a particular slot currently has a legal activation in the menu.
+The 23 new authored cases cover spells, entry/death effects, both
+players' token ownership, a draw continuation, token-entry interaction
+with C18, target selection and removal, missing artifact targets,
+temporary buffs, tap costs, summoning sickness, and attack/block
+events. The 14 new definitions are original test witnesses only.
+
+Run `run_catalog_token_batch.py --reference <reference Cards> --output
+Cards/artifacts/catalog-19 --jobs 6`. The common fixed-batch runner now
+uses a plan specifying locked prior batches, count, case count and
+previous manifest location. C18 remains runnable with its original
+CLI. C19 defaults to the C18 manifest at
+`Cards/artifacts/catalog-18/manifest.json`; alternatively provide
+`--previous` explicitly. The expected staged count is 261 (113 base
+plus 148 authored); 188 runtime cases must pass with unchanged entity
+dimensions and stable prior IDs. No staged outputs are installed.
+
+The existing token identities and tactical trigger/effect vocabulary are
+reused. Full five-table generation, entity/action recipe checks and
+Windows CTest remain required on the real reference checkout. The
+mechanism tests are not exhaustive rules or trained model quality
+tests. Sacrifice costs, arbitrary custom token definitions and other
+death-event scopes are separate future work.

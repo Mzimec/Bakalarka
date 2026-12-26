@@ -129,5 +129,5 @@ class TriggerManifestTests(unittest.TestCase):
         self.assertEqual(expected[:237], before)
         self.assertEqual(manifest["batches"][:3], previous["batches"])
         self.assertEqual(stage_manifest(root, live, previous)[3], expected)
-        with self.assertRaisesRegex(ValueError, "reviewed C15"):
+        with self.assertRaisesRegex(ValueError, "reviewed prior batch manifest"):
             stage_manifest(root, live, manifest)

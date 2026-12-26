@@ -3,7 +3,8 @@
 Schema 1 accepts fixed-cost programs; schema 2 also supports explicit
 variable-X damage and fixed-cost choose-one modal spells. Schema 3 also
 accepts source-stat life gain in untargeted death triggers. Schema 4 adds
-controller-scoped events and source counter/stat trigger effects. Dynamic recipes
+controller-scoped events and source counter/stat trigger effects. Schema 5 adds
+fixed token creation, tap costs and mandatory targeted entry triggers. Dynamic recipes
 require an explicit entity-choice or rules-only staging policy.
 There is no rules-text interpretation or external import.
 The reference compiler and encoder generators remain responsible for their
@@ -18,11 +19,13 @@ import re
 import sys
 from typing import Any
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 BASE_TRIGGER_EVENTS = ("SELF_ENTERS", "SELF_DIES")
 EXTENDED_TRIGGER_EVENTS = (*BASE_TRIGGER_EVENTS, "OTHER_CREATURE_ENTERS",
                            "LIFE_GAINED", "ATTACKS", "OWN_CREATURE_ATTACKS",
                            "OWN_ATTACK_GROUP", "UPKEEP", "END_STEP")
+TOKEN_TRIGGER_EVENTS = (*EXTENDED_TRIGGER_EVENTS, "BECOMES_BLOCKED", "ANY_CREATURE_ATTACKS")
+TOKEN_KINDS = ("GOBLIN", "SPIRIT", "CAT")
 SOURCE_AMOUNTS = ("POWER", "TOUGHNESS")
 COLOR_NAMES = dict(zip("WUBRG", ("WHITE", "BLUE", "BLACK", "RED", "GREEN")))
 CARD_ID = re.compile(r"[a-z][a-z0-9_]*\Z")
@@ -38,6 +41,7 @@ OPS = {
     "DESTROY_ALL_CREATURES": {None},
     "GAIN_LIFE": {None},
     "PLUS_COUNTER": {None},
+    "CREATE_TOKENS": {None},
 }
 
 
@@ -113,6 +117,8 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=F
     optional = ("amount", "toughness", "duration") + (("adds_x",) if allow_x else ())
     if allow_source_amount:
         optional += ("source_amount",)
+    if version >= 5:
+        optional += ("token",)
     fields = obj(raw, where, required=("op",), optional=optional)
     op = string(fields["op"], where + ".op").upper()
     if op not in OPS or target not in OPS[op]:
@@ -126,6 +132,15 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=F
             fail(where + ".source_amount", "expected POWER or TOUGHNESS")
         return rules.Command(rules.Op[op], source_amount=enum_value(
             rules.SourceCharacteristic, characteristic, where + ".source_amount"))
+    if op == "CREATE_TOKENS":
+        if version < 5:
+            fail(where, "CREATE_TOKENS requires schema 5")
+        obj(fields, where, required=("op", "amount", "token"))
+        token = string(fields["token"], where + ".token").upper()
+        if token not in TOKEN_KINDS:
+            fail(where + ".token", "unsupported fixed token kind")
+        return rules.Command(rules.Op[op], amount=int_range(fields["amount"], where + ".amount", 1, 8),
+                             token=enum_value(rules.TokenKind, token, where + ".token"))
     if op == "PLUS_COUNTER":
         if version < 4:
             fail(where, "PLUS_COUNTER requires schema 4")
@@ -181,7 +196,13 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
         if trigger_event == "LIFE_GAINED":
             # A direct unbounded self-loop is not an authored program.
             permitted = tuple(op for op in permitted if op != "GAIN_LIFE")
-        if target is not None or any(op not in permitted for op in op_names):
+        if version >= 5 and trigger_event != "OTHER_CREATURE_ENTERS":
+            permitted += ("CREATE_TOKENS",)
+        if target is not None:
+            if version < 5 or trigger_event != "SELF_ENTERS" or len(commands) != 1:
+                fail(where, "targeted trigger requires schema 5 and one mandatory SELF_ENTERS instruction")
+            permitted = ("DAMAGE", "ADJUST_STATS", "DESTROY", "EXILE")
+        if any(op not in permitted for op in op_names):
             fail(where, "unsupported trigger operation for this event/schema")
     if role == "activation" and (len(commands) != 1 or "SCRY" in op_names):
         fail(where, "schema 1 activations require one immediate non-SCRY command")
@@ -250,17 +271,23 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         if len(activations) > 1 or len(triggers) > 1:
             fail(where, "schema 1 permits at most one activation and one trigger")
         if activations:
-            row = obj(activations[0], where + ".activations[0]", required=("mana", "program"))
+            row = obj(activations[0], where + ".activations[0]", required=("mana", "program"),
+                      optional=("tap",) if version >= 5 else ())
+            tap = row.get("tap", False)
+            if type(tap) is not bool:
+                fail(where + ".activations[0].tap", "expected boolean")
             activation_cost, _ = mana(row["mana"], where + ".activations[0].mana")
             kwargs["activations"] = (rules.Activation(
                 activation_cost,
                 decode_program(row["program"], where + ".activations[0].program",
                                key + "_activation", rules, role="activation", version=version),
+                **({"tap": tap} if tap else {}),
             ),)
         if triggers:
             row = obj(triggers[0], where + ".triggers[0]", required=("event", "program"))
             event = string(row["event"], where + ".triggers[0].event").upper()
-            if event not in (EXTENDED_TRIGGER_EVENTS if version >= 4 else BASE_TRIGGER_EVENTS):
+            if event not in (TOKEN_TRIGGER_EVENTS if version >= 5 else
+                             EXTENDED_TRIGGER_EVENTS if version >= 4 else BASE_TRIGGER_EVENTS):
                 fail(where + ".triggers[0].event", "unsupported trigger event")
             kwargs["triggers"] = (rules.Trigger(
                 rules.Event[event],
