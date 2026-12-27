@@ -9,7 +9,7 @@ from game.ai.decisions.search_actions import PlayerActionBuilder
 from game.ai.evaluation.search_encoding import ZONES, _card, _effect, _features
 from game.ai.information.observation import observation
 from game.cards.starter_cards import RED_GOBLIN, WHITE_CAT, WHITE_SPIRIT
-from game.enums import TurnPhase, ZoneType
+from game.enums import CardType, TurnPhase, ZoneType
 from game.game_actions.data_structs.game_action import AbilityAction
 from game.game_actions.generation.decision_abstraction.requests import PriorityDecisionRequest
 from game.game_state import Card, Player, State
@@ -182,7 +182,7 @@ def catalog():
             if value is None:
                 value = next((candidate for zone in zones if (candidate := probe(name, zone)) is not None), None)
             if value is None:
-                if category == 'spell' and name not in {*TOKENS, 'Mountain', 'Island', 'Plains', 'Swamp', 'Forest'}:
+                if category == 'spell' and name not in TOKENS and CardType.LAND not in CATALOG[name].types:
                     raise ValueError(f'No sample cast found for {name}')
                 yield f'    {{}}, // {name}'
                 continue

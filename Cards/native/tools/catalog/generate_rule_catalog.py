@@ -376,6 +376,8 @@ def program_literals(program, output, name, *, reads_source_facts=False):
 
 def needs_choice_template(rule):
     """Fixed action templates cannot represent variable plans or modes."""
+    if rule.kind is CardType.LAND:
+        return False
     if rule.kicker or rule.modes or (rule.program and rule.program.target_range is not None):
         return True
     color = ManaType.WHITE if rule.color is ManaType.COLORLESS else rule.color
@@ -399,52 +401,31 @@ def _compile_card(rule):
         raise ValueError("native ID must be a lower-case C++ identifier")
     if not rule.cast_zones or any(zone not in CAST_ZONES for zone in rule.cast_zones):
         raise ValueError(f"unsupported cast zones {rule.cast_zones!r}")
-    if rule.kind is CardType.LAND:
-        if (rule.mana is not None or rule.printed_colors or rule.subtypes or rule.keywords
-                or rule.power or rule.toughness or rule.artifact or rule.program or rule.modes
-                or rule.kicker or rule.choice or rule.activations or rule.continuous
-                or rule.cast_zones != (ZoneType.HAND,) or not 1 <= len(rule.mana_abilities) <= 5):
-            raise ValueError("unsupported land properties")
-        productions = rule.mana_abilities
-        if len({p.color for p in productions}) != len(productions) or any(
-                p.color not in COLORS or p.amount != 1 or p.power_threshold or p.enhanced_amount for p in productions):
-            raise ValueError("unsupported land mana production")
-        output = [f"inline constexpr std::string_view rule_{rule.id}_name = {dumps(rule.name)};"]
-        color = productions[0].color.name.lower()
-        fields = [f".color = Color::{color}"]
-        if rule.triggers:
-            rows = []
-            for index, trigger in enumerate(rule.triggers):
-                program = trigger.program
-                if trigger.event is not Event.SELF_ENTERS or program.target is not None or any(
-                        c.op not in (Op.DRAW, Op.GAIN_LIFE) for c in program.commands):
-                    raise ValueError("unsupported land trigger")
-                key = f"{rule.id}_trigger_{index}"
-                command, *continuation = program_literals(program, output, key)
-                if continuation:
-                    output.append(f"inline constexpr Command {key}_steps[]{braces(continuation)};")
-                    rows.append(braces((".event = Event::self_enters", f".command = {command}", f".continuation = {key}_steps")))
-                else:
-                    rows.append(braces(("Event::self_enters", command)))
-            output.append(f"inline constexpr Trigger {rule.id}_triggers[]{braces(rows)};")
-            fields.append(f".triggers = {rule.id}_triggers")
-        if len(productions) > 1:
-            rows = [mana_ability_literal(p) for p in productions]
-            output.append(f"inline constexpr Activation {rule.id}_mana[]{braces(rows)};")
-            fields.append(f".activations = {rule.id}_mana")
-        if rule.enters_tapped:
-            fields.append(".enters_tapped = true")
-        output.append(f"inline constexpr Definition rule_{rule.id}{braces(fields)};")
-        return "\n".join(output)
     color = ManaType.WHITE if rule.color is ManaType.COLORLESS else rule.color
-    forms = mana_forms(rule.mana, color)
+    forms = mana_forms("{0}" if rule.kind is CardType.LAND else rule.mana, color)
     face = forms[0]
     main = COLORS.index(color)
     extras = list(face.colored)
     extras[main] = 0
     output = [f"inline constexpr std::string_view rule_{rule.id}_name = {dumps(rule.name)};"]
     fields = {"color": f"Color::{color.name.lower()}", "colored_cost": face.colored[main], "generic_cost": face.generic}
-    if rule.kind is CardType.CREATURE:
+    if type(rule.enters_tapped) is not bool:
+        raise ValueError("enters_tapped must be boolean")
+    if rule.enters_tapped:
+        if rule.kind not in (CardType.LAND, CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT):
+            raise ValueError("entry replacement requires a permanent")
+        fields["enters_tapped"] = "true"
+    if rule.kind is CardType.LAND:
+        if (rule.mana is not None or rule.printed_colors or rule.subtypes or rule.keywords or rule.artifact
+                or rule.power or rule.toughness or rule.program or rule.modes or rule.kicker or rule.choice
+                or rule.activations or rule.continuous or not rule.mana_abilities or rule.cast_zones != (ZoneType.HAND,)
+                or any(p.amount != 1 or p.power_threshold or p.enhanced_amount for p in rule.mana_abilities)):
+            raise ValueError("only untyped lands with explicit unconditional single-mana abilities are supported")
+        if len(rule.triggers) > 4 or any(t.event is not Event.SELF_ENTERS or t.program.target is not None
+                or any(c.op not in (Op.DRAW, Op.GAIN_LIFE) for c in t.program.commands) for t in rule.triggers):
+            raise ValueError("land triggers must be untargeted SELF_ENTERS draw/life effects")
+        fields["effect"] = "Effect::none"
+    elif rule.kind is CardType.CREATURE:
         if rule.program or rule.modes or rule.kicker or not 0 <= rule.power <= 255 or not 0 < rule.toughness <= 255:
             raise ValueError("unsupported creature cast instructions or stats")
         fields.update(effect="Effect::creature", power=rule.power, toughness=rule.toughness)
@@ -540,7 +521,7 @@ def _compile_card(rule):
     if rule.choice and not rule.modes:
         raise ValueError("composite choice requires modes")
     if rule.mana_abilities:
-        if (rule.kind not in (CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT)
+        if (rule.kind not in (CardType.LAND, CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT)
                 or rule.activations or not 1 <= len(rule.mana_abilities) <= 5):
             raise ValueError("mana abilities require a permanent and cannot mix with ordinary activations")
         rows = [mana_ability_literal(production) for production in rule.mana_abilities]
@@ -669,7 +650,7 @@ def _compile_card(rule):
         "color", "colored_cost", "generic_cost", "effect", "target", "power", "toughness", "instant",
         "keywords", "triggers", "activations", "continuous", "spell_commands", "immediate", "uncounterable", "subtype", "extra_mana",
         "artifact", "payments", "add_x_to_immediate", "modes", "non_aura_enchantment", "cast_zones", "additional_subtypes", "mode_combinations",
-        "minimum_targets", "maximum_targets", "target_maximum_is_x",
+        "minimum_targets", "maximum_targets", "target_maximum_is_x", "enters_tapped",
     )
     lines = [f"    .{key} = {fields[key]}," for key in order if key in fields and fields[key] != 0]
     output.extend((f"inline constexpr Definition rule_{rule.id}{{", *lines, "};"))

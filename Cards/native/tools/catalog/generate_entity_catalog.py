@@ -175,6 +175,8 @@ def compile_actions(schema, semantics, bindings, tactics):
             continue
         state, player = fixture(TurnPhase.PRECOMBAT_MAIN)
         source = add(state, name, ZoneType.BATTLEFIELD)
+        # Witness the printed mana ability after an ordinary untap, not the entry state.
+        source.is_tapped = False
         request = PriorityDecisionRequest(state, player)
         by_color = {action.ability.key: action for action in request.option_space(policy)
                     if type(action) is ManaAbilityAction and action.source is source}

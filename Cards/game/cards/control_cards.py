@@ -672,18 +672,7 @@ def _build_activation(activation):
 
 def _build_card(rule):
     try:
-        if rule.kind is CardType.LAND:
-            triggers = []
-            for trigger in rule.triggers:
-                effect, slots = _program(trigger.program)
-                triggers.append(_trigger(trigger.program.key, _trigger_condition(trigger.event), (effect,), slots))
-            return CardDefinition(name=rule.name, mana_cost=None,
-                types=frozenset({CardType.LAND}), colors=frozenset(),
-                color_identity=frozenset(p.color for p in rule.mana_abilities),
-                abilities=frozenset(build_mana_ability(p) for p in rule.mana_abilities),
-                oracle_text=rule.oracle, enters_tapped=rule.enters_tapped,
-                triggers=frozenset(triggers))
-        if rule.kind in (CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT):
+        if rule.kind in (CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT, CardType.LAND):
             activations = [build_mana_ability(production) for production in rule.mana_abilities]
             for activation in rule.activations:
                 activations.append(_build_activation(activation))
@@ -692,6 +681,14 @@ def _build_card(rule):
                 condition = _trigger_condition(trigger.event)
                 effect, slots = _program(trigger.program)
                 triggers.append(_trigger(trigger.program.key, condition, (effect,), slots))
+            if rule.kind is CardType.LAND:
+                # The engine derives land-play permission from LAND, not a spell.
+                return CardDefinition(name=rule.name, mana_cost=None,
+                    types=frozenset({CardType.LAND}), subtypes=frozenset(rule.subtypes),
+                    colors=frozenset(), color_identity=frozenset(p.color for p in rule.mana_abilities),
+                    abilities=frozenset(activations), triggers=frozenset(triggers),
+                    enters_tapped=rule.enters_tapped, oracle_text=rule.oracle,
+                    continuous_effects=_continuous(rule))
             if rule.kind is CardType.CREATURE:
                 card = _creature(
                     rule.name, rule.mana, rule.subtypes, rule.power, rule.toughness,
@@ -752,7 +749,7 @@ def _build_card(rule):
         colors = frozenset(rule.printed_colors)
         types = card.types | {CardType.ARTIFACT} if rule.artifact else card.types
         return replace(card, abilities=abilities | set(casts), colors=colors, color_identity=colors, types=types,
-                       continuous_effects=_continuous(rule))
+                       continuous_effects=_continuous(rule), enters_tapped=rule.enters_tapped)
     except ValueError as error:
         raise ValueError(f"{rule.name}: {error}") from error
 
