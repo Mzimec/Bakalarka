@@ -26,6 +26,10 @@ struct GroupFilterRegressionAccess {
     static void cleanup(PriorityPosition& p) { p.finish_cleanup(); }
     static int power(const PriorityPosition& position, int card) { return position.power(card); }
     static int toughness(const PriorityPosition& position, int card) { return position.toughness(card); }
+    static bool can_pay(const PriorityPosition& position, cards::ManaCost cost, int reserved = no_target) {
+        return position.mana_available(0, cost, reserved);
+    }
+    static int lands(const PriorityPosition& position, Color color) { return position.land_count(0, color); }
 };
 
 namespace {
@@ -34,7 +38,120 @@ void require(bool ok, const char* message) {
 }
 }
 
+namespace {
+void entry_land_regression() {
+    using namespace cards;
+    using namespace cards::detail;
+    const auto kind = [](std::string_view name) {
+        for (int id = 1; valid_definition(id); ++id) if (names[id - 1] == name) return id;
+        return 0;
+    };
+    const int crossing = kind("Fixture C34 Crossing"), garden = kind("Fixture C34 Garden"),
+              entrant = kind("Fixture C34 Entrant");
+    if (!crossing && !garden && !entrant) {
+        std::cout << "C34 entry fixtures not staged; skipping fixture-only runtime cases\n";
+        return;
+    }
+    require(crossing && garden && entrant, "complete C34 fixtures");
+    auto image = std::make_unique<PositionImage>();
+    image->life[0] = image->life[1] = 20;
+    image->main_phase = 1;
+    image->phase = code(Phase::precombat_main);
+    image->turn = 2;
+    image->menu_flags = MenuFlag::offer_mana;
+    image->library_top[0] = image->library_top[1] = no_target;
+    image->card_count = 3;
+    image->cards[0] = {crossing, 0, code(Zone::hand), 0, 0, 0, no_target, no_target};
+    image->cards[1] = {garden, 0, code(Zone::hand), 0, 0, 0, no_target, no_target};
+    image->cards[2] = {entrant, 0, code(Zone::graveyard), 0, 0, 0, no_target, no_target};
+    auto p = std::make_unique<PriorityPosition>(*image);
+    const auto mark = p->changes.size();
+    const auto initial = p->key;
+    const PriorityAction play{code(ActionKind::play_land), 0, no_target};
+    require(p->legal(play), "land special action available");
+    p->apply_legal(play);
+    require(GroupFilterRegressionAccess::zone(*p, 0) == Zone::battlefield &&
+            GroupFilterRegressionAccess::tapped(*p, 0), "land enters tapped");
+    require(!p->legal({code(ActionKind::tap_mana), 0, no_target}) &&
+            !p->legal({code(ActionKind::activate), 0, no_target, 0}), "tapped explicit land cannot produce mana");
+    require(p->apply_zone_move(2, Zone::battlefield), "direct entry from graveyard");
+    require(GroupFilterRegressionAccess::tapped(*p, 2), "nonland replacement applies on reentry");
+    require(p->key == p->recompute(), "entry hash");
+    p->undo(mark);
+    require(p->key == initial, "entry undo restores state");
+    // A competing ordinary entry transformation uses the same replacement choice.
+    ZoneReplacement external{};
+    external.requested = Zone::battlefield;
+    external.destination = Zone::absent;
+    external.controller = -1;
+    external.uses = 1;
+    external.priority = 4;
+    external.source_zone = no_target;
+    external.transform = ZoneMoveTransform::add_entry_counters;
+    external.amount = 2;
+    require(p->install_zone_replacement(external), "install external entry provider");
+    require(p->apply_zone_move(2, Zone::battlefield), "suspend entry with two replacement providers");
+    require(p->current_decision() == Decision::replacement, "replacement ordering choice");
+    const PriorityAction choose{code(ActionKind::choose_replacement), 2, intrinsic_entry_replacement};
+    require(p->legal(choose), "choose intrinsic replacement");
+    auto pending = std::make_unique<PositionImage>();
+    p->export_image(*pending);
+    auto resumed = std::make_unique<PriorityPosition>(*pending);
+    require(resumed->legal(choose), "intrinsic choice survives snapshot");
+    resumed->apply_legal(choose);
+    require(GroupFilterRegressionAccess::tapped(*resumed, 2) &&
+            GroupFilterRegressionAccess::counters(*resumed, 2) == 2, "both replacement transforms applied");
+    require(resumed->key == resumed->recompute(), "replacement replay hash");
+    // Untapped land produces only its explicit mana, not the native default color.
+    auto garden_pos = std::make_unique<PriorityPosition>(*image);
+    const PriorityAction play_garden{code(ActionKind::play_land), 1, no_target};
+    require(garden_pos->legal(play_garden), "second fixture land legal");
+    garden_pos->apply_legal(play_garden);
+    require(!GroupFilterRegressionAccess::tapped(*garden_pos, 1), "untapped land stays untapped");
+    for (int i = 0; i < 2; ++i) {
+        const PriorityAction pass{code(ActionKind::pass), no_target, no_target};
+        require(garden_pos->legal(pass), "entry trigger response pass");
+        garden_pos->apply_legal(pass);
+    }
+    auto after = std::make_unique<PositionImage>();
+    garden_pos->export_image(*after);
+    require(after->life[0] == 22, "entry life gain resolves through trigger stack");
+    require(!garden_pos->legal({code(ActionKind::tap_mana), 1, no_target}), "no legacy mana on explicit land");
+    const PriorityAction green{code(ActionKind::activate), 1, no_target, 0};
+    require(garden_pos->legal(green), "explicit land mana ability");
+    garden_pos->apply_legal(green);
+    garden_pos->export_image(*after);
+    require(after->mana[static_cast<int>(Color::green)][0] == 1
+            && after->mana[static_cast<int>(Color::white)][0] == 0, "produce only chosen color");
+    // A single untapped two-color land can pay either color, but not both.
+    image->cards[0].zone = code(Zone::battlefield);
+    image->cards[0].revision = 1;
+    auto dual = std::make_unique<PriorityPosition>(*image);
+    require(GroupFilterRegressionAccess::lands(*dual, Color::count) == 1
+            && GroupFilterRegressionAccess::lands(*dual, Color::white) == 0, "untyped land counts as land, not basic land");
+    require(GroupFilterRegressionAccess::can_pay(*dual, {Color::blue, 1, 0})
+            && GroupFilterRegressionAccess::can_pay(*dual, {Color::red, 1, 0}), "either color payable");
+    require(!GroupFilterRegressionAccess::can_pay(*dual, {Color::blue, 1, 1})
+            && !GroupFilterRegressionAccess::can_pay(*dual, {Color::red, 1, 0}, 0), "one source cannot pay twice or pay its reserved tap");
+    for (int ordinal = 0; ordinal < 2; ++ordinal) {
+        const auto dual_mark = dual->changes.size();
+        const PriorityAction use{code(ActionKind::activate), 0, no_target, ordinal};
+        require(dual->legal(use), "explicit mana ordinal");
+        dual->apply_legal(use);
+        dual->export_image(*after);
+        const auto chosen = ordinal ? Color::red : Color::blue;
+        const auto other = ordinal ? Color::blue : Color::red;
+        require(after->mana[static_cast<int>(chosen)][0] == 1
+                && after->mana[static_cast<int>(other)][0] == 0 && after->cards[0].tapped,
+                "only selected color produced");
+        dual->undo(dual_mark);
+    }
+    std::cout << "C34 land special action, entry, trigger, replacement replay, mana and undo passed\n";
+}
+}
+
 extern "C" CARDS_API int cards_group_filter_regression_test() {
+    entry_land_regression();
     using namespace cards;
     // Use existing neutral creatures as test subjects without allocating catalog IDs.
     // The effect under test is an independent, directly authored instruction.

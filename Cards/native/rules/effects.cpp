@@ -704,7 +704,13 @@ void PriorityPosition::apply_zone_batch(std::span<ZoneMove> moves) {
         for (std::size_t i = 0; i < size; ++i) moves[order[i]] = prepare_zone_move(moves[order[i]]);
     } else {
         size = moves.size();
-        for (std::size_t i = 0; i < size; ++i) order[i] = static_cast<std::uint16_t>(i);
+        for (std::size_t i = 0; i < size; ++i) {
+            order[i] = static_cast<std::uint16_t>(i);
+            if (destination == Zone::battlefield) {
+                const auto kind = moves[i].entry.copied_kind ? moves[i].entry.copied_kind : physical_definition_id(moves[i].card);
+                if (cards::definition(kind).enters_tapped) moves[i] = prepare_zone_move(moves[i]);
+            }
+        }
     }
 
     if (source == Zone::battlefield && has_death_triggers) {
@@ -859,7 +865,7 @@ void PriorityPosition::detach_auras(Word card) {
  */
 void PriorityPosition::apply_zone_operation(ZoneMove operation, bool replace) {
     if (replace && ((fields[zone_replacement_count] && replaceable_zone(operation.destination))
-            || (operation.destination == Zone::battlefield && (operation.entry.copied_kind
+            || (operation.destination == Zone::battlefield && (definition(operation.card).enters_tapped || operation.entry.copied_kind
                 || (definition(operation.card).effect == Effect::aura
                     && !can_enter_battlefield(operation.card, operation.attached_to)))))) {
         operation = prepare_zone_move(operation);
@@ -918,7 +924,7 @@ void PriorityPosition::commit_zone_move(const ZoneMove& operation) {
             write(layout.attached + card, operation.attached_to + 1);
         }
         if (entry.controller != no_target) change_control(card, entry.controller);
-        if (entry.tapped || definition(card).enters_tapped) set_bit(layout.tapped, card);
+        if (entry.tapped) set_bit(layout.tapped, card);
         if (entry.plus_counters) write(layout.counters + card, entry.plus_counters);
     }
 }
@@ -1540,7 +1546,7 @@ void PriorityPosition::resolve_command(Word source, Word revision, Command comma
 
 void PriorityPosition::create_tokens(Word who, Command command, Word count, Word defender) {
     assert(layout.token_storage && cards::definition(static_cast<Word>(command.token)).token);
-    if (fields[zone_replacement_count]) {
+    if (fields[zone_replacement_count] || cards::definition(static_cast<Word>(command.token)).enters_tapped) {
         create_tokens_with_replacements(who, command, count, defender);
         return;
     }
@@ -1623,7 +1629,6 @@ void PriorityPosition::commit_token_batch(Word who, Command command, Word count,
             if (entry.tapped) set_bit(layout.tapped, card);
             if (entry.plus_counters) write(layout.counters + card, entry.plus_counters);
         }
-        if (definition(card).enters_tapped) set_bit(layout.tapped, card);
         if (command.op == Op::create_attacking_tokens) {
             assert(defender == first_player_target + 1 - who);
             set_bit(layout.tapped, card);

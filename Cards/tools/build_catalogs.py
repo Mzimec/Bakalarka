@@ -341,7 +341,7 @@ def check_overlay_recipes(catalogs: dict[str, str], overlay: list[dict], *,
                          + "; use --allow-rules-only for isolated rules testing")
     if allow_entity_choices and dynamic:
         check_choice_recipes(catalogs["entity_catalog.inc"], overlay)
-    fixed = [label for label in labels if label not in dynamic]
+    fixed = [card["name"] for card in overlay if card["name"] not in dynamic and card.get("kind") != "LAND"]
     ids = [card["id"] for card in overlay]
     if names(catalogs["encoder_catalog.inc"])[-len(labels):] != labels or shared_ids(
         catalogs["rule_card_order.inc"]

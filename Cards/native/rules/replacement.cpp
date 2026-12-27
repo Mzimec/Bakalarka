@@ -786,6 +786,15 @@ bool PriorityPosition::matches_zone_move(const ReplacementEvent& event, const Zo
  * Finds usable providers for the event as currently rewritten. When an affected player
  * must choose, the replay mechanism supplies the answer or suspends the action.
  */
+bool PriorityPosition::intrinsic_entry_tapped(const ReplacementEvent& event) const noexcept {
+    if (event.type != PlayerEvent::none || event.destination != Zone::battlefield
+            || event.source == Zone::battlefield || event.entry.tapped) return false;
+    const auto kind = event.entry.copied_kind ? event.entry.copied_kind
+        : event.incoming_token_kind ? event.incoming_token_kind
+        : valid_card(event.subject) ? physical_definition_id(event.subject) : 0;
+    return cards::valid_definition(kind) && cards::definition(kind).enters_tapped;
+}
+
 PriorityPosition::Word PriorityPosition::choose_replacement(const ReplacementEvent& event, Mask& considered) {
     const bool zone_move = event.type == PlayerEvent::none;
     const Zone requested_zone = zone_move ? event.destination : Zone::absent;
@@ -823,12 +832,24 @@ PriorityPosition::Word PriorityPosition::choose_replacement(const ReplacementEve
                 options[0] |= bit(i);
             }
         }
+        // Entry characteristics participate in the ordinary replacement ordering.
+        // Control (1) and copy (2) replacements precede ordinary effects (4).
+        constexpr Word ordinary_priority = 4;
+        if (!(considered & bit(intrinsic_entry_replacement)) && intrinsic_entry_tapped(event)) {
+            if (chosen == no_target || ordinary_priority < priority_value) {
+                chosen = intrinsic_entry_replacement;
+                options[0] = bit(chosen);
+            } else if (ordinary_priority == priority_value) {
+                options[0] |= bit(intrinsic_entry_replacement);
+            }
+        }
         if (chosen == no_target) return no_target;
         if (std::popcount(options[0]) > 1) {
             chosen = resolve_replacement_choice(Decision::replacement, event.actor, event.subject,
                 requested_zone, options, 0, event.type, event.amount, event.target);
         }
         considered |= bit(chosen);
+        if (zone_move && chosen == intrinsic_entry_replacement) return chosen;
         const auto base = zone_move ? zone_replacement_rules + chosen * zone_replacement_words
                                     : player_replacement_rules + chosen * player_replacement_words;
         const auto optional = zone_move ? offsetof(ZoneReplacement, optional) : offsetof(PlayerEventReplacement, optional);
@@ -895,7 +916,10 @@ PriorityPosition::ReplacementEvent PriorityPosition::rewrite_event(ReplacementEv
             return event;
         }
         if (event.type == PlayerEvent::none) {
-            const auto rule = zone_replacement(chosen);
+            // Use the same zone transform as an installed tap-on-entry provider.
+            ZoneReplacement rule{};
+            if (chosen == intrinsic_entry_replacement) rule.transform = ZoneMoveTransform::tap_on_entry;
+            else rule = zone_replacement(chosen);
             if (!run_event_program(rule.program, event, chosen)) switch (rule.transform) {
             case ZoneMoveTransform::redirect: event.destination = rule.destination; break;
             case ZoneMoveTransform::tap_on_entry: event.entry.tapped = 1; break;

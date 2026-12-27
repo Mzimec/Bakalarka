@@ -37,10 +37,13 @@ def vocabulary(rules, enums, compiler, native):
         "authored": {
             "schema_versions": list(range(1, loader.SCHEMA_VERSION + 1)),
             "kinds": ["CREATURE", "INSTANT", "SORCERY", "ARTIFACT", "ENCHANTMENT"],
+            "schema_9_additional_kinds": ["LAND"],
             "schema_7_sacrifice_kinds": list(loader.SACRIFICE_KINDS),
             "schema_8_static_recipients": list(loader.STAT_RECIPIENTS),
             "schema_9_spell_reductions": list(loader.SPELL_REDUCTION_RECIPIENTS),
             "schema_9_mana_colors": list(loader.COLOR_NAMES.values()),
+            "schema_9_land": "untyped explicit WUBRG tap abilities, untargeted self-entry draw/life",
+            "schema_9_entry_replacements": ["enters_tapped"],
             "schema_8_group_operations": list(loader.GROUP_OPS),
             "schema_8_group_filters": ["controller", "subtype", "excluded_keywords", "exclude_source"],
             "schema_9_group_filters": list(loader.GROUP_EXTENDED_FIELDS),

@@ -260,7 +260,12 @@ bool cards::detail::valid(const PositionImage& image) {
         if (rule || acceptance) {
             if (std::any_of(replacement.options + 1, replacement.options + block_count,
                                    [](Mask mask) { return mask != 0; })) return false;
-            if (rule && (replacement.options[0] >> rule_count)) return false;
+            if (rule) {
+                Mask allowed = (Mask{1} << rule_count) - 1;
+                if (zone_event && replacement.requested_zone == code(Zone::battlefield))
+                    allowed |= bit(intrinsic_entry_replacement);
+                if (replacement.options[0] & ~allowed) return false;
+            }
             if (zone_event) {
                 if (replacement.card < 0 || replacement.card >= cards_capacity || replacement.event_amount
                         || !replaceable_zone(static_cast<Zone>(replacement.requested_zone))) return false;

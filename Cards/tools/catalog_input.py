@@ -476,11 +476,28 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
     )
 
 
+def decode_entry_tapped(fields, where):
+    if "entry_modifiers" in fields and "enters_tapped" in fields:
+        fail(where, "choose entry_modifiers or enters_tapped, not both")
+    if "entry_modifiers" in fields:
+        rows = sequence(fields["entry_modifiers"], where + ".entry_modifiers")
+        if len(rows) != 1:
+            fail(where, "only one unconditional entry modifier is currently supported")
+        row = obj(rows[0], where + ".entry_modifiers[0]", required=("enters_tapped",))
+        if row["enters_tapped"] is not True:
+            fail(where, "entry modifier must enter tapped")
+        return True
+    tapped = fields.get("enters_tapped", False)
+    if type(tapped) is not bool:
+        fail(where + ".enters_tapped", "expected boolean")
+    return tapped
+
+
 def decode_card(raw: Any, where: str, rules, enums, *, version=1):
-    # Schema 9 initially supports only untapped, untyped single-color lands.
+    # Untyped lands use explicit, independent tap-for-mana abilities.
     if version >= 9 and isinstance(raw, dict) and raw.get("kind") == "LAND":
         fields = obj(raw, where, required=("id", "name", "kind", "mana_abilities"),
-                     optional=("description", "enters_tapped", "triggers"))
+                     optional=("description", "enters_tapped", "entry_modifiers", "triggers"))
         key = string(fields["id"], where + ".id")
         name = string(fields["name"], where + ".name")
         if not CARD_ID.fullmatch(key) or key == "count":
@@ -490,9 +507,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         productions = decode_mana_abilities(fields["mana_abilities"], where + ".mana_abilities", rules, enums)
         if any(p.amount != 1 or p.power_threshold or p.enhanced_amount for p in productions):
             fail(where, "land requires unconditional single-mana alternatives")
-        tapped = fields.get("enters_tapped", False)
-        if type(tapped) is not bool:
-            fail(where + ".enters_tapped", "expected boolean")
+        tapped = decode_entry_tapped(fields, where)
         triggers = []
         rows = sequence(fields.get("triggers", []), where + ".triggers")
         if len(rows) > 4:
@@ -514,7 +529,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
     fields = obj(raw, where, required=("id", "name", "kind", "mana"), optional=(
         "description", "primary_color", "power", "toughness", "subtypes",
         "keywords", "artifact", "program", "activations", "triggers",
-    ) + (("modes",) if version >= 2 else ()) + (("continuous",) if version >= 8 else ()) + (("mana_abilities",) if version >= 9 else ()))
+    ) + (("modes",) if version >= 2 else ()) + (("continuous",) if version >= 8 else ()) + (("mana_abilities", "enters_tapped", "entry_modifiers") if version >= 9 else ()))
     key = string(fields["id"], where + ".id")
     if not CARD_ID.fullmatch(key) or key == "count":
         fail(where + ".id", "expected a non-reserved lower-case C++ identifier")
@@ -545,6 +560,10 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         "color": enums.ManaType[primary], "colors": tuple(enums.ManaType[c] for c in colors),
         "oracle": description, "keywords": keywords,
     }
+    if "enters_tapped" in fields or "entry_modifiers" in fields:
+        if kind not in PERMANENT_KINDS:
+            fail(where, "entry modifiers require a permanent")
+        kwargs["enters_tapped"] = decode_entry_tapped(fields, where)
     if kind in PERMANENT_KINDS:
         if "program" in fields or "modes" in fields:
             fail(where, "permanent spell programs are not supported")
@@ -751,6 +770,6 @@ def install(paths, *, reserved_ids=(), reserved_names=()):
          **({"sacrifice_kind": card.activations[0].sacrifice_kind.name}
             if card.activations and getattr(card.activations[0], "sacrifice_kind", None) is not None else {}),
          **({"requires_dynamic_recipe": True, "choice_modes": len(getattr(card, "modes", ()))}
-            if "{X}" in card.mana or getattr(card, "modes", ()) else {})}
+            if "{X}" in (card.mana or "") or getattr(card, "modes", ()) else {})}
         for card in cards
     ]

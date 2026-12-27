@@ -1089,6 +1089,13 @@ private:
         } else if (action.kind == code(ActionKind::play_land)) {
             move_card(action.card, Zone::hand, Zone::battlefield);
             write(lands_played + actor, 1);
+            // Land plays do not use the stack, but entry triggers do. Open
+            // the same APNAP trigger boundary used after spell resolution.
+            if (fields[pending_size]) {
+                write(passes, 3);
+                finish_resolution();
+                return;
+            }
         } else if (action.kind == code(ActionKind::activate)) {
             const auto& ability = definition(action.card).activations[cards::activation_index(action.ability)];
             const Word payment = cards::activation_payment(action.ability);
@@ -1196,6 +1203,7 @@ private:
     bool event_predicate(const EventProgram& program, const ReplacementEvent& event, Word& projected_types) const noexcept;
     bool run_event_program(const EventProgram& program, ReplacementEvent& event, Word rule_index);
     bool matches_zone_move(const ReplacementEvent& event, const ZoneReplacement& rule, Word& projected_types) const noexcept;
+    bool intrinsic_entry_tapped(const ReplacementEvent& event) const noexcept;
     Word choose_replacement(const ReplacementEvent& event, Mask& considered);
     ReplacementEvent rewrite_event(ReplacementEvent event);
     bool competing_damage(Word target) const noexcept;
@@ -1619,8 +1627,10 @@ private:
     bool plan_mana(Word actor, cards::ManaCost cost, Word reserved, ManaPayment& result) const noexcept;
 
     bool mana_available(Word actor, cards::ManaCost cost, Word reserved = no_target) const noexcept {
-        if (reserved == no_target && land_mana_available(actor, cost)) return true;
-        if (!has_mana_creatures) return false;
+        // The basic-land shortcut is safe unless it could spend the reserved source.
+        const bool reserved_land = reserved != no_target && definition(reserved).intrinsic_land_mana();
+        if (!reserved_land && land_mana_available(actor, cost)) return true;
+        if (!has_mana_creatures && !reserved_land) return false;
         ManaPayment result;
         return plan_mana(actor, cost, reserved, result);
     }

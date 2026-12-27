@@ -133,6 +133,8 @@ struct TriggerRow {
 };
 
 constexpr std::int32_t zone_replacement_capacity = 8;
+// Intrinsic self-entry provider, not a slot in the installed replacement table.
+constexpr std::int32_t intrinsic_entry_replacement = zone_replacement_capacity;
 constexpr std::int32_t replacement_provider_controller = -2;
 
 /*!
