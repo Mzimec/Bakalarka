@@ -477,6 +477,23 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
 
 
 def decode_card(raw: Any, where: str, rules, enums, *, version=1):
+    # Schema 9 initially supports only untapped, untyped single-color lands.
+    if version >= 9 and isinstance(raw, dict) and raw.get("kind") == "LAND":
+        fields = obj(raw, where, required=("id", "name", "kind", "mana_abilities"),
+                     optional=("description",))
+        key = string(fields["id"], where + ".id")
+        name = string(fields["name"], where + ".name")
+        if not CARD_ID.fullmatch(key) or key == "count":
+            fail(where, "invalid land ID")
+        if name != name.strip() or not name.isascii() or any(not 32 <= ord(ch) < 127 for ch in name) or any(m in name for m in ('"', chr(92), "//")):
+            fail(where, "invalid land name")
+        productions = decode_mana_abilities(fields["mana_abilities"], where + ".mana_abilities", rules, enums)
+        if len(productions) != 1 or productions[0].amount != 1 or productions[0].power_threshold:
+            fail(where, "land requires one unconditional single-mana ability")
+        return rules.RuleCard(id=key, name=name, kind=enums.CardType.LAND,
+                              mana=None, color=enums.ManaType.COLORLESS, colors=(),
+                              oracle=string(fields.get("description", ""), where + ".description", allow_empty=True),
+                              mana_abilities=productions)
     fields = obj(raw, where, required=("id", "name", "kind", "mana"), optional=(
         "description", "primary_color", "power", "toughness", "subtypes",
         "keywords", "artifact", "program", "activations", "triggers",
