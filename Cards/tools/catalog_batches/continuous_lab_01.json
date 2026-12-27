@@ -1,0 +1,642 @@
+{
+  "schema_version": 8,
+  "batch": "continuous_lab_01",
+  "cards": [
+    {
+      "id": "cont_lab_threshold_low",
+      "name": "Continuous Lab Threshold Low",
+      "kind": "CREATURE",
+      "mana": "{1}{W}",
+      "power": 2,
+      "toughness": 4,
+      "continuous": [
+        {
+          "recipient": "SELF",
+          "power": 2,
+          "toughness": 1,
+          "minimum_life": 20
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_threshold_high",
+      "name": "Continuous Lab Threshold High",
+      "kind": "CREATURE",
+      "mana": "{1}{W}",
+      "power": 2,
+      "toughness": 4,
+      "continuous": [
+        {
+          "recipient": "SELF",
+          "power": 3,
+          "toughness": 2,
+          "minimum_life": 21
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_unconditional_self",
+      "name": "Continuous Lab Unconditional Self",
+      "kind": "CREATURE",
+      "mana": "{1}{W}",
+      "power": 2,
+      "toughness": 4,
+      "continuous": [
+        {
+          "recipient": "SELF",
+          "power": 1,
+          "toughness": 2
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_dual_threshold",
+      "name": "Continuous Lab Dual Threshold",
+      "kind": "CREATURE",
+      "mana": "{1}{W}",
+      "power": 2,
+      "toughness": 4,
+      "continuous": [
+        {
+          "recipient": "SELF",
+          "power": 1,
+          "toughness": 0,
+          "minimum_life": 18
+        },
+        {
+          "recipient": "SELF",
+          "power": 0,
+          "toughness": 2,
+          "minimum_life": 22
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_elf_matrix",
+      "name": "Continuous Lab Elf Matrix",
+      "kind": "CREATURE",
+      "mana": "{1}{W}",
+      "power": 2,
+      "toughness": 4,
+      "continuous": [
+        {
+          "recipient": "OTHER_OWN_CREATURES",
+          "power": 1,
+          "toughness": 2,
+          "subtype": "ELF"
+        }
+      ],
+      "subtypes": [
+        "ELF"
+      ]
+    },
+    {
+      "id": "cont_lab_wing_matrix",
+      "name": "Continuous Lab Wing Matrix",
+      "kind": "CREATURE",
+      "mana": "{1}{W}",
+      "power": 2,
+      "toughness": 4,
+      "continuous": [
+        {
+          "recipient": "OTHER_OWN_CREATURES",
+          "power": 2,
+          "toughness": 0,
+          "required_keywords": [
+            "flying"
+          ]
+        }
+      ],
+      "keywords": [
+        "flying"
+      ]
+    },
+    {
+      "id": "cont_lab_plain_matrix",
+      "name": "Continuous Lab Plain Matrix",
+      "kind": "ENCHANTMENT",
+      "mana": "{1}{W}",
+      "continuous": [
+        {
+          "recipient": "OTHER_OWN_CREATURES",
+          "power": 1,
+          "toughness": 1
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_goblin_matrix",
+      "name": "Continuous Lab Goblin Matrix",
+      "kind": "ARTIFACT",
+      "mana": "{2}",
+      "continuous": [
+        {
+          "recipient": "OTHER_OWN_CREATURES",
+          "power": 0,
+          "toughness": 2,
+          "subtype": "GOBLIN"
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_joint_matrix",
+      "name": "Continuous Lab Joint Matrix",
+      "kind": "ENCHANTMENT",
+      "mana": "{1}{W}",
+      "continuous": [
+        {
+          "recipient": "OTHER_OWN_CREATURES",
+          "power": 1,
+          "toughness": 1,
+          "subtype": "ELF",
+          "required_keywords": [
+            "vigilance",
+            "trample"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_double_matrix",
+      "name": "Continuous Lab Double Matrix",
+      "kind": "ARTIFACT",
+      "mana": "{2}",
+      "continuous": [
+        {
+          "recipient": "OTHER_OWN_CREATURES",
+          "power": 1,
+          "toughness": 0
+        },
+        {
+          "recipient": "OTHER_OWN_CREATURES",
+          "power": 0,
+          "toughness": 2,
+          "subtype": "ELF"
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_self_and_matrix",
+      "name": "Continuous Lab Self And Matrix",
+      "kind": "CREATURE",
+      "mana": "{1}{W}",
+      "power": 2,
+      "toughness": 4,
+      "continuous": [
+        {
+          "recipient": "SELF",
+          "power": 1,
+          "toughness": 1,
+          "minimum_life": 20
+        },
+        {
+          "recipient": "OTHER_OWN_CREATURES",
+          "power": 0,
+          "toughness": 1,
+          "subtype": "SOLDIER"
+        }
+      ],
+      "subtypes": [
+        "SOLDIER"
+      ]
+    },
+    {
+      "id": "cont_lab_bastion",
+      "name": "Continuous Lab Bastion",
+      "kind": "CREATURE",
+      "mana": "{1}{W}",
+      "power": 2,
+      "toughness": 4,
+      "continuous": [
+        {
+          "recipient": "SELF",
+          "power": 0,
+          "toughness": 1,
+          "minimum_life": 20
+        }
+      ],
+      "keywords": [
+        "indestructible"
+      ]
+    },
+    {
+      "id": "cont_lab_brief_assembly",
+      "name": "Continuous Lab Brief Assembly",
+      "kind": "INSTANT",
+      "mana": "{1}{W}",
+      "program": {
+        "commands": [
+          {
+            "op": "MODIFY_GROUP",
+            "group": {
+              "controller": "OWN"
+            },
+            "amount": 2,
+            "toughness": 1,
+            "duration": "UNTIL_CLEANUP"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cont_lab_opposing_falter",
+      "name": "Continuous Lab Opposing Falter",
+      "kind": "INSTANT",
+      "mana": "{1}{W}",
+      "program": {
+        "commands": [
+          {
+            "op": "MODIFY_GROUP",
+            "group": {
+              "controller": "OPPOSING"
+            },
+            "amount": -2,
+            "toughness": 0,
+            "duration": "UNTIL_CLEANUP"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cont_lab_universal_scale",
+      "name": "Continuous Lab Universal Scale",
+      "kind": "SORCERY",
+      "mana": "{1}{W}",
+      "program": {
+        "commands": [
+          {
+            "op": "MODIFY_GROUP",
+            "group": {
+              "controller": "ANY"
+            },
+            "amount": 1,
+            "toughness": 2,
+            "duration": "UNTIL_CLEANUP"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cont_lab_elf_pulse",
+      "name": "Continuous Lab Elf Pulse",
+      "kind": "INSTANT",
+      "mana": "{1}{G}",
+      "program": {
+        "commands": [
+          {
+            "op": "MODIFY_GROUP",
+            "group": {
+              "controller": "OWN",
+              "subtype": "ELF"
+            },
+            "amount": 2,
+            "toughness": 0,
+            "duration": "UNTIL_CLEANUP"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cont_lab_ground_pulse",
+      "name": "Continuous Lab Ground Pulse",
+      "kind": "INSTANT",
+      "mana": "{1}{W}",
+      "program": {
+        "commands": [
+          {
+            "op": "MODIFY_GROUP",
+            "group": {
+              "controller": "OWN",
+              "excluded_keywords": [
+                "flying"
+              ]
+            },
+            "amount": 1,
+            "toughness": 2,
+            "duration": "UNTIL_CLEANUP"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cont_lab_ground_shear",
+      "name": "Continuous Lab Ground Shear",
+      "kind": "INSTANT",
+      "mana": "{1}{B}",
+      "program": {
+        "commands": [
+          {
+            "op": "MODIFY_GROUP",
+            "group": {
+              "controller": "OPPOSING",
+              "excluded_keywords": [
+                "flying",
+                "hexproof"
+              ]
+            },
+            "amount": -1,
+            "toughness": -1,
+            "duration": "UNTIL_CLEANUP"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cont_lab_goblin_shear",
+      "name": "Continuous Lab Goblin Shear",
+      "kind": "SORCERY",
+      "mana": "{1}{B}",
+      "program": {
+        "commands": [
+          {
+            "op": "MODIFY_GROUP",
+            "group": {
+              "controller": "ANY",
+              "subtype": "GOBLIN"
+            },
+            "amount": 0,
+            "toughness": -2,
+            "duration": "UNTIL_CLEANUP"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cont_lab_selective_clear",
+      "name": "Continuous Lab Selective Clear",
+      "kind": "SORCERY",
+      "mana": "{2}{B}",
+      "program": {
+        "commands": [
+          {
+            "op": "DESTROY_GROUP",
+            "group": {
+              "controller": "OPPOSING",
+              "subtype": "ELF"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "cont_lab_ground_clear",
+      "name": "Continuous Lab Ground Clear",
+      "kind": "SORCERY",
+      "mana": "{2}{B}",
+      "program": {
+        "commands": [
+          {
+            "op": "DESTROY_GROUP",
+            "group": {
+              "controller": "ANY",
+              "excluded_keywords": [
+                "flying"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "cont_lab_own_clear",
+      "name": "Continuous Lab Own Clear",
+      "kind": "SORCERY",
+      "mana": "{1}{B}",
+      "program": {
+        "commands": [
+          {
+            "op": "DESTROY_GROUP",
+            "group": {
+              "controller": "OWN"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "cont_lab_cascade",
+      "name": "Continuous Lab Cascade",
+      "kind": "SORCERY",
+      "mana": "{1}{G}{B}",
+      "program": {
+        "commands": [
+          {
+            "op": "MODIFY_GROUP",
+            "group": {
+              "controller": "OWN"
+            },
+            "amount": 1,
+            "toughness": 1,
+            "duration": "UNTIL_CLEANUP"
+          },
+          {
+            "op": "MODIFY_GROUP",
+            "group": {
+              "controller": "OPPOSING"
+            },
+            "amount": -1,
+            "toughness": 0,
+            "duration": "UNTIL_CLEANUP"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cont_lab_quiet_field",
+      "name": "Continuous Lab Quiet Field",
+      "kind": "INSTANT",
+      "mana": "{1}{U}",
+      "program": {
+        "commands": [
+          {
+            "op": "MODIFY_GROUP",
+            "group": {
+              "controller": "OPPOSING",
+              "subtype": "ELF",
+              "excluded_keywords": [
+                "vigilance"
+              ]
+            },
+            "amount": -2,
+            "toughness": -1,
+            "duration": "UNTIL_CLEANUP"
+          }
+        ]
+      }
+    },
+    {
+      "id": "cont_lab_rally_mechanism",
+      "name": "Continuous Lab Rally Mechanism",
+      "kind": "ARTIFACT",
+      "mana": "{2}",
+      "activations": [
+        {
+          "mana": "{1}",
+          "tap": true,
+          "program": {
+            "commands": [
+              {
+                "op": "MODIFY_GROUP",
+                "group": {
+                  "controller": "OWN"
+                },
+                "amount": 1,
+                "toughness": 1,
+                "duration": "UNTIL_CLEANUP"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_rally_captain",
+      "name": "Continuous Lab Rally Captain",
+      "kind": "CREATURE",
+      "mana": "{1}{G}",
+      "power": 2,
+      "toughness": 4,
+      "subtypes": [
+        "ELF"
+      ],
+      "activations": [
+        {
+          "mana": "{0}",
+          "program": {
+            "commands": [
+              {
+                "op": "MODIFY_GROUP",
+                "group": {
+                  "controller": "OWN",
+                  "exclude_source": true
+                },
+                "amount": 2,
+                "toughness": 1,
+                "duration": "UNTIL_CLEANUP"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_sweep_mechanism",
+      "name": "Continuous Lab Sweep Mechanism",
+      "kind": "ARTIFACT",
+      "mana": "{2}",
+      "activations": [
+        {
+          "mana": "{0}",
+          "sacrifice": "SELF",
+          "program": {
+            "commands": [
+              {
+                "op": "DESTROY_GROUP",
+                "group": {
+                  "controller": "OPPOSING",
+                  "excluded_keywords": [
+                    "flying"
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_arrival_banner",
+      "name": "Continuous Lab Arrival Banner",
+      "kind": "ENCHANTMENT",
+      "mana": "{1}{W}",
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "MODIFY_GROUP",
+                "group": {
+                  "controller": "OWN"
+                },
+                "amount": 1,
+                "toughness": 2,
+                "duration": "UNTIL_CLEANUP"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_arrival_captain",
+      "name": "Continuous Lab Arrival Captain",
+      "kind": "CREATURE",
+      "mana": "{1}{G}",
+      "power": 2,
+      "toughness": 4,
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "MODIFY_GROUP",
+                "group": {
+                  "controller": "OWN",
+                  "exclude_source": true
+                },
+                "amount": 2,
+                "toughness": 0,
+                "duration": "UNTIL_CLEANUP"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_pressure_engine",
+      "name": "Continuous Lab Pressure Engine",
+      "kind": "ENCHANTMENT",
+      "mana": "{1}{B}",
+      "activations": [
+        {
+          "mana": "{1}",
+          "program": {
+            "commands": [
+              {
+                "op": "MODIFY_GROUP",
+                "group": {
+                  "controller": "OPPOSING"
+                },
+                "amount": 0,
+                "toughness": -2,
+                "duration": "UNTIL_CLEANUP"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "cont_lab_shared_collapse",
+      "name": "Continuous Lab Shared Collapse",
+      "kind": "SORCERY",
+      "mana": "{2}{B}",
+      "program": {
+        "commands": [
+          {
+            "op": "MODIFY_GROUP",
+            "group": {
+              "controller": "ANY"
+            },
+            "amount": 0,
+            "toughness": -3,
+            "duration": "UNTIL_CLEANUP"
+          }
+        ]
+      }
+    }
+  ]
+}

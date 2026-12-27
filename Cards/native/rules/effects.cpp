@@ -1372,7 +1372,7 @@ void PriorityPosition::resolve_creature_group(Word source, Word subject, const C
             }
         }
     }
-    Masks victims{};
+    Masks victims{}, modified{};
     const Word source_keywords = command.op == Op::damage_group && valid_card(source) ? keywords(source) : 0;
     Word life_gain = 0;
     const auto apply_damage = [&](Word card, Word amount) {
@@ -1405,7 +1405,10 @@ void PriorityPosition::resolve_creature_group(Word source, Word subject, const C
                     apply_damage(card, amount);
                     break;
                 }
-                case Op::modify_group: modify_creature(card, command); break;
+                case Op::modify_group:
+                    modify_creature(card, command, 1, false);
+                    if (command.toughness_delta) modified[b] |= bit(card);
+                    break;
                 case Op::tap_group:
                     set_bit(layout.tapped, card);
                     if (group.skip_next_untap) set_bit(layout.skip_untap, card);
@@ -1425,14 +1428,25 @@ void PriorityPosition::resolve_creature_group(Word source, Word subject, const C
             apply_damage(packet.target, packet.amount);
         });
     }
+    // A group modifier affects the complete selected set before lethal checks.
+    // In particular, death triggers must see all members that die together.
+    if (command.op == Op::modify_group) {
+        for (int b = 0; b < layout.blocks; ++b) {
+            for (Mask remaining = modified[b]; remaining; remaining &= remaining - 1) {
+                const Word card = b * block_bits + std::countr_zero(remaining);
+                if (has_lethal_damage(card, false)) victims[b] |= bit(card);
+            }
+        }
+    }
     if (life_gain) gain_life(controller, life_gain);
     if (std::any_of(victims.begin(), victims.end(), [](Mask group) { return group != 0; })) {
-        if (command.op == Op::damage_group) settle_lethal_moves(victims, source_keywords & deathtouch ? victims : Masks{});
+        if (command.op == Op::damage_group || command.op == Op::modify_group)
+            settle_lethal_moves(victims, source_keywords & deathtouch ? victims : Masks{});
         else creatures_die(victims);
     }
 }
 
-void PriorityPosition::modify_creature(Word card, const Command& command, Word multiplier) {
+void PriorityPosition::modify_creature(Word card, const Command& command, Word multiplier, bool check_survival) {
     const auto power_slot = layout.temporary + card;
     write(power_slot, fields[power_slot] + multiplier * command.amount);
     if (command.granted_keywords) {
@@ -1444,7 +1458,7 @@ void PriorityPosition::modify_creature(Word card, const Command& command, Word m
         assert(layout.toughness_storage);
         const auto slot = layout.temporary_toughness + card;
         write(slot, fields[slot] + multiplier * command.toughness_delta);
-        check_creature_survival(card);
+        if (check_survival) check_creature_survival(card);
     }
 }
 

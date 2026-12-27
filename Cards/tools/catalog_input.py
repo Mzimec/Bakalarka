@@ -6,7 +6,8 @@ accepts source-stat life gain in untargeted death triggers. Schema 4 adds
 controller-scoped events and source counter/stat trigger effects. Schema 5 adds
 fixed token creation, tap costs and mandatory targeted entry triggers. Schema 6
 adds other-creature death events, ordered triggers and explicit subtype sacrifice costs.
-Schema 7 adds standalone artifacts/enchantments, controller-restricted targets and sacrifice kinds. Dynamic recipes
+Schema 7 adds standalone artifacts/enchantments, controller-restricted targets and sacrifice kinds.
+Schema 8 adds static stat modifiers and explicit untargeted creature-group instructions. Dynamic recipes
 require an explicit entity-choice or rules-only staging policy.
 There is no rules-text interpretation or external import.
 The reference compiler and encoder generators remain responsible for their
@@ -21,7 +22,7 @@ import re
 import sys
 from typing import Any
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 BASE_TRIGGER_EVENTS = ("SELF_ENTERS", "SELF_DIES")
 EXTENDED_TRIGGER_EVENTS = (*BASE_TRIGGER_EVENTS, "OTHER_CREATURE_ENTERS",
                            "LIFE_GAINED", "ATTACKS", "OWN_CREATURE_ATTACKS",
@@ -33,6 +34,10 @@ TOKEN_KINDS = ("GOBLIN", "SPIRIT", "CAT")
 SACRIFICE_KINDS = ("CREATURE", "OTHER_CREATURE", "SELF")
 SCOPED_TARGETS = ("CREATURE", "ARTIFACT", "ENCHANTMENT", "PLAYER")
 PERMANENT_KINDS = ("CREATURE", "ARTIFACT", "ENCHANTMENT")
+STATIC_RECIPIENTS = ("SELF", "OTHER_OWN_CREATURES")
+GROUP_OPS = ("MODIFY_GROUP", "DESTROY_GROUP")
+GROUP_FILTER_KEYWORDS = ("flying", "reach", "vigilance", "haste", "first strike", "double strike",
+                         "deathtouch", "trample", "lifelink", "defender", "indestructible", "hexproof")
 SOURCE_AMOUNTS = ("POWER", "TOUGHNESS")
 COLOR_NAMES = dict(zip("WUBRG", ("WHITE", "BLUE", "BLACK", "RED", "GREEN")))
 CARD_ID = re.compile(r"[a-z][a-z0-9_]*\Z")
@@ -49,6 +54,8 @@ OPS = {
     "GAIN_LIFE": {None},
     "PLUS_COUNTER": {None},
     "CREATE_TOKENS": {None},
+    "MODIFY_GROUP": {None},
+    "DESTROY_GROUP": {None},
 }
 
 
@@ -120,16 +127,77 @@ def mana(value: Any, where: str, *, allow_x=False) -> tuple[str, tuple[str, ...]
     return text, tuple(name for symbol, name in COLOR_NAMES.items() if symbol in tokens)
 
 
-def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=False, allow_source_amount=False, version=1):
+def filter_keywords(value, where):
+    keywords = unique_strings(value, where, normalize=str.lower)
+    if any(keyword not in GROUP_FILTER_KEYWORDS for keyword in keywords):
+        fail(where, "unsupported creature keyword filter")
+    return keywords
+
+
+def decode_group(raw, where, rules, enums):
+    fields = obj(raw, where, required=("controller",), optional=("subtype", "excluded_keywords", "exclude_source"))
+    controller = enum_value(rules.RecipientController, string(fields["controller"], where + ".controller").upper(),
+                            where + ".controller")
+    subtype = (enum_value(enums.CardSubtype, string(fields["subtype"], where + ".subtype").upper(), where + ".subtype")
+               if "subtype" in fields else None)
+    exclude_source = fields.get("exclude_source", False)
+    if type(exclude_source) is not bool:
+        fail(where + ".exclude_source", "expected boolean")
+    return rules.CreatureGroup(controller, subtype=subtype,
+        excluded_keywords=filter_keywords(fields.get("excluded_keywords", []), where + ".excluded_keywords"),
+        exclude_source=exclude_source)
+
+
+def decode_static(raw, where, kind, rules, enums):
+    fields = obj(raw, where, required=("recipient",),
+                 optional=("power", "toughness", "minimum_life", "subtype", "required_keywords"))
+    recipient = enum_value(rules.StaticRecipient, string(fields["recipient"], where + ".recipient").upper(),
+                           where + ".recipient")
+    power = int_range(fields.get("power", 0), where + ".power", -128, 127)
+    toughness = int_range(fields.get("toughness", 0), where + ".toughness", -128, 127)
+    minimum_life = int_range(fields.get("minimum_life", 0), where + ".minimum_life", 0, 255)
+    if not (power or toughness):
+        fail(where, "empty static stat modifier")
+    if recipient.name == "SELF":
+        if kind != "CREATURE" or set(fields) & {"subtype", "required_keywords"}:
+            fail(where, "self static modifier requires a creature and no recipient filter")
+    elif "minimum_life" in fields:
+        fail(where, "minimum_life is supported only for self static modifiers")
+    subtype = (enum_value(enums.CardSubtype, string(fields["subtype"], where + ".subtype").upper(), where + ".subtype")
+               if "subtype" in fields else None)
+    return rules.StaticModifier(recipient, power=power, toughness=toughness, minimum_life=minimum_life,
+        subtype=subtype, required_keywords=filter_keywords(fields.get("required_keywords", []), where + ".required_keywords"))
+
+
+def decode_command(raw: Any, where: str, target: str | None, rules, *, enums=None, allow_x=False, allow_source_amount=False, version=1):
     optional = ("amount", "toughness", "duration") + (("adds_x",) if allow_x else ())
     if allow_source_amount:
         optional += ("source_amount",)
     if version >= 5:
         optional += ("token",)
+    if version >= 8:
+        optional += ("group",)
     fields = obj(raw, where, required=("op",), optional=optional)
     op = string(fields["op"], where + ".op").upper()
     if op not in OPS or target not in OPS[op] or (target == "PLAYER" and version < 7):
         fail(where, f"unsupported operation/target combination {op} / {target}")
+    if op in GROUP_OPS:
+        if version < 8:
+            fail(where, "group instructions require schema 8")
+        if op == "MODIFY_GROUP":
+            obj(fields, where, required=("op", "group", "amount", "toughness", "duration"))
+            if string(fields["duration"], where + ".duration").upper() != "UNTIL_CLEANUP":
+                fail(where, "group adjustment requires UNTIL_CLEANUP")
+            power = int_range(fields["amount"], where + ".amount", -128, 127)
+            toughness = int_range(fields["toughness"], where + ".toughness", -128, 127)
+            if not (power or toughness):
+                fail(where, "empty group stat adjustment")
+            return rules.Command(rules.Op[op], amount=power, toughness=toughness,
+                duration=rules.Duration.UNTIL_CLEANUP, group=decode_group(fields["group"], where + ".group", rules, enums))
+        obj(fields, where, required=("op", "group"))
+        return rules.Command(rules.Op[op], group=decode_group(fields["group"], where + ".group", rules, enums))
+    if "group" in fields:
+        fail(where, "group requires a group instruction")
     if "source_amount" in fields:
         if op != "GAIN_LIFE" or target is not None:
             fail(where, "source_amount requires untargeted GAIN_LIFE")
@@ -179,7 +247,7 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=F
 
 
 def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=False, allow_source_amount=False,
-                   version=1, trigger_event=None):
+                   version=1, trigger_event=None, enums=None):
     fields = obj(raw, where, required=("commands",), optional=("target", "description")
                  + (("target_relation",) if version >= 7 else ()))
     target = fields.get("target")
@@ -194,7 +262,7 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
         fail(where, "scoped/player-only targets are not supported in modal programs")
     commands = tuple(
         decode_command(row, f"{where}.commands[{index}]", target, rules, allow_x=allow_x,
-                       allow_source_amount=allow_source_amount, version=version)
+                       allow_source_amount=allow_source_amount, version=version, enums=enums)
         for index, row in enumerate(sequence(fields["commands"], where + ".commands"))
     )
     if not commands:
@@ -204,12 +272,16 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
         fail(where, "scoped/player-only targets are not supported in X programs")
     if "COUNTER" in op_names and (role != "spell" or op_names != ("COUNTER",)):
         fail(where, "counter requires a single spell instruction")
+    if role == "mode" and any(op in GROUP_OPS for op in op_names):
+        fail(where, "group instructions are not supported in modal programs")
     if role == "mode" and "SCRY" in op_names:
         fail(where, "modal programs do not support SCRY continuations")
     if role == "trigger":
         permitted = ("DRAW", "GAIN_LIFE")
         if version >= 4 and trigger_event not in (None, "SELF_DIES"):
             permitted += ("ADJUST_STATS", "PLUS_COUNTER")
+            if version >= 8:
+                permitted += ("MODIFY_GROUP",)
         if trigger_event == "LIFE_GAINED":
             # A direct unbounded self-loop is not an authored program.
             permitted = tuple(op for op in permitted if op != "GAIN_LIFE")
@@ -241,7 +313,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
     fields = obj(raw, where, required=("id", "name", "kind", "mana"), optional=(
         "description", "primary_color", "power", "toughness", "subtypes",
         "keywords", "artifact", "program", "activations", "triggers",
-    ) + (("modes",) if version >= 2 else ()))
+    ) + (("modes",) if version >= 2 else ()) + (("continuous",) if version >= 8 else ()))
     key = string(fields["id"], where + ".id")
     if not CARD_ID.fullmatch(key) or key == "count":
         fail(where + ".id", "expected a non-reserved lower-case C++ identifier")
@@ -290,6 +362,12 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         elif (set(fields) & {"power", "toughness", "artifact", "subtypes"}
               or any(keyword != "can't be countered" for keyword in keywords)):
             fail(where, "standalone artifacts/enchantments cannot have creature stats, subtypes or creature keywords")
+        continuous = sequence(fields.get("continuous", []), where + ".continuous")
+        if "continuous" in fields:
+            if not 1 <= len(continuous) <= 4:
+                fail(where + ".continuous", "expected one to four static modifiers")
+            kwargs["continuous"] = tuple(decode_static(row, f"{where}.continuous[{index}]", kind, rules, enums)
+                                         for index, row in enumerate(continuous))
         activations = sequence(fields.get("activations", []), where + ".activations")
         triggers = sequence(fields.get("triggers", []), where + ".triggers")
         if len(activations) > 1 or len(triggers) > (4 if version >= 6 else 1):
@@ -319,7 +397,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
             kwargs["activations"] = (rules.Activation(
                 activation_cost,
                 decode_program(row["program"], where + ".activations[0].program",
-                               key + "_activation", rules, role="activation", version=version),
+                               key + "_activation", rules, role="activation", version=version, enums=enums),
                 **({"tap": tap} if tap else {}),
                 **({"sacrifice_subtype": sacrifice} if sacrifice is not None else {}),
                 **({"sacrifice_kind": sacrifice_kind} if sacrifice_kind is not None else {}),
@@ -341,7 +419,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                     rules.Event[event],
                     decode_program(row["program"], location + ".program", trigger_key, rules, role="trigger",
                                    allow_source_amount=version >= 3 and event == "SELF_DIES",
-                                   version=version, trigger_event=event),
+                                   version=version, trigger_event=event, enums=enums),
                 ))
             kwargs["triggers"] = tuple(lowered)
         if kind != "CREATURE":
@@ -350,7 +428,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                    for p in programs):
                 fail(where, "creature-only source effect on a noncreature permanent")
     else:
-        permanent_fields = set(fields) & {"power", "toughness", "subtypes", "artifact", "activations", "triggers"}
+        permanent_fields = set(fields) & {"power", "toughness", "subtypes", "artifact", "activations", "triggers", "continuous"}
         if permanent_fields:
             fail(where, "permanent fields on a spell: " + ", ".join(sorted(permanent_fields)))
         if any(keyword != "can't be countered" for keyword in keywords):
@@ -371,13 +449,13 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                 labels.add(label.casefold())
                 results.append(rules.Mode(
                     label, decode_program(row["program"], location + ".program",
-                                          f"{key}_mode_{index}", rules, role="mode", version=version)))
+                                          f"{key}_mode_{index}", rules, role="mode", version=version, enums=enums)))
             kwargs["modes"] = tuple(results)
         else:
             if "program" not in fields:
                 fail(where + ".program", "missing spell program")
             program = decode_program(fields["program"], where + ".program",
-                                     key + "_spell", rules, role="spell", allow_x=version >= 2, version=version)
+                                     key + "_spell", rules, role="spell", allow_x=version >= 2, version=version, enums=enums)
             uses_x = any(getattr(command, "adds_x", False) for command in program.commands)
             if variable != uses_x or (variable and len(program.commands) != 1):
                 fail(where, "X requires exactly one DAMAGE operation with adds_x=true and an X cost")

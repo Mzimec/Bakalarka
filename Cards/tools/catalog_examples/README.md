@@ -538,3 +538,64 @@ definition. No staged outputs are installed. These are mechanic
 validation witnesses, not a published expansion set import. The staged
 five-table generation and model-dimension checks, reference tests and
 Windows CTest still need to run against the real checkouts.
+
+### C22: continuous stat modifiers and creature groups (schema 8)
+
+A permanent can declare one to four live static stat modifiers. A
+`SELF` modifier requires a creature source and may have a
+`minimum_life` threshold; an `OTHER_OWN_CREATURES` modifier excludes
+its source and can filter the affected creatures by one `subtype`
+and/or all `required_keywords`. The two stat deltas are signed bytes
+and at least one must be nonzero. These modifiers use the existing
+battlefield-anchored native static rules, not resolved temporary effects.
+
+For example, the following fields describe a static recipient filter:
+
+```json
+"continuous": [
+  {"recipient": "OTHER_OWN_CREATURES", "subtype": "ELF", "power": 1, "toughness": 2}
+]
+```
+
+Untargeted fixed commands can declare a creature `group` with
+`controller` (`OWN`, `OPPOSING` or `ANY`), optional `subtype`,
+optional `excluded_keywords` (exclude creatures with any listed
+keyword), and optional boolean `exclude_source`. The supported
+commands are `MODIFY_GROUP` (signed power and toughness deltas,
+`UNTIL_CLEANUP`) and `DESTROY_GROUP` (no amount or duration).
+Groups are not targets, so hexproof does not itself protect a creature;
+destruction still respects indestructible. An explicit keyword filter
+can exclude a creature that has hexproof. Group stat adjustments select
+current battlefield incarnations at resolution and do not affect later
+entrants. Static filters are live and do affect later eligible entrants.
+
+```json
+{"op": "MODIFY_GROUP", "group": {"controller": "OPPOSING", "excluded_keywords": ["flying"]},
+ "amount": -1, "toughness": -2, "duration": "UNTIL_CLEANUP"}
+```
+
+Group stat commands can be used in fixed spells, one-step activations,
+and the existing supported non-death, untargeted trigger programs.
+Group destruction is supported in fixed spells and activations.
+Group commands are not supported in modal or variable-X programs.
+The native group modifier applies every stat change before checking
+lethal creatures, so death triggers see the same simultaneous group.
+No new attachment, mana cost modifier, group damage, subtype-changing
+effect, or replacement authoring is included in this schema.
+
+Run `run_catalog_continuous_batch.py --reference <reference Cards>
+--output Cards/artifacts/catalog-22 --jobs 6`. The 31 new original
+lab definitions and 38 scenarios produce 334 staged definitions
+(113 legacy + 221 authored) and 291 cumulative runtime cases. Cases
+include overlapping static rules, live threshold transitions, source
+exclusion, later entrants, cleanup, scoped destruction, and simultaneous
+deaths from toughness reductions. Existing manifest order and subtype
+parity gates remain required; no generated outputs are installed.
+
+The reference semantic AST retains the typed static/creature-group facts.
+The existing fixed neural vocabulary is not expanded: static duration,
+life thresholds and group filters are only partly expressible in those
+model features. The stage gate checks generation, widths and recipes,
+not model quality, perfect neural representation or complete
+reference/native differential execution. The C22 records are original
+mechanic witnesses, not commercial set records.

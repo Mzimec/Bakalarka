@@ -1287,7 +1287,7 @@ private:
     void resolve_targeted_trigger(Word source, Word revision, Word target, const cards::Trigger& ability, Word controller);
     void resolve_command(Word source, Word revision, cards::Command command, Word subject, Word subject_revision, Word controller);
     void resolve_creature_group(Word source, Word subject, const cards::Command& command, Word controller);
-    void modify_creature(Word card, const cards::Command& command, Word multiplier = 1);
+    void modify_creature(Word card, const cards::Command& command, Word multiplier = 1, bool check_survival = true);
     Mask matching_creatures(Word owner, int block, cards::CreatureFilter filter) const noexcept;
     bool begin_scry(Word source, Word next, Word amount, Word controller, Word target = no_target);
     bool begin_move_choice(Word source, Word player, Word amount, Word next, Word controller);

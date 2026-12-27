@@ -38,6 +38,9 @@ def vocabulary(rules, enums, compiler, native):
             "schema_versions": list(range(1, loader.SCHEMA_VERSION + 1)),
             "kinds": ["CREATURE", "INSTANT", "SORCERY", "ARTIFACT", "ENCHANTMENT"],
             "schema_7_sacrifice_kinds": list(loader.SACRIFICE_KINDS),
+            "schema_8_static_recipients": list(loader.STATIC_RECIPIENTS),
+            "schema_8_group_operations": list(loader.GROUP_OPS),
+            "schema_8_group_filters": ["controller", "subtype", "excluded_keywords", "exclude_source"],
             "schema_7_scoped_targets": list(loader.SCOPED_TARGETS),
             "operation_targets": {op: sorted("UNTARGETED" if t is None else t for t in targets)
                                   for op, targets in sorted(loader.OPS.items())},
@@ -109,6 +112,14 @@ def demands(raw):
                     add("operation_target", op + "/" + target)
                 add("source_amount", command.get("source_amount"))
                 add("token", command.get("token"))
+                group = command.get("group")
+                if isinstance(group, dict):
+                    add("group_controller", group.get("controller"))
+                    add("group_subtype", group.get("subtype"))
+                    for keyword in array(group.get("excluded_keywords")):
+                        add("group_excluded_keyword", keyword)
+                    if group.get("exclude_source") is True:
+                        add("group", "EXCLUDE_SOURCE")
                 if command.get("adds_x") is True:
                     add("choice", "X")
         add("program_role", role)
@@ -121,6 +132,14 @@ def demands(raw):
             add(field, value)
     if raw.get("artifact") is True:
         add("flag", "ARTIFACT")
+    for modifier in array(raw.get("continuous")):
+        if isinstance(modifier, dict):
+            add("static_recipient", modifier.get("recipient"))
+            add("static_subtype", modifier.get("subtype"))
+            for keyword in array(modifier.get("required_keywords")):
+                add("static_required_keyword", keyword)
+            if "minimum_life" in modifier:
+                add("static_condition", "MINIMUM_LIFE")
     program(raw.get("program"), "spell")
     for row in array(raw.get("activations")):
         if isinstance(row, dict):

@@ -31,6 +31,9 @@ def make_rules():
         TokenKind=Enum("TokenKind", " ".join(loader.TOKEN_KINDS)),
         SacrificeKind=Enum("SacrificeKind", " ".join(loader.SACRIFICE_KINDS)),
         RecipientController=Enum("RecipientController", "ANY OWN OPPOSING"),
+        StaticRecipient=Enum("StaticRecipient", " ".join(loader.STATIC_RECIPIENTS)),
+        StaticModifier=lambda recipient, **kwargs: record(recipient=recipient, **kwargs),
+        CreatureGroup=lambda controller, **kwargs: record(controller=controller, **kwargs),
         Command=lambda op, **kwargs: record(op=op, **kwargs),
         Program=lambda key, commands, **kwargs: record(key=key, commands=commands, **kwargs),
         Mode=lambda label, program: record(label=label, program=program),
@@ -199,7 +202,8 @@ class IntegrationAuditTests(unittest.TestCase):
                 + "loader = SimpleNamespace(OPS=" + repr(loader.OPS)
                 + ", DEATH_TRIGGER_EVENTS=" + repr(loader.DEATH_TRIGGER_EVENTS)
                 + ", TOKEN_KINDS=" + repr(loader.TOKEN_KINDS)
-                + ", SACRIFICE_KINDS=" + repr(loader.SACRIFICE_KINDS) + ")\n"
+                + ", SACRIFICE_KINDS=" + repr(loader.SACRIFICE_KINDS)
+                + ", STATIC_RECIPIENTS=" + repr(loader.STATIC_RECIPIENTS) + ")\n"
                 + inspect.getsource(record) + "\n"
                 + inspect.getsource(make_rules) + "\n"
                 + "globals().update(vars(make_rules()))\n"
