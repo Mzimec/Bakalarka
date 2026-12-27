@@ -7,7 +7,8 @@ controller-scoped events and source counter/stat trigger effects. Schema 5 adds
 fixed token creation, tap costs and mandatory targeted entry triggers. Schema 6
 adds other-creature death events, ordered triggers and explicit subtype sacrifice costs.
 Schema 7 adds standalone artifacts/enchantments, controller-restricted targets and sacrifice kinds.
-Schema 8 adds static stat modifiers and explicit untargeted creature-group instructions. Dynamic recipes
+Schema 8 adds static stat modifiers and explicit untargeted creature-group instructions.
+Schema 9 also supports opt-in group and fixed creature-target characteristic filters. Dynamic recipes
 require an explicit entity-choice or rules-only staging policy.
 There is no rules-text interpretation or external import.
 The reference compiler and encoder generators remain responsible for their
@@ -136,18 +137,57 @@ def filter_keywords(value, where):
     return keywords
 
 
-def decode_group(raw, where, rules, enums):
-    fields = obj(raw, where, required=("controller",), optional=("subtype", "excluded_keywords", "exclude_source"))
+GROUP_BOUND_FIELDS = ("minimum_power", "maximum_power", "minimum_toughness", "maximum_toughness")
+GROUP_EXTENDED_FIELDS = ("required_keywords", *GROUP_BOUND_FIELDS)
+
+
+def decode_group(raw, where, rules, enums, *, version=8):
+    optional = ("subtype", "excluded_keywords", "exclude_source")
+    if version >= 9:
+        optional += GROUP_EXTENDED_FIELDS
+    fields = obj(raw, where, required=("controller",), optional=optional)
     controller = enum_value(rules.RecipientController, string(fields["controller"], where + ".controller").upper(),
                             where + ".controller")
     subtype = (enum_value(enums.CardSubtype, string(fields["subtype"], where + ".subtype").upper(), where + ".subtype")
                if "subtype" in fields else None)
+    if subtype is not None and subtype.name.startswith("CHOSEN_"):
+        fail(where + ".subtype", "dynamic subtype requires a binding, not a literal group filter")
     exclude_source = fields.get("exclude_source", False)
     if type(exclude_source) is not bool:
         fail(where + ".exclude_source", "expected boolean")
-    return rules.CreatureGroup(controller, subtype=subtype,
-        excluded_keywords=filter_keywords(fields.get("excluded_keywords", []), where + ".excluded_keywords"),
-        exclude_source=exclude_source)
+    excluded = filter_keywords(fields.get("excluded_keywords", []), where + ".excluded_keywords")
+    extended = {}
+    if "required_keywords" in fields:
+        required = filter_keywords(fields["required_keywords"], where + ".required_keywords")
+        if set(required).intersection(excluded):
+            fail(where + ".required_keywords", "overlaps excluded_keywords")
+        extended["required_keywords"] = required
+    for field in GROUP_BOUND_FIELDS:
+        if field in fields:
+            extended[field] = int_range(fields[field], where + "." + field, -32768, 32767)
+    for stat in ("power", "toughness"):
+        minimum, maximum = extended.get("minimum_" + stat), extended.get("maximum_" + stat)
+        if minimum is not None and maximum is not None and minimum > maximum:
+            fail(where, f"minimum_{stat} exceeds maximum_{stat}")
+    return rules.CreatureGroup(controller, subtype=subtype, excluded_keywords=excluded,
+        exclude_source=exclude_source, **extended)
+
+
+TARGET_FILTER_FIELDS = ("subtype", "excluded_keywords", *GROUP_EXTENDED_FIELDS)
+
+
+def decode_target_filter(raw, where, rules, enums):
+    fields = obj(raw, where, optional=TARGET_FILTER_FIELDS)
+    # Use the same literal validation as groups; controller/source restrictions
+    # are not allowed inside the target_filter object.
+    group = decode_group(dict(fields, controller="ANY"), where, rules, enums, version=9)
+    values = {field: getattr(group, field, None) for field in TARGET_FILTER_FIELDS}
+    for key in ("excluded_keywords", "required_keywords"):
+        values[key] = values[key] or ()
+    if not (values["subtype"] or values["excluded_keywords"] or values["required_keywords"]
+            or any(values[field] is not None for field in GROUP_BOUND_FIELDS)):
+        fail(where, "empty creature target filter")
+    return rules.CreatureTargetFilter(**values)
 
 
 def decode_static(raw, where, kind, rules, enums, version=8):
@@ -235,9 +275,9 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, enums=Non
             if not (power or toughness):
                 fail(where, "empty group stat adjustment")
             return rules.Command(rules.Op[op], amount=power, toughness=toughness,
-                duration=rules.Duration.UNTIL_CLEANUP, group=decode_group(fields["group"], where + ".group", rules, enums))
+                duration=rules.Duration.UNTIL_CLEANUP, group=decode_group(fields["group"], where + ".group", rules, enums, version=version))
         obj(fields, where, required=("op", "group"))
-        return rules.Command(rules.Op[op], group=decode_group(fields["group"], where + ".group", rules, enums))
+        return rules.Command(rules.Op[op], group=decode_group(fields["group"], where + ".group", rules, enums, version=version))
     if "group" in fields:
         fail(where, "group requires a group instruction")
     if "source_amount" in fields:
@@ -291,7 +331,8 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, enums=Non
 def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=False, allow_source_amount=False,
                    version=1, trigger_event=None, enums=None):
     fields = obj(raw, where, required=("commands",), optional=("target", "description")
-                 + (("target_relation",) if version >= 7 else ()))
+                 + (("target_relation",) if version >= 7 else ())
+                 + (("target_filter",) if version >= 9 else ()))
     target = fields.get("target")
     if target is not None:
         target = string(target, where + ".target").upper()
@@ -302,6 +343,8 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
         fail(where, "target_relation requires a creature/artifact/enchantment or player target")
     if role == "mode" and (relation != "ANY" or target == "PLAYER"):
         fail(where, "scoped/player-only targets are not supported in modal programs")
+    if "target_filter" in fields and (target != "CREATURE" or role == "mode"):
+        fail(where + ".target_filter", "requires a nonmodal battlefield creature target")
     commands = tuple(
         decode_command(row, f"{where}.commands[{index}]", target, rules, allow_x=allow_x,
                        allow_source_amount=allow_source_amount, version=version, enums=enums)
@@ -310,8 +353,9 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
     if not commands:
         fail(where + ".commands", "at least one command is required")
     op_names = tuple(command.op.name for command in commands)
-    if any(getattr(command, "adds_x", False) for command in commands) and (relation != "ANY" or target == "PLAYER"):
-        fail(where, "scoped/player-only targets are not supported in X programs")
+    if any(getattr(command, "adds_x", False) for command in commands) and (
+            relation != "ANY" or target == "PLAYER" or "target_filter" in fields):
+        fail(where, "scoped/player-only or filtered targets are not supported in X programs")
     if "COUNTER" in op_names and (role != "spell" or op_names != ("COUNTER",)):
         fail(where, "counter requires a single spell instruction")
     if role == "mode" and any(op in GROUP_OPS for op in op_names):
@@ -344,6 +388,8 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
     options = {"slot": key + "_target"} if role == "mode" else {}
     if relation != "ANY":
         options["target_relation"] = enum_value(rules.RecipientController, relation, where + ".target_relation")
+    if "target_filter" in fields:
+        options["target_filter"] = decode_target_filter(fields["target_filter"], where + ".target_filter", rules, enums)
     return rules.Program(
         key, commands, target=enum_value(rules.Target, target, where + ".target") if target else None,
         description=string(fields.get("description", ""), where + ".description", allow_empty=True),

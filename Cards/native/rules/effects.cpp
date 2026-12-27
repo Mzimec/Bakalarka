@@ -1333,12 +1333,15 @@ void PriorityPosition::change_life(Word who, Word amount) {
 
 PriorityPosition::Mask PriorityPosition::matching_creatures(Word who, int b, CreatureFilter filter) const noexcept {
     Mask result = creatures_in_block(b) & controller_mask(who, b) & mask(layout.zone(Zone::battlefield) + b);
-    if (filter.subtype == Subtype::none && !filter.excluded_keywords) return result;
+    const bool checks_keywords = filter.required_keywords || filter.excluded_keywords;
+    const bool checks_power = filter.filters_power(), checks_toughness = filter.filters_toughness();
+    if (filter.subtype == Subtype::none && !checks_keywords && !checks_power && !checks_toughness) return result;
     for (Mask remaining = result; remaining; remaining &= remaining - 1) {
         const Word card = b * block_bits + std::countr_zero(remaining);
-        const auto& def = definition(card);
-        if ((filter.subtype != Subtype::none && !def.has_subtype(filter.subtype))
-                || (keywords(card) & filter.excluded_keywords)) result &= ~bit(card);
+        if ((filter.subtype != Subtype::none && !definition(card).has_subtype(filter.subtype))
+                || (checks_keywords && !filter.matches_keywords(keywords(card)))
+                || (checks_power && !filter.matches_power(power(card)))
+                || (checks_toughness && !filter.matches_toughness(toughness(card)))) result &= ~bit(card);
     }
     return result;
 }
@@ -1383,11 +1386,20 @@ void PriorityPosition::resolve_creature_group(Word source, Word subject, const C
     const DamageContext context{DamageOrigin::noncombat, controller};
     const bool shared = command.op == Op::damage_group && fields[player_replacement_count] && has_shared_damage(context);
     DamageBatch batch(source);
+    // Membership is determined before mutations, even across bitset blocks or controllers.
+    // In particular a live characteristic filter must not observe its own group adjustment.
+    std::array<Masks, 2> membership{};
+    for (Word remaining = players; remaining; remaining &= remaining - 1) {
+        const auto who = std::countr_zero(static_cast<unsigned>(remaining));
+        for (int b = 0; b < layout.blocks; ++b) {
+            membership[who][b] = matching_creatures(who, b, group.members);
+            if (group.declared_attackers_only) membership[who][b] &= mask(layout.declared_attackers + b);
+        }
+    }
     for (; players; players &= players - 1) {
         const auto who = std::countr_zero(static_cast<unsigned>(players));
         for (int b = 0; b < layout.blocks; ++b) {
-            Mask selected = matching_creatures(who, b, group.members);
-            if (group.declared_attackers_only) selected &= mask(layout.declared_attackers + b);
+            Mask selected = membership[who][b];
             for (; selected; selected &= selected - 1) {
                 const Word card = b * block_bits + std::countr_zero(selected);
                 if (group.exclude_source && card == source) continue;

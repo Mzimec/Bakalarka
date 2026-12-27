@@ -43,7 +43,9 @@ def vocabulary(rules, enums, compiler, native):
             "schema_9_mana_colors": list(loader.COLOR_NAMES.values()),
             "schema_8_group_operations": list(loader.GROUP_OPS),
             "schema_8_group_filters": ["controller", "subtype", "excluded_keywords", "exclude_source"],
+            "schema_9_group_filters": list(loader.GROUP_EXTENDED_FIELDS),
             "schema_7_scoped_targets": list(loader.SCOPED_TARGETS),
+            "schema_9_creature_target_filters": list(loader.TARGET_FILTER_FIELDS),
             "operation_targets": {op: sorted("UNTARGETED" if t is None else t for t in targets)
                                   for op, targets in sorted(loader.OPS.items())},
             "trigger_events": list(loader.DEATH_TRIGGER_EVENTS),
@@ -106,6 +108,16 @@ def demands(raw):
             target = "UNTARGETED"
         add("target", target)
         add("target_relation", value.get("target_relation"))
+        target_filter = value.get("target_filter")
+        if isinstance(target_filter, dict):
+            add("target_filter_subtype", target_filter.get("subtype"))
+            for keyword in array(target_filter.get("required_keywords")):
+                add("target_filter_required_keyword", keyword)
+            for keyword in array(target_filter.get("excluded_keywords")):
+                add("target_filter_excluded_keyword", keyword)
+            for field in loader.GROUP_BOUND_FIELDS:
+                if field in target_filter:
+                    add("target_filter_bound", field)
         for command in array(value.get("commands")):
             if isinstance(command, dict):
                 add("operation", command.get("op"))
@@ -120,6 +132,11 @@ def demands(raw):
                     add("group_subtype", group.get("subtype"))
                     for keyword in array(group.get("excluded_keywords")):
                         add("group_excluded_keyword", keyword)
+                    for keyword in array(group.get("required_keywords")):
+                        add("group_required_keyword", keyword)
+                    for field in loader.GROUP_BOUND_FIELDS:
+                        if field in group:
+                            add("group_bound", field)
                     if group.get("exclude_source") is True:
                         add("group", "EXCLUDE_SOURCE")
                 if command.get("adds_x") is True:

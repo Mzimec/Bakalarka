@@ -12,6 +12,7 @@
 #include "priority.hpp"
 
 #include <array>
+#include <limits>
 #include <span>
 #include <string_view>
 
@@ -27,6 +28,7 @@ constexpr unsigned zone_bit(Zone zone) noexcept { return 1U << static_cast<unsig
 inline constexpr unsigned hand_zone = zone_bit(Zone::hand);
 inline constexpr unsigned battlefield_zone = zone_bit(Zone::battlefield);
 inline constexpr std::array permission_zones{Zone::hand, Zone::graveyard, Zone::exile};
+struct CreatureFilter;
 /*!
  * @brief Definition-level match for one legal target.
  * Expresses the object type, zone and relationship to the actor.
@@ -36,13 +38,16 @@ inline constexpr std::array permission_zones{Zone::hand, Zone::graveyard, Zone::
  */
 struct TargetSpec {
     constexpr TargetSpec(Target type = Target::none, Relation relation = Relation::any,
-                         std::int8_t maximum_power = -1, bool blocking_or_blocked = false, Zone zone = Zone::battlefield)
-        : type(type), relation(relation), maximum_power(maximum_power), blocking_or_blocked(blocking_or_blocked), zone(zone) {}
+                         std::int8_t maximum_power = -1, bool blocking_or_blocked = false,
+                         Zone zone = Zone::battlefield, const CreatureFilter* creature_filter = nullptr)
+        : type(type), relation(relation), maximum_power(maximum_power), blocking_or_blocked(blocking_or_blocked),
+          zone(zone), creature_filter(creature_filter) {}
     Target type;
     Relation relation;
     std::int8_t maximum_power;
     bool blocking_or_blocked;
     Zone zone;
+    const CreatureFilter* creature_filter; // Immutable definition metadata; null for legacy targets.
 };
 enum Keyword : std::uint16_t {
     flying = 1, reach = 2, vigilance = 4, haste = 8, first_strike = 16, double_strike = 32, deathtouch = 64,
@@ -214,6 +219,29 @@ constexpr bool reads_library(Op op) { return op == Op::draw || op == Op::scry ||
 struct CreatureFilter {
     Subtype subtype = Subtype::none;
     std::uint16_t excluded_keywords = 0;
+    std::uint16_t required_keywords = 0;
+    static constexpr int unbounded_min = std::numeric_limits<int>::min();
+    static constexpr int unbounded_max = std::numeric_limits<int>::max();
+    int minimum_power = unbounded_min;
+    int maximum_power = unbounded_max;
+    int minimum_toughness = unbounded_min;
+    int maximum_toughness = unbounded_max;
+
+    constexpr bool filters_power() const {
+        return minimum_power != unbounded_min || maximum_power != unbounded_max;
+    }
+    constexpr bool filters_toughness() const {
+        return minimum_toughness != unbounded_min || maximum_toughness != unbounded_max;
+    }
+    constexpr bool matches_keywords(unsigned value) const {
+        return (value & required_keywords) == required_keywords && !(value & excluded_keywords);
+    }
+    constexpr bool matches_power(int value) const {
+        return minimum_power <= value && value <= maximum_power;
+    }
+    constexpr bool matches_toughness(int value) const {
+        return minimum_toughness <= value && value <= maximum_toughness;
+    }
 };
 
 /*!

@@ -106,6 +106,12 @@ if(BUILD_TESTING)
         target_link_options(cards_priority_test PRIVATE /STACK:33554432)
     endif()
     add_test(NAME cards_priority_test COMMAND cards_priority_test)
+    # Compile an internal regression hook only in test builds, so the existing
+    # DLL and model interfaces need no changes and the core compiles only once.
+    target_sources(cards_priority PRIVATE checks/group_filter_test.cpp)
+    add_executable(cards_group_filter_test checks/group_filter_test_main.cpp)
+    target_link_libraries(cards_group_filter_test PRIVATE cards_priority)
+    add_test(NAME cards_group_filter_test COMMAND cards_group_filter_test)
     add_test(NAME cards_native_demo COMMAND cards_native --auto)
     add_executable(cards_console_test checks/console_test.cpp)
     target_link_libraries(cards_console_test PRIVATE cards_console)

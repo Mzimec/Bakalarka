@@ -564,6 +564,7 @@ struct PriorityPosition {
         return valid_card(card) ? definition_id(card) : 0;
     }
     friend struct ModularPolicy;
+    friend struct GroupFilterRegressionAccess; // Internal regression fixture; no exported API.
     friend struct cards::detail::InformationView;
     friend class cards::detail::CombatOrdering;
     friend struct cards::detail::PooledEncoder;
@@ -1815,6 +1816,7 @@ private:
 
     bool valid_target(cards::TargetSpec spec, Word target, Word actor) const noexcept {
         using namespace cards;
+        if (spec.creature_filter && (spec.type != Target::creature || spec.zone != Zone::battlefield)) return false;
         switch (spec.type) {
         case Target::none: return target == no_target;
         case Target::player: return eligible_player_target(spec, target, actor);
@@ -1848,7 +1850,15 @@ private:
         return (spec.relation != cards::Relation::own || own) && (spec.relation != cards::Relation::opposing || !own)
             && (spec.zone != Zone::battlefield || own || !(keywords(target) & cards::hexproof))
             && (spec.maximum_power < 0 || power(target) <= spec.maximum_power)
-            && (!spec.blocking_or_blocked || has_bit(layout.blocked, target) || has_bit(layout.blockers, target));
+            && (!spec.blocking_or_blocked || has_bit(layout.blocked, target) || has_bit(layout.blockers, target))
+            && (!spec.creature_filter || matches_target_creature_filter(*spec.creature_filter, target));
+    }
+
+    bool matches_target_creature_filter(const cards::CreatureFilter& filter, Word target) const noexcept {
+        return (filter.subtype == cards::Subtype::none || definition(target).has_subtype(filter.subtype))
+            && (!(filter.required_keywords || filter.excluded_keywords) || filter.matches_keywords(keywords(target)))
+            && (!filter.filters_power() || filter.matches_power(power(target)))
+            && (!filter.filters_toughness() || filter.matches_toughness(toughness(target)));
     }
 
     /*!
@@ -1858,6 +1868,7 @@ private:
     void for_each_target(cards::TargetSpec spec, Word actor, Consumer consume) const {
         using namespace cards::detail;
         using cards::Target;
+        if (spec.creature_filter && (spec.type != Target::creature || spec.zone != Zone::battlefield)) return;
         if (spec.type == Target::none) {
             consume(no_target);
             return;
