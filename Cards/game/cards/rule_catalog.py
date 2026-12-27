@@ -17,6 +17,7 @@ class Target(Enum):
     ENCHANTMENT = auto()
     GRAVEYARD_CARD = auto()
     BATTLEFIELD_PERMANENT = auto()
+    PLAYER = auto()
 
 
 class Op(Enum):
@@ -197,6 +198,7 @@ class Program:
     description: str = ""
     target_range: tuple[int, int] | None = None
     target_maximum_is_x: bool = False
+    target_relation: RecipientController = RecipientController.ANY
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,12 +208,19 @@ class Mode:
     condition: Predicate | None = None
 
 
+class SacrificeKind(Enum):
+    CREATURE = auto()
+    OTHER_CREATURE = auto()
+    SELF = auto()
+
+
 @dataclass(frozen=True, slots=True)
 class Activation:
     mana: str
     program: Program
     tap: bool = False
     sacrifice_subtype: CardSubtype | None = None
+    sacrifice_kind: SacrificeKind | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -226,6 +226,17 @@ class CardSemanticEncoder:
         from game.target.target_spec import QueryTargetSpec, PlayerQueryTargetSpec, SelfSpec
         from game.game_actions.control_effects import SpellTargetSpec
         from game.cards.starter_cards import AnyTargetSpec,PredicateTargetSpec
+        from game.cards.control_cards import SacrificeKindSpec, ScopedTargetSpec
+        from game.cards.rule_catalog import RecipientController, SacrificeKind, Target
+        if type(spec) is ScopedTargetSpec:
+            attrs = {"controlled_only": spec.relation is RecipientController.OWN,
+                     "opposing_only": spec.relation is RecipientController.OPPOSING}
+            if spec.target is Target.PLAYER:
+                return node('player_target', **attrs)
+            return node('card_target', (self.query(spec.printed_query()),), **attrs)
+        if type(spec) is SacrificeKindSpec:
+            return node('card_target', (self.query(spec.printed_query()),), controlled_only=True,
+                        source_only=spec.kind is SacrificeKind.SELF, another=spec.kind is SacrificeKind.OTHER_CREATURE)
         if type(spec) is AnyTargetSpec:
             return node('any_damage_target', (node('types',value='CREATURE'),node('types',value='PLANESWALKER')),
                         includes_players=True)

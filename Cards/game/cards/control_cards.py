@@ -9,11 +9,11 @@ from immutabledict import immutabledict
 
 from game.cards.rule_catalog import (
     CharacteristicLayer, Comparison, Duration, Event, Op, PredicateField, PredicateOp, RULE_CARDS,
-    RecipientController, SourceCharacteristic, Target, TokenKind,
+    RecipientController, SourceCharacteristic, Target, TokenKind, SacrificeKind,
 )
 from game.cards.starter_cards import (
     DamageTargetEffect, DestroyEffect, DrawCardsEffect, TemporaryModifierEffect, TemporaryModifierOperation,
-    _activated_ability, _creature, _slot, _spell, _trigger, _effect_subdef,
+    _activated_ability, _creature, _slot, _spell, _trigger, _effect_subdef, _cast_ability,
     AttackCondition, LifeGainCondition, OneOrMoreAttackCondition, PutCounterEffect,
     BlockedCondition, CreateTokensEffect, RED_GOBLIN, WHITE_CAT, WHITE_SPIRIT,
 )
@@ -27,6 +27,7 @@ from game.game_actions.data_structs.action_node import EffectActionNode, Immutab
 from game.game_actions.data_structs.effect import Effect
 from game.game_actions.life_effects import GainLifeOperation
 from game.game_actions.triggers.trigger_condition import DiesCondition, EntersBattlefieldCondition, StepCondition, OpposingCreatureDiesCondition
+from game.game_state import CardDefinition
 from game.game_state.layers import SwitchPowerToughness, lose_all_abilities_modifiers
 from game.game_state.modifier import (
     AddIntModifier, AddSetModifier, DynamicTargetingStrategy, MultiplyIntModifier, RemoveSetModifier, SetModifier,
@@ -47,8 +48,32 @@ _TARGET_TYPES = {
 }
 
 
+@dataclass(frozen=True)
+class ScopedTargetSpec(TargetSpec):
+    target: Target
+    relation: RecipientController
+
+    def printed_query(self):
+        return EqQuery(IK_ZONE, ZoneType.BATTLEFIELD) & EqQuery(IK_TYPE, _TARGET_TYPES[self.target])
+
+    def generate_candidates(self, source, controller, state, reserved=None):
+        def permitted(candidate_controller):
+            return (self.relation is RecipientController.ANY
+                    or (candidate_controller is controller) == (self.relation is RecipientController.OWN))
+
+        candidates = state.active_players if self.target is Target.PLAYER else state.query_cards(self.printed_query())
+        for candidate in candidates:
+            who = candidate if self.target is Target.PLAYER else candidate.get_controller(state)
+            if permitted(who) and (not reserved or candidate not in reserved):
+                yield candidate
+
+
 def _target_slot(program):
     target = program.target
+    if target is Target.PLAYER or program.target_relation is not RecipientController.ANY:
+        if target is not Target.PLAYER and target not in _TARGET_TYPES:
+            raise ValueError("unsupported controller-restricted target")
+        return _slot(program.slot, ScopedTargetSpec(target, program.target_relation))
     if target is Target.ANY_DAMAGEABLE:
         return _slot(program.slot)
     if target is Target.SPELL:
@@ -394,6 +419,24 @@ class SacrificeCreatureSpec(TargetSpec):
                 yield card
 
 
+@dataclass(frozen=True)
+class SacrificeKindSpec(TargetSpec):
+    kind: SacrificeKind
+
+    def printed_query(self):
+        query = EqQuery(IK_ZONE, ZoneType.BATTLEFIELD)
+        return query if self.kind is SacrificeKind.SELF else query & EqQuery(IK_TYPE, CardType.CREATURE)
+
+    def generate_candidates(self, source, controller, state, reserved=None):
+        for card in state.query_cards(self.printed_query() & EqQuery(IK_CONTROLLER, controller)):
+            if self.kind is SacrificeKind.SELF and card is not source:
+                continue
+            if self.kind is SacrificeKind.OTHER_CREATURE and card is source:
+                continue
+            if not reserved or card not in reserved:
+                yield card
+
+
 def _build_activation(activation):
     effect, slots = _program(activation.program)
     key = activation.program.key
@@ -402,10 +445,12 @@ def _build_activation(activation):
         key, mana_cost=mana, cost_effects=(TapSourceEffect(key + ":tap"),) if activation.tap else (),
         action_effects=(effect,), slots=slots,
     )
-    if activation.sacrifice_subtype is not None:
-        if activation.tap:
-            raise ValueError("combined tap and sacrifice costs are not supported")
-        cost_slot = _slot("sacrifice", SacrificeCreatureSpec(activation.sacrifice_subtype))
+    if activation.sacrifice_subtype is not None or activation.sacrifice_kind is not None:
+        if activation.tap or (activation.sacrifice_subtype is not None and activation.sacrifice_kind is not None):
+            raise ValueError("unsupported combined sacrifice cost")
+        spec = (SacrificeCreatureSpec(activation.sacrifice_subtype) if activation.sacrifice_subtype is not None
+                else SacrificeKindSpec(activation.sacrifice_kind))
+        cost_slot = _slot("sacrifice", spec)
         cost = _effect_subdef((SacrificeEffect(key + ":sacrifice"),), slots=(cost_slot,), mana_cost=mana)
         ability = replace(ability, cost_subdefs=(cost,))
     return ability
@@ -413,7 +458,7 @@ def _build_activation(activation):
 
 def _build_card(rule):
     try:
-        if rule.kind is CardType.CREATURE:
+        if rule.kind in (CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT):
             activations = []
             for activation in rule.activations:
                 activations.append(_build_activation(activation))
@@ -422,10 +467,18 @@ def _build_card(rule):
                 condition = _trigger_condition(trigger.event)
                 effect, slots = _program(trigger.program)
                 triggers.append(_trigger(trigger.program.key, condition, (effect,), slots))
-            card = _creature(
-                rule.name, rule.mana, rule.subtypes, rule.power, rule.toughness,
-                keywords=rule.keywords, abilities=activations, triggers=triggers, color=rule.color, oracle_text=rule.oracle,
-            )
+            if rule.kind is CardType.CREATURE:
+                card = _creature(
+                    rule.name, rule.mana, rule.subtypes, rule.power, rule.toughness,
+                    keywords=rule.keywords, abilities=activations, triggers=triggers,
+                    color=rule.color, oracle_text=rule.oracle,
+                )
+            else:
+                card = CardDefinition(name=rule.name, mana_cost=rule.mana,
+                    colors=frozenset(rule.printed_colors), color_identity=frozenset(rule.printed_colors),
+                    types=frozenset({rule.kind}), keywords=frozenset(rule.keywords),
+                    abilities=frozenset({_cast_ability(rule.name, rule.mana, permanent=True), *activations}),
+                    triggers=frozenset(triggers), oracle_text=rule.oracle)
         elif rule.kind in (CardType.INSTANT, CardType.SORCERY):
             programs = tuple(_program(mode.program) for mode in rule.modes) if rule.modes else (_program(rule.program),)
             effects = tuple(effect for effect, _ in programs)

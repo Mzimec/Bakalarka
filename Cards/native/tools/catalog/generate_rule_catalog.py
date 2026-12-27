@@ -7,7 +7,7 @@ import re
 
 from native import generated_catalog_dir
 from game.cards.rule_catalog import (
-    APPENDED_RULE_CARDS, RULE_CARDS, CharacteristicLayer, Duration, Event, Op, PredicateOp, Target, TokenKind,
+    APPENDED_RULE_CARDS, RULE_CARDS, CharacteristicLayer, Duration, Event, Op, PredicateOp, Target, TokenKind, RecipientController, SacrificeKind,
 )
 from game.enums import CardSubtype, CardType, ManaType, ZoneType
 from game.mana.mana_value import ALL_MANA, ImmutableManaValue, VariableSymbol
@@ -24,6 +24,7 @@ TARGETS = {
     Target.ENCHANTMENT: "Target::enchantment",
     Target.GRAVEYARD_CARD: "TargetSpec{Target::card, Relation::any, -1, false, Zone::graveyard}",
     Target.BATTLEFIELD_PERMANENT: "Target::card",
+    Target.PLAYER: "Target::player",
 }
 KEYWORDS = {name.replace("_", " "): name for name in (
     "flying", "reach", "vigilance", "haste", "first_strike", "double_strike", "deathtouch",
@@ -179,6 +180,17 @@ def layer_literal(step, name, output):
     return f"{{.op = Op::apply_layers, .layers = &{name}}}"
 
 
+def target_literal(program):
+    target = program.target
+    if target not in TARGETS:
+        raise ValueError(f"unsupported target {target!r}")
+    if program.target_relation is RecipientController.ANY:
+        return TARGETS[target]
+    if target not in (Target.CREATURE, Target.ARTIFACT, Target.ENCHANTMENT, Target.PLAYER):
+        raise ValueError("controller restriction requires a battlefield creature/artifact/enchantment or player target")
+    return f"TargetSpec{{{TARGETS[target]}, Relation::{program.target_relation.name.lower()}}}"
+
+
 def command_literal(step, target):
     if step.adds_x and step.op is not Op.DAMAGE:
         raise ValueError("X is supported only for damage instructions")
@@ -189,7 +201,7 @@ def command_literal(step, target):
     if step.token is not None and step.op is not Op.CREATE_TOKENS:
         raise ValueError("token identity requires CREATE_TOKENS")
     match step.op:
-        case Op.DAMAGE if target in (Target.ANY_DAMAGEABLE, Target.CREATURE) and step.amount >= 0:
+        case Op.DAMAGE if target in (Target.ANY_DAMAGEABLE, Target.CREATURE, Target.PLAYER) and step.amount >= 0:
             return f"{{Op::damage, {step.amount}}}"
         case Op.ADJUST_STATS if target in (None, Target.CREATURE) and step.duration is Duration.UNTIL_CLEANUP:
             name = "modify_self" if target is None else "modify_target"
@@ -217,8 +229,7 @@ def command_literal(step, target):
 def program_literals(program, output, name, *, reads_source_facts=False):
     if program is None or not program.commands:
         raise ValueError("missing spell or ability program")
-    if program.target not in TARGETS:
-        raise ValueError(f"unsupported target {program.target!r}")
+    target_literal(program)
     try:
         result = []
         for index, command in enumerate(program.commands):
@@ -282,6 +293,19 @@ def _compile_card(rule):
         if rule.program or rule.modes or rule.kicker or not 0 <= rule.power <= 255 or not 0 < rule.toughness <= 255:
             raise ValueError("unsupported creature cast instructions or stats")
         fields.update(effect="Effect::creature", power=rule.power, toughness=rule.toughness)
+    elif rule.kind in (CardType.ARTIFACT, CardType.ENCHANTMENT):
+        if (rule.program or rule.modes or rule.kicker or rule.power or rule.toughness or rule.subtypes
+                or rule.artifact or face.per_x or face.life or len(forms) != 1
+                or any(keyword != "can't be countered" for keyword in rule.keywords)):
+            raise ValueError("unsupported standalone artifact/enchantment properties")
+        if any(t.event in (Event.SELF_DIES, Event.ATTACKS, Event.BECOMES_BLOCKED) for t in rule.triggers):
+            raise ValueError("creature-only event on a noncreature permanent")
+        programs = [a.program for a in rule.activations] + [t.program for t in rule.triggers]
+        if any(p.target is None and any(c.op in (Op.ADJUST_STATS, Op.PLUS_COUNTER) for c in p.commands)
+               for p in programs):
+            raise ValueError("creature-only source effect on a noncreature permanent")
+        fields["effect"] = "Effect::permanent"
+        fields["artifact" if rule.kind is CardType.ARTIFACT else "non_aura_enchantment"] = "true"
     elif rule.kind in (CardType.INSTANT, CardType.SORCERY):
         programs = [rule.program] if rule.program is not None else []
         programs.extend(mode.program for mode in rule.modes)
@@ -309,7 +333,7 @@ def _compile_card(rule):
                 commands = program_literals(program, output, name)
                 output.append(f"inline constexpr Command {name}[]{braces(commands)};")
                 condition = predicate_literal(mode.condition, f"{name}_available", output, allow_target=False)
-                fields_for_mode = (dumps(mode.label), braces((TARGETS[program.target],)), name)
+                fields_for_mode = (dumps(mode.label), braces((target_literal(program),)), name)
                 rows.append(braces(fields_for_mode if condition == "nullptr" else (*fields_for_mode, condition)))
             output.append(f"inline constexpr SpellMode {rule.id}_modes[]{braces(rows)};")
             fields.update(effect="Effect::modal", modes=f"{rule.id}_modes")
@@ -351,7 +375,7 @@ def _compile_card(rule):
                     name = f"{rule.id}_commands"
                     output.append(f"inline constexpr Command {name}[]{braces(commands)};")
                     fields.update(effect="Effect::program", spell_commands=name)
-            fields["target"] = TARGETS[program.target]
+            fields["target"] = target_literal(program)
         if rule.kind is CardType.INSTANT:
             fields["instant"] = "true"
     else:
@@ -371,9 +395,11 @@ def _compile_card(rule):
             options = mana_forms(activation.mana, color)
             row = [f".cost = {options[0].initializer(color)}", f".command = {commands[0]}"]
             if program.target is not None:
-                row.append(f".target = {TARGETS[program.target]}")
+                row.append(f".target = {target_literal(program)}")
             if activation.tap:
                 row.append(".tap = true")
+            if activation.sacrifice_kind is not None and activation.sacrifice_subtype is not None:
+                raise ValueError("choose a sacrifice kind or a subtype, not both")
             if activation.sacrifice_subtype is not None:
                 if activation.tap or activation.sacrifice_subtype not in SUBTYPES:
                     raise ValueError("unsupported or combined sacrifice cost")
@@ -386,6 +412,10 @@ def _compile_card(rule):
                 if not options[0].per_x:
                     raise ValueError(f"activation {program.key!r} uses X with a fixed cost")
                 row.append(".add_x_to_command = true")
+            if activation.sacrifice_kind is not None:
+                if activation.tap or not isinstance(activation.sacrifice_kind, SacrificeKind):
+                    raise ValueError("unsupported sacrifice kind")
+                row.append(f".sacrifice_kind = SacrificeKind::{activation.sacrifice_kind.name.lower()}")
             rows.append(braces(row))
         output.append(f"inline constexpr Activation {rule.id}_abilities[]{braces(rows)};")
         fields["activations"] = f"{rule.id}_abilities"
@@ -414,7 +444,7 @@ def _compile_card(rule):
                                                       reads_source_facts=trigger.event is Event.SELF_DIES)
             event = f"Event::{trigger.event.name.lower()}"
             if program.target is not None:
-                rows.append(braces((f".event = {event}", f".command = {command}", f".target = {TARGETS[program.target]}")))
+                rows.append(braces((f".event = {event}", f".command = {command}", f".target = {target_literal(program)}")))
             elif continuation:
                 output.append(f"inline constexpr Command {key}_steps[]{braces(continuation)};")
                 rows.append(braces((f".event = {event}", f".command = {command}", f".continuation = {key}_steps")))
@@ -466,7 +496,7 @@ def _compile_card(rule):
     order = (
         "color", "colored_cost", "generic_cost", "effect", "target", "power", "toughness", "instant",
         "keywords", "triggers", "activations", "spell_commands", "immediate", "uncounterable", "subtype", "extra_mana",
-        "artifact", "payments", "add_x_to_immediate", "modes", "cast_zones", "additional_subtypes", "mode_combinations",
+        "artifact", "payments", "add_x_to_immediate", "modes", "non_aura_enchantment", "cast_zones", "additional_subtypes", "mode_combinations",
         "minimum_targets", "maximum_targets", "target_maximum_is_x",
     )
     lines = [f"    .{key} = {fields[key]}," for key in order if key in fields and fields[key] != 0]
