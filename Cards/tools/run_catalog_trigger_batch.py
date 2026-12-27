@@ -10,7 +10,7 @@ import sys
 
 from build_catalogs import read_catalogs, feature_width_contract
 from catalog_manifest import identity_rows, extend_manifest, verify_manifest, json_file
-from run_catalog_capacity_probe import width_contract, previous_coverage
+from run_catalog_capacity_probe import width_contract, previous_coverage, lookup_library, check_models
 
 PRIOR_BATCHES = ("core_lab_01", "core_lab_02", "core_lab_03")
 NEW_BATCH = "event_lab_01"
@@ -30,6 +30,7 @@ class BatchPlan:
     expected_cases: int
     previous_manifest: str
     require_subtype_parity: bool = False
+    require_model_compatibility: bool = False
 
 
 C18_PLAN = BatchPlan("C18", PRIOR_BATCHES, NEW_BATCH, PRIOR_COUNT, EXPECTED_COUNT,
@@ -119,6 +120,12 @@ def main(plan=C18_PLAN):
                 or feature_width_contract(staged["entity_catalog.inc"]) != feature_width_contract(current["entity_catalog.inc"])):
             raise ValueError("entity feature dimensions changed")
         report["model_dimensions_unchanged"] = True
+        if plan.require_model_compatibility:
+            contract = width_contract(native, generated)
+            library = lookup_library(output / "batch/stage/validation/build")
+            report["model_compatibility"] = check_models(library, output, contract, len(expected), expected[-1]["name"])
+            if not report["model_compatibility"]["passed"]:
+                raise ValueError("semantic/identity model compatibility failed")
         coverage = previous_coverage(before, previous, batch)
         report["previous_case_coverage"] = coverage
         report["runtime_case_count"] = len(batch["semantic_cases"]["cases"])

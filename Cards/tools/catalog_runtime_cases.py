@@ -56,18 +56,23 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                 raise ValueError("runtime cases require 1–64 slots")
             slots, libraries = [], [[], []]
             for i, raw_card in enumerate(rows):
-                card = obj(raw_card, "slot", required=("id", "zone"), optional=("owner",))
+                card = obj(raw_card, "slot", required=("id", "zone"), optional=("owner", "tapped", "controlled_since"))
                 card_id = string(card["id"], "slot.id")
                 if card_id not in lookup:
                     raise ValueError(f"unknown staged card ID: {card_id}")
                 zone = enum(card["zone"], ZONES, "slot.zone")
                 owner = scalar(card.get("owner", 0), "slot.owner", 0, 1)
+                if ("tapped" in card or "controlled_since" in card) and zone != "battlefield":
+                    raise ValueError("tapped/controlled_since require battlefield")
+                if type(card.get("tapped", False)) is not bool:
+                    raise ValueError("slot.tapped must be boolean")
+                scalar(card.get("controlled_since", 0), "slot.controlled_since", 0, 2)
                 slots.append((card_id, zone, owner))
                 if zone == "library":
                     libraries[owner].append(i)
             links = {a: b for library in libraries for a, b in zip(library, library[1:])}
             lines = [f"void test_{key}() {{", "    auto root = base();", f"    root.card_count = {len(slots)};"]
-            initial = obj(case.get("initial", {}), "initial", optional=("phase", "active", "priority"))
+            initial = obj(case.get("initial", {}), "initial", optional=("phase", "active", "priority", "offer_mana"))
             phase = enum(initial.get("phase", "precombat_main"), INITIAL_PHASES, "initial.phase")
             active = scalar(initial.get("active", 0), "initial.active", 0, 1)
             priority = scalar(initial.get("priority", active), "initial.priority", 0, 1)
@@ -75,13 +80,19 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                 lines += [f"    root.phase = static_cast<int>(Phase::{phase});",
                           f"    root.main_phase = {int(phase in ('precombat_main', 'postcombat_main'))};",
                           f"    root.active = {active}; root.priority = {priority};"]
+            if type(initial.get("offer_mana", False)) is not bool:
+                raise ValueError("initial.offer_mana must be boolean")
+            if initial.get("offer_mana"):
+                lines.append("    root.menu_flags |= MenuFlag::offer_mana;")
             for owner, library in enumerate(libraries):
                 if library:
                     lines.append(f"    root.library_top[{owner}] = {library[0]};")
             for i, (card_id, zone, owner) in enumerate(slots):
                 nxt = links.get(i, "no_target")
                 lines.append(f"    root.cards[{i}] = {{{lookup[card_id]}, {owner}, static_cast<int>(Zone::{zone}), "
-                             f"0, 1, 0, no_target, {nxt}}};")
+                             f"{int(rows[i].get('tapped', False))}, 1, 0, no_target, {nxt}}};")
+                if "controlled_since" in rows[i]:
+                    lines.append(f"    root.cards[{i}].controlled_since = {rows[i]['controlled_since']};")
             seen_mana = set()
             for item in sequence(case.get("mana", []), "mana"):
                 mana = obj(item, "mana", required=("color", "amount"), optional=("player",))
@@ -96,12 +107,12 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                       f'    require(static_cast<bool>(position), "{key}: root");',
                       "    const auto initial_hash = cards_priority_hash(position.get());"]
             steps = sequence(case["actions"], "actions")
-            if not 1 <= len(steps) <= 128:
-                raise ValueError("runtime cases require 1–128 actions")
+            if len(steps) > 128:
+                raise ValueError("runtime cases allow at most 128 actions")
             sources = set()
             for index, raw_action in enumerate(steps):
                 action = obj(raw_action, "action", required=("kind",),
-                             optional=("source", "target_slot", "target_player", "payment", "x", "mode", "pending_index", "cost_slot"))
+                             optional=("source", "target_slot", "target_player", "payment", "x", "mode", "pending_index", "cost_slot", "activation_index"))
                 kind = enum(action["kind"], {"cast", "activate", "pass", "attack",
                                              "skip_combat_card", "order_trigger", "target_trigger", "block"}, "action.kind")
                 if kind == "pass":
@@ -149,14 +160,19 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                     mode = scalar(action.get("mode", 0), "mode", 0, 8)
                     if kind == "activate" and any(field in action for field in ("payment", "x", "mode")):
                         raise ValueError("only default activation key is supported")
-                    ability = f"cards::cast_key({mode}, cards::payment_key({payment}, {x}))" if kind == "cast" else "0"
+                    if "activation_index" in action and kind != "activate":
+                        raise ValueError("activation_index only applies to activate")
+                    activation = scalar(action.get("activation_index", 0), "activation_index", 0, 4)
+                    ability = (f"cards::cast_key({mode}, cards::payment_key({payment}, {x}))" if kind == "cast"
+                               else f"cards::activation_key({activation}, 0)")
                     cost = scalar(action["cost_slot"], "cost_slot", 0, len(slots)-1) if "cost_slot" in action else "no_target"
                     code = f"{{static_cast<int>(ActionKind::{kind}), {source}, {target}, {ability}, no_target, {cost}}}"
                     sources.add(slots[source][0])
                 lines.append(f'    apply(position.get(), {code}, "{key}: action {index}");')
             expected = obj(case["expect"], "expect",
                            optional=("life", "zones", "stats", "mana", "stack_size", "phase", "active",
-                                     "token_counts", "activation_available", "activation_cost_slots", "target_choices", "permanents"))
+                                     "token_counts", "activation_available", "activation_cost_slots", "target_choices", "permanents",
+                                     "cast_available", "activation_keys"))
             if not sources and (not initial or "phase" not in expected):
                 raise ValueError("case must exercise a cast or activation, or specify initial and expected phase")
             if not expected:
@@ -259,6 +275,20 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                 if type(availability["available"]) is not bool:
                     raise ValueError("activation.available must be boolean")
                 checks.append(f"has_activation(position.get(), {slot}) == {str(availability['available']).lower()}")
+            for availability in sequence(expected.get("cast_available", []), "expect.cast_available"):
+                row = obj(availability, "cast availability", required=("slot", "available"))
+                slot = scalar(row["slot"], "cast.slot", 0, len(slots)-1)
+                if type(row["available"]) is not bool:
+                    raise ValueError("cast.available must be boolean")
+                checks.append(f"has_cast(position.get(), {slot}) == {str(row['available']).lower()}")
+            for raw_keys in sequence(expected.get("activation_keys", []), "expect.activation_keys"):
+                row = obj(raw_keys, "activation keys", required=("slot", "indices"))
+                slot = scalar(row["slot"], "activation.slot", 0, len(slots)-1)
+                indices = [scalar(i, "activation index", 0, 4) for i in sequence(row["indices"], "indices")]
+                if len(set(indices)) != len(indices):
+                    raise ValueError("duplicate expected activation index")
+                keys = ", ".join(map(str, sorted(indices)))
+                checks.append(f"activation_keys(position.get(), {slot}) == std::vector<int>{{{keys}}}")
             for raw_costs in sequence(expected.get("activation_cost_slots", []), "expect.activation_cost_slots"):
                 costs = obj(raw_costs, "activation cost slots", required=("slot", "cost_slots"))
                 source_slot = scalar(costs["slot"], "activation.slot", 0, len(slots)-1)
@@ -347,6 +377,24 @@ bool has_activation(PriorityPosition* position, int slot) {
     return std::any_of(menu.begin(), menu.end(), [&](PriorityAction action) {
         return action.kind == static_cast<int>(ActionKind::activate) && action.card == slot;
     });
+}
+bool has_cast(PriorityPosition* position, int slot) {
+    std::vector<PriorityAction> menu(cards_priority_actions(position, nullptr, 0));
+    cards_priority_actions(position, menu.data(), menu.size());
+    return std::any_of(menu.begin(), menu.end(), [&](const PriorityAction& action) {
+        return action.kind == static_cast<int>(ActionKind::cast) && action.card == slot;
+    });
+}
+std::vector<int> activation_keys(PriorityPosition* position, int slot) {
+    std::vector<PriorityAction> menu(cards_priority_actions(position, nullptr, 0));
+    cards_priority_actions(position, menu.data(), menu.size());
+    std::vector<int> keys;
+    for (const auto& action : menu)
+        if (action.kind == static_cast<int>(ActionKind::activate) && action.card == slot)
+            keys.push_back(cards::activation_index(action.ability));
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    return keys;
 }
 void apply(PriorityPosition* position, PriorityAction action, const char* message) {
     require(cards_priority_apply(position, action), message);

@@ -320,6 +320,15 @@ def check_overlay_recipes(catalogs: dict[str, str], overlay: list[dict], *,
                         if not re.fullmatch(r"\{\s*\}\s*,", rows.get(label, "")):
                             raise ValueError(f"{filename}:{table} unexpected dynamic recipe for {label!r}")
 
+    mana_cards = {card["name"]: len(card["mana_abilities"]) for card in overlay if card.get("mana_abilities")}
+    if mana_cards:
+        for schema in (2, 3, 4):
+            rows = {line.rpartition("//")[2].strip(): line.rpartition("//")[0]
+                    for line in array_body(catalogs["entity_catalog.inc"], f"mana_v{schema}").splitlines() if "//" in line}
+            for label, count in mana_cards.items():
+                if len(re.findall(r"\{\s*true(?:,|\s)", rows.get(label, ""))) != count:
+                    raise ValueError(f"mana_v{schema}: incomplete mana action recipes for {label!r}")
+
 
 def check_choice_recipes(source, overlay):
     expected = [(card["id"], mode, "false" if card["choice_modes"] else "true")

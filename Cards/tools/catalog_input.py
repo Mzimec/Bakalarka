@@ -22,7 +22,7 @@ import re
 import sys
 from typing import Any
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 BASE_TRIGGER_EVENTS = ("SELF_ENTERS", "SELF_DIES")
 EXTENDED_TRIGGER_EVENTS = (*BASE_TRIGGER_EVENTS, "OTHER_CREATURE_ENTERS",
                            "LIFE_GAINED", "ATTACKS", "OWN_CREATURE_ATTACKS",
@@ -34,7 +34,9 @@ TOKEN_KINDS = ("GOBLIN", "SPIRIT", "CAT")
 SACRIFICE_KINDS = ("CREATURE", "OTHER_CREATURE", "SELF")
 SCOPED_TARGETS = ("CREATURE", "ARTIFACT", "ENCHANTMENT", "PLAYER")
 PERMANENT_KINDS = ("CREATURE", "ARTIFACT", "ENCHANTMENT")
-STATIC_RECIPIENTS = ("SELF", "OTHER_OWN_CREATURES")
+STAT_RECIPIENTS = ("SELF", "OTHER_OWN_CREATURES")
+SPELL_REDUCTION_RECIPIENTS = ("OWN_CREATURE_SPELLS", "OWN_ARTIFACT_SPELLS", "OWN_INSTANT_SORCERY_SPELLS", "OWN_SPELLS")
+STATIC_RECIPIENTS = STAT_RECIPIENTS + SPELL_REDUCTION_RECIPIENTS
 GROUP_OPS = ("MODIFY_GROUP", "DESTROY_GROUP")
 GROUP_FILTER_KEYWORDS = ("flying", "reach", "vigilance", "haste", "first strike", "double strike",
                          "deathtouch", "trample", "lifelink", "defender", "indestructible", "hexproof")
@@ -148,11 +150,26 @@ def decode_group(raw, where, rules, enums):
         exclude_source=exclude_source)
 
 
-def decode_static(raw, where, kind, rules, enums):
+def decode_static(raw, where, kind, rules, enums, version=8):
     fields = obj(raw, where, required=("recipient",),
-                 optional=("power", "toughness", "minimum_life", "subtype", "required_keywords"))
+                 optional=("power", "toughness", "minimum_life", "subtype", "required_keywords")
+                 + (("generic_discount",) if version >= 9 else ()))
     recipient = enum_value(rules.StaticRecipient, string(fields["recipient"], where + ".recipient").upper(),
                            where + ".recipient")
+    if recipient.name not in STAT_RECIPIENTS:
+        if version < 9 or recipient.name not in SPELL_REDUCTION_RECIPIENTS:
+            fail(where, "spell cost reductions require schema 9")
+        if "generic_discount" not in fields or set(fields) & {"power", "toughness", "minimum_life"}:
+            fail(where, "cost reduction needs generic_discount and no stat operands")
+        if recipient.name != "OWN_CREATURE_SPELLS" and set(fields) & {"subtype", "required_keywords"}:
+            fail(where, "only creature spells support subtype/keyword filters")
+        discount = int_range(fields["generic_discount"], where + ".generic_discount", 1, 8)
+        subtype = (enum_value(enums.CardSubtype, string(fields["subtype"], where + ".subtype").upper(), where + ".subtype")
+                   if "subtype" in fields else None)
+        return rules.StaticModifier(recipient, generic_discount=discount, subtype=subtype,
+            required_keywords=filter_keywords(fields.get("required_keywords", []), where + ".required_keywords"))
+    if "generic_discount" in fields:
+        fail(where, "generic_discount is only for spell reductions")
     power = int_range(fields.get("power", 0), where + ".power", -128, 127)
     toughness = int_range(fields.get("toughness", 0), where + ".toughness", -128, 127)
     minimum_life = int_range(fields.get("minimum_life", 0), where + ".minimum_life", 0, 255)
@@ -167,6 +184,31 @@ def decode_static(raw, where, kind, rules, enums):
                if "subtype" in fields else None)
     return rules.StaticModifier(recipient, power=power, toughness=toughness, minimum_life=minimum_life,
         subtype=subtype, required_keywords=filter_keywords(fields.get("required_keywords", []), where + ".required_keywords"))
+
+
+def decode_mana_abilities(raw, where, rules, enums):
+    productions = sequence(raw, where)
+    if not 1 <= len(productions) <= 5:
+        fail(where, "expected one to five mana abilities")
+    result, seen = [], set()
+    for index, raw_production in enumerate(productions):
+        location = f"{where}[{index}]"
+        fields = obj(raw_production, location, required=("color",),
+                     optional=("amount", "power_threshold", "enhanced_amount"))
+        color = string(fields["color"], location + ".color").upper()
+        if color not in COLOR_NAMES.values() or color in seen:
+            fail(location, "expected unique colored mana ability")
+        seen.add(color)
+        amount = int_range(fields.get("amount", 1), location + ".amount", 1, 8)
+        threshold, enhanced = 0, 0
+        if ("power_threshold" in fields) != ("enhanced_amount" in fields):
+            fail(location, "power_threshold and enhanced_amount must be paired")
+        if "power_threshold" in fields:
+            threshold = int_range(fields["power_threshold"], location + ".power_threshold", 1, 255)
+            enhanced = int_range(fields["enhanced_amount"], location + ".enhanced_amount", amount + 1, 8)
+        result.append(rules.ManaProduction(enums.ManaType[color], amount=amount,
+                                           power_threshold=threshold, enhanced_amount=enhanced))
+    return tuple(result)
 
 
 def decode_command(raw: Any, where: str, target: str | None, rules, *, enums=None, allow_x=False, allow_source_amount=False, version=1):
@@ -313,7 +355,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
     fields = obj(raw, where, required=("id", "name", "kind", "mana"), optional=(
         "description", "primary_color", "power", "toughness", "subtypes",
         "keywords", "artifact", "program", "activations", "triggers",
-    ) + (("modes",) if version >= 2 else ()) + (("continuous",) if version >= 8 else ()))
+    ) + (("modes",) if version >= 2 else ()) + (("continuous",) if version >= 8 else ()) + (("mana_abilities",) if version >= 9 else ()))
     key = string(fields["id"], where + ".id")
     if not CARD_ID.fullmatch(key) or key == "count":
         fail(where + ".id", "expected a non-reserved lower-case C++ identifier")
@@ -366,12 +408,16 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         if "continuous" in fields:
             if not 1 <= len(continuous) <= 4:
                 fail(where + ".continuous", "expected one to four static modifiers")
-            kwargs["continuous"] = tuple(decode_static(row, f"{where}.continuous[{index}]", kind, rules, enums)
+            kwargs["continuous"] = tuple(decode_static(row, f"{where}.continuous[{index}]", kind, rules, enums, version)
                                          for index, row in enumerate(continuous))
         activations = sequence(fields.get("activations", []), where + ".activations")
         triggers = sequence(fields.get("triggers", []), where + ".triggers")
         if len(activations) > 1 or len(triggers) > (4 if version >= 6 else 1):
             fail(where, "at most one activation and one trigger (four triggers in schema 6)")
+        if "mana_abilities" in fields:
+            if activations:
+                fail(where, "mixed mana and ordinary activation indices are not yet supported")
+            kwargs["mana_abilities"] = decode_mana_abilities(fields["mana_abilities"], where + ".mana_abilities", rules, enums)
         if activations:
             row = obj(activations[0], where + ".activations[0]", required=("mana", "program"),
                       optional=(("tap", "sacrifice_subtype", "sacrifice") if version >= 7 else
@@ -428,7 +474,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                    for p in programs):
                 fail(where, "creature-only source effect on a noncreature permanent")
     else:
-        permanent_fields = set(fields) & {"power", "toughness", "subtypes", "artifact", "activations", "triggers", "continuous"}
+        permanent_fields = set(fields) & {"power", "toughness", "subtypes", "artifact", "activations", "triggers", "continuous", "mana_abilities"}
         if permanent_fields:
             fail(where, "permanent fields on a spell: " + ", ".join(sorted(permanent_fields)))
         if any(keyword != "can't be countered" for keyword in keywords):
@@ -536,6 +582,8 @@ def install(paths, *, reserved_ids=(), reserved_names=()):
     return [
         {"id": card.id, "name": card.name, "kind": card.kind.name,
          "has_activation": bool(card.activations), "has_trigger": bool(card.triggers),
+         **({"mana_abilities": [p.color.name for p in card.mana_abilities]}
+            if getattr(card, "mana_abilities", ()) else {}),
          **({"special_probe_targets": targets} if (targets := special_targets(card)) else {}),
          **({"sacrifice_subtype": card.activations[0].sacrifice_subtype.name}
             if card.activations and getattr(card.activations[0], "sacrifice_subtype", None) is not None else {}),

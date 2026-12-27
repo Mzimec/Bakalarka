@@ -599,3 +599,58 @@ model features. The stage gate checks generation, widths and recipes,
 not model quality, perfect neural representation or complete
 reference/native differential execution. The C22 records are original
 mechanic witnesses, not commercial set records.
+
+### C23: colored mana production and generic spell reductions (schema 9)
+
+A creature, artifact or enchantment can define one to five pure tap-for-mana
+abilities. Each ability produces one color in a bounded integer amount (1–8).
+Optional `power_threshold` and `enhanced_amount` must occur together: if
+the controller has a creature with at least the threshold's current power
+(including the source), production increases to the enhanced amount.
+Distinct colors appear in authored activation-index order, not enum order.
+
+```json
+"mana_abilities": [
+  {"color": "GREEN", "amount": 2},
+  {"color": "BLUE", "amount": 1, "power_threshold": 4, "enhanced_amount": 3}
+]
+```
+
+Pure mana abilities do not use the stack. The existing native mana planner
+uses the same amount calculation as explicit activation. Creature tap
+abilities respect summoning sickness and haste; noncreature permanents can
+tap immediately. A source may not mix these abilities with ordinary
+activations yet. Colorless production and additional mana-ability costs
+are outside this bounded authoring schema.
+
+Static modifiers may reduce the generic portion of spell costs for
+`OWN_CREATURE_SPELLS`, `OWN_ARTIFACT_SPELLS`,
+`OWN_INSTANT_SORCERY_SPELLS`, or `OWN_SPELLS`. Only the creature
+scope accepts optional subtype/keyword filters. Reductions are additive,
+floor at zero generic mana, and never reduce colored requirements.
+The authored reference restriction is spells cast from the hand.
+
+```json
+"continuous": [
+  {"recipient": "OWN_CREATURE_SPELLS", "subtype": "ELF", "generic_discount": 2}
+]
+```
+
+Run `run_catalog_mana_batch.py --reference <reference Cards>
+--output Cards/artifacts/catalog-23 --jobs 6`. The stage extends C22
+with 31 original lab definitions and 77 runtime cases for a total of 365
+definitions (113 legacy + 252 authored) and 368 cases. The native runtime
+asserts manual activation, automatic payment, conditional amounts, source
+readiness, legal mana activation ordinals, filtered/stacking discounts,
+colored-cost floors, incremental hashes and undo. Menu-only cases need no
+actions; they must explicitly identify the initial and expected phase
+and do not count towards action-source coverage. Generated mana recipes
+must be complete in all three entity tables. The combined report also
+requires the semantic-only model to load at 365 IDs and the identity
+model to fail closed, without changing feature dimensions.
+
+The AST describes the new conditions and reduction scope, but the
+existing fixed neural vocabulary remains unchanged and is not guaranteed
+to distinguish every qualifier. This is a staged mechanism laboratory,
+not installed commercial-set coverage or a full reference/native
+differential test.

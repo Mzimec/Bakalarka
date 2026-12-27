@@ -1646,14 +1646,24 @@ private:
     cards::ManaCost spell_cost(Word actor, const cards::Definition& def, Word choice = 0) const noexcept {
         using namespace cards::detail;
         auto cost = cards::payment_cost(def.cost(), def.payments, choice);
-        if (has_reducers && def.effect == cards::Effect::creature) {
+        if (has_reducers && cost.generic) {
             for (int b = 0; cost.generic && b < layout.blocks; ++b) {
                 Mask reducers = cost_reducers[b] & controller_mask(actor, b) & mask(layout.zone(Zone::battlefield) + b);
                 for (; reducers && cost.generic; reducers &= reducers - 1) {
                     const Word source = b * block_bits + std::countr_zero(reducers);
                     if (abilities_suppressed(source)) continue;
                     for (const auto& rule : definition(source).continuous) {
-                        if (rule.recipient == cards::StaticRecipient::own_creature_spells
+                        using R = cards::StaticRecipient;
+                        using E = cards::Effect;
+                        const bool eligible =
+                            (rule.recipient == R::own_spells && !def.land()) ||
+                            (rule.recipient == R::own_creature_spells && def.effect == E::creature) ||
+                            (rule.recipient == R::own_artifact_spells && def.artifact) ||
+                            (rule.recipient == R::own_instant_sorcery_spells &&
+                                (def.effect == E::command || def.effect == E::counter ||
+                                 def.effect == E::program || def.effect == E::modal));
+                        if (eligible && rule.generic_discount
+                                && (rule.required_subtype == cards::Subtype::none || def.has_subtype(rule.required_subtype))
                                 && (def.keywords & rule.required_keywords) == rule.required_keywords) {
                             cost.generic -= std::min(cost.generic, static_cast<std::uint16_t>(rule.generic_discount));
                         }

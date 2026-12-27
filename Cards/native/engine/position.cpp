@@ -979,7 +979,7 @@ void PriorityPosition::classify_card(Word card, const cards::Definition& def) no
             shared_modifiers[block(card)] |= bit(card);
             has_shared_modifiers = true;
             if (rule.toughness_delta) has_continuous = has_shared_toughness = true;
-        } else if (rule.recipient == cards::StaticRecipient::own_creature_spells) {
+        } else if (rule.generic_discount) {
             cost_reducers[block(card)] |= bit(card);
             has_reducers = true;
         }

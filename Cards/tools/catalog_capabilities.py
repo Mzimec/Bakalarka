@@ -38,7 +38,9 @@ def vocabulary(rules, enums, compiler, native):
             "schema_versions": list(range(1, loader.SCHEMA_VERSION + 1)),
             "kinds": ["CREATURE", "INSTANT", "SORCERY", "ARTIFACT", "ENCHANTMENT"],
             "schema_7_sacrifice_kinds": list(loader.SACRIFICE_KINDS),
-            "schema_8_static_recipients": list(loader.STATIC_RECIPIENTS),
+            "schema_8_static_recipients": list(loader.STAT_RECIPIENTS),
+            "schema_9_spell_reductions": list(loader.SPELL_REDUCTION_RECIPIENTS),
+            "schema_9_mana_colors": list(loader.COLOR_NAMES.values()),
             "schema_8_group_operations": list(loader.GROUP_OPS),
             "schema_8_group_filters": ["controller", "subtype", "excluded_keywords", "exclude_source"],
             "schema_7_scoped_targets": list(loader.SCOPED_TARGETS),
@@ -140,6 +142,11 @@ def demands(raw):
                 add("static_required_keyword", keyword)
             if "minimum_life" in modifier:
                 add("static_condition", "MINIMUM_LIFE")
+    for ability in array(raw.get("mana_abilities")):
+        if isinstance(ability, dict):
+            add("mana_ability", ability.get("color"))
+            if "power_threshold" in ability:
+                add("mana_condition", "OWN_CREATURE_POWER")
     program(raw.get("program"), "spell")
     for row in array(raw.get("activations")):
         if isinstance(row, dict):

@@ -32,6 +32,7 @@ def make_rules():
         SacrificeKind=Enum("SacrificeKind", " ".join(loader.SACRIFICE_KINDS)),
         RecipientController=Enum("RecipientController", "ANY OWN OPPOSING"),
         StaticRecipient=Enum("StaticRecipient", " ".join(loader.STATIC_RECIPIENTS)),
+        ManaProduction=lambda color, **kwargs: record(color=color, **kwargs),
         StaticModifier=lambda recipient, **kwargs: record(recipient=recipient, **kwargs),
         CreatureGroup=lambda controller, **kwargs: record(controller=controller, **kwargs),
         Command=lambda op, **kwargs: record(op=op, **kwargs),

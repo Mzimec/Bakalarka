@@ -376,7 +376,8 @@ struct Activation {
     }
 };
 
-enum class StaticRecipient : std::uint8_t { self, other_own_creatures, own_creature_spells };
+enum class StaticRecipient : std::uint8_t { self, other_own_creatures, own_creature_spells,
+    own_artifact_spells, own_instant_sorcery_spells, own_spells };
 /*!
  * @brief Supported continuous modifier evaluated from battlefield facts.
  */
