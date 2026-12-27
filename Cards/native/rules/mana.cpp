@@ -125,7 +125,7 @@ std::vector<PriorityPosition::SearchManaPayment> PriorityPosition::search_mana_p
             const auto& def = definition(card);
             const bool interchangeable = def.land() && may_merge_lands && ordinary_land(card);
             PaymentSource source{{}, score_sources && !def.land() ? permanent_value(card, true) : 0.0, interchangeable};
-            if (def.land()) {
+            if (def.intrinsic_land_mana()) {
                 distinguish_land_outcomes |= !interchangeable;
                 const PriorityAction tap{code(ActionKind::tap_mana), card, no_target};
                 if (legal(tap)) source.options.push_back({tap, static_cast<Word>(def.color), 1});
@@ -277,12 +277,14 @@ bool PriorityPosition::plan_mana(Word actor, ManaCost cost, Word reserved, ManaP
             if (card == reserved || abilities_suppressed(card)) continue;
             const auto& def = definition(card);
             Source source{card};
-            if (def.land()) {
+            if (def.intrinsic_land_mana()) {
                 source.output[static_cast<int>(def.color)] = 1;
             } else {
                 if (!can_pay_tap_cost(card)) continue;
                 for (const auto& ability : def.activations) {
-                    if (!ability.mana) continue;
+                    if (!ability.mana || !ability.tap || ability.cost.generic || ability.cost.colored
+                            || ability.cost.multicolored() || !ability.payments.empty()
+                            || ability.requires_sacrifice() || !can_use_activation(card, actor, ability)) continue;
                     const auto color = static_cast<int>(ability.mana.color);
                     source.output[color] = static_cast<std::uint8_t>(produced_mana(actor, ability.mana));
                 }

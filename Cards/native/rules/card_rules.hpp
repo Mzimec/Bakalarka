@@ -712,6 +712,11 @@ struct Definition {
     }
 
     constexpr bool land() const { return effect == Effect::none; }
+    constexpr bool intrinsic_land_mana() const {
+        if (!land()) return false;
+        for (const auto& ability : activations) if (ability.mana) return false;
+        return true;
+    }
     constexpr ManaCost cost() const { return {color, colored_cost, generic_cost, extra_mana}; }
     constexpr bool requires_library() const {
         return any_command([](Command cmd) { return reads_library(cmd.op); });

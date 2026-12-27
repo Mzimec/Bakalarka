@@ -969,7 +969,7 @@ struct PriorityPosition {
         }
         if (action.kind == code(ActionKind::tap_mana)) {
             const int color = static_cast<int>(def.color);
-            return (fields[menu_flags] & MenuFlag::offer_mana) && def.land() && action.target == no_target
+            return (fields[menu_flags] & MenuFlag::offer_mana) && def.intrinsic_land_mana() && action.target == no_target
                 && (untapped_lands(actor, color, block(action.card)) & bit(action.card))
                 && fields[mana + 2 * color + actor] < pool_limit;
         }
@@ -1619,7 +1619,7 @@ private:
     bool plan_mana(Word actor, cards::ManaCost cost, Word reserved, ManaPayment& result) const noexcept;
 
     bool mana_available(Word actor, cards::ManaCost cost, Word reserved = no_target) const noexcept {
-        if (land_mana_available(actor, cost)) return true;
+        if (reserved == no_target && land_mana_available(actor, cost)) return true;
         if (!has_mana_creatures) return false;
         ManaPayment result;
         return plan_mana(actor, cost, reserved, result);
@@ -1689,6 +1689,7 @@ private:
         using namespace cards::detail;
         Mask available = mask(layout.zone(Zone::battlefield) + b) & ~mask(layout.tapped + b)
             & controller_mask(actor, b) & land_masks[color][b];
+        if (has_mana_creatures) available &= ~mana_creatures[b];
         if (fields[layer_change_count]) {
             for (Mask candidates = available; candidates; candidates &= candidates - 1) {
                 const auto card = b * block_bits + std::countr_zero(candidates);

@@ -60,7 +60,7 @@ Word PriorityPosition::land_count(Word actor, Color color) const noexcept {
         if (color == Color::count) {
             for (const auto& matching : land_masks) land |= matching[b];
         } else {
-            land = land_masks[static_cast<int>(color)][b];
+            land = land_masks[static_cast<int>(color)][b] & ~mana_creatures[b];
         }
         if (fields[type_layer_count]) {
             const auto effective = changed_type_mask(land_type, b, land);
