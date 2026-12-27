@@ -2,8 +2,7 @@
   "schema_version": 9,
   "batch": "fdn",
   "cards": [
-    {"id": "sire_7_deaths", "name": "Sire of Seven Deaths", "kind": "CREATURE", "mana": "{7}", "power": 7, "toughness": 7, "subtypes": ["ELDRAZI"], "keyworlds": ["first strike", "menace", "vigilance", "trample", "reach", "lifelink", "ward — pay 7 life"]},
-    {"id": "sire_7_deaths", "name": "Sire of Seven Deaths", "kind": "CREATURE", "mana": "{7}", "power": 7, "toughness": 7, "subtypes": ["ELDRAZI"], "keyworlds": ["first strike", "menace", "vigilance", "trample", "reach", "lifelink", "ward — pay 7 life"]},
+    {"id": "sire_7_deaths", "name": "Sire of Seven Deaths", "kind": "CREATURE", "mana": "{7}", "power": 7, "toughness": 7, "subtypes": ["ELDRAZI"], "keywords": ["first strike", "menace", "vigilance", "trample", "reach", "lifelink", "ward — pay 7 life"]},
     {"id": "arahbo_the_first_fang", "name": "Arahbo, the First Fang", "kind": "CREATURE", "mana": "{2}{W}", "power": 2, "toughness": 2, "subtypes": ["CAT", "AVATAR"], "continuous": [{"recipient": "OTHER_OWN_CREATURES", "subtype": "CAT", "power": 1, "toughness": 1}], "triggers": [{"event": "SELF_ENTERS", "program": {"commands": [{"op": "CREATE_TOKENS", "token": "CAT", "amount": 1}]}}]},
     {"id":"armasaur_guide","name":"Armasaur Guide","kind":"CREATURE","mana":"{4}{W}","power":4,"toughness":4,"subtypes":["DINOSAUR"],"keywords":["vigilance"],"triggers":[{"event":"OWN_ATTACK_GROUP","filter":{"minimum_count":3},"program":{"target":"CREATURE","target_relation":"OWN","commands":[{"op":"PLUS_COUNTER","amount":1}]}}]},
     {"id":"cat_collector","name":"Cat Collector","kind":"CREATURE","mana":"{2}{W}","power":3,"toughness":2,"subtypes":["HUMAN","CITIZEN"],"triggers":[{"event":"SELF_ENTERS","program":{"commands":[{"op":"CREATE_TOKENS","token":"FOOD","amount":1}]}},{"event":"LIFE_GAINED","filter":{"first_time_each_turn":true},"program":{"commands":[{"op":"CREATE_TOKENS","token":"CAT","amount":1}]}}]},
