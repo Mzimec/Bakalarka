@@ -51,8 +51,14 @@ def install(gen, entity, rules):
 
     targets = {(rule.name, role): target for rule in rules
                for role, target in special_targets(rule).items()}
-    sacrifices = {rule.name: ability.sacrifice_subtype for rule in rules for ability in rule.activations
-                  if getattr(ability, "sacrifice_subtype", None) is not None}
+    sacrifices = {rule.name: (getattr(ability, "sacrifice_subtype", None), getattr(ability, "sacrifice_kind", None))
+                  for rule in rules for ability in rule.activations
+                  if getattr(ability, "sacrifice_subtype", None) is not None or getattr(ability, "sacrifice_kind", None) is not None}
+    relations = {(rule.name, role): getattr(getattr(program, "target_relation", None), "name", "ANY")
+                 for rule in rules
+                 for role, program in (("spell", getattr(rule, "program", None)),
+                                       *(("activation", ability.program) for ability in rule.activations))
+                 if program is not None}
     original = gen.probe
 
     def pool(state, player):
@@ -91,17 +97,22 @@ def install(gen, entity, rules):
                                 if kind in definition.types)
             if not candidates:
                 raise ValueError(f"{name}: no {target} witness in reference catalog")
-            gen.add(state, candidates[0], ZoneType.BATTLEFIELD)
+            owner = 1 if relations.get((name, role)) == "OPPOSING" else 0
+            gen.add(state, candidates[0], ZoneType.BATTLEFIELD, owner)
         if sacrifice is not None:
-            candidates = sorted(label for label, definition in gen.CATALOG.items()
-                                if CardType.CREATURE in definition.types and sacrifice in definition.subtypes)
-            if not candidates:
-                candidates = sorted(label for label, definition in gen.TOKENS.items()
-                                    if CardType.CREATURE in definition.types and sacrifice in definition.subtypes)
-            if not candidates:
-                raise ValueError(f"{name}: no sacrifice witness for {sacrifice.name}")
-            for owner in (0, 0, 1):
-                gen.add(state, candidates[0], ZoneType.BATTLEFIELD, owner)
+            subtype, kind = sacrifice
+            if kind is not None and kind.name == "SELF":
+                pass  # The source itself is already present and controlled.
+            else:
+                def qualifies(definition):
+                    return CardType.CREATURE in definition.types and (subtype is None or subtype in definition.subtypes)
+                candidates = sorted(label for label, definition in gen.CATALOG.items() if qualifies(definition))
+                if not candidates:
+                    candidates = sorted(label for label, definition in gen.TOKENS.items() if qualifies(definition))
+                if not candidates:
+                    raise ValueError(f"{name}: no sacrifice witness")
+                for owner in (0, 0, 1):
+                    gen.add(state, candidates[0], ZoneType.BATTLEFIELD, owner)
         pool(state, player)
         request = gen.PriorityDecisionRequest(state, player)
         if sacrifice is not None:

@@ -490,3 +490,51 @@ The staged catalogs are not installed. No trained-model quality or
 reference-vs-native differential execution result is implied by these
 checks. The fixed tactical vocabulary does not gain a separate feature
 column for the opposing-only controller qualifier.
+
+### C21: standalone permanents and restricted choices (schema 7)
+
+Schema 7 adds two permanent card kinds, `ARTIFACT` and `ENCHANTMENT`.
+These are standalone (not Equipment or Auras), have fixed mana costs,
+and may use the already supported noncreature-compatible triggered
+programs and one activated ability. Creature-only self events and
+source stat/counter effects are rejected on these kinds. No new
+continuous effect, attachment, or mana-production instruction is implied.
+
+An activation can use `"sacrifice": "SELF"`, `"CREATURE"`, or
+`"OTHER_CREATURE"`. These choices use the existing explicit
+`cost_card` binding. The last two select a controlled creature; the
+second permits the source if eligible, while the third excludes it.
+Self sacrifice accepts a controlled standalone artifact/enchantment or
+creature as appropriate. Noncreature sacrifice uses a battlefield-to-
+graveyard move rather than the creature-death path, so it does not
+raise creature-death subscriptions. The legacy `sacrifice_subtype`
+field is unchanged; mixing sacrifice predicates or tap and sacrifice
+is rejected.
+
+A fixed program may use `"target_relation": "OWN"` or `"OPPOSING"`
+on creature, artifact, enchantment or player targets. `ANY` (the
+default) has no controller restriction. The `PLAYER` target kind
+accepts DAMAGE and never includes creatures. These restrictions use the
+same native legal-menu enumeration and resolution revalidation as
+existing TargetSpec records. Variable-X and modal programs do not
+accept new restricted/player-only target forms yet. New reference
+semantic predicates describe their printed query and qualifiers in the
+existing semantic vocabulary; no model feature columns are added.
+
+The runtime fixture now accepts exact `target_choices` sets for casts,
+activations and triggered target decisions, and `permanents` assertions
+for exact type masks and optional tapped state. Tests include ownership,
+hexproof, selecting only the intended creature payment, noncreature
+self-sacrifice, triggering on creature but not artifact deaths, and
+immediate artifact tap activation after casting.
+
+Run `run_catalog_permanent_batch.py --reference <reference Cards>
+--output Cards/artifacts/catalog-21 --jobs 6`. The 26 original C21
+witnesses and 37 new cases bring the cumulative stage to 303 definitions
+(113 legacy + 190 authored) and 253 cases. The C20 manifest and all earlier
+runtime-case inputs are preserved; the previous manifest is validated
+before appending, and subtype parity is required for every staged
+definition. No staged outputs are installed. These are mechanic
+validation witnesses, not a published expansion set import. The staged
+five-table generation and model-dimension checks, reference tests and
+Windows CTest still need to run against the real checkouts.

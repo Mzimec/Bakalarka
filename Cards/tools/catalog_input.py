@@ -5,7 +5,8 @@ variable-X damage and fixed-cost choose-one modal spells. Schema 3 also
 accepts source-stat life gain in untargeted death triggers. Schema 4 adds
 controller-scoped events and source counter/stat trigger effects. Schema 5 adds
 fixed token creation, tap costs and mandatory targeted entry triggers. Schema 6
-adds other-creature death events, ordered triggers and explicit subtype sacrifice costs. Dynamic recipes
+adds other-creature death events, ordered triggers and explicit subtype sacrifice costs.
+Schema 7 adds standalone artifacts/enchantments, controller-restricted targets and sacrifice kinds. Dynamic recipes
 require an explicit entity-choice or rules-only staging policy.
 There is no rules-text interpretation or external import.
 The reference compiler and encoder generators remain responsible for their
@@ -20,7 +21,7 @@ import re
 import sys
 from typing import Any
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 BASE_TRIGGER_EVENTS = ("SELF_ENTERS", "SELF_DIES")
 EXTENDED_TRIGGER_EVENTS = (*BASE_TRIGGER_EVENTS, "OTHER_CREATURE_ENTERS",
                            "LIFE_GAINED", "ATTACKS", "OWN_CREATURE_ATTACKS",
@@ -29,12 +30,15 @@ TOKEN_TRIGGER_EVENTS = (*EXTENDED_TRIGGER_EVENTS, "BECOMES_BLOCKED", "ANY_CREATU
 DEATH_TRIGGER_EVENTS = (*TOKEN_TRIGGER_EVENTS, "OTHER_OWN_CREATURE_DIES",
                         "OTHER_CREATURE_DIES", "OPPOSING_CREATURE_DIES")
 TOKEN_KINDS = ("GOBLIN", "SPIRIT", "CAT")
+SACRIFICE_KINDS = ("CREATURE", "OTHER_CREATURE", "SELF")
+SCOPED_TARGETS = ("CREATURE", "ARTIFACT", "ENCHANTMENT", "PLAYER")
+PERMANENT_KINDS = ("CREATURE", "ARTIFACT", "ENCHANTMENT")
 SOURCE_AMOUNTS = ("POWER", "TOUGHNESS")
 COLOR_NAMES = dict(zip("WUBRG", ("WHITE", "BLUE", "BLACK", "RED", "GREEN")))
 CARD_ID = re.compile(r"[a-z][a-z0-9_]*\Z")
 MANA_TOKEN = re.compile(r"\{([0-9]+|[WUBRGX])\}")
 OPS = {
-    "DAMAGE": {"ANY_DAMAGEABLE", "CREATURE"},
+    "DAMAGE": {"ANY_DAMAGEABLE", "CREATURE", "PLAYER"},
     "ADJUST_STATS": {"CREATURE", None},
     "DESTROY": {"ARTIFACT", "ENCHANTMENT", "CREATURE"},
     "EXILE": {"GRAVEYARD_CARD"},
@@ -124,7 +128,7 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=F
         optional += ("token",)
     fields = obj(raw, where, required=("op",), optional=optional)
     op = string(fields["op"], where + ".op").upper()
-    if op not in OPS or target not in OPS[op]:
+    if op not in OPS or target not in OPS[op] or (target == "PLAYER" and version < 7):
         fail(where, f"unsupported operation/target combination {op} / {target}")
     if "source_amount" in fields:
         if op != "GAIN_LIFE" or target is not None:
@@ -176,10 +180,18 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, allow_x=F
 
 def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=False, allow_source_amount=False,
                    version=1, trigger_event=None):
-    fields = obj(raw, where, required=("commands",), optional=("target", "description"))
+    fields = obj(raw, where, required=("commands",), optional=("target", "description")
+                 + (("target_relation",) if version >= 7 else ()))
     target = fields.get("target")
     if target is not None:
         target = string(target, where + ".target").upper()
+    relation = string(fields.get("target_relation", "ANY"), where + ".target_relation").upper()
+    if relation not in ("ANY", "OWN", "OPPOSING"):
+        fail(where, "unsupported target relation")
+    if "target_relation" in fields and target not in SCOPED_TARGETS:
+        fail(where, "target_relation requires a creature/artifact/enchantment or player target")
+    if role == "mode" and (relation != "ANY" or target == "PLAYER"):
+        fail(where, "scoped/player-only targets are not supported in modal programs")
     commands = tuple(
         decode_command(row, f"{where}.commands[{index}]", target, rules, allow_x=allow_x,
                        allow_source_amount=allow_source_amount, version=version)
@@ -188,6 +200,8 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
     if not commands:
         fail(where + ".commands", "at least one command is required")
     op_names = tuple(command.op.name for command in commands)
+    if any(getattr(command, "adds_x", False) for command in commands) and (relation != "ANY" or target == "PLAYER"):
+        fail(where, "scoped/player-only targets are not supported in X programs")
     if "COUNTER" in op_names and (role != "spell" or op_names != ("COUNTER",)):
         fail(where, "counter requires a single spell instruction")
     if role == "mode" and "SCRY" in op_names:
@@ -214,6 +228,8 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
     if target is None and "ADJUST_STATS" in op_names and role not in ("activation", "trigger"):
         fail(where, "self adjustment requires an activation or trigger")
     options = {"slot": key + "_target"} if role == "mode" else {}
+    if relation != "ANY":
+        options["target_relation"] = enum_value(rules.RecipientController, relation, where + ".target_relation")
     return rules.Program(
         key, commands, target=enum_value(rules.Target, target, where + ".target") if target else None,
         description=string(fields.get("description", ""), where + ".description", allow_empty=True),
@@ -237,9 +253,10 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
     ):
         fail(where + ".name", "name must be printable ASCII without quotes, backslashes or //")
     kind = string(fields["kind"], where + ".kind").upper()
-    if kind not in ("CREATURE", "INSTANT", "SORCERY"):
+    if kind not in (("CREATURE", "INSTANT", "SORCERY", "ARTIFACT", "ENCHANTMENT") if version >= 7 else
+                    ("CREATURE", "INSTANT", "SORCERY")):
         fail(where + ".kind", f"unsupported card type {kind}")
-    cost, colors = mana(fields["mana"], where + ".mana", allow_x=version >= 2 and kind != "CREATURE")
+    cost, colors = mana(fields["mana"], where + ".mana", allow_x=version >= 2 and kind in ("INSTANT", "SORCERY"))
     variable = "{X}" in cost
     primary = string(fields.get("primary_color", colors[0] if colors else "COLORLESS"),
                      where + ".primary_color").upper()
@@ -255,27 +272,32 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         "color": enums.ManaType[primary], "colors": tuple(enums.ManaType[c] for c in colors),
         "oracle": description, "keywords": keywords,
     }
-    if kind == "CREATURE":
+    if kind in PERMANENT_KINDS:
         if "program" in fields or "modes" in fields:
-            fail(where, "creature spell programs are not supported")
-        for stat in ("power", "toughness"):
-            if stat not in fields:
-                fail(where, f"missing field: {stat}")
-        kwargs.update(
-            power=int_range(fields["power"], where + ".power", 0, 255),
-            toughness=int_range(fields["toughness"], where + ".toughness", 1, 255),
-            artifact=artifact,
-            subtypes=tuple(enum_value(enums.CardSubtype, subtype, where + ".subtypes")
-                           for subtype in unique_strings(fields.get("subtypes", []), where + ".subtypes",
-                                                         normalize=str.upper)),
-        )
+            fail(where, "permanent spell programs are not supported")
+        if kind == "CREATURE":
+            for stat in ("power", "toughness"):
+                if stat not in fields:
+                    fail(where, f"missing field: {stat}")
+            kwargs.update(
+                power=int_range(fields["power"], where + ".power", 0, 255),
+                toughness=int_range(fields["toughness"], where + ".toughness", 1, 255),
+                artifact=artifact,
+                subtypes=tuple(enum_value(enums.CardSubtype, subtype, where + ".subtypes")
+                               for subtype in unique_strings(fields.get("subtypes", []), where + ".subtypes",
+                                                             normalize=str.upper)),
+            )
+        elif (set(fields) & {"power", "toughness", "artifact", "subtypes"}
+              or any(keyword != "can't be countered" for keyword in keywords)):
+            fail(where, "standalone artifacts/enchantments cannot have creature stats, subtypes or creature keywords")
         activations = sequence(fields.get("activations", []), where + ".activations")
         triggers = sequence(fields.get("triggers", []), where + ".triggers")
         if len(activations) > 1 or len(triggers) > (4 if version >= 6 else 1):
             fail(where, "at most one activation and one trigger (four triggers in schema 6)")
         if activations:
             row = obj(activations[0], where + ".activations[0]", required=("mana", "program"),
-                      optional=(("tap", "sacrifice_subtype") if version >= 6 else ("tap",) if version >= 5 else ()))
+                      optional=(("tap", "sacrifice_subtype", "sacrifice") if version >= 7 else
+                                ("tap", "sacrifice_subtype") if version >= 6 else ("tap",) if version >= 5 else ()))
             tap = row.get("tap", False)
             if type(tap) is not bool:
                 fail(where + ".activations[0].tap", "expected boolean")
@@ -285,6 +307,14 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                     fail(where + ".activations[0]", "combined tap and sacrifice costs are not supported")
                 sacrifice = enum_value(enums.CardSubtype, string(row["sacrifice_subtype"], where + ".activations[0].sacrifice_subtype").upper(),
                                        where + ".activations[0].sacrifice_subtype")
+            sacrifice_kind = None
+            if "sacrifice" in row:
+                if tap or sacrifice is not None:
+                    fail(where + ".activations[0]", "combined tap or subtype sacrifice costs are not supported")
+                name = string(row["sacrifice"], where + ".activations[0].sacrifice").upper()
+                if name not in SACRIFICE_KINDS:
+                    fail(where, "unsupported sacrifice kind")
+                sacrifice_kind = enum_value(rules.SacrificeKind, name, where + ".activations[0].sacrifice")
             activation_cost, _ = mana(row["mana"], where + ".activations[0].mana")
             kwargs["activations"] = (rules.Activation(
                 activation_cost,
@@ -292,6 +322,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                                key + "_activation", rules, role="activation", version=version),
                 **({"tap": tap} if tap else {}),
                 **({"sacrifice_subtype": sacrifice} if sacrifice is not None else {}),
+                **({"sacrifice_kind": sacrifice_kind} if sacrifice_kind is not None else {}),
             ),)
         if triggers:
             accepted = (DEATH_TRIGGER_EVENTS if version >= 6 else TOKEN_TRIGGER_EVENTS if version >= 5 else
@@ -303,6 +334,8 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                 event = string(row["event"], location + ".event").upper()
                 if event not in accepted:
                     fail(location + ".event", "unsupported trigger event")
+                if kind != "CREATURE" and event in ("SELF_DIES", "ATTACKS", "BECOMES_BLOCKED"):
+                    fail(location, "creature-only event on a noncreature permanent")
                 trigger_key = key + "_trigger" + (f"_{index}" if len(triggers) > 1 else "")
                 lowered.append(rules.Trigger(
                     rules.Event[event],
@@ -311,6 +344,11 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                                    version=version, trigger_event=event),
                 ))
             kwargs["triggers"] = tuple(lowered)
+        if kind != "CREATURE":
+            programs = [a.program for a in kwargs.get("activations", ())] + [t.program for t in kwargs.get("triggers", ())]
+            if any(p.target is None and any(c.op.name in ("ADJUST_STATS", "PLUS_COUNTER") for c in p.commands)
+                   for p in programs):
+                fail(where, "creature-only source effect on a noncreature permanent")
     else:
         permanent_fields = set(fields) & {"power", "toughness", "subtypes", "artifact", "activations", "triggers"}
         if permanent_fields:
@@ -423,6 +461,8 @@ def install(paths, *, reserved_ids=(), reserved_names=()):
          **({"special_probe_targets": targets} if (targets := special_targets(card)) else {}),
          **({"sacrifice_subtype": card.activations[0].sacrifice_subtype.name}
             if card.activations and getattr(card.activations[0], "sacrifice_subtype", None) is not None else {}),
+         **({"sacrifice_kind": card.activations[0].sacrifice_kind.name}
+            if card.activations and getattr(card.activations[0], "sacrifice_kind", None) is not None else {}),
          **({"requires_dynamic_recipe": True, "choice_modes": len(getattr(card, "modes", ()))}
             if "{X}" in card.mana or getattr(card, "modes", ()) else {})}
         for card in cards

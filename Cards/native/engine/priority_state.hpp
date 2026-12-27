@@ -960,7 +960,7 @@ struct PriorityPosition {
             const bool capacity = ability.mana ? (fields[menu_flags] & MenuFlag::offer_mana) != 0
                                                : fields[stack_size] < layout.stack_slots;
             return capacity && can_use_activation(action.card, actor, ability) && valid_target(ability.target, action.target, actor)
-                && valid_activation_cost(ability, action.cost_card, actor)
+                && valid_activation_cost(action.card, ability, action.cost_card, actor)
                 && cards::accepts_payment(ability.payments, payment)
                 && (ability.mana || (cards::payment_life(ability.payments, payment) <= fields[life + actor]
                     && mana_available(actor, cards::payment_cost(ability.cost, ability.payments, payment),
@@ -1099,7 +1099,10 @@ private:
                 write(slot, fields[slot] + produced_mana(actor, ability.mana));
             } else {
                 push_stack(action.card, action.target, StackKind::activated, no_target, action.ability);
-                if (action.cost_card != no_target) one_creature_dies(action.cost_card);
+                if (action.cost_card != no_target) {
+                    if (is_creature(action.cost_card)) one_creature_dies(action.cost_card);
+                    else move_card(action.cost_card, Zone::battlefield, Zone::graveyard);
+                }
                 if (action.cost_card != no_target || fields[life + actor] <= 0) {
                     write(cast_resume_player, actor + 1);
                     finish_resolution();
@@ -1591,10 +1594,15 @@ private:
         return true;
     }
 
-    bool valid_activation_cost(const cards::Activation& ability, Word cost, Word actor) const noexcept {
-        if (ability.sacrifice_subtype == cards::Subtype::none) return cost == no_target;
-        return valid_card(cost) && definition_id(cost) && is_creature(cost)
-            && in_zone(cost, Zone::battlefield) && controller_of(cost) == actor && definition(cost).has_subtype(ability.sacrifice_subtype);
+    bool valid_activation_cost(Word source, const cards::Activation& ability, Word cost, Word actor) const noexcept {
+        using cards::SacrificeKind;
+        if (!ability.requires_sacrifice()) return cost == no_target;
+        if (!valid_card(cost) || !definition_id(cost) || !in_zone(cost, Zone::battlefield)
+                || controller_of(cost) != actor) return false;
+        if (ability.sacrifice_kind == SacrificeKind::self) return cost == source;
+        return is_creature(cost)
+            && (ability.sacrifice_kind != SacrificeKind::other_creature || cost != source)
+            && (ability.sacrifice_subtype == cards::Subtype::none || definition(cost).has_subtype(ability.sacrifice_subtype));
     }
 
     /*!
@@ -1878,12 +1886,19 @@ private:
     void enumerate_activation_bindings(Word card, Word actor, const cards::Activation& ability, Word choice, Consumer consume) const {
         using namespace cards::detail;
         for_each_target(ability.target, actor, [&](Word target) {
-            if (ability.sacrifice_subtype == cards::Subtype::none) {
+            if (!ability.requires_sacrifice()) {
                 consume(PriorityAction{code(ActionKind::activate), card, target, choice});
                 return;
             }
+            if (ability.sacrifice_kind == cards::SacrificeKind::self) {
+                consume(PriorityAction{code(ActionKind::activate), card, target, choice, no_target, card});
+                return;
+            }
             for (int group = 0; group < layout.blocks; ++group) {
-                for (Mask choices = matching_creatures(actor, group, {ability.sacrifice_subtype}); choices; choices &= choices - 1) {
+                Mask choices = matching_creatures(actor, group, {ability.sacrifice_subtype});
+                if (ability.sacrifice_kind == cards::SacrificeKind::other_creature && group == block(card))
+                    choices &= ~bit(card);
+                for (; choices; choices &= choices - 1) {
                     const Word cost = group * block_bits + std::countr_zero(choices);
                     consume(PriorityAction{code(ActionKind::activate), card, target, choice, no_target, cost});
                 }

@@ -384,10 +384,10 @@ if manifest["native_subtypes"]:
 from native.tools.catalog.generate_encoder_catalog import catalog
 from native.tools.catalog import generate_entity_catalog as entity_generator
 
-if any(card.get("special_probe_targets") or card.get("sacrifice_subtype") for card in overlay):
+if any(card.get("special_probe_targets") or card.get("sacrifice_subtype") or card.get("sacrifice_kind") for card in overlay):
     from game.cards.rule_catalog import RULE_CARDS
     from native.tools.catalog import generate_encoder_catalog as encoder_generator
-    ids = {card["id"] for card in overlay if card.get("special_probe_targets") or card.get("sacrifice_subtype")}
+    ids = {card["id"] for card in overlay if card.get("special_probe_targets") or card.get("sacrifice_subtype") or card.get("sacrifice_kind")}
     witnesses = runpy.run_path(str(bundles.with_name("catalog_fixed_witnesses.py")),
                                run_name="catalog_fixed_witnesses")
     witnesses["install"](encoder_generator, entity_generator,

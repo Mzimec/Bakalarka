@@ -1,0 +1,2474 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "perm_lab_reservoir_cast_tap",
+      "cards": [
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "activate",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "life": [
+          22,
+          20
+        ],
+        "permanents": [
+          {
+            "slot": 0,
+            "types": [
+              "artifact"
+            ],
+            "tapped": true
+          }
+        ],
+        "activation_available": [
+          {
+            "slot": 0,
+            "available": false
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_archive_cast_self",
+      "cards": [
+        {
+          "id": "perm_lab_archive",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "library",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "library",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "hand"
+          },
+          {
+            "slot": 2,
+            "zone": "hand"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_signal_enemy_player",
+      "cards": [
+        {
+          "id": "perm_lab_signal",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "target_trigger",
+          "source": 0,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "life": [
+          20,
+          18
+        ],
+        "permanents": [
+          {
+            "slot": 0,
+            "types": [
+              "artifact"
+            ]
+          }
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "battlefield"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_signal_menu",
+      "cards": [
+        {
+          "id": "perm_lab_signal",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 1,
+        "target_choices": [
+          {
+            "slot": 0,
+            "kind": "target_trigger",
+            "card_slots": [],
+            "players": [
+              1
+            ]
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_forge_menu",
+      "cards": [
+        {
+          "id": "perm_lab_forge",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "activation_cost_slots": [
+          {
+            "slot": 0,
+            "cost_slots": [
+              1,
+              2
+            ]
+          }
+        ],
+        "permanents": [
+          {
+            "slot": 0,
+            "types": [
+              "artifact"
+            ]
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_forge_selected",
+      "cards": [
+        {
+          "id": "perm_lab_forge",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 2
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "token_counts": [
+          {
+            "id": "cat_token",
+            "amount": 1,
+            "owner": 0
+          }
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 2,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 3,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 4,
+            "zone": "battlefield"
+          }
+        ],
+        "activation_available": [
+          {
+            "slot": 0,
+            "available": true
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_relay_menu",
+      "cards": [
+        {
+          "id": "perm_lab_relay",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "perm_lab_cache",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "target_choices": [
+          {
+            "slot": 0,
+            "kind": "activate",
+            "card_slots": [
+              2
+            ],
+            "players": []
+          }
+        ],
+        "permanents": [
+          {
+            "slot": 0,
+            "types": [
+              "artifact"
+            ],
+            "tapped": false
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_relay_immediate",
+      "cards": [
+        {
+          "id": "perm_lab_relay",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "activate",
+          "source": 0,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "permanents": [
+          {
+            "slot": 0,
+            "types": [
+              "artifact"
+            ],
+            "tapped": true
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_vault_self_cost",
+      "cards": [
+        {
+          "id": "perm_lab_vault",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "perm_lab_cache",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_relay",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 0,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 3,
+            "zone": "battlefield"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_vault_no_enemy",
+      "cards": [
+        {
+          "id": "perm_lab_vault",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "activation_available": [
+          {
+            "slot": 0,
+            "available": false
+          }
+        ],
+        "target_choices": [
+          {
+            "slot": 0,
+            "kind": "activate",
+            "card_slots": [],
+            "players": []
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_cache_entry",
+      "cards": [
+        {
+          "id": "perm_lab_cache",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "library",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "hand"
+          }
+        ],
+        "permanents": [
+          {
+            "slot": 0,
+            "types": [
+              "artifact"
+            ]
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_collector_own_entry",
+      "cards": [
+        {
+          "id": "perm_lab_collector",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "cast",
+          "source": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "life": [
+          22,
+          20
+        ],
+        "permanents": [
+          {
+            "slot": 0,
+            "types": [
+              "enchantment"
+            ]
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        },
+        {
+          "color": "red",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_mourner_creature_death",
+      "cards": [
+        {
+          "id": "perm_lab_mourner",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "murder",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "cast",
+          "source": 2,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "life": [
+          21,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "permanents": [
+          {
+            "slot": 0,
+            "types": [
+              "enchantment"
+            ]
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_mourner_not_artifact_death",
+      "cards": [
+        {
+          "id": "perm_lab_mourner",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_archive",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "library",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "library",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "activate",
+          "source": 1,
+          "cost_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "life": [
+          20,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "hand"
+          },
+          {
+            "slot": 3,
+            "zone": "hand"
+          }
+        ],
+        "permanents": [
+          {
+            "slot": 0,
+            "types": [
+              "enchantment"
+            ]
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_watch_opposing_death",
+      "cards": [
+        {
+          "id": "perm_lab_watch",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "murder",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "library",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "cast",
+          "source": 2,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 3,
+            "zone": "hand"
+          }
+        ],
+        "permanents": [
+          {
+            "slot": 0,
+            "types": [
+              "enchantment"
+            ]
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_watch_not_own_death",
+      "cards": [
+        {
+          "id": "perm_lab_watch",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "murder",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "library",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "cast",
+          "source": 2,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 3,
+            "zone": "library"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_haven_tokens",
+      "cards": [
+        {
+          "id": "perm_lab_haven",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "token_counts": [
+          {
+            "id": "cat_token",
+            "amount": 2,
+            "owner": 0
+          }
+        ],
+        "permanents": [
+          {
+            "slot": 0,
+            "types": [
+              "enchantment"
+            ]
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_pulse_life",
+      "cards": [
+        {
+          "id": "perm_lab_pulse",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "library",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "activate",
+          "source": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "life": [
+          22,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 2,
+            "zone": "hand"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_bloom_creature_payment",
+      "cards": [
+        {
+          "id": "perm_lab_bloom",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "token_counts": [
+          {
+            "id": "spirit_token",
+            "amount": 1,
+            "owner": 0
+          }
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 3,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 4,
+            "zone": "battlefield"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "green",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_bloom_exact_menu",
+      "cards": [
+        {
+          "id": "perm_lab_bloom",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "activation_cost_slots": [
+          {
+            "slot": 0,
+            "cost_slots": [
+              1,
+              2
+            ]
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "green",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_debt_self",
+      "cards": [
+        {
+          "id": "perm_lab_debt",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_mourner",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "life": [
+          24,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 2,
+            "zone": "battlefield"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_beacon_buff",
+      "cards": [
+        {
+          "id": "perm_lab_beacon",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "target_trigger",
+          "source": 0,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 1,
+            "power": 3,
+            "toughness": 4
+          },
+          {
+            "slot": 2,
+            "power": 1,
+            "toughness": 3
+          }
+        ],
+        "permanents": [
+          {
+            "slot": 0,
+            "types": [
+              "enchantment"
+            ]
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "blue",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_beacon_target_menu",
+      "cards": [
+        {
+          "id": "perm_lab_beacon",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 1,
+        "target_choices": [
+          {
+            "slot": 0,
+            "kind": "target_trigger",
+            "card_slots": [
+              1
+            ],
+            "players": []
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "blue",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_shaper_menu",
+      "cards": [
+        {
+          "id": "perm_lab_shaper",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "activation_cost_slots": [
+          {
+            "slot": 0,
+            "cost_slots": [
+              1
+            ]
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "green",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_shaper_other",
+      "cards": [
+        {
+          "id": "perm_lab_shaper",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "stats": [
+          {
+            "slot": 0,
+            "power": 4,
+            "toughness": 5,
+            "counters": 2
+          }
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "battlefield"
+          }
+        ],
+        "activation_available": [
+          {
+            "slot": 0,
+            "available": false
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_broker_self_menu",
+      "cards": [
+        {
+          "id": "perm_lab_broker",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "activation_cost_slots": [
+          {
+            "slot": 0,
+            "cost_slots": [
+              0,
+              1
+            ]
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_broker_self",
+      "cards": [
+        {
+          "id": "perm_lab_broker",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "library",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "hand"
+          },
+          {
+            "slot": 2,
+            "zone": "battlefield"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_broker_other",
+      "cards": [
+        {
+          "id": "perm_lab_broker",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "library",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 2
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 1,
+            "zone": "hand"
+          },
+          {
+            "slot": 2,
+            "zone": "graveyard"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_ejector_self",
+      "cards": [
+        {
+          "id": "perm_lab_ejector",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "target_player": 1,
+          "cost_slot": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "life": [
+          20,
+          17
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "battlefield"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_own_aid_targets",
+      "cards": [
+        {
+          "id": "perm_lab_own_aid",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_own_aid",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_prism_newt",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "target_slot": 2
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "target_choices": [
+          {
+            "slot": 1,
+            "kind": "cast",
+            "card_slots": [
+              2,
+              5
+            ],
+            "players": []
+          }
+        ],
+        "stats": [
+          {
+            "slot": 2,
+            "power": 3,
+            "toughness": 5
+          },
+          {
+            "slot": 3,
+            "power": 1,
+            "toughness": 3
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "green",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_opposing_blast_targets",
+      "cards": [
+        {
+          "id": "perm_lab_opposing_blast",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_opposing_blast",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "core_lab_prism_newt",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "target_slot": 3
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "target_choices": [
+          {
+            "slot": 1,
+            "kind": "cast",
+            "card_slots": [
+              3
+            ],
+            "players": []
+          }
+        ],
+        "stats": [
+          {
+            "slot": 2,
+            "power": 1,
+            "toughness": 3,
+            "damage": 0
+          },
+          {
+            "slot": 3,
+            "power": 1,
+            "toughness": 3,
+            "damage": 2
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_player_spark_all_players",
+      "cards": [
+        {
+          "id": "perm_lab_player_spark",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_player_spark",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "target_choices": [
+          {
+            "slot": 1,
+            "kind": "cast",
+            "card_slots": [],
+            "players": [
+              0,
+              1
+            ]
+          }
+        ],
+        "life": [
+          20,
+          17
+        ]
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_player_drain_opposing",
+      "cards": [
+        {
+          "id": "perm_lab_player_drain",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_player_drain",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "sworn_guardian",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "target_choices": [
+          {
+            "slot": 1,
+            "kind": "cast",
+            "card_slots": [],
+            "players": [
+              1
+            ]
+          }
+        ],
+        "life": [
+          20,
+          18
+        ]
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_artifact_clean_enemy",
+      "cards": [
+        {
+          "id": "perm_lab_artifact_clean",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_artifact_clean",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_cache",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "perm_lab_relay",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "target_slot": 3
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "target_choices": [
+          {
+            "slot": 1,
+            "kind": "cast",
+            "card_slots": [
+              4
+            ],
+            "players": []
+          }
+        ],
+        "zones": [
+          {
+            "slot": 2,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 3,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 4,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 5,
+            "zone": "battlefield"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_enchantment_clean_enemy",
+      "cards": [
+        {
+          "id": "perm_lab_enchantment_clean",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_enchantment_clean",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_collector",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_haven",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "perm_lab_mourner",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "perm_lab_cache",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "target_slot": 3
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "target_choices": [
+          {
+            "slot": 1,
+            "kind": "cast",
+            "card_slots": [
+              4
+            ],
+            "players": []
+          }
+        ],
+        "zones": [
+          {
+            "slot": 2,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 3,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 4,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 5,
+            "zone": "battlefield"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_artifact_renew_own",
+      "cards": [
+        {
+          "id": "perm_lab_artifact_renew",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_artifact_renew",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_cache",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_relay",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_reservoir",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "target_slot": 2
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "target_choices": [
+          {
+            "slot": 1,
+            "kind": "cast",
+            "card_slots": [
+              3
+            ],
+            "players": []
+          }
+        ],
+        "zones": [
+          {
+            "slot": 2,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 3,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 4,
+            "zone": "battlefield"
+          }
+        ]
+      },
+      "mana": [
+        {
+          "color": "blue",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_own_player_only",
+      "cards": [
+        {
+          "id": "perm_lab_own_player",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "perm_lab_own_player",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "target_player": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "stack_size": 0,
+        "target_choices": [
+          {
+            "slot": 1,
+            "kind": "cast",
+            "card_slots": [],
+            "players": [
+              0
+            ]
+          }
+        ],
+        "life": [
+          19,
+          20
+        ]
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 10,
+          "player": 0
+        }
+      ]
+    }
+  ]
+}

@@ -156,7 +156,7 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                 lines.append(f'    apply(position.get(), {code}, "{key}: action {index}");')
             expected = obj(case["expect"], "expect",
                            optional=("life", "zones", "stats", "mana", "stack_size", "phase", "active",
-                                     "token_counts", "activation_available", "activation_cost_slots"))
+                                     "token_counts", "activation_available", "activation_cost_slots", "target_choices", "permanents"))
             if not sources and (not initial or "phase" not in expected):
                 raise ValueError("case must exercise a cast or activation, or specify initial and expected phase")
             if not expected:
@@ -216,6 +216,33 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                     if type(stats["tapped"]) is not bool:
                         raise ValueError("stats.tapped must be boolean")
                     checks.append(f"stats_{index}.tapped == {int(stats['tapped'])}")
+            for index, raw_permanent in enumerate(sequence(expected.get("permanents", []), "expect.permanents")):
+                permanent = obj(raw_permanent, "permanent", required=("slot", "types"), optional=("tapped",))
+                slot = scalar(permanent["slot"], "permanent.slot", 0, len(slots)-1)
+                types = [enum(kind, {"creature", "artifact", "enchantment", "land"}, "permanent.type")
+                         for kind in sequence(permanent["types"], "permanent.types")]
+                if not types or len(set(types)) != len(types):
+                    raise ValueError("permanent types must be nonempty and unique")
+                mask = " | ".join(kind + "_type" for kind in types)
+                lines.append(f"    TriggerFacts permanent_{index}{{}};")
+                checks.append(f"cards_priority_permanent_facts(position.get(), {slot}, &permanent_{index}) "
+                              f"&& permanent_{index}.types == ({mask})")
+                if "tapped" in permanent:
+                    if type(permanent["tapped"]) is not bool:
+                        raise ValueError("permanent.tapped must be boolean")
+                    checks.append(f"permanent_{index}.tapped == {int(permanent['tapped'])}")
+            for raw_targets in sequence(expected.get("target_choices", []), "expect.target_choices"):
+                target = obj(raw_targets, "target choices", required=("slot", "kind", "card_slots", "players"))
+                source_slot = scalar(target["slot"], "target_choices.slot", 0, len(slots)-1)
+                kind = enum(target["kind"], {"cast", "activate", "target_trigger"}, "target_choices.kind")
+                cards = [scalar(slot, "target_choices.card_slot", 0, len(slots)-1)
+                         for slot in sequence(target["card_slots"], "target_choices.card_slots")]
+                players = [scalar(player, "target_choices.player", 0, 1)
+                           for player in sequence(target["players"], "target_choices.players")]
+                if len(set(cards)) != len(cards) or len(set(players)) != len(players):
+                    raise ValueError("duplicate expected target")
+                choices = ", ".join([*map(str, sorted(cards)), *(f"first_player_target + {p}" for p in sorted(players))])
+                checks.append(f"target_choices(position.get(), {source_slot}, ActionKind::{kind}) == std::vector<int>{{{choices}}}")
             seen_counts = set()
             for raw_count in sequence(expected.get("token_counts", []), "expect.token_counts"):
                 token = obj(raw_count, "token count", required=("id", "amount"), optional=("owner",))
@@ -300,6 +327,16 @@ std::vector<int> activation_cost_slots(PriorityPosition* position, int slot) {
     for (const auto& action : menu)
         if (action.kind == static_cast<int>(ActionKind::activate) && action.card == slot)
             choices.push_back(action.cost_card);
+    std::sort(choices.begin(), choices.end());
+    choices.erase(std::unique(choices.begin(), choices.end()), choices.end());
+    return choices;
+}
+std::vector<int> target_choices(PriorityPosition* position, int slot, ActionKind kind) {
+    std::vector<PriorityAction> menu(cards_priority_actions(position, nullptr, 0));
+    cards_priority_actions(position, menu.data(), menu.size());
+    std::vector<int> choices;
+    for (const auto& action : menu)
+        if (action.kind == static_cast<int>(kind) && action.card == slot) choices.push_back(action.target);
     std::sort(choices.begin(), choices.end());
     choices.erase(std::unique(choices.begin(), choices.end()), choices.end());
     return choices;

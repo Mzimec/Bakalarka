@@ -23,12 +23,14 @@ def record(**kwargs):
 
 def make_rules():
     return SimpleNamespace(
-        Target=Enum("Target", "ANY_DAMAGEABLE CREATURE SPELL ARTIFACT ENCHANTMENT GRAVEYARD_CARD"),
+        Target=Enum("Target", "ANY_DAMAGEABLE CREATURE SPELL ARTIFACT ENCHANTMENT GRAVEYARD_CARD PLAYER"),
         Op=Enum("Op", " ".join(loader.OPS)),
         Duration=Enum("Duration", "UNTIL_CLEANUP"),
         SourceCharacteristic=Enum("SourceCharacteristic", "POWER TOUGHNESS COUNTERS"),
         Event=Enum("Event", " ".join(loader.DEATH_TRIGGER_EVENTS)),
         TokenKind=Enum("TokenKind", " ".join(loader.TOKEN_KINDS)),
+        SacrificeKind=Enum("SacrificeKind", " ".join(loader.SACRIFICE_KINDS)),
+        RecipientController=Enum("RecipientController", "ANY OWN OPPOSING"),
         Command=lambda op, **kwargs: record(op=op, **kwargs),
         Program=lambda key, commands, **kwargs: record(key=key, commands=commands, **kwargs),
         Mode=lambda label, program: record(label=label, program=program),
@@ -42,7 +44,7 @@ def make_rules():
 
 
 ENUMS = SimpleNamespace(
-    CardType=Enum("CardType", "CREATURE INSTANT SORCERY"),
+    CardType=Enum("CardType", "CREATURE INSTANT SORCERY ARTIFACT ENCHANTMENT"),
     ManaType=Enum("ManaType", "WHITE BLUE BLACK RED GREEN COLORLESS"),
     CardSubtype=Enum("CardSubtype", "ELF SOLDIER"),
 )
@@ -196,7 +198,8 @@ class IntegrationAuditTests(unittest.TestCase):
                 "from types import SimpleNamespace\nfrom enum import Enum\n"
                 + "loader = SimpleNamespace(OPS=" + repr(loader.OPS)
                 + ", DEATH_TRIGGER_EVENTS=" + repr(loader.DEATH_TRIGGER_EVENTS)
-                + ", TOKEN_KINDS=" + repr(loader.TOKEN_KINDS) + ")\n"
+                + ", TOKEN_KINDS=" + repr(loader.TOKEN_KINDS)
+                + ", SACRIFICE_KINDS=" + repr(loader.SACRIFICE_KINDS) + ")\n"
                 + inspect.getsource(record) + "\n"
                 + inspect.getsource(make_rules) + "\n"
                 + "globals().update(vars(make_rules()))\n"

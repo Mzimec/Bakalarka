@@ -357,6 +357,8 @@ struct ManaProduction {
  * Combines the ability's zone, target, costs and resolution operands. Mana-producing
  * activations also expose their output to the automatic payment planner.
  */
+enum class SacrificeKind : std::uint8_t { none, creature, other_creature, self };
+
 struct Activation {
     ManaCost cost{Color::white};
     Command command{};
@@ -367,6 +369,11 @@ struct Activation {
     Subtype sacrifice_subtype = Subtype::none;
     std::span<const PaymentForm> payments{};
     bool add_x_to_command = false;
+    SacrificeKind sacrifice_kind = SacrificeKind::none;
+
+    constexpr bool requires_sacrifice() const noexcept {
+        return sacrifice_subtype != Subtype::none || sacrifice_kind != SacrificeKind::none;
+    }
 };
 
 enum class StaticRecipient : std::uint8_t { self, other_own_creatures, own_creature_spells };

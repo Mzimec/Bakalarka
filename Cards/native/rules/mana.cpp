@@ -134,7 +134,7 @@ std::vector<PriorityPosition::SearchManaPayment> PriorityPosition::search_mana_p
                     const auto& ability = def.activations[i];
                     if (!ability.mana || !ability.tap || ability.cost.generic || ability.cost.colored
                             || ability.cost.multicolored() || !ability.payments.empty()
-                            || ability.sacrifice_subtype != Subtype::none) continue;
+                            || ability.requires_sacrifice()) continue;
                     const PriorityAction use{code(ActionKind::activate), card, no_target, i};
                     if (legal(use)) {
                         source.options.push_back({use, static_cast<Word>(ability.mana.color), produced_mana(who, ability.mana)});

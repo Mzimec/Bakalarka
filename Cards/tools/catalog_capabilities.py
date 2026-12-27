@@ -36,7 +36,9 @@ def vocabulary(rules, enums, compiler, native):
     return {
         "authored": {
             "schema_versions": list(range(1, loader.SCHEMA_VERSION + 1)),
-            "kinds": ["CREATURE", "INSTANT", "SORCERY"],
+            "kinds": ["CREATURE", "INSTANT", "SORCERY", "ARTIFACT", "ENCHANTMENT"],
+            "schema_7_sacrifice_kinds": list(loader.SACRIFICE_KINDS),
+            "schema_7_scoped_targets": list(loader.SCOPED_TARGETS),
             "operation_targets": {op: sorted("UNTARGETED" if t is None else t for t in targets)
                                   for op, targets in sorted(loader.OPS.items())},
             "trigger_events": list(loader.DEATH_TRIGGER_EVENTS),
@@ -98,6 +100,7 @@ def demands(raw):
         if target is None:
             target = "UNTARGETED"
         add("target", target)
+        add("target_relation", value.get("target_relation"))
         for command in array(value.get("commands")):
             if isinstance(command, dict):
                 add("operation", command.get("op"))
@@ -125,6 +128,7 @@ def demands(raw):
             if row.get("tap") is True:
                 add("cost", "TAP_SOURCE")
             add("sacrifice_subtype", row.get("sacrifice_subtype"))
+            add("sacrifice", row.get("sacrifice"))
     for row in array(raw.get("triggers")):
         if isinstance(row, dict):
             add("trigger", row.get("event"))

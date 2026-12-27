@@ -1,0 +1,513 @@
+{
+  "schema_version": 7,
+  "batch": "permanent_lab_01",
+  "cards": [
+    {
+      "id": "perm_lab_reservoir",
+      "name": "Workshop Reservoir",
+      "kind": "ARTIFACT",
+      "mana": "{2}",
+      "activations": [
+        {
+          "mana": "{0}",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 2
+              }
+            ]
+          },
+          "tap": true
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_archive",
+      "name": "Copper Archive Vessel",
+      "kind": "ARTIFACT",
+      "mana": "{3}",
+      "activations": [
+        {
+          "mana": "{1}",
+          "program": {
+            "commands": [
+              {
+                "op": "DRAW",
+                "amount": 2
+              }
+            ]
+          },
+          "sacrifice": "SELF"
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_signal",
+      "name": "Resonant Beacon Device",
+      "kind": "ARTIFACT",
+      "mana": "{2}",
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "DAMAGE",
+                "amount": 2
+              }
+            ],
+            "target": "PLAYER",
+            "target_relation": "OPPOSING"
+          }
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_forge",
+      "name": "Small Foundry Engine",
+      "kind": "ARTIFACT",
+      "mana": "{3}",
+      "activations": [
+        {
+          "mana": "{0}",
+          "program": {
+            "commands": [
+              {
+                "op": "CREATE_TOKENS",
+                "amount": 1,
+                "token": "CAT"
+              }
+            ]
+          },
+          "sacrifice": "OTHER_CREATURE"
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_relay",
+      "name": "Arc Relay Apparatus",
+      "kind": "ARTIFACT",
+      "mana": "{2}",
+      "activations": [
+        {
+          "mana": "{0}",
+          "program": {
+            "commands": [
+              {
+                "op": "DAMAGE",
+                "amount": 2
+              }
+            ],
+            "target": "CREATURE",
+            "target_relation": "OPPOSING"
+          },
+          "tap": true
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_vault",
+      "name": "Fracture Capsule",
+      "kind": "ARTIFACT",
+      "mana": "{2}",
+      "activations": [
+        {
+          "mana": "{0}",
+          "program": {
+            "commands": [
+              {
+                "op": "DESTROY"
+              }
+            ],
+            "target": "ARTIFACT",
+            "target_relation": "OPPOSING"
+          },
+          "sacrifice": "SELF"
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_cache",
+      "name": "Index Cache Device",
+      "kind": "ARTIFACT",
+      "mana": "{1}",
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "DRAW",
+                "amount": 1
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_collector",
+      "name": "Gathering Accord",
+      "kind": "ENCHANTMENT",
+      "mana": "{1}{W}",
+      "triggers": [
+        {
+          "event": "OTHER_CREATURE_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 2
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_mourner",
+      "name": "Echoes of Passing",
+      "kind": "ENCHANTMENT",
+      "mana": "{2}{B}",
+      "triggers": [
+        {
+          "event": "OTHER_CREATURE_DIES",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 1
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_watch",
+      "name": "Observation of Loss",
+      "kind": "ENCHANTMENT",
+      "mana": "{1}{B}",
+      "triggers": [
+        {
+          "event": "OPPOSING_CREATURE_DIES",
+          "program": {
+            "commands": [
+              {
+                "op": "DRAW",
+                "amount": 1
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_haven",
+      "name": "Garden Shelter Rite",
+      "kind": "ENCHANTMENT",
+      "mana": "{2}{W}",
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "CREATE_TOKENS",
+                "amount": 2,
+                "token": "CAT"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_pulse",
+      "name": "Vital Echo Accord",
+      "kind": "ENCHANTMENT",
+      "mana": "{1}{R}",
+      "triggers": [
+        {
+          "event": "LIFE_GAINED",
+          "program": {
+            "commands": [
+              {
+                "op": "DRAW",
+                "amount": 1
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_bloom",
+      "name": "Blooming Exchange",
+      "kind": "ENCHANTMENT",
+      "mana": "{2}{G}",
+      "activations": [
+        {
+          "mana": "{1}",
+          "program": {
+            "commands": [
+              {
+                "op": "CREATE_TOKENS",
+                "amount": 1,
+                "token": "SPIRIT"
+              }
+            ]
+          },
+          "sacrifice": "CREATURE"
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_debt",
+      "name": "Terminated Bargain",
+      "kind": "ENCHANTMENT",
+      "mana": "{1}{B}",
+      "activations": [
+        {
+          "mana": "{0}",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 4
+              }
+            ]
+          },
+          "sacrifice": "SELF"
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_beacon",
+      "name": "Radiant Shaping Rite",
+      "kind": "ENCHANTMENT",
+      "mana": "{1}{U}",
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "ADJUST_STATS",
+                "amount": 2,
+                "toughness": 1,
+                "duration": "UNTIL_CLEANUP"
+              }
+            ],
+            "target": "CREATURE",
+            "target_relation": "OWN"
+          }
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_shaper",
+      "name": "Root Ledger Adept",
+      "kind": "CREATURE",
+      "mana": "{2}{G}",
+      "power": 2,
+      "toughness": 3,
+      "subtypes": [
+        "ELF"
+      ],
+      "activations": [
+        {
+          "mana": "{0}",
+          "program": {
+            "commands": [
+              {
+                "op": "PLUS_COUNTER",
+                "amount": 2
+              }
+            ]
+          },
+          "sacrifice": "OTHER_CREATURE"
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_broker",
+      "name": "Cinder Ledger Adept",
+      "kind": "CREATURE",
+      "mana": "{2}{B}",
+      "power": 2,
+      "toughness": 3,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "activations": [
+        {
+          "mana": "{0}",
+          "program": {
+            "commands": [
+              {
+                "op": "DRAW",
+                "amount": 1
+              }
+            ]
+          },
+          "sacrifice": "CREATURE"
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_ejector",
+      "name": "Volatile Relay Adept",
+      "kind": "CREATURE",
+      "mana": "{1}{R}",
+      "power": 2,
+      "toughness": 2,
+      "subtypes": [
+        "GOBLIN"
+      ],
+      "activations": [
+        {
+          "mana": "{0}",
+          "program": {
+            "commands": [
+              {
+                "op": "DAMAGE",
+                "amount": 3
+              }
+            ],
+            "target": "PLAYER",
+            "target_relation": "OPPOSING"
+          },
+          "sacrifice": "SELF"
+        }
+      ]
+    },
+    {
+      "id": "perm_lab_own_aid",
+      "name": "Focused Growth Pulse",
+      "kind": "INSTANT",
+      "mana": "{G}",
+      "program": {
+        "commands": [
+          {
+            "op": "ADJUST_STATS",
+            "amount": 2,
+            "toughness": 2,
+            "duration": "UNTIL_CLEANUP"
+          }
+        ],
+        "target": "CREATURE",
+        "target_relation": "OWN"
+      }
+    },
+    {
+      "id": "perm_lab_opposing_blast",
+      "name": "Directed Arc Pulse",
+      "kind": "INSTANT",
+      "mana": "{R}",
+      "program": {
+        "commands": [
+          {
+            "op": "DAMAGE",
+            "amount": 2
+          }
+        ],
+        "target": "CREATURE",
+        "target_relation": "OPPOSING"
+      }
+    },
+    {
+      "id": "perm_lab_player_spark",
+      "name": "Distant Arc Signal",
+      "kind": "SORCERY",
+      "mana": "{1}{R}",
+      "program": {
+        "commands": [
+          {
+            "op": "DAMAGE",
+            "amount": 3
+          }
+        ],
+        "target": "PLAYER"
+      }
+    },
+    {
+      "id": "perm_lab_player_drain",
+      "name": "Directed Shadow Pulse",
+      "kind": "INSTANT",
+      "mana": "{B}",
+      "program": {
+        "commands": [
+          {
+            "op": "DAMAGE",
+            "amount": 2
+          }
+        ],
+        "target": "PLAYER",
+        "target_relation": "OPPOSING"
+      }
+    },
+    {
+      "id": "perm_lab_artifact_clean",
+      "name": "Selective Fragmentation",
+      "kind": "SORCERY",
+      "mana": "{1}{R}",
+      "program": {
+        "commands": [
+          {
+            "op": "DESTROY"
+          }
+        ],
+        "target": "ARTIFACT",
+        "target_relation": "OPPOSING"
+      }
+    },
+    {
+      "id": "perm_lab_enchantment_clean",
+      "name": "Selective Disjunction",
+      "kind": "INSTANT",
+      "mana": "{W}",
+      "program": {
+        "commands": [
+          {
+            "op": "DESTROY"
+          }
+        ],
+        "target": "ENCHANTMENT",
+        "target_relation": "OPPOSING"
+      }
+    },
+    {
+      "id": "perm_lab_artifact_renew",
+      "name": "Voluntary Dismantling",
+      "kind": "INSTANT",
+      "mana": "{U}",
+      "program": {
+        "commands": [
+          {
+            "op": "DESTROY"
+          }
+        ],
+        "target": "ARTIFACT",
+        "target_relation": "OWN"
+      }
+    },
+    {
+      "id": "perm_lab_own_player",
+      "name": "Recoil Experiment",
+      "kind": "INSTANT",
+      "mana": "{R}",
+      "program": {
+        "commands": [
+          {
+            "op": "DAMAGE",
+            "amount": 1
+          }
+        ],
+        "target": "PLAYER",
+        "target_relation": "OWN"
+      }
+    }
+  ]
+}

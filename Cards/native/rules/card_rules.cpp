@@ -62,9 +62,10 @@ constexpr bool valid_catalog() {
         if (!valid_payment_forms(card.payments, card.immediate, card.add_x_to_immediate)) return false;
         for (const auto& ability : card.activations) {
             if (!ability.zones || (ability.zones & ~(battlefield_zone | castable))
-                    || ((ability.tap || ability.mana || ability.sacrifice_subtype != Subtype::none)
+                    || ((ability.tap || ability.mana || ability.requires_sacrifice())
                         && ability.zones != battlefield_zone)
-                    || (ability.mana && !ability.payments.empty())
+                    || (ability.mana && (!ability.payments.empty() || ability.requires_sacrifice()))
+                    || (ability.sacrifice_kind != SacrificeKind::none && (ability.tap || ability.sacrifice_subtype != Subtype::none))
                     || !valid_payment_forms(ability.payments, ability.command, ability.add_x_to_command)) return false;
         }
         if (card.triggers.size() > first_granted_ability || card.activations.size() > 32) return false;
