@@ -291,7 +291,7 @@ def screen(paths, rules, enums, compiler, construct, *, reserved_ids=(), reserve
                 continue
             row["projected_subtypes"] = sorted(s.name for s in getattr(card, "subtypes", ())
                                                 if s.name not in NEURAL_SUBTYPE_COLUMNS)
-            dynamic = "{X}" in card.mana or bool(getattr(card, "modes", ()))
+            dynamic = "{X}" in (card.mana or "") or bool(getattr(card, "modes", ()))
             # The compiler can lower rule programs outside the neural subset.
             row["choice_policy"] = ("entity_choice_candidate" if supports_entity_choices(card)
                                     else "rules_only_candidate") if dynamic else "fixed_candidate"
