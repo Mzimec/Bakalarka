@@ -1,0 +1,1807 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "death_own_cast",
+      "cards": [
+        {
+          "id": "death_lab_own",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "green",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_any_cast",
+      "cards": [
+        {
+          "id": "death_lab_any",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_opposing_cast",
+      "cards": [
+        {
+          "id": "death_lab_opposing",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_own_positive",
+      "cards": [
+        {
+          "id": "death_lab_own",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "murder",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 2,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 4,
+            "toughness": 7,
+            "counters": 2
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_own_opposing_negative",
+      "cards": [
+        {
+          "id": "death_lab_own",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "murder",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 2,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 2,
+            "toughness": 5,
+            "counters": 0
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_any_own",
+      "cards": [
+        {
+          "id": "death_lab_any",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "murder",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 2,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          22,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_any_opposing",
+      "cards": [
+        {
+          "id": "death_lab_any",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "murder",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 2,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          22,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_any_excludes_self",
+      "cards": [
+        {
+          "id": "death_lab_any",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "murder",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 1,
+          "target_slot": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          20,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_opp_positive",
+      "cards": [
+        {
+          "id": "death_lab_opposing",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "murder",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 2,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          23,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_opp_own_negative",
+      "cards": [
+        {
+          "id": "death_lab_opposing",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "murder",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 2,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          20,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_double_order",
+      "cards": [
+        {
+          "id": "death_lab_double",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "library",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "order_trigger",
+          "source": 0,
+          "pending_index": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          22,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 1,
+            "zone": "hand"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "blue",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_four_order",
+      "cards": [
+        {
+          "id": "death_lab_four",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "library",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "order_trigger",
+          "source": 0,
+          "pending_index": 3
+        },
+        {
+          "kind": "order_trigger",
+          "source": 0,
+          "pending_index": 1
+        },
+        {
+          "kind": "order_trigger",
+          "source": 0,
+          "pending_index": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          23,
+          20
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 3,
+            "toughness": 7,
+            "counters": 2
+          }
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "hand"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 5,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_own_self_simultaneous",
+      "cards": [
+        {
+          "id": "death_lab_own_self",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "supreme_verdict",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "cast",
+          "source": 3
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "order_trigger",
+          "source": 0,
+          "pending_index": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          26,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        },
+        {
+          "color": "blue",
+          "amount": 6,
+          "player": 0
+        },
+        {
+          "color": "red",
+          "amount": 6,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_any_self_simultaneous",
+      "cards": [
+        {
+          "id": "death_lab_any_self",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "supreme_verdict",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "cast",
+          "source": 3
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "order_trigger",
+          "source": 0,
+          "pending_index": 2
+        },
+        {
+          "kind": "order_trigger",
+          "source": 0,
+          "pending_index": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          25,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        },
+        {
+          "color": "blue",
+          "amount": 6,
+          "player": 0
+        },
+        {
+          "color": "red",
+          "amount": 6,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_lki_token_simultaneous",
+      "cards": [
+        {
+          "id": "death_lab_lki_token",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "supreme_verdict",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "cast",
+          "source": 3
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "order_trigger",
+          "source": 0,
+          "pending_index": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          22,
+          20
+        ],
+        "token_counts": [
+          {
+            "id": "goblin_token",
+            "amount": 1,
+            "owner": 0
+          }
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 10,
+          "player": 0
+        },
+        {
+          "color": "blue",
+          "amount": 6,
+          "player": 0
+        },
+        {
+          "color": "red",
+          "amount": 6,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_sac_menu",
+      "cards": [
+        {
+          "id": "death_lab_goblin",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_ember_loom",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_cinder_coupler",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_ember_loom",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "activation_available": [
+          {
+            "slot": 0,
+            "available": true
+          }
+        ],
+        "activation_cost_slots": [
+          {
+            "slot": 0,
+            "cost_slots": [
+              1,
+              2
+            ]
+          }
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 4,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_sac_selected",
+      "cards": [
+        {
+          "id": "death_lab_goblin",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_ember_loom",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_cinder_coupler",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_ember_loom",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 2
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          22,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 1,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 2,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 3,
+            "zone": "battlefield"
+          }
+        ],
+        "activation_cost_slots": [
+          {
+            "slot": 0,
+            "cost_slots": [
+              1
+            ]
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 4,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_sac_no_own",
+      "cards": [
+        {
+          "id": "death_lab_goblin",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_ember_loom",
+          "zone": "battlefield",
+          "owner": 1
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "activation_available": [
+          {
+            "slot": 0,
+            "available": false
+          }
+        ],
+        "activation_cost_slots": [
+          {
+            "slot": 0,
+            "cost_slots": []
+          }
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 4,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_sac_self",
+      "cards": [
+        {
+          "id": "death_lab_human",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "token_lab_global_attack",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "library",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 2,
+            "zone": "hand"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "blue",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_sac_other",
+      "cards": [
+        {
+          "id": "death_lab_human",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "token_lab_global_attack",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "library",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "hand"
+          }
+        ],
+        "activation_cost_slots": [
+          {
+            "slot": 0,
+            "cost_slots": [
+              0
+            ]
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "blue",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_sac_damage",
+      "cards": [
+        {
+          "id": "death_lab_sac_damage",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_ember_loom",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 1,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          20,
+          17
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "battlefield"
+          }
+        ],
+        "activation_available": [
+          {
+            "slot": 0,
+            "available": false
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_sac_tokens",
+      "cards": [
+        {
+          "id": "death_lab_sac_tokens",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_fern_engine",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "token_counts": [
+          {
+            "id": "cat_token",
+            "amount": 2,
+            "owner": 0
+          }
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "green",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_sac_trigger",
+      "cards": [
+        {
+          "id": "death_lab_combine",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_ember_loom",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          22,
+          20
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 4,
+            "toughness": 6,
+            "counters": 2
+          }
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "black",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_sac_destroy",
+      "cards": [
+        {
+          "id": "death_lab_destroy",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_ember_loom",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_relay",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 1,
+          "target_slot": 2
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "green",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_sac_spirit",
+      "cards": [
+        {
+          "id": "death_lab_spirit",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "core_lab_copper_requiem",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "library",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          26,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "hand"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_dual_target",
+      "cards": [
+        {
+          "id": "death_lab_dual_target",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "order_trigger",
+          "source": 0,
+          "pending_index": 0
+        },
+        {
+          "kind": "target_trigger",
+          "source": 0,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          22,
+          18
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "red",
+          "amount": 4,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_sac_legacy_human",
+      "cards": [
+        {
+          "id": "death_lab_human",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "fencing_ace",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "nest_robber",
+          "zone": "library",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 2,
+            "zone": "hand"
+          }
+        ],
+        "activation_cost_slots": [
+          {
+            "slot": 0,
+            "cost_slots": [
+              0
+            ]
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "blue",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    },
+    {
+      "id": "death_sac_legacy_spirit",
+      "cards": [
+        {
+          "id": "death_lab_spirit",
+          "zone": "battlefield",
+          "owner": 0
+        },
+        {
+          "id": "spiritual_guardian",
+          "zone": "battlefield",
+          "owner": 0
+        }
+      ],
+      "actions": [
+        {
+          "kind": "activate",
+          "source": 0,
+          "cost_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          23,
+          20
+        ],
+        "zones": [
+          {
+            "slot": 1,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      },
+      "mana": [
+        {
+          "color": "white",
+          "amount": 3,
+          "player": 0
+        }
+      ]
+    }
+  ]
+}

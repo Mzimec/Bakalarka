@@ -771,7 +771,8 @@ void PriorityPosition::capture_deaths(const Masks& deaths) {
         for (Mask ids = deaths[b]; ids; ids &= ids - 1) {
             const Word victim = b * block_bits + std::countr_zero(ids);
             capture_triggers(victim, Event::self_dies);
-            const Word opponent = 1 - controller_of(victim);
+            const Word victim_controller = controller_of(victim);
+            const Word opponent = 1 - victim_controller;
             for (int watchers = 0; watchers < layout.blocks; ++watchers) {
                 if (layout.damage_sources) {
                     Mask sources = damage_observers[watchers] & mask(layout.zone(Zone::battlefield) + watchers);
@@ -785,6 +786,14 @@ void PriorityPosition::capture_deaths(const Masks& deaths) {
                     & mask(layout.zone(Zone::battlefield) + watchers);
                 for (; sources; sources &= sources - 1) {
                     capture_triggers(watchers * block_bits + std::countr_zero(sources), Event::opposing_creature_dies);
+                }
+                Mask other_sources = other_death_observers[watchers] & mask(layout.zone(Zone::battlefield) + watchers);
+                if (watchers == b) other_sources &= ~bit(victim);
+                for (; other_sources; other_sources &= other_sources - 1) {
+                    const Word source = watchers * block_bits + std::countr_zero(other_sources);
+                    if (controller_of(source) == victim_controller)
+                        capture_triggers(source, Event::other_own_creature_dies);
+                    capture_triggers(source, Event::other_creature_dies);
                 }
                 if (!has_aura_grants) continue;
                 for (std::size_t grant = 0; grant < granted_hosts.size(); ++grant) {

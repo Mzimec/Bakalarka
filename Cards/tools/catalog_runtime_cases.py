@@ -101,7 +101,7 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
             sources = set()
             for index, raw_action in enumerate(steps):
                 action = obj(raw_action, "action", required=("kind",),
-                             optional=("source", "target_slot", "target_player", "payment", "x", "mode", "pending_index"))
+                             optional=("source", "target_slot", "target_player", "payment", "x", "mode", "pending_index", "cost_slot"))
                 kind = enum(action["kind"], {"cast", "activate", "pass", "attack",
                                              "skip_combat_card", "order_trigger", "target_trigger", "block"}, "action.kind")
                 if kind == "pass":
@@ -132,6 +132,8 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                 else:
                     if "pending_index" in action:
                         raise ValueError("pending_index only applies to order_trigger")
+                    if "cost_slot" in action and kind != "activate":
+                        raise ValueError("cost_slot only applies to activate")
                     if "source" not in action:
                         raise ValueError("cast/activate requires source")
                     source = scalar(action["source"], "action.source", 0, len(slots)-1)
@@ -148,12 +150,13 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                     if kind == "activate" and any(field in action for field in ("payment", "x", "mode")):
                         raise ValueError("only default activation key is supported")
                     ability = f"cards::cast_key({mode}, cards::payment_key({payment}, {x}))" if kind == "cast" else "0"
-                    code = f"{{static_cast<int>(ActionKind::{kind}), {source}, {target}, {ability}}}"
+                    cost = scalar(action["cost_slot"], "cost_slot", 0, len(slots)-1) if "cost_slot" in action else "no_target"
+                    code = f"{{static_cast<int>(ActionKind::{kind}), {source}, {target}, {ability}, no_target, {cost}}}"
                     sources.add(slots[source][0])
                 lines.append(f'    apply(position.get(), {code}, "{key}: action {index}");')
             expected = obj(case["expect"], "expect",
                            optional=("life", "zones", "stats", "mana", "stack_size", "phase", "active",
-                                     "token_counts", "activation_available"))
+                                     "token_counts", "activation_available", "activation_cost_slots"))
             if not sources and (not initial or "phase" not in expected):
                 raise ValueError("case must exercise a cast or activation, or specify initial and expected phase")
             if not expected:
@@ -229,6 +232,15 @@ def generate_cases(paths, identities, overlay_ids, *, require_coverage=False):
                 if type(availability["available"]) is not bool:
                     raise ValueError("activation.available must be boolean")
                 checks.append(f"has_activation(position.get(), {slot}) == {str(availability['available']).lower()}")
+            for raw_costs in sequence(expected.get("activation_cost_slots", []), "expect.activation_cost_slots"):
+                costs = obj(raw_costs, "activation cost slots", required=("slot", "cost_slots"))
+                source_slot = scalar(costs["slot"], "activation.slot", 0, len(slots)-1)
+                choices = [scalar(slot, "activation.cost_slot", 0, len(slots)-1)
+                           for slot in sequence(costs["cost_slots"], "activation.cost_slots")]
+                if len(set(choices)) != len(choices):
+                    raise ValueError("duplicate expected activation cost slot")
+                choices = ", ".join(map(str, sorted(choices)))
+                checks.append(f"activation_cost_slots(position.get(), {source_slot}) == std::vector<int>{{{choices}}}")
             if not checks:
                 raise ValueError("case needs nonempty postconditions")
             for index, check in enumerate(checks):
@@ -281,6 +293,17 @@ int count_tokens(const PositionImage& image, int kind, int owner) {
         [&](const CardRow& row) { return row.kind == kind && row.owner == owner
             && row.zone == static_cast<int>(Zone::battlefield); }));
 }
+std::vector<int> activation_cost_slots(PriorityPosition* position, int slot) {
+    std::vector<PriorityAction> menu(cards_priority_actions(position, nullptr, 0));
+    cards_priority_actions(position, menu.data(), menu.size());
+    std::vector<int> choices;
+    for (const auto& action : menu)
+        if (action.kind == static_cast<int>(ActionKind::activate) && action.card == slot)
+            choices.push_back(action.cost_card);
+    std::sort(choices.begin(), choices.end());
+    choices.erase(std::unique(choices.begin(), choices.end()), choices.end());
+    return choices;
+}
 bool has_activation(PriorityPosition* position, int slot) {
     std::vector<PriorityAction> menu(cards_priority_actions(position, nullptr, 0));
     cards_priority_actions(position, menu.data(), menu.size());
@@ -293,3 +316,39 @@ void apply(PriorityPosition* position, PriorityAction action, const char* messag
     require(cards_priority_hash(position) == cards_priority_recompute_hash(position), "incremental hash");
 }
 """
+
+
+def subtype_contract(entity_catalog, identities):
+    """Emit a compile-time comparison of all known neural subtype memberships."""
+    from build_catalogs import NEURAL_SUBTYPE_COLUMNS
+    marker = "constexpr CardEntityTemplate cards_v4[] = {"
+    if entity_catalog.count(marker) != 1:
+        raise ValueError("missing or duplicate schema-4 subtype table")
+    table = entity_catalog.split(marker, 1)[1].split("};", 1)[0]
+    lines = [line for line in table.splitlines() if line.strip()]
+    if not lines or lines.pop(0).strip() != "{}, // absent":
+        raise ValueError("missing schema-4 absent row")
+    rows = []
+    for line in lines:
+        if not line.strip():
+            continue
+        match = re.fullmatch(r"\s*\{(\d+)ULL,.*// (.+)", line)
+        if not match:
+            raise ValueError("invalid schema-4 subtype row")
+        rows.append((int(match[1]), match[2].strip()))
+    if len(rows) != len(identities):
+        raise ValueError("subtype parity table count mismatch")
+    columns = ", ".join("cards::Subtype::" + name.lower() for name in NEURAL_SUBTYPE_COLUMNS)
+    code = ["\nnamespace {",
+            "constexpr bool catalog_subtype_matches(int id, std::uint64_t mask) {",
+            f"    constexpr std::array columns{{{columns}}};",
+            "    for (unsigned i = 0; i < columns.size(); ++i)",
+            "        if (cards::definition(id).has_subtype(columns[i]) != bool(mask & (std::uint64_t{1} << i)))",
+            "            return false;",
+            "    return true;", "}"]
+    for i, ((mask, name), row) in enumerate(zip(rows, identities), 1):
+        if name != row["name"] or row["native_id"] != i or mask >= 1 << len(NEURAL_SUBTYPE_COLUMNS):
+            raise ValueError(f"subtype parity row mismatch at {i}")
+        code.append(f'static_assert(catalog_subtype_matches({i}, {mask}ULL), "native subtype mismatch at definition {i}");')
+    code.append("}\n")
+    return "\n".join(code), len(rows)

@@ -22,7 +22,7 @@ def special_targets(rule):
     return result
 
 
-def collect(gen, request, source, action_type, *, project=None):
+def collect(gen, request, source, action_type, *, project=None, require_cost=False):
     offered = tuple(option for option in request.option_space(gen.POLICY)
                     if type(option) is action_type and option.source is source)
     if not offered:
@@ -32,12 +32,18 @@ def collect(gen, request, source, action_type, *, project=None):
         raise ValueError("fixed target witness captured multiple abilities")
     if project is not None:
         # Match the entity generator's ordinary witness path.
-        return project(request, offered[0])
+        result = project(request, offered[0])
+        if require_cost and result[6].get((0, "sacrifice")) != 2:
+            raise ValueError("sacrifice witness lacks the entity cost-card binding")
+        return result
     builder = gen.PlayerActionBuilder(request)
     recipes = {gen.template(builder.action(option).describe()) for option in offered}
     if len(recipes) != 1:
         raise ValueError("fixed witness template depends on target")
-    return recipes.pop()
+    result = recipes.pop()
+    if require_cost and result.bindings[2] != 1:
+        raise ValueError("sacrifice witness lacks the pooled cost-card binding")
+    return result
 
 
 def install(gen, entity, rules):
@@ -45,6 +51,8 @@ def install(gen, entity, rules):
 
     targets = {(rule.name, role): target for rule in rules
                for role, target in special_targets(rule).items()}
+    sacrifices = {rule.name: ability.sacrifice_subtype for rule in rules for ability in rule.activations
+                  if getattr(ability, "sacrifice_subtype", None) is not None}
     original = gen.probe
 
     def pool(state, player):
@@ -53,7 +61,8 @@ def install(gen, entity, rules):
     def probe(name, zone, *, project=None):
         role = "spell" if zone is ZoneType.HAND else "activation" if zone is ZoneType.BATTLEFIELD else None
         target = targets.get((name, role))
-        if target is None:
+        sacrifice = sacrifices.get(name) if role == "activation" else None
+        if target is None and sacrifice is None:
             return original(name, zone, project=project)
         if target == "SPELL":
             # Use the same real stack position as the reference counterspell
@@ -76,15 +85,27 @@ def install(gen, entity, rules):
         gen.add(state, "Shock", ZoneType.HAND)
         if target == "GRAVEYARD_CARD":
             gen.add(state, "Nest Robber", ZoneType.GRAVEYARD)
-        else:
+        elif target is not None:
             kind = CardType[target]
             candidates = sorted(label for label, definition in gen.CATALOG.items()
                                 if kind in definition.types)
             if not candidates:
                 raise ValueError(f"{name}: no {target} witness in reference catalog")
             gen.add(state, candidates[0], ZoneType.BATTLEFIELD)
+        if sacrifice is not None:
+            candidates = sorted(label for label, definition in gen.CATALOG.items()
+                                if CardType.CREATURE in definition.types and sacrifice in definition.subtypes)
+            if not candidates:
+                candidates = sorted(label for label, definition in gen.TOKENS.items()
+                                    if CardType.CREATURE in definition.types and sacrifice in definition.subtypes)
+            if not candidates:
+                raise ValueError(f"{name}: no sacrifice witness for {sacrifice.name}")
+            for owner in (0, 0, 1):
+                gen.add(state, candidates[0], ZoneType.BATTLEFIELD, owner)
         pool(state, player)
         request = gen.PriorityDecisionRequest(state, player)
+        if sacrifice is not None:
+            return collect(gen, request, source, gen.AbilityAction, project=project, require_cost=True)
         return collect(gen, request, source, gen.AbilityAction, project=project)
 
     gen.probe = probe

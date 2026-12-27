@@ -1,0 +1,502 @@
+{
+  "schema_version": 6,
+  "batch": "Original multi-trigger, death scopes and subtype cost witnesses",
+  "cards": [
+    {
+      "id": "death_lab_own",
+      "name": "Cycle Registrar",
+      "kind": "CREATURE",
+      "mana": "{2}{G}",
+      "power": 2,
+      "toughness": 5,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "OTHER_OWN_CREATURE_DIES",
+          "program": {
+            "commands": [
+              {
+                "op": "PLUS_COUNTER",
+                "amount": 2
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_any",
+      "name": "Cycle Auditor",
+      "kind": "CREATURE",
+      "mana": "{2}{W}",
+      "power": 2,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "OTHER_CREATURE_DIES",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 2
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_opposing",
+      "name": "Divergence Monitor",
+      "kind": "CREATURE",
+      "mana": "{2}{B}",
+      "power": 1,
+      "toughness": 5,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "OPPOSING_CREATURE_DIES",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 3
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_double",
+      "name": "Parallel Registrar",
+      "kind": "CREATURE",
+      "mana": "{2}{U}",
+      "power": 2,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 2
+              }
+            ]
+          }
+        },
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "DRAW",
+                "amount": 1
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_four",
+      "name": "Fourfold Instrument",
+      "kind": "CREATURE",
+      "mana": "{4}{W}",
+      "power": 1,
+      "toughness": 5,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 1
+              }
+            ]
+          }
+        },
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 2
+              }
+            ]
+          }
+        },
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "PLUS_COUNTER",
+                "amount": 2
+              }
+            ]
+          }
+        },
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "DRAW",
+                "amount": 1
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_own_self",
+      "name": "Local Cycle Conservator",
+      "kind": "CREATURE",
+      "mana": "{2}{W}",
+      "power": 2,
+      "toughness": 3,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "OTHER_OWN_CREATURE_DIES",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 2
+              }
+            ]
+          }
+        },
+        {
+          "event": "SELF_DIES",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 4
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_any_self",
+      "name": "Universal Cycle Conservator",
+      "kind": "CREATURE",
+      "mana": "{3}{W}",
+      "power": 2,
+      "toughness": 3,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "OTHER_CREATURE_DIES",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 1
+              }
+            ]
+          }
+        },
+        {
+          "event": "SELF_DIES",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 3
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_lki_token",
+      "name": "Residual Architect",
+      "kind": "CREATURE",
+      "mana": "{3}{R}",
+      "power": 3,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "OTHER_OWN_CREATURE_DIES",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 2
+              }
+            ]
+          }
+        },
+        {
+          "event": "SELF_DIES",
+          "program": {
+            "commands": [
+              {
+                "op": "CREATE_TOKENS",
+                "amount": 1,
+                "token": "GOBLIN"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_goblin",
+      "name": "Copper Converter",
+      "kind": "CREATURE",
+      "mana": "{1}{R}",
+      "power": 2,
+      "toughness": 3,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "activations": [
+        {
+          "mana": "{1}",
+          "sacrifice_subtype": "GOBLIN",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 2
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_human",
+      "name": "Continuity Broker",
+      "kind": "CREATURE",
+      "mana": "{1}{U}",
+      "power": 1,
+      "toughness": 3,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "activations": [
+        {
+          "mana": "{1}",
+          "sacrifice_subtype": "HUMAN",
+          "program": {
+            "commands": [
+              {
+                "op": "DRAW",
+                "amount": 1
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_sac_damage",
+      "name": "Thermal Converter",
+      "kind": "CREATURE",
+      "mana": "{2}{R}",
+      "power": 2,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "activations": [
+        {
+          "mana": "{1}",
+          "sacrifice_subtype": "GOBLIN",
+          "program": {
+            "commands": [
+              {
+                "op": "DAMAGE",
+                "amount": 3
+              }
+            ],
+            "target": "ANY_DAMAGEABLE"
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_sac_tokens",
+      "name": "Feline Converter",
+      "kind": "CREATURE",
+      "mana": "{2}{G}",
+      "power": 2,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "activations": [
+        {
+          "mana": "{1}",
+          "sacrifice_subtype": "ELF",
+          "program": {
+            "commands": [
+              {
+                "op": "CREATE_TOKENS",
+                "amount": 2,
+                "token": "CAT"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_combine",
+      "name": "Recursive Counter",
+      "kind": "CREATURE",
+      "mana": "{2}{B}",
+      "power": 2,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "OTHER_OWN_CREATURE_DIES",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 2
+              }
+            ]
+          }
+        }
+      ],
+      "activations": [
+        {
+          "mana": "{1}",
+          "sacrifice_subtype": "GOBLIN",
+          "program": {
+            "commands": [
+              {
+                "op": "PLUS_COUNTER",
+                "amount": 2
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_destroy",
+      "name": "Oxidation Converter",
+      "kind": "CREATURE",
+      "mana": "{2}{G}",
+      "power": 3,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "activations": [
+        {
+          "mana": "{1}",
+          "sacrifice_subtype": "GOBLIN",
+          "program": {
+            "commands": [
+              {
+                "op": "DESTROY"
+              }
+            ],
+            "target": "ARTIFACT"
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_spirit",
+      "name": "Spirit Exchange",
+      "kind": "CREATURE",
+      "mana": "{2}{W}",
+      "power": 2,
+      "toughness": 4,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "activations": [
+        {
+          "mana": "{1}",
+          "sacrifice_subtype": "SPIRIT",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 3
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "death_lab_dual_target",
+      "name": "Synchronous Emitter",
+      "kind": "CREATURE",
+      "mana": "{3}{R}",
+      "power": 3,
+      "toughness": 3,
+      "subtypes": [
+        "HUMAN"
+      ],
+      "triggers": [
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "GAIN_LIFE",
+                "amount": 2
+              }
+            ]
+          }
+        },
+        {
+          "event": "SELF_ENTERS",
+          "program": {
+            "commands": [
+              {
+                "op": "DAMAGE",
+                "amount": 2
+              }
+            ],
+            "target": "ANY_DAMAGEABLE"
+          }
+        }
+      ]
+    }
+  ]
+}

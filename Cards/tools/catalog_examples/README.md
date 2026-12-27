@@ -450,3 +450,43 @@ Windows CTest remain required on the real reference checkout. The
 mechanism tests are not exhaustive rules or trained model quality
 tests. Sacrifice costs, arbitrary custom token definitions and other
 death-event scopes are separate future work.
+
+### C20: death events, ordered triggers, explicit sacrifice costs (schema 6)
+
+Schema 6 keeps the earlier versions valid and adds the following bounded
+authoring primitives:
+
+* `OTHER_OWN_CREATURE_DIES`, `OTHER_CREATURE_DIES` and
+  `OPPOSING_CREATURE_DIES`: use the controller immediately before a
+  creature leaves the battlefield and exclude the observing source.
+  Simultaneous deaths are captured before removal.
+* Up to four triggers in declaration order. A single trigger retains
+  its original key; multiple triggers receive stable zero-based suffixes.
+  One activation per creature remains the authoring limit.
+* An activation may have a `sacrifice_subtype` (e.g. `"ELF"`) in addition
+  to its fixed mana cost. The payment is one explicitly selected controlled
+  creature with that subtype. It can be the source if eligible. Its native
+  `cost_card` is separate from the effect target. Tap plus sacrifice,
+  other sacrifice predicates, and multiple cost selections are not supported.
+
+The 16 new original lab definitions have 28 authored scenarios, including
+simultaneous deaths, ordering and target decisions, exact sacrifice menus,
+self sacrifice, distinct target/payment, and legacy subtype payments.
+The existing 113 native definitions had 84 missing subtype memberships
+relative to the existing reference schema-4 masks, on 66 definitions.
+The static catalog now completes those memberships without modifying the
+generated baseline files or the neural feature widths. With
+`--require-subtype-parity`, the staged runtime fixture emits static
+assertions for every staged definition and every one of the 48 existing
+neural subtype columns. This gate does not assert projected extension
+subtypes that are not represented in those columns.
+
+Run `run_catalog_death_batch.py --reference <reference Cards> --output
+Cards/artifacts/catalog-20 --jobs 6`. The previous C19 manifest is
+required if provided explicitly (otherwise the runner finds it or
+reconstructs the fixed ordered inputs). The staged target is 277
+definitions (113 base + 164 authored) and 216 cumulative cases.
+The staged catalogs are not installed. No trained-model quality or
+reference-vs-native differential execution result is implied by these
+checks. The fixed tactical vocabulary does not gain a separate feature
+column for the opposing-only controller qualifier.

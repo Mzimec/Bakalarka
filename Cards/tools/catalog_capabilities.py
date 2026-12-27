@@ -39,7 +39,9 @@ def vocabulary(rules, enums, compiler, native):
             "kinds": ["CREATURE", "INSTANT", "SORCERY"],
             "operation_targets": {op: sorted("UNTARGETED" if t is None else t for t in targets)
                                   for op, targets in sorted(loader.OPS.items())},
-            "trigger_events": list(loader.TOKEN_TRIGGER_EVENTS),
+            "trigger_events": list(loader.DEATH_TRIGGER_EVENTS),
+            "schema_6_sacrifice_cost": "one controlled creature of an explicit subtype",
+            "schema_6_max_triggers": 4,
             "schema_5_token_kinds": list(loader.TOKEN_KINDS),
             "schema_5_tap_cost": True,
             "schema_5_targeted_triggers": "single mandatory SELF_ENTERS instruction",
@@ -52,7 +54,7 @@ def vocabulary(rules, enums, compiler, native):
             "schema_4_source_effects": ["ADJUST_STATS", "PLUS_COUNTER"],
             "source_amount": {"schema": 3, "operation": "GAIN_LIFE", "event": "SELF_DIES",
                               "characteristics": list(loader.SOURCE_AMOUNTS)},
-            "max_activations_per_card": 1, "max_triggers_per_card": 1,
+            "max_activations_per_card": 1, "max_triggers_per_card": 4,
             "mana": "fixed generic and single-color WUBRG; one X for schema-2 spells",
             "choice_subset": "one X damage or 2–8 choose-one modes; entity choices require single draw/life/damage modes",
         },
@@ -122,6 +124,7 @@ def demands(raw):
             program(row.get("program"), "activation")
             if row.get("tap") is True:
                 add("cost", "TAP_SOURCE")
+            add("sacrifice_subtype", row.get("sacrifice_subtype"))
     for row in array(raw.get("triggers")):
         if isinstance(row, dict):
             add("trigger", row.get("event"))

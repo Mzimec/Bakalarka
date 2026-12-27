@@ -43,6 +43,7 @@ def main():
     parser.add_argument("--allow-subtype-projection", action="store_true")
     parser.add_argument("--semantic-cases", type=Path, action="append", default=[])
     parser.add_argument("--require-case-coverage", action="store_true")
+    parser.add_argument("--require-subtype-parity", action="store_true")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
     output, reference = args.output.resolve(), args.reference.resolve()
@@ -104,6 +105,8 @@ def main():
             command += ["--semantic-cases", path.resolve()]
         if args.require_case_coverage or args.probe:
             command.append("--require-case-coverage")
+        if args.require_subtype_parity:
+            command.append("--require-subtype-parity")
         if args.probe:
             command.append("--combined-probe")
         validated = run("native_validation", command, stage / "validation/summary.json")

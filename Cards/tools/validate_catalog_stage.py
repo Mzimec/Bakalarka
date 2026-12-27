@@ -105,6 +105,8 @@ def main() -> int:
                         help="Authored runtime scenario JSON (repeatable)")
     parser.add_argument("--require-case-coverage", action="store_true",
                         help="Require every authored overlay ID as a scenario action source")
+    parser.add_argument("--require-subtype-parity", action="store_true",
+                        help="Compile-time parity of every native definition and schema-4 subtype mask")
     args = parser.parse_args()
     stage, native = args.stage.resolve(), args.native_root.resolve()
     if args.jobs < 1:
@@ -125,8 +127,10 @@ def main() -> int:
         copy_native(native, stage, source)
         if args.require_case_coverage and not args.semantic_cases:
             raise ValueError("--require-case-coverage requires --semantic-cases")
+        if args.require_subtype_parity and not args.semantic_cases:
+            raise ValueError("--require-subtype-parity requires --semantic-cases")
         if args.semantic_cases:
-            from catalog_runtime_cases import generate_cases
+            from catalog_runtime_cases import generate_cases, subtype_contract
             from catalog_manifest import identity_rows, text_sha256
             identities = identity_rows(native, read_catalogs(stage / "generated"))
             paths = [path.resolve() for path in args.semantic_cases]
@@ -135,6 +139,10 @@ def main() -> int:
                                             require_coverage=args.require_case_coverage)
             report["semantic_cases"] = dict(coverage, status="not_run",
                 inputs=[{"path": str(path), "normalized_sha256": digest} for path, digest in zip(paths, hashes)])
+            if args.require_subtype_parity:
+                contract, count = subtype_contract(read_catalogs(stage / "generated")["entity_catalog.inc"], identities)
+                code += contract
+                report.update(subtype_parity="not_run", subtype_parity_rows=count)
             (source / "checks/catalog_runtime_cases.cpp").write_text(code, encoding="utf-8")
             with (source / "CMakeLists.txt").open("a", encoding="utf-8") as stream:
                 stream.write("""
@@ -262,6 +270,8 @@ add_test(NAME cards_catalog_identity_boundary_test COMMAND cards_catalog_identit
         run(["ctest", "--test-dir", str(build), "-C", args.config, "--output-on-failure"],
             output, report["steps"], "ctest")
         report["ctest"] = "passed"
+        if args.require_subtype_parity:
+            report["subtype_parity"] = "passed"
         if args.probe:
             report["runtime_semantics"] = "synthetic_probe_passed"
         if args.subtype_probe or args.wide_subtype_probe:

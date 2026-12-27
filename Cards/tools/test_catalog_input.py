@@ -27,7 +27,7 @@ def make_rules():
         Op=Enum("Op", " ".join(loader.OPS)),
         Duration=Enum("Duration", "UNTIL_CLEANUP"),
         SourceCharacteristic=Enum("SourceCharacteristic", "POWER TOUGHNESS COUNTERS"),
-        Event=Enum("Event", " ".join(loader.TOKEN_TRIGGER_EVENTS)),
+        Event=Enum("Event", " ".join(loader.DEATH_TRIGGER_EVENTS)),
         TokenKind=Enum("TokenKind", " ".join(loader.TOKEN_KINDS)),
         Command=lambda op, **kwargs: record(op=op, **kwargs),
         Program=lambda key, commands, **kwargs: record(key=key, commands=commands, **kwargs),
@@ -195,7 +195,7 @@ class IntegrationAuditTests(unittest.TestCase):
             ir = (
                 "from types import SimpleNamespace\nfrom enum import Enum\n"
                 + "loader = SimpleNamespace(OPS=" + repr(loader.OPS)
-                + ", TOKEN_TRIGGER_EVENTS=" + repr(loader.TOKEN_TRIGGER_EVENTS)
+                + ", DEATH_TRIGGER_EVENTS=" + repr(loader.DEATH_TRIGGER_EVENTS)
                 + ", TOKEN_KINDS=" + repr(loader.TOKEN_KINDS) + ")\n"
                 + inspect.getsource(record) + "\n"
                 + inspect.getsource(make_rules) + "\n"

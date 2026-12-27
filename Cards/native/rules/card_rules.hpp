@@ -53,7 +53,7 @@ inline constexpr std::uint16_t all_keywords = (forced_block << 1) - 1;
 enum class Event : std::uint8_t {
     self_enters, other_creature_enters, life_gained, becomes_blocked, attacks, own_creature_attacks,
     self_dies, opposing_creature_dies, upkeep, end_step, noncreature_cast, own_attack_group, any_creature_attacks,
-    combat_damage_player, damaged_creature_dies
+    combat_damage_player, damaged_creature_dies, other_own_creature_dies, other_creature_dies
 };
 // Keep the original values stable; the remaining names mirror the reference
 // vocabulary without changing its independent neural feature column order.
@@ -733,7 +733,8 @@ constexpr const Definition& definition(int id);
 
 #include "generated/rule_definitions.inc"
 
-inline constexpr std::array<Definition, static_cast<int>(CardKind::count) - 1> catalog{{
+inline constexpr auto catalog = [] {
+    std::array<Definition, static_cast<int>(CardKind::count) - 1> rows{{
     {Color::red},                                                   // Mountain
     {Color::blue},                                                  // Island
     {.color = Color::red, .colored_cost = 1, .effect = Effect::command,
@@ -904,7 +905,99 @@ inline constexpr std::array<Definition, static_cast<int>(CardKind::count) - 1> c
 #define CARDS_SHARED_CARD(id) rule_##id,
 #include "generated/rule_card_order.inc"
 #undef CARDS_SHARED_CARD
-}};
+    }};
+    // Complete legacy subtype memberships from the existing reference entity catalog.
+    // The generated definitions already carry their own full subtype masks.
+    const auto add = [&](CardKind kind, Subtype subtype) {
+        auto& row = rows[static_cast<int>(kind) - 1];
+        row.additional_subtypes = row.additional_subtypes | subtype_bit(subtype);
+    };
+    add(CardKind::mountain, Subtype::mountain);
+    add(CardKind::island, Subtype::island);
+    add(CardKind::plains, Subtype::plains);
+    add(CardKind::swamp, Subtype::swamp);
+    add(CardKind::forest, Subtype::forest);
+    add(CardKind::serra_angel, Subtype::angel);
+    add(CardKind::pacifism, Subtype::aura);
+    add(CardKind::sworn_guardian, Subtype::merfolk);
+    add(CardKind::sworn_guardian, Subtype::warrior);
+    add(CardKind::nest_robber, Subtype::dinosaur);
+    add(CardKind::sentinel_spider, Subtype::spider);
+    add(CardKind::fencing_ace, Subtype::human);
+    add(CardKind::fencing_ace, Subtype::soldier);
+    add(CardKind::typhoid_rats, Subtype::rat);
+    add(CardKind::spiritual_guardian, Subtype::spirit);
+    add(CardKind::hallowed_priest, Subtype::cleric);
+    add(CardKind::hallowed_priest, Subtype::human);
+    add(CardKind::impassioned_orator, Subtype::cleric);
+    add(CardKind::impassioned_orator, Subtype::human);
+    add(CardKind::angel_of_vitality, Subtype::angel);
+    add(CardKind::jungle_delver, Subtype::merfolk);
+    add(CardKind::jungle_delver, Subtype::warrior);
+    add(CardKind::molten_ravager, Subtype::elemental);
+    add(CardKind::wildwood_patrol, Subtype::centaur);
+    add(CardKind::wildwood_patrol, Subtype::scout);
+    add(CardKind::volcanic_dragon, Subtype::dragon);
+    add(CardKind::gigantosaurus, Subtype::dinosaur);
+    add(CardKind::rumbling_baloth, Subtype::beast);
+    add(CardKind::cloudkin_seer, Subtype::elemental);
+    add(CardKind::cloudkin_seer, Subtype::wizard);
+    add(CardKind::vampire_opportunist, Subtype::vampire);
+    add(CardKind::goblin_gang_leader, Subtype::warrior);
+    add(CardKind::spirit_token, Subtype::spirit);
+    add(CardKind::leonin_warleader, Subtype::cat);
+    add(CardKind::leonin_warleader, Subtype::soldier);
+    add(CardKind::cat_token, Subtype::cat);
+    add(CardKind::sanitarium_skeleton, Subtype::skeleton);
+    add(CardKind::siege_dragon, Subtype::dragon);
+    add(CardKind::ogre_battledriver, Subtype::warrior);
+    add(CardKind::moorland_inquisitor, Subtype::human);
+    add(CardKind::moorland_inquisitor, Subtype::soldier);
+    add(CardKind::goblin_tunneler, Subtype::rogue);
+    add(CardKind::frilled_sea_serpent, Subtype::serpent);
+    add(CardKind::angelic_reward, Subtype::aura);
+    add(CardKind::epic_proportions, Subtype::aura);
+    add(CardKind::waterknot, Subtype::aura);
+    add(CardKind::charmed_stray, Subtype::cat);
+    add(CardKind::baloth_packhunter, Subtype::beast);
+    add(CardKind::goring_ceratops, Subtype::dinosaur);
+    add(CardKind::woodland_mystic, Subtype::druid);
+    add(CardKind::woodland_mystic, Subtype::elf);
+    add(CardKind::ilysian_caryatid, Subtype::plant);
+    add(CardKind::nightmare, Subtype::horse);
+    add(CardKind::nightmare, Subtype::nightmare);
+    add(CardKind::windstorm_drake, Subtype::drake);
+    add(CardKind::warden_of_evos_isle, Subtype::bird);
+    add(CardKind::warden_of_evos_isle, Subtype::wizard);
+    add(CardKind::waterkin_shaman, Subtype::elemental);
+    add(CardKind::waterkin_shaman, Subtype::shaman);
+    add(CardKind::rampaging_brontodon, Subtype::dinosaur);
+    add(CardKind::prized_unicorn, Subtype::unicorn);
+    add(CardKind::immortal_phoenix, Subtype::phoenix);
+    add(CardKind::malakir_cullblade, Subtype::vampire);
+    add(CardKind::malakir_cullblade, Subtype::warrior);
+    add(CardKind::inspiring_commander, Subtype::human);
+    add(CardKind::inspiring_commander, Subtype::soldier);
+    add(CardKind::soulblade_djinn, Subtype::djinn);
+    add(CardKind::savage_gorger, Subtype::vampire);
+    add(CardKind::angelic_guardian, Subtype::angel);
+    add(CardKind::octoprophet, Subtype::octopus);
+    add(CardKind::mardu_outrider, Subtype::orc);
+    add(CardKind::mardu_outrider, Subtype::warrior);
+    add(CardKind::windreader_sphinx, Subtype::sphinx);
+    add(CardKind::world_shaper, Subtype::merfolk);
+    add(CardKind::world_shaper, Subtype::shaman);
+    add(CardKind::skeleton_archer, Subtype::archer);
+    add(CardKind::skeleton_archer, Subtype::skeleton);
+    add(CardKind::soulhunter_rakshasa, Subtype::demon);
+    add(CardKind::riddlemaster_sphinx, Subtype::sphinx);
+    add(CardKind::affectionate_indrik, Subtype::beast);
+    add(CardKind::demon_of_loathing, Subtype::demon);
+    add(CardKind::goblin_trashmaster, Subtype::warrior);
+    add(CardKind::eternal_thirst, Subtype::aura);
+    add(CardKind::sengir_vampire, Subtype::vampire);
+    return rows;
+}();
 
 constexpr const Definition& definition(int id) { return catalog[id - 1]; }
 constexpr bool observes_damage(const Definition& card) {

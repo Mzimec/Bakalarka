@@ -2078,6 +2078,7 @@ private:
     std::array<Masks, cards::detail::code(Zone::exile) + 1> zone_activations{}, zone_casts{};
     bool has_nonbattlefield_activations = false, has_alternative_cast_zones = false;
     Masks death_observers{}, upkeep_sources{}, end_sources{}, cast_sources{}, attack_group_sources{};
+    Masks other_death_observers{};
     Masks global_attack_observers{};
     Masks damage_observers{};
     Masks mana_creatures{};

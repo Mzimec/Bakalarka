@@ -29,6 +29,7 @@ class BatchPlan:
     expected_count: int
     expected_cases: int
     previous_manifest: str
+    require_subtype_parity: bool = False
 
 
 C18_PLAN = BatchPlan("C18", PRIOR_BATCHES, NEW_BATCH, PRIOR_COUNT, EXPECTED_COUNT,
@@ -101,6 +102,8 @@ def main(plan=C18_PLAN):
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         command = [tools / "run_catalog_batch.py", "--reference", reference, "--output", output / "batch",
                    "--manifest", manifest_path, "--policy", "entity", "--require-case-coverage", "--jobs", args.jobs]
+        if plan.require_subtype_parity:
+            command.append("--require-subtype-parity")
         for name in (*plan.prior_batches, plan.new_batch):
             command.extend(("--semantic-cases", tools / "catalog_batches" / (name + "_cases.json")))
         batch = run("batch", command, output / "batch/summary.json")
@@ -127,6 +130,12 @@ def main(plan=C18_PLAN):
                                    "missing": sorted(required - covered)}
         if coverage["missing"] or report["case_coverage"]["missing"] or not batch["overlay_entity_ready"]:
             raise ValueError("incomplete cumulative action-source coverage or entity readiness")
+        if plan.require_subtype_parity:
+            validation = batch["native_validation"]
+            report["subtype_parity"] = validation.get("subtype_parity")
+            report["subtype_parity_rows"] = validation.get("subtype_parity_rows")
+            if report["subtype_parity"] != "passed" or report["subtype_parity_rows"] != plan.expected_count:
+                raise ValueError("incomplete native subtype parity")
         report["status"] = "passed"
     except (OSError, ValueError, KeyError) as error:
         report["error"] = str(error)

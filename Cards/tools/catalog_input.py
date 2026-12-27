@@ -4,7 +4,8 @@ Schema 1 accepts fixed-cost programs; schema 2 also supports explicit
 variable-X damage and fixed-cost choose-one modal spells. Schema 3 also
 accepts source-stat life gain in untargeted death triggers. Schema 4 adds
 controller-scoped events and source counter/stat trigger effects. Schema 5 adds
-fixed token creation, tap costs and mandatory targeted entry triggers. Dynamic recipes
+fixed token creation, tap costs and mandatory targeted entry triggers. Schema 6
+adds other-creature death events, ordered triggers and explicit subtype sacrifice costs. Dynamic recipes
 require an explicit entity-choice or rules-only staging policy.
 There is no rules-text interpretation or external import.
 The reference compiler and encoder generators remain responsible for their
@@ -19,12 +20,14 @@ import re
 import sys
 from typing import Any
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 BASE_TRIGGER_EVENTS = ("SELF_ENTERS", "SELF_DIES")
 EXTENDED_TRIGGER_EVENTS = (*BASE_TRIGGER_EVENTS, "OTHER_CREATURE_ENTERS",
                            "LIFE_GAINED", "ATTACKS", "OWN_CREATURE_ATTACKS",
                            "OWN_ATTACK_GROUP", "UPKEEP", "END_STEP")
 TOKEN_TRIGGER_EVENTS = (*EXTENDED_TRIGGER_EVENTS, "BECOMES_BLOCKED", "ANY_CREATURE_ATTACKS")
+DEATH_TRIGGER_EVENTS = (*TOKEN_TRIGGER_EVENTS, "OTHER_OWN_CREATURE_DIES",
+                        "OTHER_CREATURE_DIES", "OPPOSING_CREATURE_DIES")
 TOKEN_KINDS = ("GOBLIN", "SPIRIT", "CAT")
 SOURCE_AMOUNTS = ("POWER", "TOUGHNESS")
 COLOR_NAMES = dict(zip("WUBRG", ("WHITE", "BLUE", "BLACK", "RED", "GREEN")))
@@ -268,34 +271,46 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         )
         activations = sequence(fields.get("activations", []), where + ".activations")
         triggers = sequence(fields.get("triggers", []), where + ".triggers")
-        if len(activations) > 1 or len(triggers) > 1:
-            fail(where, "schema 1 permits at most one activation and one trigger")
+        if len(activations) > 1 or len(triggers) > (4 if version >= 6 else 1):
+            fail(where, "at most one activation and one trigger (four triggers in schema 6)")
         if activations:
             row = obj(activations[0], where + ".activations[0]", required=("mana", "program"),
-                      optional=("tap",) if version >= 5 else ())
+                      optional=(("tap", "sacrifice_subtype") if version >= 6 else ("tap",) if version >= 5 else ()))
             tap = row.get("tap", False)
             if type(tap) is not bool:
                 fail(where + ".activations[0].tap", "expected boolean")
+            sacrifice = None
+            if "sacrifice_subtype" in row:
+                if tap:
+                    fail(where + ".activations[0]", "combined tap and sacrifice costs are not supported")
+                sacrifice = enum_value(enums.CardSubtype, string(row["sacrifice_subtype"], where + ".activations[0].sacrifice_subtype").upper(),
+                                       where + ".activations[0].sacrifice_subtype")
             activation_cost, _ = mana(row["mana"], where + ".activations[0].mana")
             kwargs["activations"] = (rules.Activation(
                 activation_cost,
                 decode_program(row["program"], where + ".activations[0].program",
                                key + "_activation", rules, role="activation", version=version),
                 **({"tap": tap} if tap else {}),
+                **({"sacrifice_subtype": sacrifice} if sacrifice is not None else {}),
             ),)
         if triggers:
-            row = obj(triggers[0], where + ".triggers[0]", required=("event", "program"))
-            event = string(row["event"], where + ".triggers[0].event").upper()
-            if event not in (TOKEN_TRIGGER_EVENTS if version >= 5 else
-                             EXTENDED_TRIGGER_EVENTS if version >= 4 else BASE_TRIGGER_EVENTS):
-                fail(where + ".triggers[0].event", "unsupported trigger event")
-            kwargs["triggers"] = (rules.Trigger(
-                rules.Event[event],
-                decode_program(row["program"], where + ".triggers[0].program",
-                               key + "_trigger", rules, role="trigger",
-                               allow_source_amount=version >= 3 and event == "SELF_DIES",
-                               version=version, trigger_event=event),
-            ),)
+            accepted = (DEATH_TRIGGER_EVENTS if version >= 6 else TOKEN_TRIGGER_EVENTS if version >= 5 else
+                        EXTENDED_TRIGGER_EVENTS if version >= 4 else BASE_TRIGGER_EVENTS)
+            lowered = []
+            for index, raw_trigger in enumerate(triggers):
+                location = f"{where}.triggers[{index}]"
+                row = obj(raw_trigger, location, required=("event", "program"))
+                event = string(row["event"], location + ".event").upper()
+                if event not in accepted:
+                    fail(location + ".event", "unsupported trigger event")
+                trigger_key = key + "_trigger" + (f"_{index}" if len(triggers) > 1 else "")
+                lowered.append(rules.Trigger(
+                    rules.Event[event],
+                    decode_program(row["program"], location + ".program", trigger_key, rules, role="trigger",
+                                   allow_source_amount=version >= 3 and event == "SELF_DIES",
+                                   version=version, trigger_event=event),
+                ))
+            kwargs["triggers"] = tuple(lowered)
     else:
         permanent_fields = set(fields) & {"power", "toughness", "subtypes", "artifact", "activations", "triggers"}
         if permanent_fields:
@@ -406,6 +421,8 @@ def install(paths, *, reserved_ids=(), reserved_names=()):
         {"id": card.id, "name": card.name, "kind": card.kind.name,
          "has_activation": bool(card.activations), "has_trigger": bool(card.triggers),
          **({"special_probe_targets": targets} if (targets := special_targets(card)) else {}),
+         **({"sacrifice_subtype": card.activations[0].sacrifice_subtype.name}
+            if card.activations and getattr(card.activations[0], "sacrifice_subtype", None) is not None else {}),
          **({"requires_dynamic_recipe": True, "choice_modes": len(getattr(card, "modes", ()))}
             if "{X}" in card.mana or getattr(card, "modes", ()) else {})}
         for card in cards

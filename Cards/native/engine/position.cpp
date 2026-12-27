@@ -937,6 +937,10 @@ void PriorityPosition::classify_card(Word card, const cards::Definition& def) no
             has_global_attack_observers = true;
         }
         if (rule.event == cards::Event::opposing_creature_dies) death_observers[block(card)] |= bit(card);
+        if (rule.event == cards::Event::other_own_creature_dies || rule.event == cards::Event::other_creature_dies) {
+            other_death_observers[block(card)] |= bit(card);
+            has_death_triggers = true;
+        }
         if (rule.event == cards::Event::self_dies || rule.event == cards::Event::opposing_creature_dies) has_death_triggers = true;
         if (rule.event == cards::Event::upkeep) {
             upkeep_sources[block(card)] |= bit(card);
@@ -994,7 +998,7 @@ void PriorityPosition::rebuild_copy_classification(Word card) noexcept {
     const auto keep = ~bit(card);
     // Membership must be exact. Capability flags may stay true after the last copy leaves.
     for (auto* masks : {&creature_masks, &noncreature_tokens, &aura_masks, &artifact_masks, &enchantment_masks, &aura_grant_masks,
-                        &enter_masks, &life_trigger_masks, &attack_observers, &activation_masks, &death_observers,
+                        &enter_masks, &life_trigger_masks, &attack_observers, &activation_masks, &death_observers, &other_death_observers,
                         &upkeep_sources, &end_sources, &cast_sources, &attack_group_sources, &global_attack_observers,
                         &damage_observers, &mana_creatures, &gain_modifier_masks, &continuous_masks, &shared_modifiers,
                         &cost_reducers}) (*masks)[group] &= keep;
