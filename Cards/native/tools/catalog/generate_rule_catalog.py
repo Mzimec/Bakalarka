@@ -279,15 +279,24 @@ def mana_ability_literal(production):
 
 
 def command_literal(step, target):
+    grant = ""
+    if step.grant_keywords:
+        allowed = {"flying", "reach", "vigilance", "haste", "first strike", "double strike",
+                   "deathtouch", "trample", "lifelink", "defender", "indestructible", "hexproof", "can't block"}
+        if (step.op not in (Op.ADJUST_STATS, Op.MODIFY_GROUP)
+                or len(set(step.grant_keywords)) != len(step.grant_keywords)
+                or not set(step.grant_keywords).issubset(allowed)):
+            raise ValueError("unsupported temporary keyword grant")
+        grant = ", .granted_keywords = " + " | ".join(KEYWORDS[k] for k in step.grant_keywords)
     if step.op in (Op.MODIFY_GROUP, Op.DESTROY_GROUP):
         if target is not None or step.group is None or step.adds_x or step.source_amount or step.token:
             raise ValueError("creature group requires an untargeted fixed command")
         group = group_literal(step.group)
         if step.op is Op.MODIFY_GROUP:
-            if (step.duration is not Duration.UNTIL_CLEANUP or not (step.amount or step.toughness)
+            if (step.duration is not Duration.UNTIL_CLEANUP or not (step.amount or step.toughness or grant)
                     or not -128 <= step.amount <= 127 or not -128 <= step.toughness <= 127):
                 raise ValueError("group adjustment requires bounded stats until cleanup")
-            return f"{{.op = Op::modify_group, .amount = {step.amount}, .group = {group}, .toughness_delta = {step.toughness}}}"
+            return f"{{.op = Op::modify_group, .amount = {step.amount}, .group = {group}{grant}, .toughness_delta = {step.toughness}}}"
         if step.amount or step.toughness or step.duration is not None:
             raise ValueError("group destruction takes no amount or duration")
         return f"{{.op = Op::destroy_group, .group = {group}}}"
@@ -306,11 +315,15 @@ def command_literal(step, target):
             return f"{{Op::damage, {step.amount}}}"
         case Op.ADJUST_STATS if target in (None, Target.CREATURE) and step.duration is Duration.UNTIL_CLEANUP:
             name = "modify_self" if target is None else "modify_target"
-            return f"{{.op = Op::{name}, .amount = {step.amount}, .toughness_delta = {step.toughness}}}"
+            return f"{{.op = Op::{name}, .amount = {step.amount}{grant}, .toughness_delta = {step.toughness}}}"
         case Op.CREATE_TOKENS if target is None and 1 <= step.amount <= 8 and isinstance(step.token, TokenKind):
             return f"{{Op::create_tokens, {step.amount}, CardKind::{step.token.name.lower()}_token}}"
         case Op.PLUS_COUNTER if target is None and 1 <= step.amount <= 127:
             return f"{{Op::plus_counter, {step.amount}}}"
+        case Op.PLUS_COUNTER if target is Target.CREATURE and 1 <= step.amount <= 127:
+            return f"{{Op::plus_counter_target, {step.amount}}}"
+        case Op.RETURN_TO_HAND if target in (Target.CREATURE, Target.ARTIFACT, Target.ENCHANTMENT) and not step.amount:
+            return "{.op = Op::move_target, .destination = Zone::hand}"
         case Op.DESTROY if target in (Target.ARTIFACT, Target.ENCHANTMENT, Target.CREATURE):
             return "{Op::destroy_permanent}"
         case Op.EXILE if target is Target.GRAVEYARD_CARD:
@@ -330,6 +343,8 @@ def command_literal(step, target):
 def program_literals(program, output, name, *, reads_source_facts=False):
     if program is None or not program.commands:
         raise ValueError("missing spell or ability program")
+    if any(c.op is Op.RETURN_TO_HAND for c in program.commands) and len(program.commands) != 1:
+        raise ValueError("return to hand requires a standalone instruction")
     target_literal(program, name, output)
     try:
         result = []
@@ -337,6 +352,8 @@ def program_literals(program, output, name, *, reads_source_facts=False):
             key = f"{name}_{index}"
             if command.source_amount and (not reads_source_facts or command.op is not Op.GAIN_LIFE or command.amount):
                 raise ValueError("reading a source amount requires an untargeted death trigger and no constant amount")
+            if command.grant_keywords and command.op not in (Op.ADJUST_STATS, Op.MODIFY_GROUP):
+                raise ValueError("keyword grant requires a stat modifier")
             if command.op is Op.APPLY_LAYERS:
                 valid_target = (program.target is None if command.type_selector
                                 else program.target in (Target.CREATURE, Target.BATTLEFIELD_PERMANENT))
@@ -410,8 +427,9 @@ def _compile_card(rule):
     elif rule.kind in (CardType.INSTANT, CardType.SORCERY):
         programs = [rule.program] if rule.program is not None else []
         programs.extend(mode.program for mode in rule.modes)
-        if any(command.op is Op.PLUS_COUNTER for program in programs for command in program.commands):
-            raise ValueError("PLUS_COUNTER is only supported for permanent activations and triggers")
+        if any(command.op is Op.PLUS_COUNTER and program.target is None
+               for program in programs for command in program.commands):
+            raise ValueError("untargeted PLUS_COUNTER requires a permanent activation or trigger")
         if rule.activations or rule.triggers or rule.continuous or rule.artifact or rule.subtypes or rule.power or rule.toughness:
             raise ValueError("printed permanent properties on a spell")
         if rule.modes:
@@ -543,7 +561,7 @@ def _compile_card(rule):
                 allowed = tuple(op for op in allowed if op is not Op.GAIN_LIFE)
             if program.target is not None:
                 # Targeted mandatory triggers use the existing native target decision.
-                allowed = (Op.DAMAGE, Op.ADJUST_STATS, Op.DESTROY, Op.EXILE)
+                allowed = (Op.DAMAGE, Op.ADJUST_STATS, Op.DESTROY, Op.EXILE, Op.PLUS_COUNTER, Op.RETURN_TO_HAND)
                 if (trigger.event is not Event.SELF_ENTERS or len(program.commands) != 1
                         or program.target_range is not None):
                     raise ValueError("targeted trigger requires one mandatory SELF_ENTERS instruction")

@@ -344,8 +344,16 @@ class CardSemanticEncoder:
         from game.cards.starter_cards import (DamageTargetEffect, DestroyEffect, DrawCardsEffect, GainLifeEffect,
             CreateTokensEffect, CreateAttackingTokensEffect, TemporaryModifierEffect, PutCounterEffect)
         kind = type(effect)
-        from game.cards.control_cards import CreatureGroupEffect, ConditionalManaEffect
+        from game.cards.control_cards import (CreatureGroupEffect, ConditionalManaEffect, _TargetCounterEffect,
+                                               _ReturnTargetEffect, _SequenceEffect, _ExileTargetEffect)
         from game.cards.rule_catalog import Op
+        if kind is _SequenceEffect:
+            return node('sequence', (self.effect(command) for command in effect.commands))
+        if kind is _TargetCounterEffect:
+            return node('put_counter', (node('counter_type', value=effect.counter.name),),
+                        amount=effect.amount, recipient='target')
+        if kind in (_ReturnTargetEffect, _ExileTargetEffect):
+            return node('move_zone', destination='HAND' if kind is _ReturnTargetEffect else 'EXILE', recipient='target')
         if kind is ConditionalManaEffect:
             return node('add_mana', amount=effect.amount, color=effect.mana.name, recipient='controller',
                         power_threshold=effect.production.power_threshold, enhanced_amount=effect.production.enhanced_amount)
@@ -369,6 +377,9 @@ class CardSemanticEncoder:
                     children.append(node('query_value', field=field, minimum=minimum, maximum=maximum))
             if spec.op is Op.DESTROY_GROUP:
                 return node('destroy', children, simultaneous=True, **attrs)
+            if spec.grant_keywords:
+                children.append(node('modifier', (node('keywords', value=k) for k in sorted(spec.grant_keywords)),
+                                     field='keywords', operation='add'))
             return node('modify_stat', children, power=spec.amount, toughness=spec.toughness,
                         duration='cleanup', **attrs)
         if kind in (DamagePlayerEffect, DamageTargetEffect, DamageCreaturesEffect):

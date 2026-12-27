@@ -35,6 +35,7 @@ class Op(Enum):
     CREATE_TOKENS = auto()
     MODIFY_GROUP = auto()
     DESTROY_GROUP = auto()
+    RETURN_TO_HAND = auto()
 
 
 class TokenKind(Enum):
@@ -268,6 +269,7 @@ class Command:
     type_selector: TypeSelector | None = None
     token: TokenKind | None = None
     group: CreatureGroup | None = None
+    grant_keywords: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

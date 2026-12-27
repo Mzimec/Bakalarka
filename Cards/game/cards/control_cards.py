@@ -157,6 +157,32 @@ class _ExileTargetEffect(Effect):
         return "Exile the selected card."
 
 
+class _ReturnTargetEffect(Effect):
+    def __init__(self, key, slot):
+        super().__init__(key)
+        self.slot_key = slot
+
+    def to_operations(self, state, context):
+        for card in targets(context, self.slot_key):
+            yield MoveCardOperation(context, card, ZoneType.HAND)
+
+    def get_info(self):
+        return "Return the selected permanent to its owner's hand."
+
+
+class _TargetCounterEffect(PutCounterEffect):
+    def __init__(self, key, slot, amount):
+        self.slot_key = slot
+        super().__init__(key, counter=CounterType.PLUS_ONE, amount=amount,
+                         source=False, target_getter=self._targets)
+
+    def _targets(self, state, context):
+        return targets(context, self.slot_key)
+
+    def get_info(self):
+        return f"Put {self.amount} power/toughness counters on the selected creature."
+
+
 class _SequenceEffect(Effect):
     def __init__(self, key, commands, slot, description):
         super().__init__(key)
@@ -363,9 +389,12 @@ class StaticStatSpec(TargetSpec):
                 yield card
 
 
-def _stat_modifiers(power, toughness):
-    return {stat: (AddIntModifier(delta),) for stat, delta in
-            ((STAT_POWER, power), (STAT_TOUGHNESS, toughness)) if delta}
+def _stat_modifiers(power, toughness, grant_keywords=()):
+    result = {stat: (AddIntModifier(delta),) for stat, delta in
+              ((STAT_POWER, power), (STAT_TOUGHNESS, toughness)) if delta}
+    if grant_keywords:
+        result[STAT_KEYWORDS] = (AddSetModifier(frozenset(grant_keywords)),)
+    return result
 
 
 @dataclass(frozen=True)
@@ -471,7 +500,7 @@ class CreatureGroupEffect(Effect):
             chosen = _group_members(state, context, self.spec.group)
             if chosen:
                 yield TemporaryModifierOperation(context, chosen,
-                    _stat_modifiers(self.spec.amount, self.spec.toughness), self.key)
+                    _stat_modifiers(self.spec.amount, self.spec.toughness, self.spec.grant_keywords), self.key)
 
     def get_info(self):
         return ("Destroy matching creatures." if self.spec.op is Op.DESTROY_GROUP
@@ -496,16 +525,16 @@ def _unconditional_command(spec, key, slot):
         case Op.ADJUST_STATS:
             if spec.duration is not Duration.UNTIL_CLEANUP:
                 raise ValueError(f"unsupported stat modifier duration {spec.duration!r}")
-            modifiers = {
-                stat: (AddIntModifier(delta),)
-                for stat, delta in ((STAT_POWER, spec.amount), (STAT_TOUGHNESS, spec.toughness))
-                if delta
-            }
+            modifiers = _stat_modifiers(spec.amount, spec.toughness, spec.grant_keywords)
             return TemporaryModifierEffect(key, modifiers, slot_key=slot)
         case Op.DESTROY:
             return DestroyEffect(key, slot)
         case Op.EXILE:
             return _ExileTargetEffect(key, slot)
+        case Op.RETURN_TO_HAND:
+            if slot is None:
+                raise ValueError("return to hand requires a bound permanent")
+            return _ReturnTargetEffect(key, slot)
         case Op.SCRY:
             return ScryEffect(key, spec.amount)
         case Op.DRAW:
@@ -527,8 +556,10 @@ def _unconditional_command(spec, key, slot):
                           TokenKind.CAT: WHITE_CAT}[spec.token]
             return CreateTokensEffect(key, definition, spec.amount)
         case Op.PLUS_COUNTER:
-            if slot is not None or not 1 <= spec.amount <= 127:
-                raise ValueError("PLUS_COUNTER requires a positive self counter amount")
+            if not 1 <= spec.amount <= 127:
+                raise ValueError("PLUS_COUNTER requires a bounded positive counter amount")
+            if slot is not None:
+                return _TargetCounterEffect(key, slot, spec.amount)
             return PutCounterEffect(key, counter=CounterType.PLUS_ONE, amount=spec.amount)
         case _:
             raise ValueError(f"unsupported operation {spec.op!r}")
