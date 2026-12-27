@@ -13,29 +13,30 @@ from game.cards.rule_catalog import (
 )
 from game.cards.starter_cards import (
     DamageTargetEffect, DestroyEffect, DrawCardsEffect, TemporaryModifierEffect, TemporaryModifierOperation,
-    _activated_ability, _creature, _slot, _spell, _trigger,
+    _activated_ability, _creature, _slot, _spell, _trigger, _effect_subdef,
     AttackCondition, LifeGainCondition, OneOrMoreAttackCondition, PutCounterEffect,
     BlockedCondition, CreateTokensEffect, RED_GOBLIN, WHITE_CAT, WHITE_SPIRIT,
 )
 from game.cards.starter_support import ScryEffect, targets
-from game.enums import CardType, CounterType, SAVariableType, TurnPhase, ZoneType
+from game.enums import CardSubtype, CardType, CounterType, SAVariableType, TurnPhase, ZoneType
 from game.game_actions.card_effects import TapSourceEffect
+from game.game_actions.advanced_effects import SacrificeEffect
 from game.game_actions.control_effects import CounterSpellEffect, DestroyAllCreaturesEffect, SpellTargetSpec
 from game.game_actions.data_structs.ability import CastSpellAbilityDefinition
 from game.game_actions.data_structs.action_node import EffectActionNode, ImmutableEffectToSlotMap, OrActionNode
 from game.game_actions.data_structs.effect import Effect
 from game.game_actions.life_effects import GainLifeOperation
-from game.game_actions.triggers.trigger_condition import DiesCondition, EntersBattlefieldCondition, StepCondition
+from game.game_actions.triggers.trigger_condition import DiesCondition, EntersBattlefieldCondition, StepCondition, OpposingCreatureDiesCondition
 from game.game_state.layers import SwitchPowerToughness, lose_all_abilities_modifiers
 from game.game_state.modifier import (
     AddIntModifier, AddSetModifier, DynamicTargetingStrategy, MultiplyIntModifier, RemoveSetModifier, SetModifier,
 )
-from game.game_state.registers.card_register import IK_CONTROLLER, IK_TYPE, IK_ZONE
+from game.game_state.registers.card_register import IK_CONTROLLER, IK_SUBTYPE, IK_TYPE, IK_ZONE
 from game.mana.mana_value import ImmutableManaValue
 from game.operations.card_operations import DamageCreatureOperation, DamagePlayerOperation, MoveCardOperation
 from game.stat_type import STAT_CONTROLLER, STAT_KEYWORDS, STAT_POWER, STAT_TOUGHNESS, STAT_TYPES
 from game.target.target_selector import MinMaxTegetSelector
-from game.target.target_spec import QueryTargetSpec
+from game.target.target_spec import QueryTargetSpec, TargetSpec
 from helper.query_system.query import DifferenceQuery, EqQuery
 
 
@@ -350,6 +351,12 @@ def _trigger_condition(event):
             return EntersBattlefieldCondition(source_only=True)
         case Event.SELF_DIES:
             return DiesCondition(source_only=True)
+        case Event.OTHER_OWN_CREATURE_DIES:
+            return DiesCondition(another=True, controlled_only=True)
+        case Event.OTHER_CREATURE_DIES:
+            return DiesCondition(another=True)
+        case Event.OPPOSING_CREATURE_DIES:
+            return OpposingCreatureDiesCondition()
         case Event.OTHER_CREATURE_ENTERS:
             return EntersBattlefieldCondition(another=True, controlled_only=True, card_type=CardType.CREATURE)
         case Event.LIFE_GAINED:
@@ -372,17 +379,44 @@ def _trigger_condition(event):
             raise ValueError(f"unsupported trigger event {event!r}")
 
 
+@dataclass(frozen=True)
+class SacrificeCreatureSpec(TargetSpec):
+    """Choose one controlled creature of the printed subtype as a cost, not an effect target."""
+    subtype: CardSubtype
+
+    def printed_query(self):
+        return (EqQuery(IK_ZONE, ZoneType.BATTLEFIELD) & EqQuery(IK_TYPE, CardType.CREATURE)
+                & EqQuery(IK_SUBTYPE, self.subtype))
+
+    def generate_candidates(self, source, controller, state, reserved=None):
+        for card in state.query_cards(self.printed_query() & EqQuery(IK_CONTROLLER, controller)):
+            if not reserved or card not in reserved:
+                yield card
+
+
+def _build_activation(activation):
+    effect, slots = _program(activation.program)
+    key = activation.program.key
+    mana = ImmutableManaValue(activation.mana)
+    ability = _activated_ability(
+        key, mana_cost=mana, cost_effects=(TapSourceEffect(key + ":tap"),) if activation.tap else (),
+        action_effects=(effect,), slots=slots,
+    )
+    if activation.sacrifice_subtype is not None:
+        if activation.tap:
+            raise ValueError("combined tap and sacrifice costs are not supported")
+        cost_slot = _slot("sacrifice", SacrificeCreatureSpec(activation.sacrifice_subtype))
+        cost = _effect_subdef((SacrificeEffect(key + ":sacrifice"),), slots=(cost_slot,), mana_cost=mana)
+        ability = replace(ability, cost_subdefs=(cost,))
+    return ability
+
+
 def _build_card(rule):
     try:
         if rule.kind is CardType.CREATURE:
             activations = []
             for activation in rule.activations:
-                effect, slots = _program(activation.program)
-                activations.append(_activated_ability(
-                    activation.program.key, mana_cost=ImmutableManaValue(activation.mana),
-                    cost_effects=(TapSourceEffect(activation.program.key + ":tap"),) if activation.tap else (),
-                    action_effects=(effect,), slots=slots,
-                ))
+                activations.append(_build_activation(activation))
             triggers = []
             for trigger in rule.triggers:
                 condition = _trigger_condition(trigger.event)

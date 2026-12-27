@@ -374,6 +374,10 @@ def _compile_card(rule):
                 row.append(f".target = {TARGETS[program.target]}")
             if activation.tap:
                 row.append(".tap = true")
+            if activation.sacrifice_subtype is not None:
+                if activation.tap or activation.sacrifice_subtype not in SUBTYPES:
+                    raise ValueError("unsupported or combined sacrifice cost")
+                row.append(f".sacrifice_subtype = Subtype::{SUBTYPES[activation.sacrifice_subtype]}")
             if len(options) > 1 or options[0].life or options[0].per_x:
                 table = f"{rule.id}_activation_{index}_payments"
                 output.append(payments(table, [(form, 0) for form in options], color))

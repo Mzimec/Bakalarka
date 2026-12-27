@@ -374,7 +374,18 @@ class DeckSemanticEncoder(CardSemanticEncoder):
 
 class TacticalSemanticEncoder(DeckSemanticEncoder):
     """Schema-4 reviewed native conditions; arbitrary callbacks remain unknown."""
+    def predicate(self, spec):
+        from game.cards.control_cards import SacrificeCreatureSpec
+        if type(spec) is SacrificeCreatureSpec:
+            return node('card_target', (self.query(spec.printed_query()),), controlled_only=True)
+        return super().predicate(spec)
+
     def condition(self, condition):
+        from game.game_actions.triggers.trigger_condition import OpposingCreatureDiesCondition
+        if type(condition) is OpposingCreatureDiesCondition:
+            return node('trigger', event='card_moved', origin='BATTLEFIELD', destination='GRAVEYARD',
+                        source_only=False, another=True, controlled_only=False, opposing_only=True,
+                        card_type='CREATURE')
         from game.cards.starter_cards import (AttackCondition, OneOrMoreAttackCondition,
             EnteredSmallCreatureCondition, BlockedCondition)
         from game.game_actions.triggers.trigger_condition import StepCondition, SpellCastCondition, DamageDealtCondition

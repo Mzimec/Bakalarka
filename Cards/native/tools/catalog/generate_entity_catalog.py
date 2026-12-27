@@ -6,6 +6,7 @@ from math import expm1
 from native import generated_catalog_dir
 from native.tools.catalog.generate_encoder_catalog import KIND, add, counterspell, fixture, probe
 from native.checks.differential import ABILITY_INDEX
+from game.cards.rule_catalog import RULE_CARDS
 from game.ai.decisions.search_decision import DecisionProjector
 from game.ai.information.observation import observation
 from game.ai.information.search_recall import PlayerRecall
@@ -105,6 +106,8 @@ def action_recipe(request, option):
 
 
 def compile_cards(schema, semantics, tactics):
+    declared_trigger_order = {rule.name: {trigger.program.key: i for i, trigger in enumerate(rule.triggers)}
+                              for rule in RULE_CARDS if rule.triggers}
     yield f'constexpr CardEntityTemplate cards_v{schema}[] = {{'
     yield '    {}, // absent'
     for name in KIND:
@@ -116,8 +119,13 @@ def compile_cards(schema, semantics, tactics):
         bundles = [semantics.bundle(card_rows(card)) for card in cards]
         granted = card_descriptor(name, ZoneType.BATTLEFIELD, True) if 'CREATURE' in cards[1]['types'] else None
         grant = semantics.bundle(card_rows(granted)) if granted else 0
-        native_order = sorted(cards[1]['triggers'], key=lambda t: ABILITY_INDEX.get(t['key'], 0))
-        assert [ABILITY_INDEX.get(t['key'], 0) for t in native_order] == list(range(len(native_order))), name
+        declared = declared_trigger_order.get(name)
+        if declared is not None:
+            assert {t["key"] for t in cards[1]["triggers"]} == set(declared), name
+            native_order = sorted(cards[1]["triggers"], key=lambda t: declared[t["key"]])
+        else:
+            native_order = sorted(cards[1]["triggers"], key=lambda t: ABILITY_INDEX.get(t["key"], 0))
+            assert [ABILITY_INDEX.get(t["key"], 0) for t in native_order] == list(range(len(native_order))), name
         trigger_bundles = tuple(semantics.bundle(collect_semantics(t['effects']) or semantic_rows(None))
                                 for t in native_order)
         assert len(trigger_bundles) <= 4

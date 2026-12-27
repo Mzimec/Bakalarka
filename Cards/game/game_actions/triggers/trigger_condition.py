@@ -231,6 +231,22 @@ class DiesCondition(ZoneChangeCondition):
         )
 
 
+
+class OpposingCreatureDiesCondition(DiesCondition):
+    """Controller-scoped death using the victim's pre-move controller."""
+
+    def __init__(self):
+        super().__init__(another=True)
+
+    def matches_trigger(self, trigger, state):
+        if not super().matches_trigger(trigger, state):
+            return False
+        event = trigger.event
+        last_known = event.payload.get("last_known")
+        controller = last_known.controller if last_known is not None else event.source.get_controller(state)
+        return controller is not trigger.controller
+
+
 @dataclass(frozen=True)
 class StepCondition(TriggerCondition):
     """!

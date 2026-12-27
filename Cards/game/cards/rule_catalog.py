@@ -52,6 +52,9 @@ class Event(Enum):
     END_STEP = auto()
     BECOMES_BLOCKED = auto()
     ANY_CREATURE_ATTACKS = auto()
+    OTHER_OWN_CREATURE_DIES = auto()
+    OTHER_CREATURE_DIES = auto()
+    OPPOSING_CREATURE_DIES = auto()
 
 
 class Duration(Enum):
@@ -208,6 +211,7 @@ class Activation:
     mana: str
     program: Program
     tap: bool = False
+    sacrifice_subtype: CardSubtype | None = None
 
 
 @dataclass(frozen=True, slots=True)
