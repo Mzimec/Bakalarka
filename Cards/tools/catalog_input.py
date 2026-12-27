@@ -488,8 +488,8 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         if name != name.strip() or not name.isascii() or any(not 32 <= ord(ch) < 127 for ch in name) or any(m in name for m in ('"', chr(92), "//")):
             fail(where, "invalid land name")
         productions = decode_mana_abilities(fields["mana_abilities"], where + ".mana_abilities", rules, enums)
-        if len(productions) != 1 or productions[0].amount != 1 or productions[0].power_threshold:
-            fail(where, "land requires one unconditional single-mana ability")
+        if any(p.amount != 1 or p.power_threshold or p.enhanced_amount for p in productions):
+            fail(where, "land requires unconditional single-mana alternatives")
         return rules.RuleCard(id=key, name=name, kind=enums.CardType.LAND,
                               mana=None, color=enums.ManaType.COLORLESS, colors=(),
                               oracle=string(fields.get("description", ""), where + ".description", allow_empty=True),
