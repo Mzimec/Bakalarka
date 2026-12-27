@@ -1,0 +1,426 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "fdn_serra_angel_cast",
+      "cards": [
+        {
+          "id": "serra_angel",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "mana": [
+        {
+          "color": "white",
+          "amount": 5
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 4,
+            "toughness": 4,
+            "keywords": [
+              "flying",
+              "vigilance"
+            ]
+          }
+        ],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "fdn_burst_lightning_base",
+      "cards": [
+        {
+          "id": "burst_lightning",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "mana": [
+        {
+          "color": "red",
+          "amount": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          20,
+          18
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "fdn_burst_lightning_kicked",
+      "cards": [
+        {
+          "id": "burst_lightning",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "mana": [
+        {
+          "color": "red",
+          "amount": 5
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "target_player": 1,
+          "payment": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "life": [
+          20,
+          16
+        ],
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          }
+        ],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "fdn_affectionate_indrik_no_target",
+      "cards": [
+        {
+          "id": "affectionate_indrik",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "mana": [
+        {
+          "color": "green",
+          "amount": 6
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 4,
+            "toughness": 4
+          }
+        ],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "fdn_pacifism_attach",
+      "cards": [
+        {
+          "id": "pacifism",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "serra_angel",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "mana": [
+        {
+          "color": "white",
+          "amount": 2
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          },
+          {
+            "slot": 1,
+            "zone": "battlefield"
+          }
+        ],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "fdn_skeleton_archer_entry",
+      "cards": [
+        {
+          "id": "skeleton_archer",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "mana": [
+        {
+          "color": "black",
+          "amount": 4
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "target_trigger",
+          "source": 0,
+          "target_player": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 3,
+            "toughness": 3
+          }
+        ],
+        "life": [
+          20,
+          19
+        ],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "fdn_unsummon_bounce",
+      "cards": [
+        {
+          "id": "unsummon",
+          "zone": "hand",
+          "owner": 0
+        },
+        {
+          "id": "serra_angel",
+          "zone": "battlefield",
+          "owner": 1
+        }
+      ],
+      "mana": [
+        {
+          "color": "blue",
+          "amount": 1
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0,
+          "target_slot": 1
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "graveyard"
+          },
+          {
+            "slot": 1,
+            "zone": "hand"
+          }
+        ],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "fdn_gigantosaurus_cast",
+      "cards": [
+        {
+          "id": "gigantosaurus",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "mana": [
+        {
+          "color": "green",
+          "amount": 5
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 10,
+            "toughness": 10
+          }
+        ],
+        "stack_size": 0
+      }
+    },
+    {
+      "id": "fdn_angel_of_vitality_cast",
+      "cards": [
+        {
+          "id": "angel_of_vitality",
+          "zone": "hand",
+          "owner": 0
+        }
+      ],
+      "mana": [
+        {
+          "color": "white",
+          "amount": 3
+        }
+      ],
+      "actions": [
+        {
+          "kind": "cast",
+          "source": 0
+        },
+        {
+          "kind": "pass"
+        },
+        {
+          "kind": "pass"
+        }
+      ],
+      "expect": {
+        "zones": [
+          {
+            "slot": 0,
+            "zone": "battlefield"
+          }
+        ],
+        "stats": [
+          {
+            "slot": 0,
+            "power": 2,
+            "toughness": 2,
+            "keywords": [
+              "flying"
+            ]
+          }
+        ],
+        "stack_size": 0
+      }
+    }
+  ]
+}
