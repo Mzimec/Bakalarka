@@ -167,8 +167,9 @@ def compile_actions(schema, semantics, bindings, tactics):
     yield '    {}, // absent'
     basic_lands = ('Mountain', 'Island', 'Plains', 'Swamp', 'Forest')
     policy = PriorityGenerationPolicy(include_mana=True, include_concede=False, equivalence=None)
+    authored_mana = {rule.name: rule.mana_abilities for rule in RULE_CARDS if rule.mana_abilities}
     for name in KIND:
-        if name not in (*basic_lands, 'Woodland Mystic', 'Ilysian Caryatid'):
+        if name not in (*basic_lands, 'Woodland Mystic', 'Ilysian Caryatid') and name not in authored_mana:
             yield f'    {{}}, // {name}'
             continue
         state, player = fixture(TurnPhase.PRECOMBAT_MAIN)
@@ -177,8 +178,15 @@ def compile_actions(schema, semantics, bindings, tactics):
         by_color = {action.ability.key: action for action in request.option_space(policy)
                     if type(action) is ManaAbilityAction and action.source is source}
         order = ('white','blue','black','red','green')
-        options = [by_color[f'mana_{color}'] for color in order] if name == 'Ilysian Caryatid' else list(by_color.values())
-        assert len(options) == (5 if name == 'Ilysian Caryatid' else 1)
+        if name in authored_mana:
+            keys = [f"mana_{production.color.name.lower()}" for production in authored_mana[name]]
+            if set(by_color) != set(keys):
+                raise ValueError(f"{name}: incomplete mana-ability witnesses: {sorted(by_color)} vs {keys}")
+            # Native indexes by activation ordinal, NOT by color number.
+            options = [by_color[key] for key in keys]
+        else:
+            options = [by_color[f'mana_{color}'] for color in order] if name == 'Ilysian Caryatid' else list(by_color.values())
+            assert len(options) == (5 if name == 'Ilysian Caryatid' else 1)
         recipes = [action_row(schema, action_recipe(request, option), semantics, bindings, tactics) for option in options]
         yield f'    {cpp(recipes)}, // {name}'
     yield '};'

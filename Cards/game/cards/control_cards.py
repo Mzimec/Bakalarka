@@ -27,6 +27,7 @@ from game.game_actions.data_structs.action_node import EffectActionNode, Immutab
 from game.game_actions.data_structs.effect import Effect
 from game.game_actions.data_structs.operation import Operation
 from game.game_actions.life_effects import GainLifeOperation
+from game.game_actions.mana_effects import AddManaEffect
 from game.game_actions.triggers.trigger_condition import DiesCondition, EntersBattlefieldCondition, StepCondition, OpposingCreatureDiesCondition
 from game.game_state import CardDefinition
 from game.game_state.continuous_rules import StaticContinuousRule
@@ -34,10 +35,11 @@ from game.game_state.layers import SwitchPowerToughness, lose_all_abilities_modi
 from game.game_state.modifier import (
     AddIntModifier, AddSetModifier, DynamicTargetingStrategy, MultiplyIntModifier, RemoveSetModifier, SetModifier,
 )
-from game.game_state.registers.card_register import IK_CONTROLLER, IK_SUBTYPE, IK_TYPE, IK_ZONE
+from game.game_state.registers.card_register import IK_CONTROLLER, IK_OWNER, IK_SUBTYPE, IK_TYPE, IK_ZONE
 from game.mana.mana_value import ImmutableManaValue
 from game.operations.card_operations import DamageCreatureOperation, DamagePlayerOperation, MoveCardOperation
-from game.stat_type import STAT_CONTROLLER, STAT_KEYWORDS, STAT_POWER, STAT_TOUGHNESS, STAT_TYPES
+from game.stat_type import STAT_CONTROLLER, STAT_GENERIC_COST_REDUCTION, STAT_KEYWORDS, STAT_POWER, STAT_TOUGHNESS, STAT_TYPES
+from game.rules.lands import mana_ability
 from game.target.target_selector import MinMaxTegetSelector
 from game.target.target_spec import QueryTargetSpec, TargetSpec
 from helper.query_system.query import DifferenceQuery, EqQuery
@@ -330,10 +332,68 @@ def _stat_modifiers(power, toughness):
             ((STAT_POWER, power), (STAT_TOUGHNESS, toughness)) if delta}
 
 
+@dataclass(frozen=True)
+class SpellDiscountSpec(TargetSpec):
+    modifier: object
+
+    def generate_candidates(self, source, controller, state, reserved=None):
+        mod = self.modifier
+        query = EqQuery(IK_ZONE, ZoneType.HAND) & EqQuery(IK_OWNER, source.get_controller(state))
+        for card in state.query_cards(query):
+            if reserved and card in reserved:
+                continue
+            # Native cost planning uses printed characteristics of the spell.
+            kinds = card.definition.types
+            if CardType.LAND in kinds:
+                continue
+            if mod.recipient is StaticRecipient.OWN_CREATURE_SPELLS:
+                if (CardType.CREATURE not in kinds or (mod.subtype is not None and mod.subtype not in card.definition.subtypes)
+                        or not set(mod.required_keywords).issubset(card.definition.keywords)):
+                    continue
+            elif mod.recipient is StaticRecipient.OWN_ARTIFACT_SPELLS:
+                if CardType.ARTIFACT not in kinds:
+                    continue
+            elif mod.recipient is StaticRecipient.OWN_INSTANT_SORCERY_SPELLS:
+                if not kinds.intersection({CardType.INSTANT, CardType.SORCERY}):
+                    continue
+            yield card
+
+
 def _continuous(rule):
-    return tuple(StaticContinuousRule(f"{rule.id}_static_{index}", StaticStatSpec(modifier),
-                                     _stat_modifiers(modifier.power, modifier.toughness))
-                 for index, modifier in enumerate(rule.continuous))
+    result = []
+    for index, modifier in enumerate(rule.continuous):
+        if modifier.generic_discount:
+            target = SpellDiscountSpec(modifier)
+            mods = {STAT_GENERIC_COST_REDUCTION: (AddIntModifier(modifier.generic_discount),)}
+        else:
+            target = StaticStatSpec(modifier)
+            mods = _stat_modifiers(modifier.power, modifier.toughness)
+        result.append(StaticContinuousRule(f"{rule.id}_static_{index}", target, mods))
+    return tuple(result)
+
+
+class ConditionalManaEffect(AddManaEffect):
+    """Pure conditional amount, shared by explicit activation and payment planning."""
+    def __init__(self, key, production):
+        super().__init__(key, production.color, production.amount)
+        self.production = production
+
+    def get_amount(self, state, context):
+        query = _creature_query(None) & EqQuery(IK_CONTROLLER, context.controller)
+        return (self.production.enhanced_amount
+                if any(card.get_power(state) >= self.production.power_threshold for card in state.query_cards(query))
+                else self.amount)
+
+    def get_info(self):
+        return f"Add {self.amount} {self.mana.name} mana, or {self.production.enhanced_amount} at the power threshold."
+
+
+def build_mana_ability(production):
+    ability = mana_ability(production.color)
+    key = "add_" + production.color.name.lower()
+    effect = (ConditionalManaEffect(key, production) if production.power_threshold
+              else AddManaEffect(key, production.color, production.amount))
+    return replace(ability, action_subdefs=(_effect_subdef((effect,)),))
 
 
 def _group_members(state, context, group):
@@ -545,7 +605,7 @@ def _build_activation(activation):
 def _build_card(rule):
     try:
         if rule.kind in (CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT):
-            activations = []
+            activations = [build_mana_ability(production) for production in rule.mana_abilities]
             for activation in rule.activations:
                 activations.append(_build_activation(activation))
             triggers = []

@@ -7,7 +7,7 @@ import re
 
 from native import generated_catalog_dir
 from game.cards.rule_catalog import (
-    APPENDED_RULE_CARDS, RULE_CARDS, CharacteristicLayer, Duration, Event, Op, PredicateOp, Target, TokenKind, RecipientController, SacrificeKind, CreatureGroup, StaticModifier, StaticRecipient,
+    APPENDED_RULE_CARDS, RULE_CARDS, CharacteristicLayer, Duration, Event, Op, PredicateOp, Target, TokenKind, RecipientController, SacrificeKind, CreatureGroup, StaticModifier, StaticRecipient, ManaProduction,
 )
 from game.enums import CardSubtype, CardType, ManaType, ZoneType
 from game.mana.mana_value import ALL_MANA, ImmutableManaValue, VariableSymbol
@@ -213,10 +213,17 @@ def group_literal(group):
 def static_literal(rule, modifier):
     if (not isinstance(modifier, StaticModifier) or not isinstance(modifier.recipient, StaticRecipient)
             or any(type(n) is not int or not -128 <= n <= 127 for n in (modifier.power, modifier.toughness))
-            or not (modifier.power or modifier.toughness)
+            or type(modifier.generic_discount) is not int or not 0 <= modifier.generic_discount <= 8
             or type(modifier.minimum_life) is not int or not 0 <= modifier.minimum_life <= 255
             or len(set(modifier.required_keywords)) != len(modifier.required_keywords)):
         raise ValueError("invalid static modifier")
+    if modifier.recipient not in (StaticRecipient.SELF, StaticRecipient.OTHER_OWN_CREATURES):
+        if not modifier.generic_discount or modifier.power or modifier.toughness or modifier.minimum_life:
+            raise ValueError("spell reduction requires a positive generic discount and no stat changes")
+        if modifier.recipient is not StaticRecipient.OWN_CREATURE_SPELLS and (modifier.subtype or modifier.required_keywords):
+            raise ValueError("recipient filters are supported only for creature spells")
+    elif not (modifier.power or modifier.toughness) or modifier.generic_discount:
+        raise ValueError("stat modifier requires nonzero stat deltas and no discount")
     if modifier.recipient is StaticRecipient.SELF:
         if rule.kind is not CardType.CREATURE or modifier.subtype is not None or modifier.required_keywords:
             raise ValueError("self static modifier requires a creature and no recipient filter")
@@ -231,9 +238,25 @@ def static_literal(rule, modifier):
         fields.append(f".power_delta = {modifier.power}")
     if modifier.toughness:
         fields.append(f".toughness_delta = {modifier.toughness}")
+    if modifier.generic_discount:
+        fields.append(f".generic_discount = {modifier.generic_discount}")
     if modifier.subtype is not None:
         fields.append(f".required_subtype = Subtype::{SUBTYPES[modifier.subtype]}")
     return braces(fields)
+
+
+def mana_ability_literal(production):
+    if (not isinstance(production, ManaProduction) or production.color not in COLORS
+            or type(production.amount) is not int or not 1 <= production.amount <= 8
+            or type(production.power_threshold) is not int or not 0 <= production.power_threshold <= 255
+            or type(production.enhanced_amount) is not int or not 0 <= production.enhanced_amount <= 8
+            or bool(production.power_threshold) != bool(production.enhanced_amount)
+            or (production.enhanced_amount and production.enhanced_amount <= production.amount)):
+        raise ValueError("invalid bounded mana production")
+    fields = [f"Color::{production.color.name.lower()}", production.amount]
+    if production.power_threshold:
+        fields.extend((production.power_threshold, production.enhanced_amount))
+    return "{.tap = true, .mana = " + braces(fields) + "}"
 
 
 def command_literal(step, target):
@@ -442,6 +465,15 @@ def _compile_card(rule):
 
     if rule.choice and not rule.modes:
         raise ValueError("composite choice requires modes")
+    if rule.mana_abilities:
+        if (rule.kind not in (CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT)
+                or rule.activations or not 1 <= len(rule.mana_abilities) <= 5):
+            raise ValueError("mana abilities require a permanent and cannot mix with ordinary activations")
+        rows = [mana_ability_literal(production) for production in rule.mana_abilities]
+        if len({production.color for production in rule.mana_abilities}) != len(rows):
+            raise ValueError("duplicate mana output color")
+        output.append(f"inline constexpr Activation {rule.id}_mana[]{braces(rows)};")
+        fields["activations"] = f"{rule.id}_mana"
     if len(rule.activations) > 32:
         raise ValueError("more than 32 native activated abilities")
     if rule.activations:

@@ -188,6 +188,10 @@ class CreatureGroup:
 class StaticRecipient(Enum):
     SELF = auto()
     OTHER_OWN_CREATURES = auto()
+    OWN_CREATURE_SPELLS = auto()
+    OWN_ARTIFACT_SPELLS = auto()
+    OWN_INSTANT_SORCERY_SPELLS = auto()
+    OWN_SPELLS = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +202,15 @@ class StaticModifier:
     minimum_life: int = 0
     subtype: CardSubtype | None = None
     required_keywords: tuple[str, ...] = ()
+    generic_discount: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ManaProduction:
+    color: ManaType
+    amount: int = 1
+    power_threshold: int = 0
+    enhanced_amount: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +296,7 @@ class RuleCard:
     triggers: tuple[Trigger, ...] = ()
     choice: Choice | None = None
     continuous: tuple[StaticModifier, ...] = ()
+    mana_abilities: tuple[ManaProduction, ...] = ()
 
     def mode_combinations(self):
         combinations = self.choice.combinations() if self.choice else tuple((i,) for i in range(len(self.modes)))

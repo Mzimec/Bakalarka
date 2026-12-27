@@ -120,12 +120,20 @@ class CardSemanticEncoder:
             for field in ('attach_mods', 'continuous_effects', 'replacement_effects', 'enchant'):
                 if getattr(value, field):
                     if field == 'continuous_effects':
-                        from game.cards.control_cards import StaticStatSpec
+                        from game.cards.control_cards import StaticStatSpec, SpellDiscountSpec
                         from game.game_state.continuous_rules import StaticContinuousRule
-                        if all(type(rule) is StaticContinuousRule and type(rule.target_spec) is StaticStatSpec
+                        if all(type(rule) is StaticContinuousRule and type(rule.target_spec) in (StaticStatSpec, SpellDiscountSpec)
                                for rule in value.continuous_effects):
                             for rule in value.continuous_effects:
                                 mod = rule.target_spec.modifier
+                                if type(rule.target_spec) is SpellDiscountSpec:
+                                    filters = [node('query_value', value=k) for k in mod.required_keywords]
+                                    if mod.subtype is not None:
+                                        filters.append(node('subtypes', value=mod.subtype.name))
+                                    children.append(node('modifier', filters, field='generic_cost_reduction',
+                                        operation='add', amount=mod.generic_discount, recipient='spell',
+                                        scope=mod.recipient.name.lower(), controlled_only=True))
+                                    continue
                                 own = mod.recipient.name == 'OTHER_OWN_CREATURES'
                                 filters = [node('query_value', value=k) for k in mod.required_keywords]
                                 if mod.subtype is not None:
@@ -319,8 +327,11 @@ class CardSemanticEncoder:
         from game.cards.starter_cards import (DamageTargetEffect, DestroyEffect, DrawCardsEffect, GainLifeEffect,
             CreateTokensEffect, CreateAttackingTokensEffect, TemporaryModifierEffect, PutCounterEffect)
         kind = type(effect)
-        from game.cards.control_cards import CreatureGroupEffect
+        from game.cards.control_cards import CreatureGroupEffect, ConditionalManaEffect
         from game.cards.rule_catalog import Op
+        if kind is ConditionalManaEffect:
+            return node('add_mana', amount=effect.amount, color=effect.mana.name, recipient='controller',
+                        power_threshold=effect.production.power_threshold, enhanced_amount=effect.production.enhanced_amount)
         if kind is CreatureGroupEffect:
             spec, group = effect.spec, effect.spec.group
             attrs = dict(scope='query_at_resolution', recipient='creature',
