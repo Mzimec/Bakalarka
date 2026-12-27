@@ -1,0 +1,13 @@
+{
+  "schema_version": 9,
+  "batch": "c35_synthetic_compiler_regression",
+  "cards": [
+    {"id":"c35_probe_land","name":"C35 Probe Land","kind":"LAND","entry_modifiers":[{"enters_tapped":true}],"mana_abilities":[{"color":"BLUE"},{"color":"RED"}],"triggers":[{"event":"SELF_ENTERS","program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}]},
+    {"id":"c35_probe_creature","name":"C35 Probe Creature","kind":"CREATURE","mana":"{1}{W}{U}","power":2,"toughness":4,"subtypes":["RABBIT","WIZARD"],"keywords":["vigilance"],"triggers":[{"event":"SELF_ENTERS","program":{"target":"CREATURE","target_relation":"OPPOSING","target_filter":{"maximum_power":2},"commands":[{"op":"RETURN_TO_HAND"}]}}],"continuous":[{"recipient":"OTHER_OWN_CREATURES","power":1,"subtype":"RABBIT"}]},
+    {"id":"c35_probe_group","name":"C35 Probe Group","kind":"SORCERY","mana":"{4}{G}","program":{"commands":[{"op":"MODIFY_GROUP","amount":2,"toughness":1,"duration":"UNTIL_CLEANUP","grant_keywords":["trample"],"group":{"controller":"OWN","subtype":"RABBIT","minimum_toughness":2}}]}},
+    {"id":"c35_probe_mana","name":"C35 Probe Mana","kind":"ARTIFACT","mana":"{3}","mana_abilities":[{"color":"GREEN","amount":2}]},
+    {"id":"c35_probe_x","name":"C35 Probe X","kind":"INSTANT","mana":"{X}{R}","program":{"target":"ANY_DAMAGEABLE","commands":[{"op":"DAMAGE","amount":0,"adds_x":true}]}},
+    {"id":"c35_probe_class","name":"C35 Probe Class","kind":"CREATURE","mana":"{2}","power":1,"toughness":3,"subtypes":["CLASS"],"activations":[{"tap":true,"program":{"commands":[{"op":"DRAW","amount":1}]}}]},
+    {"id":"c35_probe_modes","name":"C35 Probe Modes","kind":"SORCERY","mana":"{2}{U}","modes":[{"label":"Draw","program":{"commands":[{"op":"DRAW","amount":1}]}},{"label":"Gain","program":{"commands":[{"op":"GAIN_LIFE","amount":3}]}}]}
+  ]
+}

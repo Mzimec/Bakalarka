@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.20)
+project(c35_native_rules_probe LANGUAGES CXX)
+
+# Compile the complete staged rules header against a scratch copy of the
+# native headers. Do not copy incomplete rule tables into a live worktree.
+set(C35_RULES_STAGE "" CACHE PATH "C35 fixture stage directory")
+set(C35_NATIVE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../native" CACHE PATH "Native source root")
+if(NOT C35_RULES_STAGE)
+    message(FATAL_ERROR "Set C35_RULES_STAGE to the standalone fixture output")
+endif()
+set(scratch "${CMAKE_CURRENT_BINARY_DIR}/scratch")
+file(MAKE_DIRECTORY "${scratch}/api" "${scratch}/rules" "${scratch}/generated")
+configure_file("${C35_NATIVE_ROOT}/api/priority.hpp" "${scratch}/api/priority.hpp" COPYONLY)
+configure_file("${C35_NATIVE_ROOT}/rules/card_rules.hpp" "${scratch}/rules/card_rules.hpp" COPYONLY)
+foreach(name IN ITEMS rule_definitions.inc rule_card_order.inc)
+    configure_file("${C35_RULES_STAGE}/${name}" "${scratch}/generated/${name}" COPYONLY)
+endforeach()
+add_executable(c35_native_rules_probe native_rules_probe.cpp)
+target_compile_features(c35_native_rules_probe PRIVATE cxx_std_20)
+target_include_directories(c35_native_rules_probe PRIVATE "${scratch}" "${scratch}/api")
+enable_testing()
+add_test(NAME c35_native_rules_probe COMMAND c35_native_rules_probe)
