@@ -403,15 +403,21 @@ def _compile_card(rule):
         if (rule.mana is not None or rule.printed_colors or rule.subtypes or rule.keywords
                 or rule.power or rule.toughness or rule.artifact or rule.program or rule.modes
                 or rule.kicker or rule.choice or rule.activations or rule.triggers or rule.continuous
-                or rule.cast_zones != (ZoneType.HAND,) or len(rule.mana_abilities) != 1):
+                or rule.cast_zones != (ZoneType.HAND,) or not 1 <= len(rule.mana_abilities) <= 5):
             raise ValueError("unsupported land properties")
-        production = rule.mana_abilities[0]
-        if production.color not in COLORS or production.amount != 1 or production.power_threshold or production.enhanced_amount:
+        productions = rule.mana_abilities
+        if len({p.color for p in productions}) != len(productions) or any(
+                p.color not in COLORS or p.amount != 1 or p.power_threshold or p.enhanced_amount for p in productions):
             raise ValueError("unsupported land mana production")
-        return "\n".join((
-            f"inline constexpr std::string_view rule_{rule.id}_name = {dumps(rule.name)};",
-            f"inline constexpr Definition rule_{rule.id}{{.color = Color::{production.color.name.lower()}}};",
-        ))
+        output = [f"inline constexpr std::string_view rule_{rule.id}_name = {dumps(rule.name)};"]
+        color = productions[0].color.name.lower()
+        if len(productions) == 1:
+            output.append(f"inline constexpr Definition rule_{rule.id}{{.color = Color::{color}}};")
+        else:
+            rows = [mana_ability_literal(p) for p in productions]
+            output.append(f"inline constexpr Activation {rule.id}_mana[]{braces(rows)};")
+            output.append(f"inline constexpr Definition rule_{rule.id}{{.color = Color::{color}, .activations = {rule.id}_mana}};")
+        return "\n".join(output)
     color = ManaType.WHITE if rule.color is ManaType.COLORLESS else rule.color
     forms = mana_forms(rule.mana, color)
     face = forms[0]
