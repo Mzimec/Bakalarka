@@ -1,0 +1,11 @@
+{
+  "schema_version": 9,
+  "batch": "c36_synthetic_neural_regression",
+  "cards": [
+    {"id":"c36_probe_plain","name":"C36 Probe Plain","kind":"CREATURE","mana":"{1}{W}{U}","power":3,"toughness":4,"subtypes":["RABBIT","WIZARD"],"keywords":["flying","vigilance"]},
+    {"id":"c36_probe_lifelink","name":"C36 Probe Lifelink","kind":"CREATURE","mana":"{B}","power":2,"toughness":1,"subtypes":["BAT"],"keywords":["lifelink","deathtouch"]},
+    {"id":"c36_probe_artifact","name":"C36 Probe Artifact","kind":"CREATURE","mana":"{0}","power":0,"toughness":3,"subtypes":["CONSTRUCT"],"artifact":true},
+    {"id":"c36_probe_draw","name":"C36 Probe Draw","kind":"CREATURE","mana":"{2}{G}","power":2,"toughness":3,"subtypes":["FROG"],"triggers":[{"event":"SELF_ENTERS","program":{"commands":[{"op":"DRAW","amount":1}]}}]},
+    {"id":"c36_probe_life","name":"C36 Probe Life","kind":"CREATURE","mana":"{3}{W}","power":2,"toughness":4,"subtypes":["CAT"],"keywords":["lifelink"],"triggers":[{"event":"SELF_ENTERS","program":{"commands":[{"op":"GAIN_LIFE","amount":4}]}}]}
+  ]
+}

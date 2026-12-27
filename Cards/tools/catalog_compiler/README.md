@@ -44,3 +44,42 @@ No neural schema, subtype feature projection, runtime ABI or ID changes
 are introduced by C35. This compiler accepts the fixed/X mana grammar of
 the authored JSON decoder; hybrid/Phyrexian and other unsupported costs
 fail closed. The C++ probe validates declarations, not runtime semantics.
+
+## C36: standalone full-catalog stage
+
+`stage_native_catalog.py` projects a limited subset of executable schema-9 IR
+into the existing native numeric action/ability recipes and independently
+encodes printed card facts. It requires the checked-in native generated
+catalog, not a legacy Python checkout or gameplay imports.
+
+Supported initially: fixed-mana creatures, ordinary artifact creatures,
+the tested native keyword vocabulary, or exactly one untargeted self-entry
+draw-one / gain-four command. A compiled rules definition alone does not
+imply support by the neural compiler. Other mechanics fail closed. Native
+subtypes are retained in the rule definition; subtypes outside the frozen
+48 columns have an explicit unknown category in the semantic projection,
+rather than displacing existing columns.
+
+To screen actual authored sets and validate the combined stage on Windows
+(from the root of main checkout):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File Cards/tools/catalog_compiler/validate_native_catalog.ps1
+```
+
+All artifacts go into a fresh `Cards/artifacts/c36-*` directory. A screen is
+only a mechanical compatibility screen, not proof of card-definition
+accuracy; review all selected entries against your intended rules. It
+preserves the original set drafts and selects no colliding IDs/names.
+The combined stage enforces global uniqueness, declaration collision checks,
+ID order and five-table alignment. It does not silently approximate unknown
+rules. Cross-set membership is still handled by the set index.
+
+The script builds a copied native tree with all five staged catalogs and
+runs the existing native tests; no generated live catalog is changed.
+The C36 Python tests verify exact old rows/prefixes, printed facts, trigger
+recipe reuse, and conditional lifelink profiles. They do not prove every
+selected draft implements its intended card behavior. Review and add
+mechanic-specific native behavior tests before installing the staged set.
+The schema dimensions and old card IDs remain unchanged; new cards beyond
+the identity-only capacity must use the semantic evaluation modes.
