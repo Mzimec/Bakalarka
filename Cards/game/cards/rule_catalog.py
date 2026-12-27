@@ -183,6 +183,48 @@ class CreatureGroup:
     subtype: CardSubtype | None = None
     excluded_keywords: tuple[str, ...] = ()
     exclude_source: bool = False
+    required_keywords: tuple[str, ...] = ()
+    minimum_power: int | None = None
+    maximum_power: int | None = None
+    minimum_toughness: int | None = None
+    maximum_toughness: int | None = None
+
+    def __post_init__(self):
+        _validate_creature_characteristics(self)
+
+
+@dataclass(frozen=True, slots=True)
+class CreatureTargetFilter:
+    subtype: CardSubtype | None = None
+    excluded_keywords: tuple[str, ...] = ()
+    required_keywords: tuple[str, ...] = ()
+    minimum_power: int | None = None
+    maximum_power: int | None = None
+    minimum_toughness: int | None = None
+    maximum_toughness: int | None = None
+
+    def __post_init__(self):
+        _validate_creature_characteristics(self)
+        if not (self.subtype or self.excluded_keywords or self.required_keywords or any(
+                n is not None for n in (self.minimum_power, self.maximum_power,
+                                        self.minimum_toughness, self.maximum_toughness))):
+            raise ValueError("empty creature target filter")
+
+
+def _validate_creature_characteristics(spec):
+    if spec.subtype is not None and spec.subtype.name.startswith("CHOSEN_"):
+        raise ValueError("dynamic subtype requires a binding, not a literal creature filter")
+    for minimum, maximum in ((spec.minimum_power, spec.maximum_power),
+                             (spec.minimum_toughness, spec.maximum_toughness)):
+        if any(value is not None and (type(value) is not int or not -32768 <= value <= 32767)
+               for value in (minimum, maximum)):
+            raise ValueError("creature characteristic bound outside signed 16-bit range")
+        if minimum is not None and maximum is not None and minimum > maximum:
+            raise ValueError("creature characteristic bounds are reversed")
+    if (len(set(spec.required_keywords)) != len(spec.required_keywords)
+            or len(set(spec.excluded_keywords)) != len(spec.excluded_keywords)
+            or set(spec.required_keywords).intersection(spec.excluded_keywords)):
+        raise ValueError("creature keyword requirements are duplicate or contradictory")
 
 
 class StaticRecipient(Enum):
@@ -238,6 +280,14 @@ class Program:
     target_range: tuple[int, int] | None = None
     target_maximum_is_x: bool = False
     target_relation: RecipientController = RecipientController.ANY
+    target_filter: CreatureTargetFilter | None = None
+
+    def __post_init__(self):
+        if self.target_filter is not None and (
+                not isinstance(self.target_filter, CreatureTargetFilter)
+                or self.target is not Target.CREATURE or self.target_range is not None
+                or any(command.adds_x for command in self.commands)):
+            raise ValueError("target filter requires a fixed single battlefield creature target")
 
 
 @dataclass(frozen=True, slots=True)

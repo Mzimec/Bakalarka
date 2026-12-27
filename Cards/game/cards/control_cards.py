@@ -9,7 +9,7 @@ from immutabledict import immutabledict
 
 from game.cards.rule_catalog import (
     CharacteristicLayer, Comparison, Duration, Event, Op, PredicateField, PredicateOp, RULE_CARDS,
-    RecipientController, SourceCharacteristic, Target, TokenKind, SacrificeKind, StaticRecipient,
+    RecipientController, SourceCharacteristic, Target, TokenKind, SacrificeKind, StaticRecipient, CreatureTargetFilter,
 )
 from game.cards.starter_cards import (
     DamageTargetEffect, DestroyEffect, DrawCardsEffect, TemporaryModifierEffect, TemporaryModifierOperation,
@@ -52,32 +52,68 @@ _TARGET_TYPES = {
 }
 
 
+def _matches_creature_characteristics(card, state, spec):
+    if not all(card.has_keyword(state, keyword) for keyword in spec.required_keywords):
+        return False
+    if any(card.has_keyword(state, keyword) for keyword in spec.excluded_keywords):
+        return False
+    for minimum, maximum, getter in (
+        (spec.minimum_power, spec.maximum_power, card.get_power),
+        (spec.minimum_toughness, spec.maximum_toughness, card.get_toughness),
+    ):
+        if minimum is not None or maximum is not None:
+            value = getter(state)
+            if (minimum is not None and value < minimum) or (maximum is not None and value > maximum):
+                return False
+    return True
+
+
 @dataclass(frozen=True)
 class ScopedTargetSpec(TargetSpec):
     target: Target
     relation: RecipientController
+    creature_filter: CreatureTargetFilter | None = None
+
+    def __post_init__(self):
+        if self.creature_filter is not None and (
+                self.target is not Target.CREATURE or not isinstance(self.creature_filter, CreatureTargetFilter)):
+            raise ValueError("creature target filter requires a battlefield creature")
 
     def printed_query(self):
-        return EqQuery(IK_ZONE, ZoneType.BATTLEFIELD) & EqQuery(IK_TYPE, _TARGET_TYPES[self.target])
+        query = EqQuery(IK_ZONE, ZoneType.BATTLEFIELD) & EqQuery(IK_TYPE, _TARGET_TYPES[self.target])
+        if self.creature_filter is not None and self.creature_filter.subtype is not None:
+            query &= EqQuery(IK_SUBTYPE, self.creature_filter.subtype)
+        return query
+
+    def _permitted(self, candidate_controller, controller):
+        return (self.relation is RecipientController.ANY
+                or (candidate_controller is controller) == (self.relation is RecipientController.OWN))
+
+    def is_valid_target(self, target, source, controller, state, reserved=None):
+        if self.creature_filter is None:
+            return super().is_valid_target(target, source, controller, state, reserved)
+        if reserved and target in reserved:
+            return False
+        return (state.card_register.contains(self.printed_query(), target)
+                and self._permitted(target.get_controller(state), controller)
+                and _matches_creature_characteristics(target, state, self.creature_filter))
 
     def generate_candidates(self, source, controller, state, reserved=None):
-        def permitted(candidate_controller):
-            return (self.relation is RecipientController.ANY
-                    or (candidate_controller is controller) == (self.relation is RecipientController.OWN))
-
         candidates = state.active_players if self.target is Target.PLAYER else state.query_cards(self.printed_query())
         for candidate in candidates:
             who = candidate if self.target is Target.PLAYER else candidate.get_controller(state)
-            if permitted(who) and (not reserved or candidate not in reserved):
+            if (self._permitted(who, controller) and (not reserved or candidate not in reserved)
+                    and (self.creature_filter is None
+                         or _matches_creature_characteristics(candidate, state, self.creature_filter))):
                 yield candidate
 
 
 def _target_slot(program):
     target = program.target
-    if target is Target.PLAYER or program.target_relation is not RecipientController.ANY:
+    if target is Target.PLAYER or program.target_relation is not RecipientController.ANY or program.target_filter is not None:
         if target is not Target.PLAYER and target not in _TARGET_TYPES:
             raise ValueError("unsupported controller-restricted target")
-        return _slot(program.slot, ScopedTargetSpec(target, program.target_relation))
+        return _slot(program.slot, ScopedTargetSpec(target, program.target_relation, program.target_filter))
     if target is Target.ANY_DAMAGEABLE:
         return _slot(program.slot)
     if target is Target.SPELL:
@@ -401,9 +437,10 @@ def _group_members(state, context, group):
     if group.controller is not RecipientController.ANY:
         who = context.controller if group.controller is RecipientController.OWN else state.players[1 - context.controller.idx]
         query &= EqQuery(IK_CONTROLLER, who)
+    # Freeze all members before executing any effects, using evaluated stats.
     return tuple(card for card in state.query_cards(query)
                  if (not group.exclude_source or card is not context.source)
-                 and not any(card.has_keyword(state, keyword) for keyword in group.excluded_keywords))
+                 and _matches_creature_characteristics(card, state, group))
 
 
 class _DestroyCreatureGroupOperation(Operation):

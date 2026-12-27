@@ -180,15 +180,38 @@ def layer_literal(step, name, output):
     return f"{{.op = Op::apply_layers, .layers = &{name}}}"
 
 
-def target_literal(program):
+def target_literal(program, name=None, output=None):
     target = program.target
     if target not in TARGETS:
         raise ValueError(f"unsupported target {target!r}")
+    if program.target_filter is not None:
+        if target is not Target.CREATURE or not name:
+            raise ValueError("creature target filter requires a named battlefield creature program")
+        filter_name = f"{name}_target_filter"
+        if output is not None:
+            output.append(f"inline constexpr CreatureFilter {filter_name}{braces(creature_filter_fields(program.target_filter))};")
+        return (f"TargetSpec{{Target::creature, Relation::{program.target_relation.name.lower()}, "
+                f"-1, false, Zone::battlefield, &{filter_name}}}")
     if program.target_relation is RecipientController.ANY:
         return TARGETS[target]
     if target not in (Target.CREATURE, Target.ARTIFACT, Target.ENCHANTMENT, Target.PLAYER):
         raise ValueError("controller restriction requires a battlefield creature/artifact/enchantment or player target")
     return f"TargetSpec{{{TARGETS[target]}, Relation::{program.target_relation.name.lower()}}}"
+
+
+def creature_filter_fields(group):
+    filters = []
+    if group.subtype is not None:
+        filters.append(f".subtype = Subtype::{SUBTYPES[group.subtype]}")
+    if group.excluded_keywords:
+        filters.append(".excluded_keywords = " + " | ".join(KEYWORDS[k] for k in group.excluded_keywords))
+    if group.required_keywords:
+        filters.append(".required_keywords = " + " | ".join(KEYWORDS[k] for k in group.required_keywords))
+    for field in ("minimum_power", "maximum_power", "minimum_toughness", "maximum_toughness"):
+        value = getattr(group, field)
+        if value is not None:
+            filters.append(f".{field} = {value}")
+    return filters
 
 
 def group_literal(group):
@@ -197,11 +220,7 @@ def group_literal(group):
         raise ValueError("invalid creature group")
     player = {RecipientController.ANY: "both", RecipientController.OWN: "controller",
               RecipientController.OPPOSING: "opponent"}[group.controller]
-    filters = []
-    if group.subtype is not None:
-        filters.append(f".subtype = Subtype::{SUBTYPES[group.subtype]}")
-    if group.excluded_keywords:
-        filters.append(".excluded_keywords = " + " | ".join(KEYWORDS[k] for k in group.excluded_keywords))
+    filters = creature_filter_fields(group)
     fields = [f".player = PlayerSelector::{player}"]
     if filters:
         fields.append(".members = " + braces(filters))
@@ -311,7 +330,7 @@ def command_literal(step, target):
 def program_literals(program, output, name, *, reads_source_facts=False):
     if program is None or not program.commands:
         raise ValueError("missing spell or ability program")
-    target_literal(program)
+    target_literal(program, name, output)
     try:
         result = []
         for index, command in enumerate(program.commands):
@@ -408,14 +427,14 @@ def _compile_card(rule):
             rows = []
             for index, mode in enumerate(rule.modes):
                 program = mode.program
-                if program.target_range is not None or any(c.op in (Op.SCRY, Op.MODIFY_GROUP, Op.DESTROY_GROUP) or c.adds_x or (c.op is Op.ADJUST_STATS and program.target is None)
+                if program.target_filter is not None or program.target_range is not None or any(c.op in (Op.SCRY, Op.MODIFY_GROUP, Op.DESTROY_GROUP) or c.adds_x or (c.op is Op.ADJUST_STATS and program.target is None)
                        for c in program.commands):
                     raise ValueError(f"unsupported continuation or parameter in {program.key!r}")
                 name = f"{rule.id}_mode_{index}"
                 commands = program_literals(program, output, name)
                 output.append(f"inline constexpr Command {name}[]{braces(commands)};")
                 condition = predicate_literal(mode.condition, f"{name}_available", output, allow_target=False)
-                fields_for_mode = (dumps(mode.label), braces((target_literal(program),)), name)
+                fields_for_mode = (dumps(mode.label), braces((target_literal(program, name),)), name)
                 rows.append(braces(fields_for_mode if condition == "nullptr" else (*fields_for_mode, condition)))
             output.append(f"inline constexpr SpellMode {rule.id}_modes[]{braces(rows)};")
             fields.update(effect="Effect::modal", modes=f"{rule.id}_modes")
@@ -457,7 +476,7 @@ def _compile_card(rule):
                     name = f"{rule.id}_commands"
                     output.append(f"inline constexpr Command {name}[]{braces(commands)};")
                     fields.update(effect="Effect::program", spell_commands=name)
-            fields["target"] = target_literal(program)
+            fields["target"] = target_literal(program, rule.id)
         if rule.kind is CardType.INSTANT:
             fields["instant"] = "true"
     else:
@@ -486,7 +505,7 @@ def _compile_card(rule):
             options = mana_forms(activation.mana, color)
             row = [f".cost = {options[0].initializer(color)}", f".command = {commands[0]}"]
             if program.target is not None:
-                row.append(f".target = {target_literal(program)}")
+                row.append(f".target = {target_literal(program, f'{rule.id}_activation_{index}')}")
             if activation.tap:
                 row.append(".tap = true")
             if activation.sacrifice_kind is not None and activation.sacrifice_subtype is not None:
@@ -535,7 +554,7 @@ def _compile_card(rule):
                                                       reads_source_facts=trigger.event is Event.SELF_DIES)
             event = f"Event::{trigger.event.name.lower()}"
             if program.target is not None:
-                rows.append(braces((f".event = {event}", f".command = {command}", f".target = {target_literal(program)}")))
+                rows.append(braces((f".event = {event}", f".command = {command}", f".target = {target_literal(program, key)}")))
             elif continuation:
                 output.append(f"inline constexpr Command {key}_steps[]{braces(continuation)};")
                 rows.append(braces((f".event = {event}", f".command = {command}", f".continuation = {key}_steps")))

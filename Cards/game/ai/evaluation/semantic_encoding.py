@@ -257,7 +257,24 @@ class CardSemanticEncoder:
                      "opposing_only": spec.relation is RecipientController.OPPOSING}
             if spec.target is Target.PLAYER:
                 return node('player_target', **attrs)
-            return node('card_target', (self.query(spec.printed_query()),), **attrs)
+            children = [self.query(spec.printed_query())]
+            creature_filter = spec.creature_filter
+            if creature_filter is not None:
+                # The existing row vocabulary distinguishes requirements from exclusions
+                # by node kind, and represents inclusive bounds including explicit zero.
+                children.extend(node('equals', (node('query_value', value=k),), field='keywords')
+                                for k in creature_filter.required_keywords)
+                children.extend(node('query_value', value=k, field='keywords', excluded=True)
+                                for k in creature_filter.excluded_keywords)
+                for field in ('power', 'toughness'):
+                    minimum = getattr(creature_filter, 'minimum_' + field)
+                    maximum = getattr(creature_filter, 'maximum_' + field)
+                    if minimum is not None or maximum is not None:
+                        children.append(node('query_value', field=field, minimum=minimum, maximum=maximum))
+                if spec.relation is not RecipientController.ANY:
+                    children.append(node('query_value', recipient='controller',
+                                         controlled_only=spec.relation is RecipientController.OWN))
+            return node('card_target', children, **attrs)
         if type(spec) is SacrificeKindSpec:
             return node('card_target', (self.query(spec.printed_query()),), controlled_only=True,
                         source_only=spec.kind is SacrificeKind.SELF, another=spec.kind is SacrificeKind.OTHER_CREATURE)
@@ -341,6 +358,15 @@ class CardSemanticEncoder:
             children = [node('query_value', value=k, excluded=True) for k in group.excluded_keywords]
             if group.subtype is not None:
                 children.append(node('subtypes', value=group.subtype.name))
+            # Existing semantic vocabulary: distinguish positive keyword requirements
+            # from legacy excluded-keyword rows, and encode bound presence incl. zero.
+            children.extend(node('equals', (node('query_value', value=k),), field='keywords')
+                            for k in group.required_keywords)
+            for field in ('power', 'toughness'):
+                minimum = getattr(group, 'minimum_' + field)
+                maximum = getattr(group, 'maximum_' + field)
+                if minimum is not None or maximum is not None:
+                    children.append(node('query_value', field=field, minimum=minimum, maximum=maximum))
             if spec.op is Op.DESTROY_GROUP:
                 return node('destroy', children, simultaneous=True, **attrs)
             return node('modify_stat', children, power=spec.amount, toughness=spec.toughness,
