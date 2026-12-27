@@ -11,7 +11,8 @@ from game.ai.decisions.search_decision import DecisionProjector
 from game.ai.information.observation import observation
 from game.ai.information.search_recall import PlayerRecall
 from game.ai.evaluation.semantic_encoding import CardSemanticEncoder, DeckSemanticEncoder, TacticalSemanticEncoder
-from game.ai.training.entity_features import EntityFeatureEncoder, SUBTYPES, collect_semantics, semantic_rows
+from game.ai.training.entity_features import EntityFeatureEncoder, collect_semantics, semantic_rows
+from game.ai.training.subtype_features import neural_subtype_mask
 from game.ai.training.entity_features import ACTION_SIZE, ENTITY_SIZE, GLOBAL_SIZE, SEMANTIC_SIZE, RELATION_SIZE, ARGUMENT_SIZE
 from game.ai.training.deck_features import DeckEntityState
 from game.ai.training.tactical_features import TacticalEntityState, TACTICAL_ARGUMENT_SIZE
@@ -115,7 +116,7 @@ def compile_cards(schema, semantics, tactics):
         cards = [card_descriptor(name, zone, False) for zone in zones]
         subtypes = tuple(cards[0]['subtypes'])
         assert all(tuple(card['subtypes']) == subtypes for card in cards)
-        mask = sum(1 << SUBTYPES.index(subtype) for subtype in subtypes)
+        mask = neural_subtype_mask(subtypes)
         bundles = [semantics.bundle(card_rows(card)) for card in cards]
         granted = card_descriptor(name, ZoneType.BATTLEFIELD, True) if 'CREATURE' in cards[1]['types'] else None
         grant = semantics.bundle(card_rows(granted)) if granted else 0

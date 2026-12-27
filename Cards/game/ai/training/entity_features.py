@@ -16,10 +16,11 @@ from game.enums import CardType, CardSubtype, ManaType, ZoneType, CounterType, R
 from game.ai.evaluation.search_encoding import EncodingContext, CARD_FEATURES, PLAYER_FEATURES, GLOBAL_FEATURES, ACTION_FEATURES
 from game.ai.evaluation.semantic_encoding import SEMANTIC_VERSION, CardSemanticEncoder
 from game.ai.evaluation.evaluation_cache import EvaluationCache
+from game.ai.training.subtype_features import NEURAL_SUBTYPE_COLUMNS, NEURAL_SUBTYPE_MEMBERS
 
 FEATURE_VERSION = ENCODER_VERSION = 2
 ZONES = ('hand', 'battlefield', 'stack', 'graveyard', 'exile')
-SUBTYPES = tuple(x.name for x in CardSubtype)
+SUBTYPES = NEURAL_SUBTYPE_COLUMNS
 COUNTERS = tuple(x.name for x in CounterType)
 KINDS = ('unknown', 'card', 'ability', 'cost', 'resolution', 'subability', 'all_of', 'one_of', 'sequence',
          'binding', 'empty', 'slot', 'slot_reference', 'distinct', 'target', 'card_target', 'player_target',
@@ -33,7 +34,7 @@ NUMBERS = ('amount', 'power', 'toughness', 'loyalty', 'minimum', 'maximum', 'ind
            'loyalty_cost', 'available', 'enters_tapped', 'legendary', 'spell', 'uses_stack', 'sorcery_speed',
            'mana_ability', 'triggered', 'repeatable', 'excludes_source', 'source_only', 'another',
            'controlled_only', 'simultaneous', 'attacking','entering','includes_players','fallback_source')
-ENUM_VALUES = tuple(dict.fromkeys(x.name for enum in (CardType, CardSubtype, ManaType, ZoneType,CounterType) for x in enum))
+ENUM_VALUES = tuple(dict.fromkeys(x.name for enum in (CardType, NEURAL_SUBTYPE_MEMBERS, ManaType, ZoneType,CounterType) for x in enum))
 CATEGORIES = {
     'value': (*ENUM_VALUES, 'flying', 'reach', 'first strike', 'double strike', 'deathtouch', 'lifelink',
               'trample', 'vigilance', 'haste', 'defender', 'indestructible', 'hexproof', "can't attack", "can't block"),

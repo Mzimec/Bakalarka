@@ -11,6 +11,7 @@ from game.enums import CardType, CounterType, ZoneType, ManaType, TurnPhase, Car
 from game.ai.evaluation.action_tactics import ActionTacticsBuilder
 from game.ai.training.deck_features import DeckFeatureEncoder, DeckEntityState, MECHANICS, STATUSES
 from game.ai.training.entity_features import EntityAction, EntityArgument, ARGUMENT_SIZE, normalized, hot
+from game.ai.training.subtype_features import NEURAL_SUBTYPE_MEMBERS
 
 REQUIREMENT_KINDS = ('all_of', 'any_of', 'sequence', 'variable', 'mana', 'mana_unit', 'color', 'tap', 'sacrifice',
     'life', 'move_zone', 'slot', 'slot_reference', 'distinct', 'target', 'predicate', 'unknown', 'unknown_cost',
@@ -22,7 +23,7 @@ CONTEXT_KINDS = ('costs', 'opportunity', 'produces_event', 'develops_source', 's
 EVENTS = (*MECHANICS, 'attacker_declared', 'attackers_declared', 'attacker_blocked', 'phase_started', 'card_untapped', 'life_lost')
 FACT_VALUES = {
     'resource':('generic_mana', 'colored_mana', 'mana_requirement', 'hybrid_generic_mana', 'phyrexian_mana', 'variable_mana'),
-    'color':tuple(m.name for m in ManaType), 'value':tuple(dict.fromkeys(x.name for e in (ManaType,ZoneType,CardType,CardSubtype,CounterType) for x in e)),
+    'color':tuple(m.name for m in ManaType), 'value':tuple(dict.fromkeys(x.name for e in (ManaType,ZoneType,CardType,NEURAL_SUBTYPE_MEMBERS,CounterType) for x in e)),
     'zone':tuple(z.name for z in ZoneType), 'origin':tuple(z.name for z in ZoneType), 'destination':tuple(z.name for z in ZoneType),
     'card_type':tuple(t.name for t in CardType), 'counter_type':tuple(t.name for t in CounterType), 'event':EVENTS,
     'field':('type', 'subtype', 'power', 'toughness', 'zone', 'tapped', 'is_token', 'cmc'), 'timing':('sorcery',),
