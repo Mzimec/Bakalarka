@@ -402,7 +402,7 @@ def _compile_card(rule):
     if rule.kind is CardType.LAND:
         if (rule.mana is not None or rule.printed_colors or rule.subtypes or rule.keywords
                 or rule.power or rule.toughness or rule.artifact or rule.program or rule.modes
-                or rule.kicker or rule.choice or rule.activations or rule.triggers or rule.continuous
+                or rule.kicker or rule.choice or rule.activations or rule.continuous
                 or rule.cast_zones != (ZoneType.HAND,) or not 1 <= len(rule.mana_abilities) <= 5):
             raise ValueError("unsupported land properties")
         productions = rule.mana_abilities
@@ -411,12 +411,30 @@ def _compile_card(rule):
             raise ValueError("unsupported land mana production")
         output = [f"inline constexpr std::string_view rule_{rule.id}_name = {dumps(rule.name)};"]
         color = productions[0].color.name.lower()
-        if len(productions) == 1:
-            output.append(f"inline constexpr Definition rule_{rule.id}{{.color = Color::{color}}};")
-        else:
+        fields = [f".color = Color::{color}"]
+        if rule.triggers:
+            rows = []
+            for index, trigger in enumerate(rule.triggers):
+                program = trigger.program
+                if trigger.event is not Event.SELF_ENTERS or program.target is not None or any(
+                        c.op not in (Op.DRAW, Op.GAIN_LIFE) for c in program.commands):
+                    raise ValueError("unsupported land trigger")
+                key = f"{rule.id}_trigger_{index}"
+                command, *continuation = program_literals(program, output, key)
+                if continuation:
+                    output.append(f"inline constexpr Command {key}_steps[]{braces(continuation)};")
+                    rows.append(braces((".event = Event::self_enters", f".command = {command}", f".continuation = {key}_steps")))
+                else:
+                    rows.append(braces(("Event::self_enters", command)))
+            output.append(f"inline constexpr Trigger {rule.id}_triggers[]{braces(rows)};")
+            fields.append(f".triggers = {rule.id}_triggers")
+        if len(productions) > 1:
             rows = [mana_ability_literal(p) for p in productions]
             output.append(f"inline constexpr Activation {rule.id}_mana[]{braces(rows)};")
-            output.append(f"inline constexpr Definition rule_{rule.id}{{.color = Color::{color}, .activations = {rule.id}_mana}};")
+            fields.append(f".activations = {rule.id}_mana")
+        if rule.enters_tapped:
+            fields.append(".enters_tapped = true")
+        output.append(f"inline constexpr Definition rule_{rule.id}{braces(fields)};")
         return "\n".join(output)
     color = ManaType.WHITE if rule.color is ManaType.COLORLESS else rule.color
     forms = mana_forms(rule.mana, color)

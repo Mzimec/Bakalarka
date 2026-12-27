@@ -349,6 +349,7 @@ class RuleCard:
     choice: Choice | None = None
     continuous: tuple[StaticModifier, ...] = ()
     mana_abilities: tuple[ManaProduction, ...] = ()
+    enters_tapped: bool = False
 
     def mode_combinations(self):
         combinations = self.choice.combinations() if self.choice else tuple((i,) for i in range(len(self.modes)))
