@@ -166,14 +166,44 @@ def demands(raw):
     return sorted(result)
 
 
+def line_record_diagnostics(source):
+    """Report likely one-record-per-line syntax problems without recovering data.
+
+    This is only a diagnostic for malformed input in the compact authoring
+    format. It is not a JSON parser or an alternative admission path.
+    """
+    candidates = [(number, line.strip()) for number, line in enumerate(source.splitlines(), 1)
+                  if re.match(r'^\s*\{\s*"id"\s*:', line)]
+    if not candidates:
+        return None
+    invalid_rows, missing_separators = [], []
+    for index, (number, line) in enumerate(candidates):
+        try:
+            raw = json.loads(line.removesuffix(","), object_pairs_hook=loader.reject_duplicate_keys)
+            if not isinstance(raw, dict):
+                raise ValueError("expected an object")
+        except ValueError as error:
+            invalid_rows.append({"line": number, "error": str(error)})
+            continue
+        if index + 1 < len(candidates) and candidates[index + 1][0] == number + 1 and not line.endswith(","):
+            missing_separators.append({"after_line": number, "before_line": number + 1})
+    return {"heuristic": "one object per line, with id as first key",
+            "candidate_lines": len(candidates),
+            "individually_parseable": len(candidates) - len(invalid_rows),
+            "invalid_rows": invalid_rows, "missing_separators": missing_separators}
+
+
 def screen(paths, rules, enums, compiler, construct, *, reserved_ids=(), reserved_names=()):
-    ids = set(reserved_ids) | {rule.id for rule in rules.RULE_CARDS}
-    labels = {name.casefold() for name in reserved_names} | {rule.name.casefold() for rule in rules.RULE_CARDS}
+    ids = {key: "existing catalog" for key in set(reserved_ids) | {rule.id for rule in rules.RULE_CARDS}}
+    labels = {key: "existing catalog" for key in
+              {name.casefold() for name in reserved_names} | {rule.name.casefold() for rule in rules.RULE_CARDS}}
     rows, input_issues = [], []
     for path in paths:
         path = Path(path)
+        source = None
         try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=loader.reject_duplicate_keys)
+            source = path.read_text(encoding="utf-8-sig")
+            data = json.loads(source, object_pairs_hook=loader.reject_duplicate_keys)
             fields = loader.obj(data, "batch", required=("schema_version", "cards"), optional=("batch",))
             version = fields["schema_version"]
             if type(version) is not int or not 1 <= version <= loader.SCHEMA_VERSION:
@@ -184,7 +214,12 @@ def screen(paths, rules, enums, compiler, construct, *, reserved_ids=(), reserve
             if not cards:
                 raise loader.InputError("empty batch")
         except (OSError, ValueError) as error:
-            input_issues.append({"path": str(path), "error": str(error)})
+            issue = {"path": str(path), "error": str(error)}
+            if isinstance(error, json.JSONDecodeError):
+                issue.update(line=error.lineno, column=error.colno)
+                if (diagnostics := line_record_diagnostics(source)) is not None:
+                    issue["line_record_diagnostics"] = diagnostics
+            input_issues.append(issue)
             continue
         for index, raw in enumerate(cards):
             row = {"path": str(path), "index": index,
@@ -195,15 +230,27 @@ def screen(paths, rules, enums, compiler, construct, *, reserved_ids=(), reserve
                    "reference_definition": "not_run",
                    "action_recipes": "not_run", "runtime_semantics": "not_validated"}
             rows.append(row)
+            # Inventory identities even if the row fails schema decoding later.
+            # Otherwise a malformed first record can hide a duplicate in a
+            # later batch. Keep the first occurrence and never renumber IDs.
+            location = f"{path}:cards[{index}]"
+            identity_issues = []
+            for field, value, seen in (("id", row["id"], ids),
+                                       ("name", row["name"], labels)):
+                if not isinstance(value, str) or not value.strip():
+                    continue
+                key = value.casefold() if field == "name" else value
+                if key in seen:
+                    identity_issues.append({"field": field, "first_occurrence": seen[key]})
+                else:
+                    seen[key] = location
+            row["identity_issues"] = identity_issues
             step = "authored_decode"
             try:
                 card = loader.decode_card(raw, "card", rules, enums, version=version)
-                if card.id in ids:
-                    raise loader.InputError("duplicate or reserved native ID")
-                if card.name.casefold() in labels:
-                    raise loader.InputError("duplicate or reserved card name")
-                ids.add(card.id)
-                labels.add(card.name.casefold())
+                if identity_issues:
+                    fields = ", ".join(item["field"] for item in identity_issues)
+                    raise loader.InputError("duplicate or reserved card identity: " + fields)
                 row[step] = "passed"
                 step = "native_rule_lowering"
                 compiler.compile_card(card)
@@ -240,7 +287,9 @@ def screen(paths, rules, enums, compiler, construct, *, reserved_ids=(), reserve
     return {
         "cards": rows, "input_issues": input_issues,
         "counts": {"total": len(rows), "rule_candidates": statuses["rule_candidate"], "blocked": statuses["blocked"],
-                   "input_issues": len(input_issues), "choice_policies": dict(sorted(choices.items())),
+                   "input_issues": len(input_issues),
+                   "identity_conflict_rows": sum(bool(row["identity_issues"]) for row in rows),
+                   "choice_policies": dict(sorted(choices.items())),
                    "lossy_subtype_candidates": sum(bool(row.get("projected_subtypes")) for row in rows)},
         "blockers": [{"stage": stage, "error": error, "count": count}
                      for (stage, error), count in sorted(blocked.items(), key=lambda item: (-item[1], item[0]))],

@@ -23,7 +23,7 @@ class CapabilityTests(unittest.TestCase):
 
     def test_continues_after_bad_cards_and_lowering_errors(self):
         bad_kind = creature()
-        bad_kind.update(id="bad_kind", kind="LAND")
+        bad_kind.update(id="bad_kind", name="Bad Kind", kind="LAND")
         bad_lowering = creature(keywords=["synthetic"])
         bad_lowering.update(id="bad_lowering", name="Bad Lowering")
         good = creature(subtypes=["ELF"])
@@ -45,6 +45,43 @@ class CapabilityTests(unittest.TestCase):
         self.assertIn("duplicate", report["cards"][1]["error"])
         report = self.screen([first], reserved_ids=[first["id"]])
         self.assertEqual(report["counts"]["blocked"], 1)
+
+    def test_invalid_first_row_does_not_hide_duplicate_identity(self):
+        bad = creature()
+        bad["kind"] = "UNSUPPORTED"
+        good = creature()
+        report = self.screen([bad, good])
+        self.assertEqual(report["counts"]["blocked"], 2)
+        self.assertEqual(report["counts"]["identity_conflict_rows"], 1)
+        self.assertEqual({issue["field"] for issue in report["cards"][1]["identity_issues"]},
+                         {"id", "name"})
+        self.assertIn("cards[0]", report["cards"][1]["identity_issues"][0]["first_occurrence"])
+
+    def test_schema_failure_still_reports_reserved_identity(self):
+        bad = creature()
+        bad["kind"] = "UNSUPPORTED"
+        report = self.screen([bad], reserved_ids=[bad["id"]])
+        self.assertEqual(report["counts"]["blocked"], 1)
+        self.assertEqual(report["cards"][0]["identity_issues"],
+                         [{"field": "id", "first_occurrence": "existing catalog"}])
+
+    def test_malformed_compact_batch_diagnostics_never_admit_rows(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "bad.json"
+            first = json.dumps(creature())
+            second = json.dumps(spell())
+            path.write_text('{"schema_version": 1, "cards": [\n'
+                            + first + '\n' + second + '},\n'
+                            + first + '\n]}')
+            report = screen([path], self.rules, ENUMS, self.compiler, self.construct)
+            self.assertEqual(report["counts"]["input_issues"], 1)
+            self.assertEqual(report["counts"]["total"], 0)
+            diagnostic = report["input_issues"][0]["line_record_diagnostics"]
+            self.assertEqual(diagnostic["candidate_lines"], 3)
+            self.assertEqual(diagnostic["individually_parseable"], 2)
+            self.assertEqual(diagnostic["missing_separators"], [{"after_line": 2, "before_line": 3}])
+            self.assertEqual(diagnostic["invalid_rows"][0]["line"], 3)
+            self.compiler.compile_card.assert_not_called()
 
     def test_choices(self):
         variable = spell()
