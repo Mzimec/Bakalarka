@@ -33,6 +33,8 @@ class Op(Enum):
     GAIN_LIFE = auto()
     PLUS_COUNTER = auto()
     CREATE_TOKENS = auto()
+    MODIFY_GROUP = auto()
+    DESTROY_GROUP = auto()
 
 
 class TokenKind(Enum):
@@ -176,6 +178,29 @@ class TypeSelector:
 
 
 @dataclass(frozen=True, slots=True)
+class CreatureGroup:
+    controller: RecipientController = RecipientController.ANY
+    subtype: CardSubtype | None = None
+    excluded_keywords: tuple[str, ...] = ()
+    exclude_source: bool = False
+
+
+class StaticRecipient(Enum):
+    SELF = auto()
+    OTHER_OWN_CREATURES = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class StaticModifier:
+    recipient: StaticRecipient
+    power: int = 0
+    toughness: int = 0
+    minimum_life: int = 0
+    subtype: CardSubtype | None = None
+    required_keywords: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class Command:
     op: Op
     amount: int = 0
@@ -187,6 +212,7 @@ class Command:
     source_amount: SourceCharacteristic | None = None
     type_selector: TypeSelector | None = None
     token: TokenKind | None = None
+    group: CreatureGroup | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,6 +282,7 @@ class RuleCard:
     activations: tuple[Activation, ...] = ()
     triggers: tuple[Trigger, ...] = ()
     choice: Choice | None = None
+    continuous: tuple[StaticModifier, ...] = ()
 
     def mode_combinations(self):
         combinations = self.choice.combinations() if self.choice else tuple((i,) for i in range(len(self.modes)))

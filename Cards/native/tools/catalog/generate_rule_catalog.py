@@ -7,7 +7,7 @@ import re
 
 from native import generated_catalog_dir
 from game.cards.rule_catalog import (
-    APPENDED_RULE_CARDS, RULE_CARDS, CharacteristicLayer, Duration, Event, Op, PredicateOp, Target, TokenKind, RecipientController, SacrificeKind,
+    APPENDED_RULE_CARDS, RULE_CARDS, CharacteristicLayer, Duration, Event, Op, PredicateOp, Target, TokenKind, RecipientController, SacrificeKind, CreatureGroup, StaticModifier, StaticRecipient,
 )
 from game.enums import CardSubtype, CardType, ManaType, ZoneType
 from game.mana.mana_value import ALL_MANA, ImmutableManaValue, VariableSymbol
@@ -191,7 +191,66 @@ def target_literal(program):
     return f"TargetSpec{{{TARGETS[target]}, Relation::{program.target_relation.name.lower()}}}"
 
 
+def group_literal(group):
+    if (not isinstance(group, CreatureGroup) or not isinstance(group.controller, RecipientController)
+            or type(group.exclude_source) is not bool or len(set(group.excluded_keywords)) != len(group.excluded_keywords)):
+        raise ValueError("invalid creature group")
+    player = {RecipientController.ANY: "both", RecipientController.OWN: "controller",
+              RecipientController.OPPOSING: "opponent"}[group.controller]
+    filters = []
+    if group.subtype is not None:
+        filters.append(f".subtype = Subtype::{SUBTYPES[group.subtype]}")
+    if group.excluded_keywords:
+        filters.append(".excluded_keywords = " + " | ".join(KEYWORDS[k] for k in group.excluded_keywords))
+    fields = [f".player = PlayerSelector::{player}"]
+    if filters:
+        fields.append(".members = " + braces(filters))
+    if group.exclude_source:
+        fields.append(".exclude_source = true")
+    return braces(fields)
+
+
+def static_literal(rule, modifier):
+    if (not isinstance(modifier, StaticModifier) or not isinstance(modifier.recipient, StaticRecipient)
+            or any(type(n) is not int or not -128 <= n <= 127 for n in (modifier.power, modifier.toughness))
+            or not (modifier.power or modifier.toughness)
+            or type(modifier.minimum_life) is not int or not 0 <= modifier.minimum_life <= 255
+            or len(set(modifier.required_keywords)) != len(modifier.required_keywords)):
+        raise ValueError("invalid static modifier")
+    if modifier.recipient is StaticRecipient.SELF:
+        if rule.kind is not CardType.CREATURE or modifier.subtype is not None or modifier.required_keywords:
+            raise ValueError("self static modifier requires a creature and no recipient filter")
+    elif modifier.minimum_life:
+        raise ValueError("minimum_life is supported only for self static modifiers")
+    fields = [f".recipient = StaticRecipient::{modifier.recipient.name.lower()}"]
+    if modifier.minimum_life:
+        fields.append(f".minimum_life = {modifier.minimum_life}")
+    if modifier.required_keywords:
+        fields.append(".required_keywords = " + " | ".join(KEYWORDS[k] for k in modifier.required_keywords))
+    if modifier.power:
+        fields.append(f".power_delta = {modifier.power}")
+    if modifier.toughness:
+        fields.append(f".toughness_delta = {modifier.toughness}")
+    if modifier.subtype is not None:
+        fields.append(f".required_subtype = Subtype::{SUBTYPES[modifier.subtype]}")
+    return braces(fields)
+
+
 def command_literal(step, target):
+    if step.op in (Op.MODIFY_GROUP, Op.DESTROY_GROUP):
+        if target is not None or step.group is None or step.adds_x or step.source_amount or step.token:
+            raise ValueError("creature group requires an untargeted fixed command")
+        group = group_literal(step.group)
+        if step.op is Op.MODIFY_GROUP:
+            if (step.duration is not Duration.UNTIL_CLEANUP or not (step.amount or step.toughness)
+                    or not -128 <= step.amount <= 127 or not -128 <= step.toughness <= 127):
+                raise ValueError("group adjustment requires bounded stats until cleanup")
+            return f"{{.op = Op::modify_group, .amount = {step.amount}, .group = {group}, .toughness_delta = {step.toughness}}}"
+        if step.amount or step.toughness or step.duration is not None:
+            raise ValueError("group destruction takes no amount or duration")
+        return f"{{.op = Op::destroy_group, .group = {group}}}"
+    if step.group is not None:
+        raise ValueError("group requires a group instruction")
     if step.adds_x and step.op is not Op.DAMAGE:
         raise ValueError("X is supported only for damage instructions")
     if step.op is not Op.ADJUST_STATS and (step.duration is not None or step.toughness):
@@ -311,7 +370,7 @@ def _compile_card(rule):
         programs.extend(mode.program for mode in rule.modes)
         if any(command.op is Op.PLUS_COUNTER for program in programs for command in program.commands):
             raise ValueError("PLUS_COUNTER is only supported for permanent activations and triggers")
-        if rule.activations or rule.triggers or rule.artifact or rule.subtypes or rule.power or rule.toughness:
+        if rule.activations or rule.triggers or rule.continuous or rule.artifact or rule.subtypes or rule.power or rule.toughness:
             raise ValueError("printed permanent properties on a spell")
         if rule.modes:
             if rule.program or rule.kicker or len(rule.modes) > 32767:
@@ -326,7 +385,7 @@ def _compile_card(rule):
             rows = []
             for index, mode in enumerate(rule.modes):
                 program = mode.program
-                if program.target_range is not None or any(c.op is Op.SCRY or c.adds_x or (c.op is Op.ADJUST_STATS and program.target is None)
+                if program.target_range is not None or any(c.op in (Op.SCRY, Op.MODIFY_GROUP, Op.DESTROY_GROUP) or c.adds_x or (c.op is Op.ADJUST_STATS and program.target is None)
                        for c in program.commands):
                     raise ValueError(f"unsupported continuation or parameter in {program.key!r}")
                 name = f"{rule.id}_mode_{index}"
@@ -428,7 +487,7 @@ def _compile_card(rule):
             if trigger.event is not Event.OTHER_CREATURE_ENTERS:
                 allowed += (Op.CREATE_TOKENS,)
             if trigger.event is not Event.SELF_DIES:
-                allowed += (Op.ADJUST_STATS, Op.PLUS_COUNTER)
+                allowed += (Op.ADJUST_STATS, Op.PLUS_COUNTER, Op.MODIFY_GROUP)
             if trigger.event is Event.LIFE_GAINED:
                 allowed = tuple(op for op in allowed if op is not Op.GAIN_LIFE)
             if program.target is not None:
@@ -452,6 +511,13 @@ def _compile_card(rule):
                 rows.append(braces((event, command)))
         output.append(f"inline constexpr Trigger {rule.id}_triggers[]{braces(rows)};")
         fields["triggers"] = f"{rule.id}_triggers"
+
+    if rule.continuous:
+        if rule.kind not in (CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT) or len(rule.continuous) > 4:
+            raise ValueError("continuous modifiers require a permanent and at most four rules")
+        rows = [static_literal(rule, modifier) for modifier in rule.continuous]
+        output.append(f"inline constexpr StaticRule {rule.id}_continuous[]{braces(rows)};")
+        fields["continuous"] = f"{rule.id}_continuous"
 
     keywords = [KEYWORDS[keyword] for keyword in rule.keywords if keyword != "can't be countered"]
     if keywords:
@@ -495,7 +561,7 @@ def _compile_card(rule):
 
     order = (
         "color", "colored_cost", "generic_cost", "effect", "target", "power", "toughness", "instant",
-        "keywords", "triggers", "activations", "spell_commands", "immediate", "uncounterable", "subtype", "extra_mana",
+        "keywords", "triggers", "activations", "continuous", "spell_commands", "immediate", "uncounterable", "subtype", "extra_mana",
         "artifact", "payments", "add_x_to_immediate", "modes", "non_aura_enchantment", "cast_zones", "additional_subtypes", "mode_combinations",
         "minimum_targets", "maximum_targets", "target_maximum_is_x",
     )

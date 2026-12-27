@@ -119,6 +119,22 @@ class CardSemanticEncoder:
                 children.append(node(field, sorted((self.encode(a) for a in getattr(value, field)), key=repr)))
             for field in ('attach_mods', 'continuous_effects', 'replacement_effects', 'enchant'):
                 if getattr(value, field):
+                    if field == 'continuous_effects':
+                        from game.cards.control_cards import StaticStatSpec
+                        from game.game_state.continuous_rules import StaticContinuousRule
+                        if all(type(rule) is StaticContinuousRule and type(rule.target_spec) is StaticStatSpec
+                               for rule in value.continuous_effects):
+                            for rule in value.continuous_effects:
+                                mod = rule.target_spec.modifier
+                                own = mod.recipient.name == 'OTHER_OWN_CREATURES'
+                                filters = [node('query_value', value=k) for k in mod.required_keywords]
+                                if mod.subtype is not None:
+                                    filters.append(node('subtypes', value=mod.subtype.name))
+                                children.append(node('modify_stat', filters, duration='battlefield',
+                                    recipient='creature' if own else 'source', controlled_only=own,
+                                    excludes_source=own, minimum_life=mod.minimum_life,
+                                    power=mod.power, toughness=mod.toughness))
+                            continue
                     children.append(unknown('unsupported_' + field))
             return node('card', children, power=value.power, toughness=value.toughness,
                         enters_tapped=value.enters_tapped, legendary=value.legendary, loyalty=value.loyalty)
@@ -303,6 +319,21 @@ class CardSemanticEncoder:
         from game.cards.starter_cards import (DamageTargetEffect, DestroyEffect, DrawCardsEffect, GainLifeEffect,
             CreateTokensEffect, CreateAttackingTokensEffect, TemporaryModifierEffect, PutCounterEffect)
         kind = type(effect)
+        from game.cards.control_cards import CreatureGroupEffect
+        from game.cards.rule_catalog import Op
+        if kind is CreatureGroupEffect:
+            spec, group = effect.spec, effect.spec.group
+            attrs = dict(scope='query_at_resolution', recipient='creature',
+                         controlled_only=group.controller.name == 'OWN',
+                         opposing_only=group.controller.name == 'OPPOSING',
+                         excludes_source=group.exclude_source)
+            children = [node('query_value', value=k, excluded=True) for k in group.excluded_keywords]
+            if group.subtype is not None:
+                children.append(node('subtypes', value=group.subtype.name))
+            if spec.op is Op.DESTROY_GROUP:
+                return node('destroy', children, simultaneous=True, **attrs)
+            return node('modify_stat', children, power=spec.amount, toughness=spec.toughness,
+                        duration='cleanup', **attrs)
         if kind in (DamagePlayerEffect, DamageTargetEffect, DamageCreaturesEffect):
             return node('damage', amount=effect.amount, recipient=('player' if kind is DamagePlayerEffect else
                                                                   'creature' if kind is DamageCreaturesEffect else 'target'))

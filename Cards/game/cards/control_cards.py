@@ -9,7 +9,7 @@ from immutabledict import immutabledict
 
 from game.cards.rule_catalog import (
     CharacteristicLayer, Comparison, Duration, Event, Op, PredicateField, PredicateOp, RULE_CARDS,
-    RecipientController, SourceCharacteristic, Target, TokenKind, SacrificeKind,
+    RecipientController, SourceCharacteristic, Target, TokenKind, SacrificeKind, StaticRecipient,
 )
 from game.cards.starter_cards import (
     DamageTargetEffect, DestroyEffect, DrawCardsEffect, TemporaryModifierEffect, TemporaryModifierOperation,
@@ -25,9 +25,11 @@ from game.game_actions.control_effects import CounterSpellEffect, DestroyAllCrea
 from game.game_actions.data_structs.ability import CastSpellAbilityDefinition
 from game.game_actions.data_structs.action_node import EffectActionNode, ImmutableEffectToSlotMap, OrActionNode
 from game.game_actions.data_structs.effect import Effect
+from game.game_actions.data_structs.operation import Operation
 from game.game_actions.life_effects import GainLifeOperation
 from game.game_actions.triggers.trigger_condition import DiesCondition, EntersBattlefieldCondition, StepCondition, OpposingCreatureDiesCondition
 from game.game_state import CardDefinition
+from game.game_state.continuous_rules import StaticContinuousRule
 from game.game_state.layers import SwitchPowerToughness, lose_all_abilities_modifiers
 from game.game_state.modifier import (
     AddIntModifier, AddSetModifier, DynamicTargetingStrategy, MultiplyIntModifier, RemoveSetModifier, SetModifier,
@@ -299,6 +301,86 @@ class _LayerEffect(Effect):
         return "Apply layered changes until cleanup."
 
 
+def _creature_query(subtype):
+    query = EqQuery(IK_ZONE, ZoneType.BATTLEFIELD) & EqQuery(IK_TYPE, CardType.CREATURE)
+    return query & EqQuery(IK_SUBTYPE, subtype) if subtype is not None else query
+
+
+@dataclass(frozen=True)
+class StaticStatSpec(TargetSpec):
+    modifier: object
+
+    def generate_candidates(self, source, controller, state, reserved=None):
+        modifier = self.modifier
+        controller = source.get_controller(state)
+        if modifier.recipient is StaticRecipient.SELF:
+            if (source.get_zone() == ZoneType.BATTLEFIELD and controller.health >= modifier.minimum_life
+                    and (not reserved or source not in reserved)):
+                yield source
+            return
+        query = _creature_query(modifier.subtype) & EqQuery(IK_CONTROLLER, controller)
+        for card in state.query_cards(query):
+            if (card is not source and (not reserved or card not in reserved)
+                    and all(card.has_keyword(state, keyword) for keyword in modifier.required_keywords)):
+                yield card
+
+
+def _stat_modifiers(power, toughness):
+    return {stat: (AddIntModifier(delta),) for stat, delta in
+            ((STAT_POWER, power), (STAT_TOUGHNESS, toughness)) if delta}
+
+
+def _continuous(rule):
+    return tuple(StaticContinuousRule(f"{rule.id}_static_{index}", StaticStatSpec(modifier),
+                                     _stat_modifiers(modifier.power, modifier.toughness))
+                 for index, modifier in enumerate(rule.continuous))
+
+
+def _group_members(state, context, group):
+    query = _creature_query(group.subtype)
+    if group.controller is not RecipientController.ANY:
+        who = context.controller if group.controller is RecipientController.OWN else state.players[1 - context.controller.idx]
+        query &= EqQuery(IK_CONTROLLER, who)
+    return tuple(card for card in state.query_cards(query)
+                 if (not group.exclude_source or card is not context.source)
+                 and not any(card.has_keyword(state, keyword) for keyword in group.excluded_keywords))
+
+
+class _DestroyCreatureGroupOperation(Operation):
+    """Match the simultaneous-destruction boundary of DestroyAllCreaturesOperation."""
+    def __init__(self, context, group):
+        super().__init__(context)
+        self.group = group
+
+    def execute(self, state):
+        from game.game_actions.resolution.replacement_effects import ReplacementResolver
+        moves = tuple(MoveCardOperation(self.context, card, ZoneType.GRAVEYARD)
+                      for card in _group_members(state, self.context, self.group)
+                      if not card.has_keyword(state, "indestructible"))
+        return [event for operation in ReplacementResolver().replace(state, moves)
+                for event in (operation.execute(state) or ())]
+
+
+class CreatureGroupEffect(Effect):
+    """Untargeted, selected at resolution; stat modifiers lock card incarnations."""
+    def __init__(self, key, spec):
+        super().__init__(key)
+        self.spec = spec
+
+    def to_operations(self, state, context):
+        if self.spec.op is Op.DESTROY_GROUP:
+            yield _DestroyCreatureGroupOperation(context, self.spec.group)
+        else:
+            chosen = _group_members(state, context, self.spec.group)
+            if chosen:
+                yield TemporaryModifierOperation(context, chosen,
+                    _stat_modifiers(self.spec.amount, self.spec.toughness), self.key)
+
+    def get_info(self):
+        return ("Destroy matching creatures." if self.spec.op is Op.DESTROY_GROUP
+                else "Adjust matching creatures until cleanup.")
+
+
 def _command(spec, key, slot):
     effect = _unconditional_command(spec, key, slot)
     return _ConditionalEffect(effect, spec.condition, slot) if spec.condition else effect
@@ -306,6 +388,10 @@ def _command(spec, key, slot):
 
 def _unconditional_command(spec, key, slot):
     match spec.op:
+        case Op.MODIFY_GROUP | Op.DESTROY_GROUP:
+            if slot is not None or spec.group is None:
+                raise ValueError("group instructions must be untargeted")
+            return CreatureGroupEffect(key, spec)
         case Op.DAMAGE:
             if spec.adds_x:
                 return _VariableDamageEffect(key, slot, spec.amount)
@@ -526,7 +612,8 @@ def _build_card(rule):
                                   cost_subdefs=(replace(base_cost, mana_cost=ImmutableManaValue(rule.kicker.mana)),))}
         colors = frozenset(rule.printed_colors)
         types = card.types | {CardType.ARTIFACT} if rule.artifact else card.types
-        return replace(card, abilities=abilities | set(casts), colors=colors, color_identity=colors, types=types)
+        return replace(card, abilities=abilities | set(casts), colors=colors, color_identity=colors, types=types,
+                       continuous_effects=_continuous(rule))
     except ValueError as error:
         raise ValueError(f"{rule.name}: {error}") from error
 
