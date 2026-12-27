@@ -544,8 +544,8 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                 fail(where, "mixed mana and ordinary activation indices are not yet supported")
             kwargs["mana_abilities"] = decode_mana_abilities(fields["mana_abilities"], where + ".mana_abilities", rules, enums)
         if activations:
-            row = obj(activations[0], where + ".activations[0]", required=("mana", "program"),
-                      optional=(("tap", "sacrifice_subtype", "sacrifice") if version >= 7 else
+            row = obj(activations[0], where + ".activations[0]", required=("program",) if version >= 9 else ("mana", "program"),
+                      optional=(("mana",) if version >= 9 else ()) + (("tap", "sacrifice_subtype", "sacrifice") if version >= 7 else
                                 ("tap", "sacrifice_subtype") if version >= 6 else ("tap",) if version >= 5 else ()))
             tap = row.get("tap", False)
             if type(tap) is not bool:
@@ -564,7 +564,9 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                 if name not in SACRIFICE_KINDS:
                     fail(where, "unsupported sacrifice kind")
                 sacrifice_kind = enum_value(rules.SacrificeKind, name, where + ".activations[0].sacrifice")
-            activation_cost, _ = mana(row["mana"], where + ".activations[0].mana")
+            if "mana" not in row and not (tap or "sacrifice" in row or "sacrifice_subtype" in row):
+                fail(where + ".activations[0].mana", "missing mana cost; use {0} for a free activation")
+            activation_cost, _ = mana(row.get("mana", "{0}"), where + ".activations[0].mana")
             kwargs["activations"] = (rules.Activation(
                 activation_cost,
                 decode_program(row["program"], where + ".activations[0].program",
