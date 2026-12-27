@@ -22,8 +22,9 @@ def replace_assignment(source, name, expected, replacement):
     assignments = [node for node in tree.body if isinstance(node, ast.Assign)
                    and any(isinstance(target, ast.Name) and target.id == name
                            for target in node.targets)]
-    if (len(assignments) != 1 or ast.dump(assignments[0].value) !=
-            ast.dump(ast.parse(expected, mode="eval").body)):
+    alternatives = (expected,) if isinstance(expected, str) else expected
+    expected_nodes = {ast.dump(ast.parse(item, mode="eval").body) for item in alternatives}
+    if len(assignments) != 1 or ast.dump(assignments[0].value) not in expected_nodes:
         raise ValueError(f"unrecognized reference feature assignment: {name}")
     node = assignments[0]
     lines = source.splitlines(keepends=True)
@@ -34,9 +35,10 @@ def replace_assignment(source, name, expected, replacement):
 def project_features(source, columns):
     frozen = repr(tuple(columns))
     source = replace_assignment(source, "SUBTYPES",
-        "tuple(x.name for x in CardSubtype)", frozen)
+        ("tuple(x.name for x in CardSubtype)", "NEURAL_SUBTYPE_COLUMNS"), frozen)
     source = replace_assignment(source, "ENUM_VALUES",
-        "tuple(dict.fromkeys(x.name for enum in (CardType, CardSubtype, ManaType, ZoneType, CounterType) for x in enum))",
+        ("tuple(dict.fromkeys(x.name for enum in (CardType, CardSubtype, ManaType, ZoneType, CounterType) for x in enum))",
+         "tuple(dict.fromkeys(x.name for enum in (CardType, NEURAL_SUBTYPE_MEMBERS, ManaType, ZoneType, CounterType) for x in enum))"),
         "tuple(dict.fromkeys(x.name for enum in "
         "(CardType, tuple(CardSubtype[name] for name in SUBTYPES), ManaType, ZoneType, CounterType) for x in enum))")
     return source
@@ -52,10 +54,14 @@ def project_tactical(source, columns):
         raise ValueError("unrecognized reference tactical FACT_VALUES table")
     values = [value for key, value in zip(tables[0].keys, tables[0].values)
               if isinstance(key, ast.Constant) and key.value == "value"]
-    expected = ast.parse(
-        "tuple(dict.fromkeys(x.name for e in (ManaType, ZoneType, CardType, CardSubtype, CounterType) for x in e))",
-        mode="eval").body
-    if len(values) != 1 or ast.dump(values[0]) != ast.dump(expected):
+    expected = {
+        ast.dump(ast.parse(expression, mode="eval").body)
+        for expression in (
+            "tuple(dict.fromkeys(x.name for e in (ManaType, ZoneType, CardType, CardSubtype, CounterType) for x in e))",
+            "tuple(dict.fromkeys(x.name for e in (ManaType, ZoneType, CardType, NEURAL_SUBTYPE_MEMBERS, CounterType) for x in e))",
+        )
+    }
+    if len(values) != 1 or ast.dump(values[0]) not in expected:
         raise ValueError("unrecognized reference tactical FACT_VALUES['value'] expression")
     original = ast.get_source_segment(source, values[0])
     if not original or source.count(original) != 1:
@@ -69,10 +75,17 @@ def project_tactical(source, columns):
 
 
 def project_generator(source):
-    old = "        mask = sum(1 << SUBTYPES.index(subtype) for subtype in subtypes)"
-    if source.splitlines().count(old) != 1:
+    expressions = (
+        "        mask = sum(1 << SUBTYPES.index(subtype) for subtype in subtypes)",
+        "        mask = neural_subtype_mask(subtypes)",
+    )
+    lines = source.splitlines()
+    matches = [line for line in expressions for _ in range(lines.count(line))]
+    if len(matches) != 1:
         raise ValueError("unrecognized reference card subtype mask expression")
-    return source.replace(old, "        mask = _catalog_project_subtypes(name, subtypes)", 1)
+    # Keep compiler-stage loss reporting, even for references with a frozen
+    # vocabulary in normal runtime execution.
+    return source.replace(matches[0], "        mask = _catalog_project_subtypes(name, subtypes)", 1)
 
 
 class Projection:

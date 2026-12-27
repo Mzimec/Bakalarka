@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 import catalog_input as loader
-from build_catalogs import (NEURAL_SUBTYPE_COLUMNS, native_subtype_names, native_subtype_capacity,
+from build_catalogs import (NEURAL_SUBTYPE_COLUMNS, native_subtype_names, native_subtype_capacity, native_subtype_identifier,
                             reference_subtypes, read_catalogs, reserved_native_ids, names)
 from catalog_choice_recipes import supports_entity_choices
 
@@ -314,7 +314,7 @@ def worker(reference, native, paths):
         raise ValueError("native and reference subtype vocabularies differ")
     # Same subtype mapping as build_catalogs' isolated authored worker.
     allowed = set(vocab["native_rules"]["subtypes"])
-    compiler.SUBTYPES = {s: s.name.lower() for s in enums.CardSubtype if s.name.lower() in allowed}
+    compiler.SUBTYPES = {s: native_subtype_identifier(s.name) for s in enums.CardSubtype if s.name.lower() in allowed}
     baseline = read_catalogs(native / "generated")
     ids, labels = reserved_native_ids(native, baseline)
     result = screen(paths, rules, enums, compiler, control_cards._build_card,

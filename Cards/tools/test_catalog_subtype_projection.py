@@ -48,6 +48,25 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(scope["ENUM_VALUES"], ("CREATURE", "ARTIFACT", "KNOWN", "GREEN", "HAND", "PLUS"))
         self.assertIsNotNone(scope["CardSubtype"].EXTRA)
 
+    def test_frozen_reference_source_is_still_loss_reported(self):
+        features = FEATURE_SOURCE.replace("SUBTYPES = tuple(x.name for x in CardSubtype)",
+            "NEURAL_SUBTYPE_COLUMNS = ('KNOWN',)\nNEURAL_SUBTYPE_MEMBERS = (CardSubtype.KNOWN,)\n"
+            "SUBTYPES = NEURAL_SUBTYPE_COLUMNS").replace(
+                "(CardType, CardSubtype, ManaType, ZoneType, CounterType)",
+                "(CardType, NEURAL_SUBTYPE_MEMBERS, ManaType, ZoneType, CounterType)")
+        scope = {}
+        exec(project_features(features, ("KNOWN",)), scope)
+        self.assertEqual(scope["SUBTYPES"], ("KNOWN",))
+        self.assertNotIn("EXTRA", scope["ENUM_VALUES"])
+        tactical = TACTICAL_SOURCE.replace(
+            "(ManaType, ZoneType, CardType, CardSubtype, CounterType)",
+            "(ManaType, ZoneType, CardType, NEURAL_SUBTYPE_MEMBERS, CounterType)")
+        transformed = project_tactical(tactical, ("KNOWN",))
+        self.assertIn("tuple(CardSubtype[name]", transformed)
+        generator = GENERATOR_SOURCE.replace(
+            "sum(1 << SUBTYPES.index(subtype) for subtype in subtypes)", "neural_subtype_mask(subtypes)")
+        self.assertIn("_catalog_project_subtypes(name, subtypes)", project_generator(generator))
+
     def test_fail_closed_on_drift(self):
         with self.assertRaisesRegex(ValueError, "SUBTYPES"):
             project_features(FEATURE_SOURCE.replace("tuple(x.name for x in CardSubtype)", "()"), ("KNOWN",))

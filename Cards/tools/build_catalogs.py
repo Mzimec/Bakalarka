@@ -233,6 +233,16 @@ def reference_subtypes(reference: Path) -> list[str]:
 
 
 def require_neural_subtype_abi(reference: Path, *, allow_projection=False) -> list[str]:
+    # Old references have no separate runtime vocabulary; the isolated adapter
+    # still supports them. New references must keep their checked literal.
+    frozen = reference / "game/ai/training/subtype_features.py"
+    if frozen.is_file():
+        tree = ast.parse(frozen.read_text(encoding="utf-8-sig"))
+        nodes = [node.value for node in tree.body if isinstance(node, ast.Assign)
+                 and any(isinstance(target, ast.Name) and target.id == "NEURAL_SUBTYPE_COLUMNS"
+                         for target in node.targets)]
+        if len(nodes) != 1 or ast.literal_eval(nodes[0]) != NEURAL_SUBTYPE_COLUMNS:
+            raise ValueError("reference frozen neural subtype vocabulary changed")
     names = tuple(reference_subtypes(reference))
     if names[:len(NEURAL_SUBTYPE_COLUMNS)] != NEURAL_SUBTYPE_COLUMNS:
         raise ValueError("reference subtype feature ABI changed; migrate the neural schema before staging")
@@ -265,8 +275,44 @@ def native_subtype_capacity(native: Path) -> int:
     return capacity
 
 
+# C++ reserved words are legal authored labels (case-insensitive). Keep a
+# reversible, reserved identifier namespace instead of changing logical tags.
+SUBTYPE_ESCAPE_PREFIX = "catalog_kw_"
+CPP_SUBTYPE_KEYWORDS = frozenset("""
+alignas alignof and and_eq asm auto bitand bitor bool break case catch char
+char8_t char16_t char32_t class compl concept const consteval constexpr
+constinit const_cast continue co_await co_return co_yield decltype default
+delete do double dynamic_cast else enum explicit export extern false float
+for friend goto if inline int long mutable namespace new noexcept not not_eq
+nullptr operator or or_eq private protected public register reinterpret_cast
+requires return short signed sizeof static static_assert static_cast struct
+switch template this thread_local throw true try typedef typeid typename
+union unsigned using virtual void volatile wchar_t while xor xor_eq
+import module final override
+""".split())
+
+
+def native_subtype_identifier(label: str) -> str:
+    name = label.lower()
+    if (not re.fullmatch(r"[a-z][a-z0-9_]*", name) or name in {"none", "count"}
+            or name.startswith(SUBTYPE_ESCAPE_PREFIX)):
+        raise ValueError(f"invalid logical subtype label: {label!r}")
+    return SUBTYPE_ESCAPE_PREFIX + name if name in CPP_SUBTYPE_KEYWORDS else name
+
+
+def logical_subtype_name(identifier: str) -> str:
+    if identifier.startswith(SUBTYPE_ESCAPE_PREFIX):
+        name = identifier[len(SUBTYPE_ESCAPE_PREFIX):]
+        if name not in CPP_SUBTYPE_KEYWORDS:
+            raise ValueError("invalid escaped native subtype identifier")
+        return name
+    if native_subtype_identifier(identifier) != identifier:
+        raise ValueError("unescaped C++ subtype keyword")
+    return identifier
+
+
 def native_subtype_names(native: Path) -> list[str]:
-    """Read the exact supported names, independently of neural column order."""
+    """Read logical subtype names in exact native ID order, decoding escapes."""
     header = (native / "rules/card_rules.hpp").read_text(encoding="utf-8")
     match = re.search(r"enum class Subtype[^\n]*\{(.*?)\};", header, re.S)
     if not match:
@@ -277,7 +323,10 @@ def native_subtype_names(native: Path) -> list[str]:
             or len(values) != len(set(values)) or len(values) - 1 > native_subtype_capacity(native)
             or any(not re.fullmatch(r"[a-z][a-z0-9_]*", value) for value in values)):
         raise ValueError("invalid native Subtype layout")
-    return values[1:-1]
+    names = [logical_subtype_name(value) for value in values[1:-1]]
+    if len(set(names)) != len(names):
+        raise ValueError("duplicate logical native subtype")
+    return names
 
 
 def check_overlay_recipes(catalogs: dict[str, str], overlay: list[dict], *,
@@ -386,9 +435,9 @@ if manifest["native_subtypes"]:
     # Extend its mapping in the isolated process, not in the reference worktree.
     from game.enums import CardSubtype
     rule_module = sys.modules["native.tools.catalog.generate_rule_catalog"]
-    allowed = set(manifest["native_subtypes"])
+    allowed = manifest["native_subtype_map"]
     rule_module.SUBTYPES = {
-        subtype: subtype.name.lower() for subtype in CardSubtype if subtype.name.lower() in allowed
+        subtype: allowed[subtype.name.lower()] for subtype in CardSubtype if subtype.name.lower() in allowed
     }
 from native.tools.catalog.generate_encoder_catalog import catalog
 from native.tools.catalog import generate_entity_catalog as entity_generator
@@ -439,11 +488,13 @@ def compile_reference(reference: Path, bundles: Path, output: Path, *,
                  "generate_entity_catalog.py"):
         if not (reference / "native/tools/catalog" / name).is_file():
             raise ValueError(f"missing reference generator: {name}")
+    native_subtypes = tuple(native_subtypes)
     manifest = json.dumps({
         "definitions": [str(path) for path in definitions],
         "reserved_ids": list(reserved_ids),
         "reserved_names": list(reserved_names),
         "native_subtypes": list(native_subtypes),
+        "native_subtype_map": {name: native_subtype_identifier(name) for name in native_subtypes},
         "entity_choices": entity_choices,
         "subtype_projection": subtype_projection,
         "neural_subtype_columns": list(NEURAL_SUBTYPE_COLUMNS),
