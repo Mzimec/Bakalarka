@@ -564,6 +564,7 @@ struct Definition {
     std::span<const ModeCombination> mode_combinations{};
     std::uint16_t minimum_targets = 0, maximum_targets = 0;
     bool target_maximum_is_x = false;
+    bool enters_tapped = false;
 
     constexpr int target_limit(int key) const noexcept {
         return target_maximum_is_x ? std::min<int>(maximum_targets, payment_x(key)) : maximum_targets;

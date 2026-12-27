@@ -918,7 +918,7 @@ void PriorityPosition::commit_zone_move(const ZoneMove& operation) {
             write(layout.attached + card, operation.attached_to + 1);
         }
         if (entry.controller != no_target) change_control(card, entry.controller);
-        if (entry.tapped) set_bit(layout.tapped, card);
+        if (entry.tapped || definition(card).enters_tapped) set_bit(layout.tapped, card);
         if (entry.plus_counters) write(layout.counters + card, entry.plus_counters);
     }
 }
@@ -1623,6 +1623,7 @@ void PriorityPosition::commit_token_batch(Word who, Command command, Word count,
             if (entry.tapped) set_bit(layout.tapped, card);
             if (entry.plus_counters) write(layout.counters + card, entry.plus_counters);
         }
+        if (definition(card).enters_tapped) set_bit(layout.tapped, card);
         if (command.op == Op::create_attacking_tokens) {
             assert(defender == first_player_target + 1 - who);
             set_bit(layout.tapped, card);
