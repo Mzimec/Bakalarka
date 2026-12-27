@@ -480,7 +480,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
     # Schema 9 initially supports only untapped, untyped single-color lands.
     if version >= 9 and isinstance(raw, dict) and raw.get("kind") == "LAND":
         fields = obj(raw, where, required=("id", "name", "kind", "mana_abilities"),
-                     optional=("description",))
+                     optional=("description", "enters_tapped", "triggers"))
         key = string(fields["id"], where + ".id")
         name = string(fields["name"], where + ".name")
         if not CARD_ID.fullmatch(key) or key == "count":
@@ -490,10 +490,27 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         productions = decode_mana_abilities(fields["mana_abilities"], where + ".mana_abilities", rules, enums)
         if any(p.amount != 1 or p.power_threshold or p.enhanced_amount for p in productions):
             fail(where, "land requires unconditional single-mana alternatives")
+        tapped = fields.get("enters_tapped", False)
+        if type(tapped) is not bool:
+            fail(where + ".enters_tapped", "expected boolean")
+        triggers = []
+        rows = sequence(fields.get("triggers", []), where + ".triggers")
+        if len(rows) > 4:
+            fail(where, "at most four land triggers")
+        for index, raw_trigger in enumerate(rows):
+            location = f"{where}.triggers[{index}]"
+            row = obj(raw_trigger, location, required=("event", "program"))
+            if row["event"] != "SELF_ENTERS":
+                fail(location, "only SELF_ENTERS land triggers supported")
+            program = decode_program(row["program"], location + ".program", f"{key}_trigger_{index}", rules,
+                                     role="trigger", version=version, trigger_event="SELF_ENTERS", enums=enums)
+            if program.target is not None or any(c.op.name not in ("DRAW", "GAIN_LIFE") for c in program.commands):
+                fail(location, "only untargeted draw and life gain land triggers supported")
+            triggers.append(rules.Trigger(rules.Event.SELF_ENTERS, program))
         return rules.RuleCard(id=key, name=name, kind=enums.CardType.LAND,
                               mana=None, color=enums.ManaType.COLORLESS, colors=(),
                               oracle=string(fields.get("description", ""), where + ".description", allow_empty=True),
-                              mana_abilities=productions)
+                              mana_abilities=productions, enters_tapped=tapped, triggers=tuple(triggers))
     fields = obj(raw, where, required=("id", "name", "kind", "mana"), optional=(
         "description", "primary_color", "power", "toughness", "subtypes",
         "keywords", "artifact", "program", "activations", "triggers",
