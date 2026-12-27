@@ -46,6 +46,10 @@ def vocabulary(rules, enums, compiler, native):
             "schema_9_group_filters": list(loader.GROUP_EXTENDED_FIELDS),
             "schema_7_scoped_targets": list(loader.SCOPED_TARGETS),
             "schema_9_creature_target_filters": list(loader.TARGET_FILTER_FIELDS),
+            "schema_9_temporary_keyword_grants": list(loader.GRANT_KEYWORDS),
+            "schema_9_instruction_aliases": list(loader.GRANT_ALIASES),
+            "schema_9_target_counters": "positive power/toughness counters on a single bound creature",
+            "schema_9_return_to_hand": "one bound battlefield creature, artifact or enchantment",
             "operation_targets": {op: sorted("UNTARGETED" if t is None else t for t in targets)
                                   for op, targets in sorted(loader.OPS.items())},
             "trigger_events": list(loader.DEATH_TRIGGER_EVENTS),

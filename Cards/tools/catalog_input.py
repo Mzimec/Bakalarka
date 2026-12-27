@@ -41,6 +41,9 @@ STATIC_RECIPIENTS = STAT_RECIPIENTS + SPELL_REDUCTION_RECIPIENTS
 GROUP_OPS = ("MODIFY_GROUP", "DESTROY_GROUP")
 GROUP_FILTER_KEYWORDS = ("flying", "reach", "vigilance", "haste", "first strike", "double strike",
                          "deathtouch", "trample", "lifelink", "defender", "indestructible", "hexproof")
+# Only keywords represented by both the native engine and neural vocabulary.
+GRANT_KEYWORDS = (*GROUP_FILTER_KEYWORDS, "can't block")
+GRANT_ALIASES = ("GRANT_KEYWORD", "GRANT_KEYWORDS", "MODIFY_STATS", "DEAL_DAMAGE", "ADD_COUNTERS")
 SOURCE_AMOUNTS = ("POWER", "TOUGHNESS")
 COLOR_NAMES = dict(zip("WUBRG", ("WHITE", "BLUE", "BLACK", "RED", "GREEN")))
 CARD_ID = re.compile(r"[a-z][a-z0-9_]*\Z")
@@ -55,7 +58,8 @@ OPS = {
     "COUNTER": {"SPELL"},
     "DESTROY_ALL_CREATURES": {None},
     "GAIN_LIFE": {None},
-    "PLUS_COUNTER": {None},
+    "PLUS_COUNTER": {None, "CREATURE"},
+    "RETURN_TO_HAND": {"CREATURE", "ARTIFACT", "ENCHANTMENT"},
     "CREATE_TOKENS": {None},
     "MODIFY_GROUP": {None},
     "DESTROY_GROUP": {None},
@@ -251,7 +255,70 @@ def decode_mana_abilities(raw, where, rules, enums):
     return tuple(result)
 
 
+def grant_keywords(value, where):
+    def normalize(word):
+        word = word.lower().replace("_", " ")
+        return {"cant block": "can't block"}.get(word, word)
+    result = unique_strings(value, where, normalize=normalize)
+    if not result or any(word not in GRANT_KEYWORDS for word in result):
+        fail(where, "expected nonempty supported temporary creature keywords")
+    return result
+
+
+def normalize_instruction(raw, where, target, version):
+    """Lower only explicit, unambiguous schema-9 synonyms; never discard operands."""
+    if version < 9 or not isinstance(raw, dict):
+        return raw
+    op = raw.get("op")
+    if not isinstance(op, str):
+        return raw
+    op = op.upper()
+    if op == "DEAL_DAMAGE":
+        return {**raw, "op": "DAMAGE"}
+    if op == "ADD_COUNTERS":
+        keys = set(raw) & {"counter", "counter_type"}
+        if len(keys) != 1:
+            fail(where, "ADD_COUNTERS requires one counter kind")
+        key, = keys
+        fields = obj(raw, where, required=("op", "amount", key), optional=("recipient",))
+        if string(fields[key], where + "." + key).upper() not in ("+1/+1", "PLUS_ONE_PLUS_ONE"):
+            fail(where, "only positive power/toughness counters are supported")
+        if "recipient" in fields and (fields["recipient"] != "SELF" or target is not None):
+            fail(where, "counter recipient must be the bound creature or untargeted SELF")
+        return {"op": "PLUS_COUNTER", "amount": fields["amount"]}
+    if op not in ("GRANT_KEYWORD", "GRANT_KEYWORDS", "MODIFY_STATS"):
+        return raw
+    payload = ("power", "toughness") if op == "MODIFY_STATS" else (
+        ("keyword",) if op == "GRANT_KEYWORD" else ("keywords",))
+    fields = obj(raw, where, required=("op", "duration", *payload), optional=("group", "recipient"))
+    duration = string(fields["duration"], where + ".duration").upper()
+    if duration not in ("UNTIL_CLEANUP", "END_OF_TURN"):
+        fail(where, "only until-cleanup modifiers are supported")
+    group = fields.get("group")
+    recipient = fields.get("recipient")
+    if "group" in fields and ("recipient" in fields or group is None):
+        fail(where, "choose exactly one non-null group or recipient")
+    if "recipient" in fields:
+        if recipient == "SELF" and target is None:
+            pass
+        elif isinstance(recipient, str) and recipient in ("FRIENDLY_CREATURES", "OPPOSING_CREATURES", "ALL_CREATURES") and target is None:
+            group = {"controller": {"FRIENDLY_CREATURES": "OWN", "OPPOSING_CREATURES": "OPPOSING",
+                                    "ALL_CREATURES": "ANY"}[recipient]}
+        else:
+            fail(where, "unsupported or ambiguous modifier recipient")
+    result = {"op": "MODIFY_GROUP" if group is not None else "ADJUST_STATS",
+              "duration": "UNTIL_CLEANUP",
+              "amount": fields["power"] if op == "MODIFY_STATS" else 0,
+              "toughness": fields["toughness"] if op == "MODIFY_STATS" else 0}
+    if group is not None:
+        result["group"] = group
+    if op != "MODIFY_STATS":
+        result["grant_keywords"] = [fields["keyword"]] if op == "GRANT_KEYWORD" else fields["keywords"]
+    return result
+
+
 def decode_command(raw: Any, where: str, target: str | None, rules, *, enums=None, allow_x=False, allow_source_amount=False, version=1):
+    raw = normalize_instruction(raw, where, target, version)
     optional = ("amount", "toughness", "duration") + (("adds_x",) if allow_x else ())
     if allow_source_amount:
         optional += ("source_amount",)
@@ -259,23 +326,31 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, enums=Non
         optional += ("token",)
     if version >= 8:
         optional += ("group",)
+    if version >= 9:
+        optional += ("grant_keywords",)
     fields = obj(raw, where, required=("op",), optional=optional)
     op = string(fields["op"], where + ".op").upper()
-    if op not in OPS or target not in OPS[op] or (target == "PLAYER" and version < 7):
+    if (op not in OPS or target not in OPS[op] or (target == "PLAYER" and version < 7)
+            or (version < 9 and (op == "RETURN_TO_HAND" or (op == "PLUS_COUNTER" and target is not None)))):
         fail(where, f"unsupported operation/target combination {op} / {target}")
+    grant = {}
+    if "grant_keywords" in fields:
+        if op not in ("ADJUST_STATS", "MODIFY_GROUP"):
+            fail(where, "grant_keywords requires a stat modifier")
+        grant["grant_keywords"] = grant_keywords(fields["grant_keywords"], where + ".grant_keywords")
     if op in GROUP_OPS:
         if version < 8:
             fail(where, "group instructions require schema 8")
         if op == "MODIFY_GROUP":
-            obj(fields, where, required=("op", "group", "amount", "toughness", "duration"))
+            obj(fields, where, required=("op", "group", "amount", "toughness", "duration"), optional=tuple(grant))
             if string(fields["duration"], where + ".duration").upper() != "UNTIL_CLEANUP":
                 fail(where, "group adjustment requires UNTIL_CLEANUP")
             power = int_range(fields["amount"], where + ".amount", -128, 127)
             toughness = int_range(fields["toughness"], where + ".toughness", -128, 127)
-            if not (power or toughness):
+            if not (power or toughness or grant):
                 fail(where, "empty group stat adjustment")
             return rules.Command(rules.Op[op], amount=power, toughness=toughness,
-                duration=rules.Duration.UNTIL_CLEANUP, group=decode_group(fields["group"], where + ".group", rules, enums, version=version))
+                duration=rules.Duration.UNTIL_CLEANUP, group=decode_group(fields["group"], where + ".group", rules, enums, version=version), **grant)
         obj(fields, where, required=("op", "group"))
         return rules.Command(rules.Op[op], group=decode_group(fields["group"], where + ".group", rules, enums, version=version))
     if "group" in fields:
@@ -304,15 +379,15 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, enums=Non
         obj(fields, where, required=("op", "amount"))
         return rules.Command(rules.Op[op], amount=int_range(fields["amount"], where + ".amount", 1, 127))
     if op == "ADJUST_STATS":
-        obj(fields, where, required=("op", "amount", "toughness", "duration"))
+        obj(fields, where, required=("op", "amount", "toughness", "duration"), optional=tuple(grant))
         if string(fields["duration"], where + ".duration").upper() != "UNTIL_CLEANUP":
             fail(where + ".duration", "only UNTIL_CLEANUP is supported")
         amount = int_range(fields["amount"], where + ".amount", -32768, 32767)
         toughness = int_range(fields["toughness"], where + ".toughness", -128, 127)
-        if not (amount or toughness):
+        if not (amount or toughness or grant):
             fail(where, "empty stat adjustment")
         return rules.Command(rules.Op[op], amount=amount, toughness=toughness,
-                             duration=rules.Duration.UNTIL_CLEANUP)
+                             duration=rules.Duration.UNTIL_CLEANUP, **grant)
     if op in ("DAMAGE", "GAIN_LIFE", "DRAW", "SCRY"):
         obj(fields, where, required=("op", "amount"),
             optional=("adds_x",) if allow_x and op == "DAMAGE" else ())
@@ -356,6 +431,8 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
     if any(getattr(command, "adds_x", False) for command in commands) and (
             relation != "ANY" or target == "PLAYER" or "target_filter" in fields):
         fail(where, "scoped/player-only or filtered targets are not supported in X programs")
+    if "RETURN_TO_HAND" in op_names and op_names != ("RETURN_TO_HAND",):
+        fail(where, "return to hand requires a standalone instruction")
     if "COUNTER" in op_names and (role != "spell" or op_names != ("COUNTER",)):
         fail(where, "counter requires a single spell instruction")
     if role == "mode" and any(op in GROUP_OPS for op in op_names):
@@ -377,11 +454,13 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
             if version < 5 or trigger_event != "SELF_ENTERS" or len(commands) != 1:
                 fail(where, "targeted trigger requires schema 5 and one mandatory SELF_ENTERS instruction")
             permitted = ("DAMAGE", "ADJUST_STATS", "DESTROY", "EXILE")
+            if version >= 9:
+                permitted += ("PLUS_COUNTER", "RETURN_TO_HAND")
         if any(op not in permitted for op in op_names):
             fail(where, "unsupported trigger operation for this event/schema")
     if role == "activation" and (len(commands) != 1 or "SCRY" in op_names):
         fail(where, "schema 1 activations require one immediate non-SCRY command")
-    if "PLUS_COUNTER" in op_names and role not in ("trigger", "activation"):
+    if "PLUS_COUNTER" in op_names and target is None and role not in ("trigger", "activation"):
         fail(where, "PLUS_COUNTER requires a permanent activation or trigger")
     if target is None and "ADJUST_STATS" in op_names and role not in ("activation", "trigger"):
         fail(where, "self adjustment requires an activation or trigger")

@@ -1870,6 +1870,15 @@ void PriorityPosition::resolve_spell_command(Word source, Word target, Command c
         mark_damage(second_target, amount, abilities & deathtouch);
         break;
     }
+    case Op::plus_counter_target:
+        if (valid_card(target) && in_zone(target, Zone::battlefield) && is_creature(target)) {
+            const auto slot = layout.counters + target;
+            if (command.amount <= 0 || command.amount > stat_limit - fields[slot]) {
+                throw std::overflow_error("Native target counters exceed their range");
+            }
+            write(slot, fields[slot] + command.amount);
+        }
+        break;
     case Op::counter_and_untap:
         write(layout.counters + target, fields[layout.counters + target] + command.amount);
         clear_bit(layout.tapped, target);

@@ -208,7 +208,7 @@ enum class Op : std::uint8_t {
     destroy_group, damage_group, damage_event_subject, modify_event_creature, modify_target, modify_target_by_graveyard_count,
     tap_attached, tap_group, counter_group, modify_self_by_land_count, return_dead_source, creature_deals_damage,
     mill, return_lands, damage_by_land_count, fight_target, force_discard, force_sacrifice, both_lose_life, destroy_permanent,
-    change_control, apply_layers
+    change_control, apply_layers, plus_counter_target
 };
 
 constexpr bool reads_library(Op op) { return op == Op::draw || op == Op::scry || op == Op::mill; }
