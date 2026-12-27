@@ -330,7 +330,7 @@ class Kicker:
 class RuleCard:
     id: str
     name: str
-    mana: str
+    mana: str | None
     kind: CardType
     color: ManaType
     oracle: str

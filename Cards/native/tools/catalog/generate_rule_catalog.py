@@ -399,6 +399,19 @@ def _compile_card(rule):
         raise ValueError("native ID must be a lower-case C++ identifier")
     if not rule.cast_zones or any(zone not in CAST_ZONES for zone in rule.cast_zones):
         raise ValueError(f"unsupported cast zones {rule.cast_zones!r}")
+    if rule.kind is CardType.LAND:
+        if (rule.mana is not None or rule.printed_colors or rule.subtypes or rule.keywords
+                or rule.power or rule.toughness or rule.artifact or rule.program or rule.modes
+                or rule.kicker or rule.choice or rule.activations or rule.triggers or rule.continuous
+                or rule.cast_zones != (ZoneType.HAND,) or len(rule.mana_abilities) != 1):
+            raise ValueError("unsupported land properties")
+        production = rule.mana_abilities[0]
+        if production.color not in COLORS or production.amount != 1 or production.power_threshold or production.enhanced_amount:
+            raise ValueError("unsupported land mana production")
+        return "\n".join((
+            f"inline constexpr std::string_view rule_{rule.id}_name = {dumps(rule.name)};",
+            f"inline constexpr Definition rule_{rule.id}{{.color = Color::{production.color.name.lower()}}};",
+        ))
     color = ManaType.WHITE if rule.color is ManaType.COLORLESS else rule.color
     forms = mana_forms(rule.mana, color)
     face = forms[0]

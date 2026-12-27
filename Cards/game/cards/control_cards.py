@@ -672,6 +672,12 @@ def _build_activation(activation):
 
 def _build_card(rule):
     try:
+        if rule.kind is CardType.LAND:
+            return CardDefinition(name=rule.name, mana_cost=None,
+                types=frozenset({CardType.LAND}), colors=frozenset(),
+                color_identity=frozenset(p.color for p in rule.mana_abilities),
+                abilities=frozenset(build_mana_ability(p) for p in rule.mana_abilities),
+                oracle_text=rule.oracle)
         if rule.kind in (CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT):
             activations = [build_mana_ability(production) for production in rule.mana_abilities]
             for activation in rule.activations:
