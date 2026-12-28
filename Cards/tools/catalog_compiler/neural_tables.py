@@ -73,11 +73,12 @@ PRINTED = re.compile(r'(?m)^constexpr int printed_semantics\[\]\[static_cast<int
 
 class SparsePool:
     """Preserve old backing arrays and append/deduplicate semantic bundles."""
-    def __init__(self, source):
-        self.entries = table(source, 'semantic_entries')
-        self.ranges = table(source, 'semantic_rows')
-        self.bundles = table(source, 'semantic_bundles')
-        self.members = flat(source, 'semantic_members')
+    def __init__(self, source, prefix='semantic_'):
+        self.prefix = prefix
+        self.entries = table(source, prefix+'entries')
+        self.ranges = table(source, prefix+'rows')
+        self.bundles = table(source, prefix+'bundles')
+        self.members = flat(source, prefix+'members')
         self.start = tuple(map(len, (self.entries, self.ranges, self.bundles, self.members)))
         self.dense = []
         self.row_ids = {}
@@ -125,9 +126,9 @@ class SparsePool:
 
     def export(self, source):
         for name, values, n in zip(
-                ('semantic_entries','semantic_rows','semantic_bundles','semantic_members'),
+                (self.prefix+'entries',self.prefix+'rows',self.prefix+'bundles',self.prefix+'members'),
                 (self.entries,self.ranges,self.bundles,self.members), self.start):
-            if name == 'semantic_members':
+            if name == self.prefix+'members':
                 new = values[n:]
                 lines = ['    ' + ', '.join(map(str,new[i:i+24])) + ',' for i in range(0,len(new),24)]
             else:
@@ -168,6 +169,22 @@ def tail_for(pool, bundle, head):
 
 
 def classify(card):
+    from .program_projection import classify_program
+    program = classify_program(card)
+    if program:
+        return program
+    from .mana_projection import classify_mana
+    family = classify_mana(card)
+    if family:
+        return family
+    # Keep exact old witnesses for the two original intrinsic profiles.
+    if (card.activations or card.continuous or card.triggers) and not (not card.activations and not card.continuous and len(card.triggers)==1 and card.triggers[0].event is Event.SELF_ENTERS
+            and card.triggers[0].program.target is None and card.triggers[0].program.commands in
+            ((Command(Op.DRAW,amount=1),),(Command(Op.GAIN_LIFE,amount=4),))):
+        from .program_projection import classify_triggers
+        family=classify_triggers(card)
+        if family:
+            return family
     if (card.kind is not CardType.CREATURE or card.program or card.modes or card.choice
             or card.kicker or card.activations or card.mana_abilities or card.continuous
             or card.enters_tapped or card.cast_zones != (ZoneType.HAND,)
@@ -208,6 +225,9 @@ class NeuralCompiler:
         self.ids = {label: i for i,label in enumerate(names(self.encoder),1)}
         self.rows = defaultdict(list)
         self.pool = SparsePool(self.entity)
+        self.ability_pool = SparsePool(self.ability,'ability_semantic_')
+        self.members = flat(self.ability,'ability_group_members')
+        self.member_start = len(self.members)
         match = PRINTED.search(self.entity)
         if not match:
             raise ValueError("missing printed semantic table")
@@ -218,7 +238,7 @@ class NeuralCompiler:
         for source, keys in (
                 (self.encoder, ('card_templates','spell_templates','activation_templates')),
                 (self.entity, tuple(f'{f}_v{v}' for v in SCHEMAS for f in ('cards','spell','activation','mana'))
-                 + ('profiles_3','profiles_4','live_abilities','mechanic_signals','event_guards')),
+                 + ('profiles_3','profiles_4','live_abilities','mechanic_signals','event_guards','argument_templates','tactical_effects','req_templates')),
                 (self.ability, ('ability_groups',))):
             for key in keys:
                 self.base[key] = table(source,key)
@@ -291,6 +311,15 @@ class NeuralCompiler:
 
     def add(self, card):
         witness, form = classify(card)
+        if witness == 'composed_permanent':
+            from .program_projection import append_triggers
+            return append_triggers(self,card,form)
+        if witness == 'composed_spell':
+            from .program_projection import append_spell
+            return append_spell(self,card,form)
+        if witness in ('explicit_land','mana_creature'):
+            from .mana_projection import append_mana_card
+            return append_mana_card(self,card,witness,form)
         i = self.ids[witness]
         fields, effects, continuous, replacements = deepcopy(self.base['card_templates'][i])
         fields[9:14] = [card.power,1,card.toughness,1,sum(form.colored)+form.generic]
@@ -335,9 +364,13 @@ class NeuralCompiler:
                         value = value.replace('{' + str(row[0]) + ',', '{' + str(row[0]) + 'ULL,', 1)
                     rendered.append(f'    {value}, // {label}')
                 self.entity = append(self.entity,key,rendered)
-        for key in ('profiles_3','profiles_4','live_abilities'):
+        for key in ('profiles_3','profiles_4','live_abilities','mechanic_signals','argument_templates','tactical_effects'):
             self.entity = append(self.entity,key,['    '+cpp(row)+',' for row in self.rows[key]])
         self.entity = PRINTED.sub(lambda match: match.group(0)[:match.start(1)-match.start()] + cpp(self.printed)+';',self.entity)
         self.entity = self.pool.export(self.entity)
         self.ability = append(self.ability,'ability_groups',[f'    {cpp(row)}, // {label}' for row,label in zip(self.rows['ability_groups'],labels)])
+        members = self.members[self.member_start:]
+        self.ability = append(self.ability,'ability_group_members',
+            ['    '+', '.join(map(str,members[i:i+24]))+',' for i in range(0,len(members),24)])
+        self.ability = self.ability_pool.export(self.ability)
         return {'encoder_catalog.inc': self.encoder,'entity_catalog.inc': self.entity,'ability_bundles.inc': self.ability}

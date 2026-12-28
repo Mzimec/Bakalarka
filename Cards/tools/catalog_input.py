@@ -53,11 +53,11 @@ OPS = {
     "ADJUST_STATS": {"CREATURE", None},
     "DESTROY": {"ARTIFACT", "ENCHANTMENT", "CREATURE"},
     "EXILE": {"GRAVEYARD_CARD"},
-    "SCRY": {None},
-    "DRAW": {None},
+    "SCRY": {None, "CREATURE", "ARTIFACT", "ENCHANTMENT"},
+    "DRAW": {None, "CREATURE", "ARTIFACT", "ENCHANTMENT"},
     "COUNTER": {"SPELL"},
     "DESTROY_ALL_CREATURES": {None},
-    "GAIN_LIFE": {None},
+    "GAIN_LIFE": {None, "CREATURE", "ARTIFACT", "ENCHANTMENT"},
     "PLUS_COUNTER": {None, "CREATURE"},
     "RETURN_TO_HAND": {"CREATURE", "ARTIFACT", "ENCHANTMENT"},
     "CREATE_TOKENS": {None},
@@ -181,6 +181,18 @@ TARGET_FILTER_FIELDS = ("subtype", "excluded_keywords", *GROUP_EXTENDED_FIELDS)
 
 
 def decode_target_filter(raw, where, rules, enums):
+    if isinstance(raw,dict):
+        raw=dict(raw)
+        for short,long in (("min_power","minimum_power"),("max_power","maximum_power"),
+                           ("min_toughness","minimum_toughness"),("max_toughness","maximum_toughness"),
+                           ("keywords","required_keywords")):
+            if short in raw:
+                if long in raw:
+                    fail(where,"duplicate filter alias "+long)
+                raw[long]=raw.pop(short)
+        if "subtypes" in raw and isinstance(raw["subtypes"],list) and len(raw["subtypes"])==1:
+            if "subtype" in raw: fail(where,"duplicate subtype filter")
+            raw["subtype"]=raw.pop("subtypes")[0]
     fields = obj(raw, where, optional=TARGET_FILTER_FIELDS)
     # Use the same literal validation as groups; controller/source restrictions
     # are not allowed inside the target_filter object.
@@ -283,7 +295,7 @@ def normalize_instruction(raw, where, target, version):
         fields = obj(raw, where, required=("op", "amount", key), optional=("recipient",))
         if string(fields[key], where + "." + key).upper() not in ("+1/+1", "PLUS_ONE_PLUS_ONE"):
             fail(where, "only positive power/toughness counters are supported")
-        if "recipient" in fields and (fields["recipient"] != "SELF" or target is not None):
+        if "recipient" in fields and (not ((fields["recipient"] == "SELF" and target is None) or (fields["recipient"] == "TARGET" and target == "CREATURE"))):
             fail(where, "counter recipient must be the bound creature or untargeted SELF")
         return {"op": "PLUS_COUNTER", "amount": fields["amount"]}
     if op not in ("GRANT_KEYWORD", "GRANT_KEYWORDS", "MODIFY_STATS"):
@@ -299,7 +311,7 @@ def normalize_instruction(raw, where, target, version):
     if "group" in fields and ("recipient" in fields or group is None):
         fail(where, "choose exactly one non-null group or recipient")
     if "recipient" in fields:
-        if recipient == "SELF" and target is None:
+        if (recipient == "SELF" and target is None) or (recipient == "TARGET" and target == "CREATURE"):
             pass
         elif isinstance(recipient, str) and recipient in ("FRIENDLY_CREATURES", "OPPOSING_CREATURES", "ALL_CREATURES") and target is None:
             group = {"controller": {"FRIENDLY_CREATURES": "OWN", "OPPOSING_CREATURES": "OPPOSING",
@@ -405,6 +417,21 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, enums=Non
 
 def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=False, allow_source_amount=False,
                    version=1, trigger_event=None, enums=None):
+    if version >= 9 and isinstance(raw,dict):
+        raw=dict(raw)
+        filter=raw.get("target_filter")
+        if isinstance(filter,dict):
+            filter=dict(filter)
+            consumed_kind = False
+            for kind_key in ("kind","kinds","any_kinds"):
+                value=filter.get(kind_key)
+                if isinstance(value,list) and len(value)==1: value=value[0]
+                if value in ("CREATURE","ARTIFACT","ENCHANTMENT") and (raw.get("target")==value or raw.get("target")=="PERMANENT"):
+                    raw["target"]=value
+                    del filter[kind_key]
+                    consumed_kind = True
+            if filter or not consumed_kind: raw["target_filter"]=filter
+            else: raw.pop("target_filter",None)
     fields = obj(raw, where, required=("commands",), optional=("target", "description")
                  + (("target_relation",) if version >= 7 else ())
                  + (("target_filter",) if version >= 9 else ()))
@@ -412,6 +439,7 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
     if target is not None:
         target = string(target, where + ".target").upper()
     relation = string(fields.get("target_relation", "ANY"), where + ".target_relation").upper()
+    relation = {"FRIENDLY": "OWN", "OPPONENT": "OPPOSING", "ENEMY": "OPPOSING"}.get(relation, relation) if version >= 9 else relation
     if relation not in ("ANY", "OWN", "OPPOSING"):
         fail(where, "unsupported target relation")
     if "target_relation" in fields and target not in SCOPED_TARGETS:
@@ -428,6 +456,10 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
     if not commands:
         fail(where + ".commands", "at least one command is required")
     op_names = tuple(command.op.name for command in commands)
+    if version < 9 and target is not None and any(op in ("DRAW","GAIN_LIFE","SCRY") for op in op_names):
+        fail(where, "mixed targeted/controller commands require schema 9")
+    if target is not None and all(op in ("DRAW", "GAIN_LIFE", "SCRY") for op in op_names):
+        fail(where, "target is not consumed by any operation")
     if any(getattr(command, "adds_x", False) for command in commands) and (
             relation != "ANY" or target == "PLAYER" or "target_filter" in fields):
         fail(where, "scoped/player-only or filtered targets are not supported in X programs")
@@ -439,6 +471,8 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
         fail(where, "group instructions are not supported in modal programs")
     if role == "mode" and "SCRY" in op_names:
         fail(where, "modal programs do not support SCRY continuations")
+    if role != "spell" and target is not None and any(op in ("DRAW","GAIN_LIFE","SCRY") for op in op_names):
+        fail(where, "controller-only continuation with target currently requires a spell")
     if role == "trigger":
         permitted = ("DRAW", "GAIN_LIFE")
         if version >= 4 and trigger_event not in (None, "SELF_DIES"):
@@ -494,10 +528,10 @@ def decode_entry_tapped(fields, where):
 
 
 def decode_card(raw: Any, where: str, rules, enums, *, version=1):
-    # Untyped lands use explicit, independent tap-for-mana abilities.
+    # Explicit lands use independent tap-for-mana abilities; Gate is a literal subtype.
     if version >= 9 and isinstance(raw, dict) and raw.get("kind") == "LAND":
         fields = obj(raw, where, required=("id", "name", "kind", "mana_abilities"),
-                     optional=("description", "enters_tapped", "entry_modifiers", "triggers"))
+                     optional=("description", "enters_tapped", "entry_modifiers", "triggers", "subtypes"))
         key = string(fields["id"], where + ".id")
         name = string(fields["name"], where + ".name")
         if not CARD_ID.fullmatch(key) or key == "count":
@@ -507,6 +541,10 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         productions = decode_mana_abilities(fields["mana_abilities"], where + ".mana_abilities", rules, enums)
         if any(p.amount != 1 or p.power_threshold or p.enhanced_amount for p in productions):
             fail(where, "land requires unconditional single-mana alternatives")
+        subtypes = sequence(fields.get("subtypes", []), where + ".subtypes")
+        if subtypes not in ([], ["GATE"], (), ("GATE",)):
+            fail(where, "only the literal GATE land subtype is supported")
+        land_subtypes = tuple(enum_value(enums.CardSubtype, s, where + ".subtypes") for s in subtypes)
         tapped = decode_entry_tapped(fields, where)
         triggers = []
         rows = sequence(fields.get("triggers", []), where + ".triggers")
@@ -525,7 +563,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         return rules.RuleCard(id=key, name=name, kind=enums.CardType.LAND,
                               mana=None, color=enums.ManaType.COLORLESS, colors=(),
                               oracle=string(fields.get("description", ""), where + ".description", allow_empty=True),
-                              mana_abilities=productions, enters_tapped=tapped, triggers=tuple(triggers))
+                              mana_abilities=productions, enters_tapped=tapped, triggers=tuple(triggers), subtypes=land_subtypes)
     fields = obj(raw, where, required=("id", "name", "kind", "mana"), optional=(
         "description", "primary_color", "power", "toughness", "subtypes",
         "keywords", "artifact", "program", "activations", "triggers",
@@ -597,6 +635,13 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                 fail(where, "mixed mana and ordinary activation indices are not yet supported")
             kwargs["mana_abilities"] = decode_mana_abilities(fields["mana_abilities"], where + ".mana_abilities", rules, enums)
         if activations:
+            if version >= 9 and isinstance(activations[0],dict):
+                a=dict(activations[0])
+                if isinstance(a.get("cost"),dict) and set(a["cost"]) <= {"mana","tap"} and not (set(a["cost"]) & set(a)):
+                    a.update(a.pop("cost"))
+                if a.get("active_zones") == ["BATTLEFIELD"]: a.pop("active_zones")
+                if a.get("timing") in ("INSTANT","ANY_TIME"): a.pop("timing")
+                activations=[a]
             row = obj(activations[0], where + ".activations[0]", required=("program",) if version >= 9 else ("mana", "program"),
                       optional=(("mana",) if version >= 9 else ()) + (("tap", "sacrifice_subtype", "sacrifice") if version >= 7 else
                                 ("tap", "sacrifice_subtype") if version >= 6 else ("tap",) if version >= 5 else ()))
@@ -619,7 +664,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                 sacrifice_kind = enum_value(rules.SacrificeKind, name, where + ".activations[0].sacrifice")
             if "mana" not in row and not (tap or "sacrifice" in row or "sacrifice_subtype" in row):
                 fail(where + ".activations[0].mana", "missing mana cost; use {0} for a free activation")
-            activation_cost, _ = mana(row.get("mana", "{0}"), where + ".activations[0].mana")
+            activation_cost, _ = mana("{0}" if version >= 9 and row.get("mana") == "" and (tap or sacrifice is not None or sacrifice_kind is not None) else row.get("mana", "{0}"), where + ".activations[0].mana")
             kwargs["activations"] = (rules.Activation(
                 activation_cost,
                 decode_program(row["program"], where + ".activations[0].program",
@@ -636,6 +681,10 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                 location = f"{where}.triggers[{index}]"
                 row = obj(raw_trigger, location, required=("event", "program"))
                 event = string(row["event"], location + ".event").upper()
+                if version >= 9:
+                    event = {"SELF_ATTACKS":"ATTACKS","CONTROLLER_GAINS_LIFE":"LIFE_GAINED",
+                             "CONTROLLER_OTHER_CREATURE_ENTERS":"OTHER_CREATURE_ENTERS",
+                             "CONTROLLER_UPKEEP":"UPKEEP","CONTROLLER_END_STEP":"END_STEP"}.get(event,event)
                 if event not in accepted:
                     fail(location + ".event", "unsupported trigger event")
                 if kind != "CREATURE" and event in ("SELF_DIES", "ATTACKS", "BECOMES_BLOCKED"):

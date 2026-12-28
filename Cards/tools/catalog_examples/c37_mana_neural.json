@@ -1,0 +1,10 @@
+{
+  "schema_version": 9,
+  "batch": "c37_mana_probes",
+  "cards": [
+    {"id":"c37_probe_gate","name":"C37 Probe Gate","kind":"LAND","subtypes":["GATE"],"enters_tapped":true,"mana_abilities":[{"color":"BLUE"},{"color":"RED"}]},
+    {"id":"c37_probe_life","name":"C37 Probe Life","kind":"LAND","enters_tapped":true,"mana_abilities":[{"color":"WHITE"},{"color":"GREEN"}],"triggers":[{"event":"SELF_ENTERS","program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}]},
+    {"id":"c37_probe_draw","name":"C37 Probe Draw","kind":"LAND","mana_abilities":[{"color":"BLACK"},{"color":"RED"},{"color":"GREEN"}],"triggers":[{"event":"SELF_ENTERS","program":{"commands":[{"op":"DRAW","amount":2}]}}]},
+    {"id":"c37_probe_ramp","name":"C37 Probe Ramp","kind":"CREATURE","mana":"{1}{G}","power":1,"toughness":2,"subtypes":["DRUID"],"mana_abilities":[{"color":"GREEN"},{"color":"BLUE"}]}
+  ]
+}

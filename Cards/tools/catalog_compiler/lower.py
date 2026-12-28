@@ -308,9 +308,9 @@ def command_literal(step, target):
             return "{Op::destroy_permanent}"
         case Op.EXILE if target is Target.GRAVEYARD_CARD:
             return "{.op = Op::move_target, .destination = Zone::exile}"
-        case Op.SCRY | Op.DRAW if target is None and step.amount > 0 and (step.op is Op.DRAW or step.amount <= 4):
+        case Op.SCRY | Op.DRAW if target in (None, Target.CREATURE, Target.ARTIFACT, Target.ENCHANTMENT) and step.amount > 0 and (step.op is Op.DRAW or step.amount <= 4):
             return f"{{Op::{step.op.name.lower()}, {step.amount}}}"
-        case Op.GAIN_LIFE if target is None and step.amount >= 0:
+        case Op.GAIN_LIFE if target in (None, Target.CREATURE, Target.ARTIFACT, Target.ENCHANTMENT) and step.amount >= 0:
             if step.source_amount:
                 return f"{{.op = Op::gain_life, .source_amount = SourceCharacteristic::{step.source_amount.name.lower()}}}"
             return f"{{Op::gain_life, {step.amount}}}"
@@ -396,11 +396,11 @@ def _compile_card(rule):
             raise ValueError("entry replacement requires a permanent")
         fields["enters_tapped"] = "true"
     if rule.kind is CardType.LAND:
-        if (rule.mana is not None or rule.printed_colors or rule.subtypes or rule.keywords or rule.artifact
+        if (rule.mana is not None or rule.printed_colors or any(s.name != "GATE" for s in rule.subtypes) or rule.keywords or rule.artifact
                 or rule.power or rule.toughness or rule.program or rule.modes or rule.kicker or rule.choice
                 or rule.activations or rule.continuous or not rule.mana_abilities or rule.cast_zones != (ZoneType.HAND,)
                 or any(p.amount != 1 or p.power_threshold or p.enhanced_amount for p in rule.mana_abilities)):
-            raise ValueError("only untyped lands with explicit unconditional single-mana abilities are supported")
+            raise ValueError("only explicit unconditional single-mana lands (optionally Gate) are supported")
         if len(rule.triggers) > 4 or any(t.event is not Event.SELF_ENTERS or t.program.target is not None
                 or any(c.op not in (Op.DRAW, Op.GAIN_LIFE) for c in t.program.commands) for t in rule.triggers):
             raise ValueError("land triggers must be untargeted SELF_ENTERS draw/life effects")

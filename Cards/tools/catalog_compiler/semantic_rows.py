@@ -82,18 +82,26 @@ def rows(tree):
 
 def printed_facts(card, form):
     """Card facts evaluated from the authored IR, never from a witness name."""
+    if card.kind.name == "LAND":
+        return land_facts(card)
     children = [node('colored_mana', (node('color', value=c),), amount=n)
                 for c, n in zip(("WHITE","BLUE","BLACK","RED","GREEN"), form.colored) if n]
     if form.generic:
         children.append(node('generic_mana', amount=form.generic))
     mana = node('mana', sorted(children, key=repr), available=True)
-    types = ("ARTIFACT", "CREATURE") if card.artifact else ("CREATURE",)
+    types = ("ARTIFACT", "CREATURE") if card.artifact else (card.kind.name,)
     groups = (('types', types), ('subtypes', tuple(s.name for s in card.subtypes)),
               ('colors', tuple(c.name for c in card.printed_colors)),
-              ('color_identity', tuple(c.name for c in card.printed_colors)),
+              ('color_identity', tuple({c.name for c in card.printed_colors} | {m.color.name for m in card.mana_abilities})),
               ('keywords', card.keywords))
     children = [mana]
     for field, values in groups:
         children.extend(node(field, value=v) for v in sorted(values))
-    return node('card', children, power=card.power, toughness=card.toughness,
+    return node('card', children, power=card.power if card.kind.name == 'CREATURE' else None, toughness=card.toughness if card.kind.name == 'CREATURE' else None,
                 enters_tapped=card.enters_tapped, legendary=False, loyalty=None)
+
+def land_facts(card):
+    children = [node('mana', available=False), node('types', value='LAND')]
+    children.extend(node('subtypes', value=s.name) for s in sorted(card.subtypes,key=lambda s:s.name))
+    children.extend(node('color_identity',value=c) for c in sorted({m.color.name for m in card.mana_abilities}))
+    return node('card',children,enters_tapped=card.enters_tapped,legendary=False)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from dataclasses import replace
 import tempfile
 
 from build_catalogs import (CPP_SUBTYPE_KEYWORDS, audit, check_overlay_recipes, feature_width_contract,
@@ -65,8 +66,8 @@ def compile_catalog(native, paths):
     if feature_width_contract(baseline['entity_catalog.inc']) != feature_width_contract(generated['entity_catalog.inc']):
         raise ValueError('neural feature ABI changed')
     check_overlay_recipes(generated,[{'id':card.id,'name':card.name,'kind':card.kind.name,
-                                      'has_activation':False,'requires_dynamic_recipe':False,
-                                      'mana_abilities':[]} for card in cards])
+                                      'has_activation':bool(card.activations),'requires_dynamic_recipe':False,
+                                      'mana_abilities':[m.color.name for m in card.mana_abilities]} for card in cards])
     report.update(checked)
     report.update({
         'mode':'native_full_stage','neural_ready':True,'installable':False,
@@ -75,6 +76,8 @@ def compile_catalog(native, paths):
         'neural_subtype_projection':'explicit_lossy',
         'appended':[{**row,**family} for row,family in zip(checked['appended'],families)],
         'overlay_neural_recipe_check':'passed',
+        'tactical_projection': 'explicit_lossy' if any(f.get('tactical_projection') for f in families) else 'existing_recipes',
+        'tactical_projection_count':sum(bool(f.get('tactical_projection')) for f in families),
         'source_changed':False,
         'installation_note':'All five tables staged. Native build and behavioral checks required before installation.',
     })
@@ -92,6 +95,14 @@ def normalize_reviewable(raw, where):
     """Only unambiguous schema aliases; never erase an unrecognized ability."""
     card = dict(raw)
     changes = []
+    if card.get('kind')=='LAND':
+        if card.get('mana')=='':
+            del card['mana']
+            changes.append('absent land mana cost')
+        if card.get('entry_modifiers')==[{'enters_tapped':True}] and 'enters_tapped' not in card:
+            del card['entry_modifiers']
+            card['enters_tapped']=True
+            changes.append('canonical tapped entry')
     if isinstance(card.get('keywords'),list):
         keywords = [KEYWORD_ALIASES.get(k,k) if isinstance(k,str) else k for k in card['keywords']]
         if keywords != card['keywords']:
@@ -135,6 +146,7 @@ def screen(native, source, output):
         row = {'index':i}
         if isinstance(original,dict):
             row.update(id=original.get('id'),name=original.get('name'))
+        blocked_stage='decode'
         try:
             if not isinstance(original,dict):
                 raise ValueError('not an object')
@@ -147,11 +159,13 @@ def screen(native, source, output):
             else:
                 if decoded.id in CPP_SUBTYPE_KEYWORDS:
                     raise ValueError('reserved C++ identifier')
+                blocked_stage='rules'
                 compile_card(decoded)
+                blocked_stage='neural'
                 classify(decoded)
                 row.update(status='candidate',normalizations=changes)
         except (ValueError,TypeError,KeyError) as error:
-            row.update(status='unresolved',reason=str(error))
+            row.update(status='unresolved',reason=str(error),blocked_stage=blocked_stage)
         if row.get('status') == 'candidate':
             # Projection errors are fatal here: a failed append may have
             # mutated the staging pool. Never continue with a partial pool.
@@ -163,7 +177,8 @@ def screen(native, source, output):
         records.append(row)
     counts = dict(Counter(r['status'] for r in records))
     result = {'status':'passed','mode':'screen_only','source':str(source),'counts':counts,
-              'selected_count':len(selected),'source_changed':False,'mechanics_verified_against_oracle':False,
+              'selected_count':len(selected),'blocker_stages':dict(Counter(r['blocked_stage'] for r in records if r.get('status')=='unresolved')),
+              'source_changed':False,'mechanics_verified_against_oracle':False,
               'records':records}
     files={'summary.json':encode_json(result)}
     if selected:
@@ -174,6 +189,56 @@ def screen(native, source, output):
     return result
 
 
+def merge_screened(native, sources, output):
+    """Deduplicate mechanically identical reviewed rows, never divergent drafts.
+
+    Every selected card retains its source-set memberships in the manifest.
+    The original C36 candidate order precedes new C37 families.
+    """
+    native, output = fresh(native, output)
+    enums = native_enums(native)
+    seen, name_ids, records = {}, {}, []
+    for path in sources:
+        path=Path(path)
+        # Input paths are screen output files, each representing one set.
+        source_set=path.parent.name
+        batch=json.loads(path.read_text(encoding='utf-8-sig'),object_pairs_hook=reject_duplicate_keys)
+        if batch.get('schema_version')!=SCHEMA_VERSION or not isinstance(batch.get('cards'),list):
+            raise ValueError(f'{path}: expected screened schema-9 batch')
+        for index,raw in enumerate(batch['cards']):
+            where=f'{path}:cards[{index}]'
+            card,changes=normalize_reviewable(raw,where)
+            decoded=decode_card(card,where,ir,enums,version=SCHEMA_VERSION)
+            compile_card(decoded)
+            family,_=classify(decoded)
+            key=decoded.id
+            label=decoded.name.casefold()
+            if label in name_ids and name_ids[label]!=key:
+                raise ValueError('same name with conflicting IDs: '+decoded.name)
+            name_ids[label]=key
+            # Description is display metadata, not execution data. All IR
+            # including mana order, targets, triggers and costs must agree.
+            mechanical=replace(decoded,oracle='')
+            if key in seen:
+                prior, row, detail=seen[key]
+                if prior!=mechanical or source_set in detail['sets']:
+                    raise ValueError('ambiguous or divergent reprint: '+key)
+                detail['sets'].append(source_set)
+            else:
+                detail={'id':key,'name':decoded.name,'sets':[source_set],'new_c37_family':family in ('explicit_land','mana_creature')}
+                seen[key]=(mechanical,card,detail)
+                records.append(detail)
+    if not records:
+        raise ValueError('no selected cards to merge')
+    records.sort(key=lambda row:row['new_c37_family'])
+    cards=[seen[row['id']][1] for row in records]
+    result={'status':'passed','mode':'merge_screened','unique_count':len(cards),
+            'membership_count':sum(len(row['sets']) for row in records),'cards':records}
+    publish(output,{'summary.json':encode_json(result),
+                    'selected_definitions.json':encode_json({'schema_version':SCHEMA_VERSION,'batch':'c37_combined','cards':cards})})
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--native',type=Path,default=Path(__file__).resolve().parents[1]/'native')
@@ -181,10 +246,13 @@ def main():
     options = parser.add_mutually_exclusive_group(required=True)
     options.add_argument('--definitions',action='append',type=Path)
     options.add_argument('--screen-set',type=Path)
+    options.add_argument('--merge-screened',action='append',type=Path)
     args = parser.parse_args()
     try:
         if args.screen_set:
             result = screen(args.native,args.screen_set,args.output)
+        elif args.merge_screened:
+            result = merge_screened(args.native,args.merge_screened,args.output)
         else:
             result = stage(args.native,args.definitions,args.output)
     except (OSError,ValueError,KeyError,TypeError) as error:

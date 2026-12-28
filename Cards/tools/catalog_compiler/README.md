@@ -83,3 +83,89 @@ selected draft implements its intended card behavior. Review and add
 mechanic-specific native behavior tests before installing the staged set.
 The schema dimensions and old card IDs remain unchanged; new cards beyond
 the identity-only capacity must use the semantic evaluation modes.
+
+## C37: explicit mana and land composition
+
+C37 extends the same rule IR and native engine paths (no card-name-specific
+runtime logic). Supported families:
+
+- Lands with one to five distinct, unconditional, single-colored tap-for-mana
+  alternatives, optionally tapped on entry and optionally the literal Gate
+  subtype. At most one plain untargeted SELF_ENTERS draw or gain-life trigger.
+- Nonartifact fixed-cost creatures with the same mana alternatives and no
+  additional abilities/triggers or printed lifelink. The existing mana
+  planner and summoning-sickness checks apply.
+- No colorless mana, conditional/restricted mana, chosen colors, conditional
+  entry replacements, scry-entry continuation, or mixed activations yet.
+
+The compiler composes existing action/tactical recipes, writes a recipe for
+each activation index, projects printed mana abilities and entry trigger
+amounts, and appends ability-entity/backing semantic storage without
+rewriting installed rows or feature widths. Gate remains a native subtype
+with an explicit unknown subtype category in the frozen 48-column neural
+projection. The compact legacy pooled schema still does not encode explicit
+mana actions; the entity encoders do. Tapped entry is represented in printed
+semantic facts; no new pooled input column is introduced. This preserves
+tensor dimensions but does not establish model prediction parity or
+generalization to new cards.
+
+The same PowerShell validation script now screens each authored set and
+merges matching IR definitions; ten exact cross-set reprints need only one
+identity each, while the combined membership report retains both sets.
+Divergent definitions fail closed. Previously screened C36 candidate order
+is retained before the new C37 families. The stage and all validation
+artifacts remain isolated; the original draft inputs are not edited.
+The native probe checks eligible fixed-mana sources, tapped entry, gain/draw
+resolution, legal menus, incremental hash and undo through the public
+native interface. It runs in the scratch tree in addition to the existing
+CTest suite. The authored mechanics are not independently compared against
+external card text.
+
+After review and a successful full validation, copy the five staged tables
+together (never just rules) and retain the merged authored input and
+membership report for reproducibility. Check the stage's baseline hashes
+against the installed files before copying.
+
+## C38: compose ordinary programs
+
+Write a card as a sequence of typed operations, not a bespoke native handler.
+The same native resolver handles spells, trigger continuations and ordinary
+activation instructions, and the standalone neural compiler now projects
+fixed programs directly from the validated IR. Example (synthetic fixture):
+
+```json
+{"schema_version":9,"cards":[{"id":"my_probe","name":"My Probe","kind":"INSTANT","mana":"{1}{G}","program":{"target":"CREATURE","target_relation":"OWN","commands":[{"op":"ADJUST_STATS","amount":2,"toughness":1,"duration":"UNTIL_CLEANUP"},{"op":"DRAW","amount":1}]}}]}
+```
+
+The first command consumes the target binding; the second draws for the
+controller. Other fixed primitive programs include damage, destroy, counter,
+zone movement, counters, group adjustment/destruction, scry, token creation,
+and gain life, where the decoder and native lowerer support them. The
+composed creature path supports fixed untargeted triggers, one ordinary
+fixed mana/tap activation (no sacrifice), and native static modifiers,
+individually or combined. No new runtime-per-card dispatch.
+
+Screen an authored batch, inspect *all* selected and unresolved records,
+then stage its selected definitions (choose a fresh output directory):
+
+```powershell
+$Run = "Cards/artifacts/my-batch"
+python Cards/tools/stage_native_catalog.py --screen-set my_cards.json --output "$Run/screen"
+python Cards/tools/stage_native_catalog.py --definitions "$Run/screen/selected_definitions.json" --output "$Run/stage"
+Get-Content "$Run/screen/summary.json"
+```
+
+The screen distinguishes decoder, native rule lowering and neural recipe
+blockers. Passing means representable, not accurate to intended card text.
+The frozen entity ABI receives effect sequences, targets and operation
+operands directly; some static selectors, pooled fields, event prerequisites
+and tactical requirements are intentionally coarse/unknown. The stage
+reports this projection explicitly. No old IDs or rows are renumbered, no
+model width changes, and no new dependency on Python gameplay.
+Model inference quality and complete per-card rules behavior are **not**
+established by stage generation.
+
+For the three authored sets the validation script continues to combine
+reprints, stage all five tables and build/test a scratch native engine.
+It now also checks compound target/controller spell resolution and compound
+entry trigger resolution through priority actions, including hash and undo.

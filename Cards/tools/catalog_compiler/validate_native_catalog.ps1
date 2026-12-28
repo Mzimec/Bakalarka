@@ -1,5 +1,5 @@
 # Run from the main checkout. Never changes the live generated directory.
-param([string]$RunName = ("c36-" + (Get-Date -Format "yyyyMMdd-HHmmss")))
+param([string]$RunName = ("c38-" + (Get-Date -Format "yyyyMMdd-HHmmss")))
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path "Cards/tools/stage_native_catalog.py")) {
     throw "Run from the root of the native main checkout."
@@ -47,21 +47,42 @@ try {
         $Screen = Get-Content (Join-Path $Out 'summary.json') -Raw | ConvertFrom-Json
         $Results.sets[$Set] = $Screen.counts
         $Selected = Join-Path $Out 'selected_definitions.json'
-        if (Test-Path $Selected) { $Definitions += @('--definitions',$Selected) }
+        if (Test-Path $Selected) { $Definitions += @('--merge-screened',$Selected) }
     }
     if ($Definitions.Count -eq 0) { throw "No new supported definitions selected." }
+    $Merged = Join-Path $Run 'merged'
+    Run-Step 'merge-screened' 'python' (@('-B','Cards/tools/stage_native_catalog.py','--output',$Merged) + $Definitions)
+    $Results.membership = Get-Content (Join-Path $Merged 'summary.json') -Raw | ConvertFrom-Json
     $Stage = Join-Path $Run 'selected'
-    Run-Step 'catalog-stage' 'python' (@('-B','Cards/tools/stage_native_catalog.py','--output',$Stage) + $Definitions)
+    Run-Step 'catalog-stage' 'python' @('-B','Cards/tools/stage_native_catalog.py','--output',$Stage,'--definitions',(Join-Path $Merged 'selected_definitions.json'))
     $Results.catalog = Get-Content (Join-Path $Stage 'summary.json') -Raw | ConvertFrom-Json
     $Scratch = Join-Path $Run 'native'
     Copy-Item Cards/native -Destination $Scratch -Recurse
     Copy-Item (Join-Path $Stage 'generated/*.inc') (Join-Path $Scratch 'generated') -Force
+    Copy-Item Cards/tools/catalog_compiler/probe/native_mana_probe.cpp (Join-Path $Scratch 'checks/native_mana_probe.cpp')
+    Copy-Item Cards/tools/catalog_compiler/probe/native_program_probe.cpp (Join-Path $Scratch 'checks/native_program_probe.cpp')
+    # Add the regression executable only in the scratch tree. The DLL/API
+    # are unmodified; the probe exercises public native actions and undo.
+    Add-Content -Encoding ASCII (Join-Path $Scratch 'CMakeLists.txt') @'
+if(BUILD_TESTING)
+    add_executable(cards_catalog_mana_probe checks/native_mana_probe.cpp)
+    target_include_directories(cards_catalog_mana_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(cards_catalog_mana_probe PRIVATE cards_priority)
+    add_test(NAME cards_catalog_mana_probe COMMAND cards_catalog_mana_probe)
+    add_executable(cards_catalog_program_probe checks/native_program_probe.cpp)
+    target_include_directories(cards_catalog_program_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(cards_catalog_program_probe PRIVATE cards_priority)
+    add_test(NAME cards_catalog_program_probe COMMAND cards_catalog_program_probe)
+endif()
+'@
     $Build = Join-Path $Run 'build'
     Run-Step 'configure' 'cmake' @('-S',$Scratch,'-B',$Build,'-DBUILD_TESTING=ON')
     Run-Step 'build' 'cmake' @('--build',$Build,'--config','Release')
     Run-Step 'ctest' 'ctest' @('--test-dir',$Build,'-C','Release','--output-on-failure')
+    Run-Step 'mana-probe' 'ctest' @('--test-dir',$Build,'-C','Release','-R','^cards_catalog_mana_probe$','-V')
+    Run-Step 'program-probe' 'ctest' @('--test-dir',$Build,'-C','Release','-R','^cards_catalog_program_probe$','-V')
     $Results.status = 'passed'
-    $Results.runtime_semantics = 'existing_native_regression_suite_passed; selected_card_specific_behavior_not_validated'
+    $Results.runtime_semantics = 'native_regression_suite_and_mana_and_program_behavior_probes_passed; other_selected_card_behavior_not_individually_validated'
     $Results.installation = 'staged_only; review authored definitions before copying all five tables'
     Save-Summary
     Write-Host "Review $Run/summary.json and each selected_definitions.json. No live catalog modified."

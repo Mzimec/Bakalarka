@@ -107,7 +107,7 @@ class NativeCatalogTests(unittest.TestCase):
 
     def test_unsupported_fails_closed(self):
         bad = copy.deepcopy(self.probes[3])
-        bad['triggers'][0]['program']['commands'][0]['amount']=2
+        bad['triggers'][0]['program']['commands'][0]['op']='UNSUPPORTED_OPERATION'
         with self.assertRaises(ValueError):
             stage(NATIVE,[self.batch([bad])],self.root/'stage')
         self.assertFalse((self.root/'stage').exists())
