@@ -93,7 +93,7 @@ def printed_facts(card, form):
     groups = (('types', types), ('subtypes', tuple(s.name for s in card.subtypes)),
               ('colors', tuple(c.name for c in card.printed_colors)),
               ('color_identity', tuple({c.name for c in card.printed_colors} | {m.color.name for m in card.mana_abilities})),
-              ('keywords', card.keywords))
+              ('keywords', (*card.keywords, *(('flash',) if card.flash else ()))))
     children = [mana]
     for field, values in groups:
         children.extend(node(field, value=v) for v in sorted(values))

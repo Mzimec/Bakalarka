@@ -28,7 +28,7 @@ LIMIT = 113
 COLORS = ('WHITE','BLUE','BLACK','RED','GREEN')
 KEYWORDS = ('flying','reach','vigilance','haste','first strike','double strike',
             'deathtouch','trample','lifelink','defender','unblockable','indestructible',
-            'hexproof',"can't block",'must be blocked by all')
+            'hexproof',"can't block",'must be blocked by all','prowess')
 FIELDS = ('minimum_power','maximum_power','minimum_toughness','maximum_toughness')
 UNBOUNDED = (-2147483648,2147483647,-2147483648,2147483647)
 

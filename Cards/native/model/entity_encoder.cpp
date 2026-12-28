@@ -1326,6 +1326,10 @@ struct EntityEncoder {
                     const auto ability = stack_ability(packed);
                     if (ability < static_cast<int>(entry.triggered_stack.size())) bundle = entry.triggered_stack[ability];
                     else if (cards::granted_ability(ability)) bundle = entry.granted_stack;
+#ifdef CARDS_PROWESS_STACK_BUNDLE
+                    else if (const auto* keyword = cards::keyword_ability(ability);
+                             keyword && keyword->keyword == cards::prowess) bundle = CARDS_PROWESS_STACK_BUNDLE;
+#endif
                 }
             }
             const int from = static_cast<int>(entities.owner.size());

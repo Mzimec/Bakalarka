@@ -436,6 +436,7 @@ struct LayoutFeatures {
     bool copies = false;
     Word extra_bindings = 0, draft_capacity = 0;
     bool event_programs = false;
+    bool keyword_triggers = false;
 };
 
 // Field offsets stay fixed through play. Games with tokens reserve reusable slots after the deck cards.
@@ -452,6 +453,7 @@ struct Layout {
         : roster(cards), capacity(features.tokens ? cards_capacity : cards), token_storage(features.tokens),
           modifier_storage(features.keywords), toughness_storage(features.toughness), untap_storage(features.untap),
           attack_group_storage(features.attack_group), damage_sources(features.damage_sources),
+          keyword_trigger_storage(features.keyword_triggers),
           blocks((capacity + block_bits - 1) / block_bits), stack_slots(stack_slots_for(capacity)),
           extra_bindings(features.extra_bindings), draft_capacity(features.draft_capacity),
           damage(revisions + capacity), attached(damage + capacity), library_next(attached + capacity),
@@ -496,6 +498,7 @@ struct Layout {
     Word roster, capacity;
     bool token_storage, modifier_storage, toughness_storage, untap_storage, attack_group_storage;
     Word damage_sources;
+    bool keyword_trigger_storage;
     int blocks, stack_slots, extra_bindings, draft_capacity;
     static constexpr std::size_t revisions = header_words;
     std::size_t damage, attached, library_next, controlled, blocking, assignment, counters, temporary;
@@ -1354,6 +1357,7 @@ private:
     }
     const cards::Trigger& trigger_rule(Word source, Word ability, Word saved_kind = 0) const noexcept {
         if (const auto* grant = cards::granted_ability(ability)) return *grant;
+        if (const auto* keyword = cards::keyword_ability(ability)) return keyword->trigger;
         return cards::definition(saved_kind ? saved_kind : physical_definition_id(source)).triggers[ability];
     }
     void queue_trigger(TriggerRow trigger);
@@ -1369,6 +1373,7 @@ private:
                           Word subject_revision = 0, Word event_power = 0, Word event_keywords = 0);
     void capture_declared_attacker(Word attacker);
     void capture_player_event(Word actor, cards::Event event, const Masks& definitions);
+    void capture_keyword_triggers(Word actor, cards::Event event);
     bool trigger_condition(Word controller, const cards::Trigger& ability) const noexcept;
     template<class Consumer> void enumerate_setup(Consumer consume) const;
     bool legal_setup(PriorityAction action) const noexcept;
@@ -1485,6 +1490,7 @@ private:
     AuraStats continuous_stats(Word card, bool include_cda = true) const noexcept;
     AuraStats layered_stats(Word card) const noexcept;
     Word layered_keywords(Word card, Word base) const noexcept;
+    Word keyword_instances(Word card, cards::Keyword keyword) const noexcept;
     bool abilities_suppressed(Word card) const noexcept {
         return fields[cards::detail::layer_change_count] && has_ability_suppression(card);
     }

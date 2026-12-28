@@ -12,6 +12,7 @@ from .lower import COLORS, mana_forms, needs_choice_template
 from .vocabulary import CardType, ManaType, ZoneType
 from .semantic_rows import node, rows, printed_facts, KEYWORDS, TYPES, KINDS
 from .neural_tables import SCHEMAS, table
+from .keywords import TRIGGERED_KEYWORDS
 from build_catalogs import NEURAL_SUBTYPE_COLUMNS
 
 # Each operation has one semantic lowering. These are shared by casts,
@@ -295,6 +296,7 @@ EVENTS = {
     ir.Event.SELF_ENTERS: dict(event='card_moved',destination='BATTLEFIELD',source_only=True,another=False,controlled_only=False),
     ir.Event.SELF_DIES: dict(event='card_moved',origin='BATTLEFIELD',destination='GRAVEYARD',source_only=True,another=False,controlled_only=False),
     ir.Event.LIFE_GAINED: dict(event='life_gained',controlled_only=True),
+    ir.Event.NONCREATURE_CAST: dict(event='spell_cast',controlled_only=True),
     ir.Event.ATTACKS: dict(event='attacker_declared',source_only=True),
     ir.Event.OWN_CREATURE_ATTACKS: dict(event='attacker_declared',controlled_only=True),
     ir.Event.ANY_CREATURE_ATTACKS: dict(event='attacker_declared'),
@@ -308,7 +310,9 @@ def trigger_trees(trigger):
     p=trigger.program
     commands=[command_node(c,None) for c in p.commands]
     event=EVENTS.get(trigger.event)
-    event_tree=node('trigger' if event else 'unknown',**(event or {'event':trigger.event.name}))
+    event_tree=node('trigger' if event else 'unknown',
+        [node('unknown', value='NONCREATURE_SPELL')] if trigger.event is ir.Event.NONCREATURE_CAST else [],
+        **(event or {'event':trigger.event.name}))
     ability=node('ability',[
         node('cost'),node('resolution',[node('subability',[node('sequence',[node('binding',[c]) for c in commands])])]),
         node('allowed_zone',value='BATTLEFIELD'),event_tree],
@@ -359,11 +363,12 @@ def static_node(modifier):
 
 
 def classify_triggers(card):
-    if not (card.triggers or card.activations or card.continuous) or card.kind is not CardType.CREATURE or card.mana_abilities:
+    if not (card.triggers or card.activations or card.continuous or card.flash) or card.kind is not CardType.CREATURE or card.mana_abilities:
         return None
     if (card.program or card.modes or card.choice or card.kicker
         or card.cast_zones!=(ZoneType.HAND,) or needs_choice_template(card)
-        or any(k not in KEYWORDS or k in ("can't attack","lifelink") for k in card.keywords)
+        or any(k not in KEYWORDS and k not in TRIGGERED_KEYWORDS or k in ("can't attack","lifelink") for k in card.keywords)
+        or len(card.triggers)>4
         or any(t.program.target is not None or t.program.target_range is not None for t in card.triggers)):
         raise ValueError('composed trigger currently requires fixed untargeted creature programs')
     form=fixed_form(card)
@@ -380,6 +385,22 @@ def classify_triggers(card):
     return 'composed_permanent',form
 
 
+def flash_rows(data):
+    from .semantic_rows import NUMBERS
+    from math import log1p
+    spell = 2*len(KINDS)+3+2*NUMBERS.index('spell')
+    sorcery = 2*len(KINDS)+3+2*NUMBERS.index('sorcery_speed')
+    result=[]
+    for row in data:
+        if row[KINDS.index('ability')]==log1p(1) and row[spell]==log1p(1):
+            row=list(row)
+            row[sorcery]=0.
+            row[sorcery+1]=log1p(1)
+            row=tuple(row)
+        result.append(row)
+    return result
+
+
 def append_triggers(compiler,card,form):
     from .neural_tables import PASSIVE,ARTIFACT
     from .mana_projection import embed
@@ -389,6 +410,7 @@ def append_triggers(compiler,card,form):
     fields[16]+=len(card.activations)
     fields[17]=len(card.triggers)
     fields[18]+=len(card.continuous)
+    fields[19]+=sum(k not in KEYWORDS for k in card.keywords)+int(card.flash)
     fields[32:38]=[int(c in card.printed_colors) for c in (*COLORS,ManaType.COLORLESS)]
     fields[38:52]=[int(k in card.keywords) for k in KEYWORDS]
     # The pooled schema does not distinguish most trigger operations. Use
@@ -435,12 +457,20 @@ def append_triggers(compiler,card,form):
     for schema in SCHEMAS:
         entry=deepcopy(compiler.base[f'cards_v{schema}'][base])
         entry[0]=mask
-        entry[1]=[compiler.pool.add([*compiler.pool.decode(b),*trigger_rows]) for b in entry[1]]
-        if entry[2]: entry[2]=compiler.pool.add([*compiler.pool.decode(entry[2]),*trigger_rows])
+        transform=flash_rows if card.flash else list
+        entry[1]=[compiler.pool.add([*transform(compiler.pool.decode(b)),*trigger_rows]) for b in entry[1]]
+        if entry[2]: entry[2]=compiler.pool.add([*transform(compiler.pool.decode(entry[2])),*trigger_rows])
         entry[3]=[bundle(compiler.pool,commands) for _,commands in trigger_parts]
         compiler.rows[f'cards_v{schema}'].append(entry)
         for family in ('spell','mana'):
-            compiler.rows[f'{family}_v{schema}'].append(compiler.base[f'{family}_v{schema}'][base])
+            recipe=deepcopy(compiler.base[f'{family}_v{schema}'][base])
+            if card.flash and family=='spell':
+                # The action and resolving-spell semantic bundles describe
+                # the same spell with instant-speed availability.
+                for column in (1,4):
+                    if recipe[column]:
+                        recipe[column]=compiler.pool.add(flash_rows(compiler.pool.decode(recipe[column])))
+            compiler.rows[f'{family}_v{schema}'].append(recipe)
         if activation_data:
             recipe=deepcopy(activation_data)
             if schema<4: recipe[6]=[0,0];recipe[7]=False
@@ -481,6 +511,7 @@ def append_triggers(compiler,card,form):
             head=list(rows(printed_facts(card,form)))
             from .neural_tables import tail_for
             printed=list(tail_for(compiler.pool,compiler.printed[schema-3][base],head))
+            if card.flash: printed=flash_rows(printed)
             if ability_trees:
                 from .neural_tables import kind
                 from .semantic_rows import DEPTH
@@ -498,7 +529,10 @@ def append_triggers(compiler,card,form):
             compiler.printed[schema-3].append(compiler.pool.add(printed))
     groups=[]
     for a,b in compiler.base['ability_groups'][base]:
-        values=sorted([*compiler.members[a:b],*(bundle(compiler.ability_pool,[tree]) for tree in extra_trees)])
+        inherited=compiler.members[a:b]
+        if card.flash:
+            inherited=[compiler.ability_pool.add(flash_rows(compiler.ability_pool.decode(value))) for value in inherited]
+        values=sorted([*inherited,*(bundle(compiler.ability_pool,[tree]) for tree in extra_trees)])
         start=len(compiler.members);compiler.members.extend(values);groups.append([start,start+len(values)])
     compiler.rows['ability_groups'].append(groups)
     return {'recipe_family':'composed_permanent','operations':[c.op.name for t in (*card.activations,*card.triggers) for c in t.program.commands],

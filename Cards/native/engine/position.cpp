@@ -33,6 +33,13 @@ Layout layout_for(const PositionImage& image) {
         if (cards::valid_definition(row.kind)) {
             const auto& def = cards::definition(row.kind);
             features.tokens |= def.creates_tokens();
+            features.keyword_triggers |= (def.keywords & cards::triggered_keyword_mask)
+                || (def.aura.modifier.granted_keywords & cards::triggered_keyword_mask)
+                || def.any_command([](cards::Command command) {
+                    return cards::grants_triggered_keyword(command)
+                        || (command.creates_tokens() && cards::valid_definition(static_cast<int>(command.token))
+                            && (cards::definition(static_cast<int>(command.token)).keywords & cards::triggered_keyword_mask));
+                });
             const bool grants_trigger = def.aura.grant != cards::GrantedTrigger::none;
             features.triggers |= !def.triggers.empty() || grants_trigger;
             features.keywords |= def.can_grant_keywords();
@@ -60,7 +67,29 @@ Layout layout_for(const PositionImage& image) {
         features.abilities = features.untap = features.attack_group = features.second_targets = true;
         features.activation_payments = features.trigger_facts = features.copies = true;
         features.damage_sources = cards_capacity;
+        features.keyword_triggers |= std::any_of(cards::catalog.begin(), cards::catalog.end(), [](const auto& def) {
+            return (def.keywords & cards::triggered_keyword_mask) || def.any_command(cards::grants_triggered_keyword);
+        });
     }
+    // A snapshot can include grants or pending keyword triggers that no longer
+    // have a live provider. Reserve their storage even when importing it.
+    for (Word i = 0; i < std::clamp(image.layer_change_count, 0, layer_change_capacity); ++i) {
+        const auto& change = image.layer_changes[i].change;
+        features.keyword_triggers |= change.layer == CharacteristicLayer::keyword
+            && (change.grant & cards::triggered_keyword_mask);
+    }
+    for (Word i = roster; i < std::clamp(image.card_count, 0, cards_capacity); ++i) {
+        const auto kind = effective_definition(image.cards[i]);
+        if (cards::valid_definition(kind)) features.keyword_triggers |=
+            (cards::definition(kind).keywords & cards::triggered_keyword_mask) != 0;
+    }
+    for (Word i = 0; i < std::clamp(image.stack_size, 0, cards_capacity); ++i)
+        if (image.stack[i].kind == code(StackKind::triggered))
+            features.keyword_triggers |= cards::keyword_ability(image.stack[i].ability) != nullptr;
+    for (Word i = 0; i < std::clamp(image.pending_size, 0, cards_capacity); ++i)
+        features.keyword_triggers |= cards::keyword_ability(image.pending[i].ability) != nullptr;
+    if (features.keyword_triggers)
+        features.triggers = features.abilities = features.toughness = features.trigger_facts = true;
     // A range uses distinct creatures, while separate modal bindings may
     // reuse the same card. Only the range is limited by the board capacity.
     const auto slots = features.tokens ? cards_capacity : roster;
@@ -620,6 +649,16 @@ bool cards::detail::valid(const PositionImage& image) {
         const auto& card = image.cards[row.card];
         if (row.source_revision > card.revision
                 || (card.zone != code(Zone::battlefield) && row.source_revision == card.revision)) return false;
+        if (const auto* keyword = keyword_ability(row.ability)) {
+            const auto kind = row.source_facts.kind;
+            return layout.keyword_trigger_storage && valid_definition(kind)
+                && row.event_subject == no_target && !row.event_revision
+                && valid_facts(row.source_facts, kind, true)
+                && (row.source_facts.keywords & keyword->keyword)
+                && (row.card < layout.roster || row.controller_override)
+                && (row.card >= layout.roster || kind == card.kind || (image.copy_entries && copyable_permanent(kind)))
+                && (row.source_revision != card.revision || kind == effective_definition(card));
+        }
         if (granted_ability(row.ability)) {
             const auto grant = static_cast<GrantedTrigger>((row.ability - first_granted_ability) / 2 + 1);
             return row.event_subject == no_target && !row.event_revision
@@ -822,7 +861,9 @@ bool cards::detail::valid(const PositionImage& image) {
                                 row.controller_override, row.source_facts})) return false;
             const auto* grant = granted_ability(row.ability);
             const Word kind = row.source_facts.kind ? row.source_facts.kind : image.cards[row.card].kind;
-            const auto spec = grant ? grant->target : definition(kind).triggers[row.ability].target;
+            const auto* keyword = keyword_ability(row.ability);
+            const auto spec = grant ? grant->target : keyword ? keyword->trigger.target
+                : definition(kind).triggers[row.ability].target;
             if (spec.type != Target::none && row.target == no_target) {
                 const Word who = override_controller(image.cards[row.card].owner, row.controller_override);
                 if (!placing_triggers || row.target_revision || who != image.trigger_player) return false;
@@ -1043,6 +1084,7 @@ PriorityPosition::PriorityPosition(const PositionImage& image)
         std::memcpy(fields.data() + layout.event_code, image.event_code, image.event_code_count * sizeof(EventInstruction));
     }
     std::uint16_t damage_row = 0;
+    has_triggers = layout.keyword_trigger_storage;
     if (layout.stores_copies()) {
         tracks_life_loss = true;
         has_triggers = has_targeted_triggers = true;

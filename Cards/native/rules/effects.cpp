@@ -513,6 +513,40 @@ Word PriorityPosition::layered_keywords(Word card, Word base) const noexcept {
     return base;
 }
 
+Word PriorityPosition::keyword_instances(Word card, Keyword keyword) const noexcept {
+    // Layer grants of a triggered keyword are not idempotent. A remove or
+    // suppress instruction clears every earlier instance; later grants add
+    // fresh instances. Ordinary combat keywords still use the fast bitset.
+    Word count = (definition(card).keywords & keyword) != 0;
+    count += (temporary_keywords(card) & keyword) != 0;
+    if (has_stat_auras) {
+        for (int b = 0; b < layout.blocks; ++b) {
+            Mask auras = aura_masks[b] & mask(layout.zone(Zone::battlefield) + b);
+            for (; auras; auras &= auras - 1) {
+                Word aura = b * block_bits + std::countr_zero(auras);
+                if (fields[layout.attached + aura] == card + 1 && !abilities_suppressed(aura)
+                        && (definition(aura).aura.modifier.granted_keywords & keyword)) ++count;
+            }
+        }
+    }
+    if (!fields[layer_change_count]) return count;
+    std::array<BoundLayerChange, layer_change_capacity> selected;
+    std::size_t n = 0;
+    for (Word i = 0; i < fields[layer_change_count]; ++i) {
+        const auto layer = layer_change(i);
+        if (layer.target == card + 1 && (layer.change.layer == CharacteristicLayer::keyword
+                || layer.change.layer == CharacteristicLayer::suppress_abilities)) selected[n++] = layer;
+    }
+    const auto changes = std::span(selected).first(n);
+    order_layer_changes(changes);
+    for (const auto& binding : changes) {
+        const auto& change = binding.change;
+        if (change.layer == CharacteristicLayer::suppress_abilities || (change.remove & keyword)) count = 0;
+        if (change.layer == CharacteristicLayer::keyword && (change.grant & keyword)) ++count;
+    }
+    return count;
+}
+
 PriorityPosition::AuraStats PriorityPosition::layered_stats(Word card) const noexcept {
     Word attack = definition(card).power, health = definition(card).toughness;
     // Array order is timestamp order. Read every layer against the output of the previous layer.
@@ -1266,6 +1300,28 @@ void PriorityPosition::capture_player_event(Word actor, Event event, const Masks
     }
 }
 
+void PriorityPosition::capture_keyword_triggers(Word actor, Event event) {
+    if (!layout.keyword_trigger_storage) return;
+    for (int b = 0; b < layout.blocks; ++b) {
+        Mask sources = controller_mask(actor, b) & mask(layout.zone(Zone::battlefield) + b);
+        for (; sources; sources &= sources - 1) {
+            const auto source = b * block_bits + std::countr_zero(sources);
+            const auto present = keywords(source);
+            for (std::size_t i = 0; i < keyword_triggers.size(); ++i) {
+                const auto& entry = keyword_triggers[i];
+                if (entry.trigger.event != event || !(present & entry.keyword)) continue;
+                const auto count = keyword_instances(source, entry.keyword);
+                const auto facts = source_facts(source);
+                for (Word n = 0; n < count; ++n) {
+                    queue_trigger({source, first_keyword_ability + static_cast<Word>(i), no_target,
+                        fields[layout.revisions + source], 0,
+                        source >= layout.roster ? actor + 1 : controller_code(owner_of(source), actor), facts});
+                }
+            }
+        }
+    }
+}
+
 bool PriorityPosition::trigger_condition(Word who, const Trigger& ability) const noexcept {
     return (!ability.own_creature_minimum_power || player_controls_power(who, ability.own_creature_minimum_power))
         && (!ability.requires_opponent_life_loss || (fields[life_lost_this_turn] & (1 << (1 - who))));
@@ -1789,8 +1845,9 @@ void PriorityPosition::finish_cast(PriorityAction action, std::span<const Word> 
     push_stack(action.card, action.target, StackKind::spell, no_target, action.ability, no_target, 0, action.second_target);
     const auto base = layout.bindings(fields[stack_size] - 1);
     for (std::size_t i = 0; i < extra.size(); ++i) write(base + i, extra[i]);
-    if (has_cast_triggers && def.effect != Effect::creature) {
-        capture_player_event(actor, Event::noncreature_cast, cast_sources);
+    if ((has_cast_triggers || layout.keyword_trigger_storage) && def.effect != Effect::creature) {
+        if (has_cast_triggers) capture_player_event(actor, Event::noncreature_cast, cast_sources);
+        capture_keyword_triggers(actor, Event::noncreature_cast);
         if (fields[pending_size]) {
             write(cast_resume_player, actor + 1);
             finish_resolution();

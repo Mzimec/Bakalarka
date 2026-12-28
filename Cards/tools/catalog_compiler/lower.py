@@ -28,6 +28,8 @@ KEYWORDS = {name.replace("_", " "): name for name in (
     "trample", "lifelink", "defender", "unblockable", "indestructible", "hexproof",
 )}
 KEYWORDS.update({"can't be blocked": "unblockable", "can't block": "cant_block", "must be blocked by all": "forced_block"})
+from .keywords import TRIGGERED_KEYWORDS
+KEYWORDS.update({name: name for name in TRIGGERED_KEYWORDS})
 @dataclass(frozen=True)
 class ManaForm:
     colored: tuple[int, ...]
@@ -468,6 +470,10 @@ def _compile_card(rule):
     fields = {"color": f"Color::{color.name.lower()}", "colored_cost": face.colored[main], "generic_cost": face.generic}
     if type(rule.enters_tapped) is not bool:
         raise ValueError("enters_tapped must be boolean")
+    if rule.flash:
+        if rule.token or (rule.kind is not CardType.CREATURE and not rule.aura):
+            raise ValueError("flash requires a nontoken creature or aura")
+        fields["instant"] = "true"
     if rule.enters_tapped:
         if rule.kind not in (CardType.LAND, CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT):
             raise ValueError("entry replacement requires a permanent")
@@ -747,6 +753,8 @@ def _compile_card(rule):
         output.append(f"inline constexpr StaticRule {rule.id}_continuous[]{braces(rows)};")
         fields["continuous"] = f"{rule.id}_continuous"
 
+    if set(rule.keywords) & TRIGGERED_KEYWORDS.keys() and rule.kind is not CardType.CREATURE:
+        raise ValueError("triggered keyword requires a creature")
     keywords = [KEYWORDS[keyword] for keyword in rule.keywords if keyword != "can't be countered"]
     if keywords:
         fields["keywords"] = " | ".join(keywords)

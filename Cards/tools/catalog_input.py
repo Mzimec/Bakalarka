@@ -402,13 +402,21 @@ def decode_layer_command(raw,where,target,rules,enums):
         if not set(names)<={"CREATURE","LAND","ARTIFACT","ENCHANTMENT"}:
             fail(location,"invalid permanent type")
         return tuple(enum_value(enums.CardType,t,location) for t in names)
+    def layer_keywords(value, location):
+        def normalize(word):
+            key = word.lower().replace("_", " ")
+            return {"cant block": "can't block"}.get(key, key)
+        names = unique_strings(value, location, normalize=normalize)
+        if not names or any(k not in (*GRANT_KEYWORDS, "prowess") for k in names):
+            fail(location, "unsupported keyword layer operand")
+        return names
     changes=[]
     for row in rows:
         layer=obj(row,where,required=("layer",),optional=("power","toughness","grant","remove","tag","depends_on","add_types","remove_types"))
         changes.append(rules.LayerChange(enum_value(rules.CharacteristicLayer,layer["layer"],where),
             int_range(layer.get("power",0),where,-32768,32767),int_range(layer.get("toughness",0),where,-32768,32767),
-            grant_keywords(layer["grant"],where) if "grant" in layer else (),
-            grant_keywords(layer["remove"],where) if "remove" in layer else (),
+            layer_keywords(layer["grant"],where) if "grant" in layer else (),
+            layer_keywords(layer["remove"],where) if "remove" in layer else (),
             int_range(layer.get("tag",0),where,0,32),
             tuple(int_range(v,where,1,32) for v in sequence(layer.get("depends_on",[]),where)),
             types(layer.get("add_types",[]),where),types(layer.get("remove_types",[]),where)))
@@ -787,6 +795,13 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
     elif "token_color" in fields:
         fail(where,"token_color requires token=true")
     keywords = unique_strings(fields.get("keywords", []), where + ".keywords", normalize=str.lower)
+    keyword_flash = version >= 9 and "flash" in keywords
+    if keyword_flash:
+        if kind != "CREATURE" or token:fail(where, "keyword flash currently requires a nontoken creature")
+        if "flash" in fields and fields["flash"] is not True:fail(where,"inconsistent flash declaration")
+        keywords = tuple(k for k in keywords if k != "flash")
+    if "prowess" in keywords and (version < 9 or kind != "CREATURE"):
+        fail(where, "prowess requires a schema-9 creature")
     description = string(fields.get("description", ""), where + ".description", allow_empty=True)
     artifact = fields.get("artifact", False)
     if type(artifact) is not bool:
@@ -822,9 +837,10 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                         boolean(row.get("restrict_combat",False),where),boolean(row.get("skip_untap",False),where),
                         row.get("granted_trigger"))
         kwargs.update(aura=aura,subtypes=(enum_value(enums.CardSubtype,"AURA",where),))
-    if "flash" in fields:
-        if "aura" not in fields:fail(where,"flash currently supported for aura regression")
-        kwargs["flash"]=boolean(fields["flash"],where)
+    if "flash" in fields or keyword_flash:
+        if ("aura" not in fields and kind != "CREATURE") or token:
+            fail(where,"flash requires a nontoken creature or supported aura")
+        kwargs["flash"]=boolean(fields.get("flash",True),where)
     if "cast_zones" in fields:
         zones=unique_strings(fields["cast_zones"],where+".cast_zones",normalize=str.upper)
         if not zones or "HAND" not in zones or not set(zones)<= {"HAND","EXILE","GRAVEYARD"} or token:

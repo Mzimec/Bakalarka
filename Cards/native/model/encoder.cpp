@@ -193,6 +193,14 @@ PooledEncoder::PooledEncoder(const PriorityPosition& p, int actor, const SearchK
                 stats[summoning_sick] = !(keywords & haste)
                     && f[p.layout.controlled + card] >= std::max(0, f[turn] - (f[active] != controller));
                 stats[triggers] += grants[card];
+                if (p.layout.keyword_trigger_storage) {
+                    for (const auto& entry : cards::keyword_triggers) {
+                        const int printed = (p.definition(card).keywords & entry.keyword) != 0;
+                        const int live = (keywords & entry.keyword) ? p.keyword_instances(card, entry.keyword) : 0;
+                        stats[triggers] += live - printed;
+                        stats[unknown_keywords] += (live != 0) - printed;
+                    }
+                }
                 if (restricted[card]) stats[first_keyword + 12] = stats[first_keyword + 13] = 1;
             }
         } else if (kind == static_cast<int>(CardKind::nightmare)) {

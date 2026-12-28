@@ -15,6 +15,7 @@ from collections import defaultdict
 
 from build_catalogs import NEURAL_SUBTYPE_COLUMNS, array_body, names, feature_width_contract
 from .ir import Event, Op, Command
+from .keywords import projected_card, TRIGGERED_KEYWORDS
 from .lower import mana_forms, COLORS, needs_choice_template
 from .vocabulary import CardType, ZoneType, ManaType
 from .semantic_rows import WIDTH, DEPTH, POSITION, KINDS, KEYWORDS, printed_facts, rows
@@ -169,16 +170,17 @@ def tail_for(pool, bundle, head):
 
 
 def classify(card):
+    card = projected_card(card)
     from .lower import NATIVE_EXTENSION_OPS
     programs=[p for p in (card.program,*(a.program for a in card.activations),
                            *(t.program for t in card.triggers),*(m.program for m in card.modes)) if p]
-    if (card.token or card.basic_land or card.aura or card.flash or card.payment_options or card.gain_replacement_bonus
+    if (card.token or card.basic_land or card.aura or (card.flash and card.kind is not CardType.CREATURE) or card.payment_options or card.gain_replacement_bonus
         or card.requires_attacker or card.own_flying_discount or card.discard_cost
         or any(m.characteristic_defining or m.per_basic_land for m in card.continuous)
         or any(a.payment_options or a.active_zones!=(ZoneType.BATTLEFIELD,) for a in card.activations)
         or any(t.maximum_event_power!=-1 or t.required_event_keywords or t.allow_own_entry
                or t.own_creature_minimum_power or t.requires_opponent_life_loss or t.optional or t.binding.name!="NONE"
-               or t.event in (Event.NONCREATURE_CAST,Event.DAMAGED_CREATURE_DIES,Event.COMBAT_DAMAGE_PLAYER)
+               or t.event in (Event.DAMAGED_CREATURE_DIES,Event.COMBAT_DAMAGE_PLAYER)
                or any(c.op in (Op.SCRY,Op.DESTROY_GROUP) for c in t.program.commands) for t in card.triggers)
         or any(p.blocking_or_blocked or p.second_target or any(c.op in NATIVE_EXTENSION_OPS
                   or (c.op is Op.DRAW and p.target is not None and p.target.name=="PLAYER")
@@ -195,7 +197,7 @@ def classify(card):
     if family:
         return family
     # Keep exact old witnesses for the two original intrinsic profiles.
-    if (card.activations or card.continuous or card.triggers) and not (not card.activations and not card.continuous and len(card.triggers)==1 and card.triggers[0].event is Event.SELF_ENTERS
+    if (card.activations or card.continuous or card.triggers or card.flash) and not (not card.flash and not card.activations and not card.continuous and len(card.triggers)==1 and card.triggers[0].event is Event.SELF_ENTERS
             and card.triggers[0].program.target is None and card.triggers[0].program.commands in
             ((Command(Op.DRAW,amount=1),),(Command(Op.GAIN_LIFE,amount=4),))):
         from .program_projection import classify_triggers
@@ -242,6 +244,8 @@ class NeuralCompiler:
         self.ids = {label: i for i,label in enumerate(names(self.encoder),1)}
         self.rows = defaultdict(list)
         self.pool = SparsePool(self.entity)
+        existing = re.search(r'(?m)^#define CARDS_PROWESS_STACK_BUNDLE (\d+)$', self.entity)
+        self.prowess_stack = int(existing[1]) if existing else None
         self.ability_pool = SparsePool(self.ability,'ability_semantic_')
         self.members = flat(self.ability,'ability_group_members')
         self.member_start = len(self.members)
@@ -328,6 +332,11 @@ class NeuralCompiler:
 
     def add(self, card):
         witness, form = classify(card)
+        card = projected_card(card)
+        if 'prowess' in card.keywords:
+            from .program_projection import trigger_trees, bundle
+            _, commands = trigger_trees(TRIGGERED_KEYWORDS['prowess']('intrinsic'))
+            self.prowess_stack = bundle(self.pool, commands)
         if witness == 'composed_permanent':
             from .program_projection import append_triggers
             return append_triggers(self,card,form)
@@ -385,6 +394,12 @@ class NeuralCompiler:
             self.entity = append(self.entity,key,['    '+cpp(row)+',' for row in self.rows[key]])
         self.entity = PRINTED.sub(lambda match: match.group(0)[:match.start(1)-match.start()] + cpp(self.printed)+';',self.entity)
         self.entity = self.pool.export(self.entity)
+        if self.prowess_stack is not None:
+            marker = f'#define CARDS_PROWESS_STACK_BUNDLE {self.prowess_stack}'
+            existing = re.search(r'(?m)^#define CARDS_PROWESS_STACK_BUNDLE (\d+)$', self.entity)
+            if existing and existing[0] != marker:
+                raise ValueError("installed keyword stack recipe changed")
+            if not existing: self.entity += '\n' + marker + '\n'
         self.ability = append(self.ability,'ability_groups',[f'    {cpp(row)}, // {label}' for row,label in zip(self.rows['ability_groups'],labels)])
         members = self.members[self.member_start:]
         self.ability = append(self.ability,'ability_group_members',

@@ -52,9 +52,9 @@ struct TargetSpec {
 enum Keyword : std::uint16_t {
     flying = 1, reach = 2, vigilance = 4, haste = 8, first_strike = 16, double_strike = 32, deathtouch = 64,
     trample = 128, lifelink = 256, defender = 512, unblockable = 1024, indestructible = 2048, hexproof = 4096, cant_block = 8192,
-    forced_block = 16384
+    forced_block = 16384, prowess = 32768
 };
-inline constexpr std::uint16_t all_keywords = (forced_block << 1) - 1;
+inline constexpr std::uint16_t all_keywords = (static_cast<unsigned>(prowess) << 1) - 1;
 enum class Event : std::uint8_t {
     self_enters, other_creature_enters, life_gained, becomes_blocked, attacks, own_creature_attacks,
     self_dies, opposing_creature_dies, upkeep, end_step, noncreature_cast, own_attack_group, any_creature_attacks,
@@ -368,6 +368,40 @@ inline constexpr std::array granted_triggers{
     Trigger{Event::opposing_creature_dies, {Op::plus_counter, 1}},
 };
 inline constexpr int first_granted_ability = 8;
+
+// Intrinsic triggered keywords share the ordinary Trigger interpreter, but
+// have a separate stable ability index from printed and aura-granted rules.
+// Never renumber these indices: stack and pending snapshots store them.
+struct KeywordTrigger {
+    Keyword keyword;
+    Trigger trigger;
+};
+inline constexpr int first_keyword_ability = 24;
+inline constexpr std::array keyword_triggers{
+    KeywordTrigger{prowess, {Event::noncreature_cast,
+        {.op = Op::modify_self, .amount = 1, .toughness_delta = 1}}},
+};
+static_assert(first_granted_ability + 2 * granted_triggers.size() <= first_keyword_ability);
+static_assert(first_keyword_ability + keyword_triggers.size() <= 32);
+constexpr const KeywordTrigger* keyword_ability(int index) noexcept {
+    const int offset = index - first_keyword_ability;
+    return offset >= 0 && offset < static_cast<int>(keyword_triggers.size())
+        ? &keyword_triggers[offset] : nullptr;
+}
+inline constexpr unsigned triggered_keyword_mask = [] {
+    unsigned result = 0;
+    for (const auto& entry : keyword_triggers) result |= entry.keyword;
+    return result;
+}();
+constexpr bool grants_triggered_keyword(const Command& command) noexcept {
+    if (command.granted_keywords & triggered_keyword_mask) return true;
+    if (command.layers) {
+        for (const auto& change : command.layers->changes) {
+            if (change.layer == CharacteristicLayer::keyword && (change.grant & triggered_keyword_mask)) return true;
+        }
+    }
+    return false;
+}
 
 constexpr const Trigger* granted_ability(int index) noexcept {
     const int offset = index - first_granted_ability;

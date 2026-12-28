@@ -221,3 +221,56 @@ screening, staging and testing the new definitions. For future mechanics,
 prefer composing the existing operations and selectors; add an operation,
 neural projection and behavioral test only where the existing primitives
 cannot express the desired behavior.
+
+## C40A: triggered keywords and Flash
+
+A schema-9 creature may declare `"keywords":["prowess"]` or
+`"keywords":["flash","prowess"]`, with no duplicated trigger definition.
+The immutable native keyword registry maps Prowess to the already-existing
+noncreature-cast event and self-stat modification. Flash uses the existing
+instant-speed casting flag; it is not a new game event or an activation.
+The registry reserves a separate range of trigger IDs (24–31); the existing
+printed and aura-granted trigger IDs are unchanged.
+
+Prowess instances are evaluated on each relevant cast, using the existing
+ordered characteristic layers. For example, a layer program with
+`{"layer":"KEYWORD","grant":["prowess"]}` grants an instance, and
+`{"layer":"KEYWORD","remove":["prowess"]}` removes all earlier instances.
+Two independent grants trigger twice; a grant after suppression is a fresh
+ability. Triggers already captured by the event resolve independently of
+subsequent suppression or keyword removal, and source revision prevents
+buffing a new zone incarnation. The current schema intentionally rejects
+ordinary direct `GRANT_KEYWORD` commands for Prowess (the bitset alone would
+collapse multiple instances); author a keyword-layer program instead.
+Keyword-layer spells are currently rules-only until their neural projection
+is supported. Prowess tokens require supported token catalog entries.
+
+Neural generation projects the native intrinsic ability into the same
+printed semantic, ability and stack bundles as other trigger programs;
+it does not duplicate that ability in runtime rules. The noncreature-cast
+predicate and keyword names absent from the frozen vocabulary retain
+explicit unknown-category markers; live aggregate trigger/unknown-keyword
+counts reflect grants and removal. Trigger tactical prerequisites remain
+unknown rather than guessed. The Flash spell reuses the creature cast
+recipe and marks instant-speed availability using the existing semantic
+timing field; its printed keyword is an explicit unknown category. The
+existing generic creature cast projection does not always distinguish the
+timing restriction, so the model need not distinguish Flash by that field
+alone. This does not add neural columns, change model dimensions, modify old IDs or
+change the public PositionImage ABI. A model trained before this milestone
+may not have learned the new mechanics.
+
+The full validation wrapper now includes the keyword probe: actor-relative
+cast events, flash legality, independent triggered ability resolution,
+duplicate grants, suppression and regrant, snapshot round-trip, source
+revision, countered spells, cleanup and undo. The original C39 audit remains
+the first compatibility gate.
+
+Mobilize intentionally remains blocked: correctly creating attacking tokens
+is not sufficient. The next extension needs a journaled delayed-trigger
+record per created batch, retaining member slot revisions, creation
+controller, and a one-shot next-end-step schedule even if the source leaves.
+It must place one delayed trigger on the stack, then sacrifice only bound
+members still controlled by its controller, with normal replacement/death
+handling and snapshot/replay support. Do not emulate this using a general
+end-step trigger on the source or a per-token global sacrifice flag.

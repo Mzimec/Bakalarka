@@ -1,5 +1,5 @@
 # Run from the main checkout. Never changes the live generated directory.
-param([string]$RunName = ("c39-" + (Get-Date -Format "yyyyMMdd-HHmmss")))
+param([string]$RunName = ("c40a-" + (Get-Date -Format "yyyyMMdd-HHmmss")))
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path "Cards/tools/stage_native_catalog.py")) {
     throw "Run from the root of the native main checkout."
@@ -65,6 +65,7 @@ try {
     Copy-Item (Join-Path $Stage 'generated/*.inc') (Join-Path $Scratch 'generated') -Force
     Copy-Item Cards/tools/catalog_compiler/probe/native_mana_probe.cpp (Join-Path $Scratch 'checks/native_mana_probe.cpp')
     Copy-Item Cards/tools/catalog_compiler/probe/native_program_probe.cpp (Join-Path $Scratch 'checks/native_program_probe.cpp')
+    Copy-Item Cards/tools/catalog_compiler/probe/native_keyword_probe.cpp (Join-Path $Scratch 'checks/native_keyword_probe.cpp')
     # Add the regression executable only in the scratch tree. The DLL/API
     # are unmodified; the probe exercises public native actions and undo.
     Add-Content -Encoding ASCII (Join-Path $Scratch 'CMakeLists.txt') @'
@@ -77,6 +78,10 @@ if(BUILD_TESTING)
     target_include_directories(cards_catalog_program_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(cards_catalog_program_probe PRIVATE cards_priority)
     add_test(NAME cards_catalog_program_probe COMMAND cards_catalog_program_probe)
+    add_executable(cards_catalog_keyword_probe checks/native_keyword_probe.cpp)
+    target_include_directories(cards_catalog_keyword_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(cards_catalog_keyword_probe PRIVATE cards_priority)
+    add_test(NAME cards_catalog_keyword_probe COMMAND cards_catalog_keyword_probe)
 endif()
 '@
     $Build = Join-Path $Run 'build'
@@ -85,8 +90,9 @@ endif()
     Run-Step 'ctest' 'ctest' @('--test-dir',$Build,'-C','Release','--output-on-failure')
     Run-Step 'mana-probe' 'ctest' @('--test-dir',$Build,'-C','Release','-R','^cards_catalog_mana_probe$','-V')
     Run-Step 'program-probe' 'ctest' @('--test-dir',$Build,'-C','Release','-R','^cards_catalog_program_probe$','-V')
+    Run-Step 'keyword-probe' 'ctest' @('--test-dir',$Build,'-C','Release','-R','^cards_catalog_keyword_probe$','-V')
     $Results.status = 'passed'
-    $Results.runtime_semantics = 'native_regression_suite_and_mana_and_program_behavior_probes_passed; other_selected_card_behavior_not_individually_validated'
+    $Results.runtime_semantics = 'native_regression_suite_and_mana_program_keyword_behavior_probes_passed; other_selected_card_behavior_not_individually_validated'
     $Results.installation = 'staged_only; review authored definitions before copying all five tables'
     Save-Summary
     Write-Host "Review $Run/summary.json and each selected_definitions.json. No live catalog modified."
