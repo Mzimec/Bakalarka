@@ -1,5 +1,5 @@
 # Run from the main checkout. Never changes the live generated directory.
-param([string]$RunName = ("c40a-" + (Get-Date -Format "yyyyMMdd-HHmmss")))
+param([string]$RunName = ("c41-" + (Get-Date -Format "yyyyMMdd-HHmmss")))
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path "Cards/tools/stage_native_catalog.py")) {
     throw "Run from the root of the native main checkout."
@@ -42,6 +42,17 @@ try {
     $Legacy = Join-Path $Run 'legacy'
     Run-Step 'legacy-roundtrip' 'python' @('-B','Cards/tools/legacy_catalog.py','--definitions','Cards/tools/catalog_batches/legacy.json','--output',$Legacy)
     $Results.legacy = Get-Content (Join-Path $Legacy 'summary.json') -Raw | ConvertFrom-Json
+    Save-Summary
+    $Audit = Join-Path $Run 'all-card-audit'
+    Run-Step 'all-card-audit' 'python' @('-B','Cards/tools/audit_native_catalog.py','--output',$Audit)
+    $AuditSummary = Get-Content (Join-Path $Audit 'summary.json') -Raw | ConvertFrom-Json
+    $Results.corpus_audit = [ordered]@{
+        record_count = $AuditSummary.record_count
+        strict_outcomes = $AuditSummary.strict_outcomes
+        identity_outcomes = $AuditSummary.identity_outcomes
+        summary = 'all-card-audit/summary.json'
+        records = 'all-card-audit/records.json'
+    }
     Save-Summary
     $Definitions = @()
     foreach ($Set in @('fdn','blb','tdm')) {

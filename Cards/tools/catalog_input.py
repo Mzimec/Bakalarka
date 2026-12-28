@@ -556,8 +556,8 @@ def _decode_command(raw: Any, where: str, target: str | None, rules, *, enums=No
     return rules.Command(rules.Op[op])
 
 
-def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=False, allow_source_amount=False,
-                   version=1, trigger_event=None, enums=None):
+def normalize_program(raw, version):
+    """Canonicalize target syntax without changing the declared predicate."""
     if version >= 9 and isinstance(raw,dict):
         raw=dict(raw)
         filter=raw.get("target_filter")
@@ -573,6 +573,12 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
                     consumed_kind = True
             if filter or not consumed_kind: raw["target_filter"]=filter
             else: raw.pop("target_filter",None)
+    return raw
+
+
+def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=False, allow_source_amount=False,
+                   version=1, trigger_event=None, enums=None):
+    raw = normalize_program(raw, version)
     fields = obj(raw, where, required=("commands",), optional=("target", "description")
                  + (("target_relation",) if version >= 7 else ())
                  + (("target_filter","blocking_or_blocked","second_target","target_range","target_maximum_is_x") if version >= 9 else ()))
@@ -713,6 +719,27 @@ def decode_entry_tapped(fields, where):
     return tapped
 
 
+def accepted_trigger_events(version):
+    events = (DEATH_TRIGGER_EVENTS if version >= 6 else TOKEN_TRIGGER_EVENTS if version >= 5 else
+              EXTENDED_TRIGGER_EVENTS if version >= 4 else BASE_TRIGGER_EVENTS)
+    return (*events, "NONCREATURE_CAST", "DAMAGED_CREATURE_DIES", "COMBAT_DAMAGE_PLAYER") if version >= 9 else events
+
+
+def trigger_fields(raw, where, version, *, land=False):
+    return obj(raw, where, required=("event", "program"),
+               optional=("maximum_event_power","required_event_keywords","allow_own_entry",
+                         "own_creature_minimum_power","requires_opponent_life_loss","optional","binding")
+                        if version >= 9 and not land else ())
+
+
+def normalize_trigger_event(event, version):
+    if version >= 9:
+        return {"SELF_ATTACKS":"ATTACKS","CONTROLLER_GAINS_LIFE":"LIFE_GAINED",
+                "CONTROLLER_OTHER_CREATURE_ENTERS":"OTHER_CREATURE_ENTERS",
+                "CONTROLLER_UPKEEP":"UPKEEP","CONTROLLER_END_STEP":"END_STEP"}.get(event,event)
+    return event
+
+
 def decode_card(raw: Any, where: str, rules, enums, *, version=1):
     # Explicit lands use independent tap-for-mana abilities; Gate is a literal subtype.
     if version >= 9 and isinstance(raw,dict) and raw.get("kind")=="LAND" and "basic_land" in raw:
@@ -749,7 +776,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
             fail(where, "at most four land triggers")
         for index, raw_trigger in enumerate(rows):
             location = f"{where}.triggers[{index}]"
-            row = obj(raw_trigger, location, required=("event", "program"))
+            row = trigger_fields(raw_trigger, location, version, land=True)
             if row["event"] != "SELF_ENTERS":
                 fail(location, "only SELF_ENTERS land triggers supported")
             program = decode_program(row["program"], location + ".program", f"{key}_trigger_{index}", rules,
@@ -934,20 +961,13 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                 **({"sacrifice_kind": sacrifice_kind} if sacrifice_kind is not None else {}),
             ),)
         if triggers:
-            accepted = (DEATH_TRIGGER_EVENTS if version >= 6 else TOKEN_TRIGGER_EVENTS if version >= 5 else
-                        EXTENDED_TRIGGER_EVENTS if version >= 4 else BASE_TRIGGER_EVENTS)
-            if version>=9:accepted=(*accepted,"NONCREATURE_CAST","DAMAGED_CREATURE_DIES","COMBAT_DAMAGE_PLAYER")
+            accepted = accepted_trigger_events(version)
             lowered = []
             for index, raw_trigger in enumerate(triggers):
                 location = f"{where}.triggers[{index}]"
-                row = obj(raw_trigger, location, required=("event", "program"),
-                          optional=("maximum_event_power","required_event_keywords","allow_own_entry",
-                                    "own_creature_minimum_power","requires_opponent_life_loss","optional","binding") if version>=9 else ())
+                row = trigger_fields(raw_trigger, location, version)
                 event = string(row["event"], location + ".event").upper()
-                if version >= 9:
-                    event = {"SELF_ATTACKS":"ATTACKS","CONTROLLER_GAINS_LIFE":"LIFE_GAINED",
-                             "CONTROLLER_OTHER_CREATURE_ENTERS":"OTHER_CREATURE_ENTERS",
-                             "CONTROLLER_UPKEEP":"UPKEEP","CONTROLLER_END_STEP":"END_STEP"}.get(event,event)
+                event = normalize_trigger_event(event, version)
                 if event not in accepted:
                     fail(location + ".event", "unsupported trigger event")
                 if kind != "CREATURE" and event in ("SELF_DIES", "ATTACKS", "BECOMES_BLOCKED"):

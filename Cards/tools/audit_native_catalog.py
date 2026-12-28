@@ -1,0 +1,331 @@
+"""Lossless corpus diagnostics. A successful fragment probe is NOT card acceptance.
+
+Run the real decoder and lowerer on every authored row, then probe independent
+programs and commands even when the enclosing card fails at its first field.
+Never emits executable definitions or edits a source. Strict staging remains
+the only admission gate.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from catalog_compiler import ir
+from catalog_compiler.lower import compile_card
+from catalog_compiler.neural_tables import classify
+from catalog_compiler.vocabulary import native_enums
+from catalog_input import (SCHEMA_VERSION, decode_card, decode_command,
+                           decode_program, decode_static, decode_mana_abilities,
+                           normalize_program, normalize_trigger_event,
+                           reject_duplicate_keys, mana, decode_predicate,
+                           trigger_fields, accepted_trigger_events)
+from stage_native_catalog import fresh, normalize_reviewable, publish, encode_json
+from build_catalogs import read_catalogs
+from catalog_manifest import identity_rows
+
+
+TOOLS = Path(__file__).resolve().parent
+DEFAULT_SETS = {s: TOOLS / 'catalog_batches' / 'set_catalogs' / (s + '.json')
+                for s in ('fdn', 'blb', 'tdm')}
+EXPECTED_ERRORS = (ValueError, KeyError, TypeError)
+ROLE_SECTIONS = {'triggers': 'trigger', 'activations': 'activation',
+                 'activated': 'activation', 'modes': 'mode'}
+
+
+def path_text(path):
+    return ''.join(f'[{p}]' if isinstance(p, int) else '.' + p for p in path)
+
+
+def walk(value, path=(), parents=()):
+    """Preserve paths and context even in unknown sections."""
+    yield value, path, parents
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield from walk(child, (*path, key), (*parents, value))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from walk(child, (*path, index), (*parents, value))
+
+
+def name(value, fallback='<invalid>'):
+    return value.upper() if isinstance(value, str) and value else fallback
+
+
+def role_at(path, parents, kind, version):
+    # Only use a known enclosing role, never assume a nested delayed or
+    # replacement program is an ordinary spell. A nested copied/created
+    # program has no proven inherited role.
+    if path == ('program',):
+        return ('spell', None) if kind in ('INSTANT', 'SORCERY') else (None, None)
+    if len(path) >= 3 and path[-1] == 'program' and isinstance(path[-2], int):
+        role = ROLE_SECTIONS.get(path[-3])
+        if role:
+            event = None
+            if role == 'trigger':
+                event = normalize_trigger_event(name(parents[-1].get('event')), version)
+            return role, event
+    return None, None
+
+
+def reason(error, where):
+    # Strip only the exact leading source location. Keep nested suffixes
+    # separately in the detailed result and retain the actual error message.
+    text = str(error)
+    if text.startswith(where):
+        _, sep, message = text.partition(': ')
+        if sep:
+            return message
+    return text
+
+
+def run_check(check, family, where, call):
+    result = {'check': check, 'family': family, 'path': where}
+    try:
+        call()
+        result['status'] = 'passed'
+    except EXPECTED_ERRORS as error:
+        result.update(status='blocked', reason=reason(error, where), diagnostic=str(error))
+    return result
+
+
+def event_check(event, *, version, kind):
+    if not isinstance(event, str):
+        raise ValueError('expected a trigger event string')
+    # Land decoder currently requires the exact literal. Permanent aliases
+    # match catalog_input.decode_card.
+    if kind == 'LAND':
+        if event != 'SELF_ENTERS':
+            raise ValueError('only SELF_ENTERS land triggers supported')
+        return
+    event = normalize_trigger_event(event.upper(), version)
+    if event not in accepted_trigger_events(version):
+        raise ValueError('unsupported trigger event')
+    if kind != 'CREATURE' and event in ('SELF_DIES','ATTACKS','BECOMES_BLOCKED'):
+        raise ValueError('creature-only event on a noncreature permanent')
+
+
+def inspect_row(original, index, set_name, version, enums):
+    where = f'{set_name}:cards[{index}]'
+    result = {'set': set_name, 'index': index, 'checks': [], 'features': {}}
+    checks = result['checks']
+    if not isinstance(original, dict):
+        result.update(strict_stage='decode_blocked', first_error='expected an object')
+        return result
+    result.update(id=original.get('id'), name=original.get('name'),
+                  kind=original.get('kind'))
+    raw_kind = name(original.get('kind'))
+    context = {'version': version, 'enums': enums}
+    card = original
+    try:
+        card, changes = normalize_reviewable(original, where)
+        result['normalizations'] = changes
+        decoded = decode_card(card, where, ir, enums, version=version)
+    except EXPECTED_ERRORS as error:
+        result.update(strict_stage='decode_blocked', first_error=reason(error, where),
+                      strict_diagnostic=str(error))
+    else:
+        try:
+            compile_card(decoded)
+        except EXPECTED_ERRORS as error:
+            result.update(strict_stage='rules_blocked', first_error=reason(error, where),
+                          strict_diagnostic=str(error))
+        else:
+            try:
+                classify(decoded)
+            except EXPECTED_ERRORS as error:
+                result.update(strict_stage='neural_classification_blocked',
+                              first_error=reason(error, where), strict_diagnostic=str(error))
+            else:
+                result['strict_stage'] = 'classification_passed'
+
+    # Inventory the ORIGINAL authored tree, not the normalized copy.
+    # No field can disappear merely because a surrounding definition failed.
+    features = defaultdict(set)
+    features['card_kind'].add(raw_kind)
+    features['top_level_field'].update(original)
+    for value, path, parents in walk(original):
+        if not isinstance(value, dict):
+            continue
+        if 'event' in value:
+            features['event'].add(name(value['event']))
+        if 'op' in value:
+            features['all_op_symbols'].add(name(value['op']))
+        if 'token' in value and isinstance(value['token'], str):
+            features['token_reference'].add(value['token'])
+        for key in ('keywords', 'grant_keywords', 'supertypes'):
+            if isinstance(value.get(key), list):
+                features[key].update(name(item) for item in value[key])
+        if 'commands' in value and isinstance(value['commands'], list):
+            features['command_op'].update(name(c.get('op')) if isinstance(c, dict)
+                                          else '<invalid>' for c in value['commands'])
+    result['features'] = {key: sorted(values) for key, values in sorted(features.items())}
+
+    # Probe every program and command in the normalized tree, even when the
+    # program shell is invalid. No stub cards are generated and no effects are
+    # silently dropped. Isolated checks intentionally cannot establish runtime
+    # role semantics or whole-card compatibility.
+    for value, path, parents in walk(card):
+        location = where + path_text(path)
+        if path and path[-1] == 'program':
+            role, event = role_at(path, parents, raw_kind, version)
+            if role is not None:
+                checks.append(run_check('program', role, location, lambda:
+                    decode_program(value, location, 'audit_probe', ir, role=role,
+                        trigger_event=event, allow_x=version >= 2 and role == 'spell',
+                        allow_source_amount=version >= 3 and event == 'SELF_DIES', **context)))
+            else:
+                checks.append(dict(check='program', family='unclassified_role',
+                    path=location, status='not_probed', reason='no recognized program context'))
+        if isinstance(value, dict) and 'commands' in value:
+            normalized = normalize_program(value, version)
+            target = normalized.get('target')
+            target = name(target) if target is not None else None
+            role, event = role_at(path, parents, raw_kind, version)
+            commands = value['commands']
+            if not isinstance(commands, list):
+                checks.append(dict(check='command_list', family='invalid', path=location+'.commands',
+                    status='blocked', reason='expected an array'))
+            else:
+                for ci, command in enumerate(commands):
+                    command_location = location + f'.commands[{ci}]'
+                    op = name(command.get('op')) if isinstance(command, dict) else '<invalid>'
+                    check = run_check('command', op, command_location, lambda:
+                        decode_command(command, command_location, target, ir,
+                            allow_x=version >= 2 and role == 'spell',
+                            allow_source_amount=version >= 3 and event == 'SELF_DIES', **context))
+                    check.update(context=role or 'isolated_unclassified', target=target)
+                    checks.append(check)
+        if len(path) == 2 and path[0] == 'triggers' and isinstance(path[1], int):
+            checks.append(run_check('trigger_header', 'fields', location, lambda:
+                trigger_fields(value, location, version, land=raw_kind=='LAND')))
+            if isinstance(value, dict):
+                event = value.get('event')
+                checks.append(run_check('trigger_event', name(event), location+'.event', lambda:
+                    event_check(event, version=version, kind=raw_kind)))
+        if path and path[-1] == 'condition':
+            op = name(value.get('op')) if isinstance(value, dict) else '<invalid>'
+            checks.append(run_check('predicate', op, location, lambda:
+                decode_predicate(value, location, ir)))
+        if len(path) == 2 and path[0] == 'continuous' and isinstance(path[1], int):
+            checks.append(run_check('continuous', 'static_modifier', location, lambda:
+                decode_static(value, location, raw_kind, ir, enums, version)))
+        if len(path) == 2 and path[0] == 'mana_abilities' and isinstance(path[1], int):
+            checks.append(run_check('mana_ability', 'production', location, lambda:
+                decode_mana_abilities([value], location, ir, enums)))
+        if path == ('mana',) and raw_kind != 'LAND':
+            checks.append(run_check('mana', 'cast_cost', location, lambda:
+                mana(value, location, allow_x=version >= 2 and raw_kind in ('INSTANT','SORCERY'))))
+    return result
+
+
+def summarize(records):
+    strict = Counter(r['strict_stage'] for r in records)
+    issues, families, inventory = {}, {}, Counter()
+    checks = Counter()
+    for r in records:
+        identity = (r['set'], r['index'])
+        for kind, values in r['features'].items():
+            for value in values:
+                inventory[kind, value] += 1
+        items = list(r['checks'])
+        if r['strict_stage'] != 'classification_passed':
+            items.append({'check':'strict_card', 'family':r['strict_stage'],
+                          'status':'blocked', 'reason':r['first_error']})
+        for check in items:
+            checks[check['check'], check['status']] += 1
+            family = families.setdefault((check['check'], check['family']),
+                {'counts': Counter(), 'records': set(), 'blocked': set()})
+            family['counts'][check['status']] += 1
+            family['records'].add(identity)
+            if check['status'] == 'blocked':
+                family['blocked'].add(identity)
+                issue = issues.setdefault((check['check'], check['family'], check['reason']),
+                                          {'occurrences': 0, 'records': set()})
+                issue['occurrences'] += 1
+                issue['records'].add(identity)
+    return {
+        'strict_outcomes': dict(strict),
+        'component_checks': [{'check':k[0], 'status':k[1], 'count':n} for k,n in sorted(checks.items())],
+        'backlog_families': [
+            {'check':k[0], 'family':k[1], 'counts':dict(v['counts']),
+             'records_seen':len(v['records']), 'records_blocked':len(v['blocked'])}
+            for k,v in sorted(families.items(),key=lambda kv:(-len(kv[1]['blocked']),kv[0]))],
+        'blocker_details': [
+            {'check':k[0], 'family':k[1], 'reason':k[2],
+             'occurrences':v['occurrences'], 'records_affected':len(v['records'])}
+            for k,v in sorted(issues.items(), key=lambda kv:(-len(kv[1]['records']),kv[0]))],
+        'feature_inventory': [{'kind':k[0], 'value':k[1], 'records':n}
+                              for k,n in sorted(inventory.items(),key=lambda kv:(kv[0][0],-kv[1],kv[0][1]))],
+    }
+
+
+def audit(native, sets, output):
+    native, output = fresh(native, output)
+    enums = native_enums(native)
+    records, sources = [], {}
+    existing = identity_rows(native, read_catalogs(native/'generated'))
+    installed_ids = {row['id']: row['name'].casefold() for row in existing}
+    installed_labels = set(installed_ids.values())
+    for set_name, filename in sets.items():
+        filename = Path(filename)
+        content = filename.read_bytes()
+        batch = json.loads(content.decode('utf-8-sig'), object_pairs_hook=reject_duplicate_keys)
+        if (not isinstance(batch, dict) or set(batch)-{'schema_version','cards','batch'}
+            or type(batch.get('schema_version')) is not int
+            or not 1<=batch['schema_version']<=SCHEMA_VERSION or not isinstance(batch.get('cards'),list)):
+            raise ValueError(f'{filename}: invalid authored set batch')
+        rows = [inspect_row(row,i,set_name,batch['schema_version'],enums) for i,row in enumerate(batch['cards'])]
+        repeated_ids = Counter(r['id'] for r in rows if isinstance(r.get('id'),str))
+        repeated_names = Counter(r['name'].casefold() for r in rows if isinstance(r.get('name'),str))
+        for row in rows:
+            key, label = row.get('id'), row.get('name')
+            if not isinstance(key,str) or not isinstance(label,str):
+                status = 'invalid_identity'
+            elif key in installed_ids and installed_ids[key] == label.casefold():
+                status = 'matches_installed_identity'
+            elif key in installed_ids or label.casefold() in installed_labels or key == 'count':
+                status = 'reserved_or_identity_collision'
+            elif repeated_ids[key] > 1 or repeated_names[label.casefold()] > 1:
+                status = 'same_set_duplicate'
+            else:
+                status = 'uninstalled_identity'
+            row['identity_status'] = status
+        records.extend(rows)
+        sources[set_name] = {'source':str(filename), 'sha256':sha256(content).hexdigest(),
+                             'records':len(rows), 'strict_outcomes':dict(Counter(r['strict_stage'] for r in rows))}
+        if filename.read_bytes()!=content:
+            raise ValueError(f'{filename}: source changed during audit')
+    report = {'status':'passed', 'mode':'all_card_diagnostics', 'record_count':len(records),
+              'source_sets':sources, 'identity_outcomes':dict(Counter(r['identity_status'] for r in records)),
+              **summarize(records),
+              'meaning':'Fragment checks are independent diagnostics, not acceptance. Strict classification is not full neural generation, identity admission, runtime behavior or official mechanics validation.',
+              'source_changed':False, 'runtime_semantics':'not_validated', 'installable':False}
+    publish(output, {'summary.json':encode_json(report), 'records.json':encode_json(records)})
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--native', type=Path, default=TOOLS.parent/'native')
+    parser.add_argument('--set', action='append', metavar='SET=PATH',
+                        help='Repeat for explicit set inputs; default: fdn, blb, tdm')
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    sets = {}
+    try:
+        for item in args.set or ():
+            label, sep, path = item.partition('=')
+            if not sep or not label or not path or label in sets:
+                raise ValueError('each --set must be a unique SET=PATH')
+            sets[label] = Path(path)
+        result = audit(args.native, sets or DEFAULT_SETS, args.output)
+    except (OSError,ValueError,TypeError,KeyError) as error:
+        parser.exit(1,f'Catalog audit error: {error}\n')
+    print(f"{result['record_count']} records inspected; {args.output/'summary.json'}")
+
+
+if __name__ == '__main__':
+    main()

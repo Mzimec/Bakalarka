@@ -274,3 +274,47 @@ It must place one delayed trigger on the stack, then sacrifice only bound
 members still controlled by its controller, with normal replacement/death
 handling and snapshot/replay support. Do not emulate this using a general
 end-step trigger on the source or a per-token global sacrifice flag.
+
+
+## C41: complete corpus decoder diagnostics
+
+Run a read-only audit with no C++ build or legacy checkout:
+
+```powershell
+$Run = "Cards/artifacts/c41-audit-$(Get-Date -Format yyyyMMdd-HHmmss)"
+python -B Cards/tools/audit_native_catalog.py --output $Run
+```
+
+By default the command reads FDN, BLB and TDM; supply repeated
+`--set LABEL=PATH` arguments to inspect other authored sets. The audit
+runs the same strict decoder, native rules lowerer and neural recipe
+classifier independently on every row (including installed identities,
+duplicates and auxiliary definitions). Every row remains in `records.json`.
+No source is rewritten; a successful audit does not mean every card passed.
+
+A second pass inventories the original tree and calls the existing program,
+command, static modifier, predicate, trigger header/event and mana decoders
+independently in their available context. Thus a rejected top-level
+supertype or unsupported trigger event does not hide all of its sibling
+programs and commands. An unclassified program context is explicitly
+recorded; its commands are isolated syntax/operand probes, not gameplay
+validation. A passed command is not evidence that the encompassing program
+has a valid target, role, cost, event or binding. All issue-family counts
+distinguish occurrences from affected **set records**, not unique cards;
+cross-set reprints intentionally remain separate.
+
+`summary.json` contains strict outcomes, identities, component counts,
+ranked blocker families, detailed first-error groups and raw feature
+inventory. `records.json` retains source set, row index, exact diagnostics,
+all observed features and independent probe results for each row.
+These are planning artifacts, never executable definitions or installation
+lists. The normal screen/merge/stage pipeline retains all admission and
+identity/feature-ABI checks. The full validation wrapper now records the
+corpus audit in the same run directory before staging and native tests.
+
+Use the report to choose shared extensions rather than patching individual
+card names. It is not a rules oracle, a substitute for behavioral tests,
+nor an assertion that all blocked operations require new runtime code.
+Some are syntax variants, operand/target restrictions or unsupported
+combinations of already-existing primitives. Unknown semantics are never
+removed to force a card into the playable catalog.
