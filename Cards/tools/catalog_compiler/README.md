@@ -169,3 +169,55 @@ For the three authored sets the validation script continues to combine
 reprints, stage all five tables and build/test a scratch native engine.
 It now also checks compound target/controller spell resolution and compound
 entry trigger resolution through priority actions, including hash and undo.
+
+## C39: the original 113 cards as schema-9 definitions
+
+`Cards/tools/catalog_batches/legacy.json` contains the first 113 installed
+identities in their existing one-based native order, including three token
+definitions. These are migrations of the installed engine's rule records,
+not newly researched interpretations of card text. Each definition uses the
+same typed decoder and C++ lowerer as new cards. Native runtime code, rules
+tables, neural tables and feature widths are unchanged.
+
+The legacy batch is a regression fixture and an authoring reference, **not an
+append batch**. Do not feed it to the append stage: its identities are already
+installed and must not be allocated again. The native rule tables remain the
+installed source of truth at this milestone. The decoder now recognizes
+additional existing primitives, including explicit basic lands and tokens,
+event bindings and filters, optional triggers, reusable group/zone
+operations, two-target programs, auras, predicate/layer programs, variable
+target counts and explicit payment alternatives (fixed mana, life or a spell
+effect bonus). Explicit options describe the existing compiled alternatives;
+this does not add a general hybrid/Phyrexian printed-mana parser. New
+primitives without verified neural projections fail closed when staging
+new identities; the original identities retain the already installed
+neural recipes.
+
+Verify the authored JSON (from the main checkout, no Python gameplay
+reference required):
+
+```powershell
+$Run = "Cards/artifacts/c39-legacy-$(Get-Date -Format yyyyMMdd-HHmmss)"
+python -B Cards/tools/legacy_catalog.py --definitions Cards/tools/catalog_batches/legacy.json --output $Run
+if ($LASTEXITCODE -ne 0) { throw "Legacy round-trip failed." }
+Get-Content "$Run/summary.json" -Raw
+```
+
+The audit compiles a C++ snapshot of the installed native definitions, decodes
+the authored JSON, lowers it to separate C++ declarations, compiles those
+declarations and compares serialized native fields recursively for every
+original card. Subtype membership, equivalent maximum-power constraints and
+an unused primary mana color are normalized. Missing/reordered identities,
+unsupported definitions and different rule fields fail validation. It writes
+the native reference snapshot, the verified rows and detailed results to the
+fresh output directory. It does not copy or install any live catalog. Without
+`--definitions`, it derives candidates from the native rules instead. CMake
+and a C++20 compiler are required; GCC/Clang users can choose `--cxx g++`
+to bypass CMake. This establishes rule-record equivalence, not independent
+gameplay or official-rules correctness.
+
+The full validation wrapper now includes the legacy round-trip before
+screening, staging and testing the new definitions. For future mechanics,
+prefer composing the existing operations and selectors; add an operation,
+neural projection and behavioral test only where the existing primitives
+cannot express the desired behavior.

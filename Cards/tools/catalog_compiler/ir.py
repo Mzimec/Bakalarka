@@ -36,6 +36,28 @@ class Op(Enum):
     MODIFY_GROUP = auto()
     DESTROY_GROUP = auto()
     RETURN_TO_HAND = auto()
+    MILL = auto()
+    DRAIN_LIFE = auto()
+    RETURN_LANDS = auto()
+    RETURN_DEAD_SOURCE = auto()
+    RETURN_SELF = auto()
+    FORCE_DISCARD = auto()
+    BOTH_LOSE_LIFE = auto()
+    COUNTER_AND_UNTAP = auto()
+    DAMAGE_BY_LAND_COUNT = auto()
+    FIGHT_TARGET = auto()
+    CREATE_TOKENS_FROM_GRAVEYARD_COUNT = auto()
+    COUNTER_GROUP = auto()
+    TAP_GROUP = auto()
+    MODIFY_TARGET_BY_GRAVEYARD_COUNT = auto()
+    MODIFY_SELF_BY_LAND_COUNT = auto()
+    CREATE_ATTACKING_TOKENS = auto()
+    DAMAGE_EVENT_SUBJECT = auto()
+    MODIFY_EVENT_CREATURE = auto()
+    DAMAGE_GROUP = auto()
+    FORCE_SACRIFICE = auto()
+    CREATURE_DEALS_DAMAGE = auto()
+    TAP_ATTACHED = auto()
 
 
 class TokenKind(Enum):
@@ -59,6 +81,9 @@ class Event(Enum):
     OTHER_OWN_CREATURE_DIES = auto()
     OTHER_CREATURE_DIES = auto()
     OPPOSING_CREATURE_DIES = auto()
+    NONCREATURE_CAST = auto()
+    DAMAGED_CREATURE_DIES = auto()
+    COMBAT_DAMAGE_PLAYER = auto()
 
 
 class Duration(Enum):
@@ -189,6 +214,11 @@ class CreatureGroup:
     maximum_power: int | None = None
     minimum_toughness: int | None = None
     maximum_toughness: int | None = None
+    same_definition: bool = False
+    declared_attackers_only: bool = False
+    skip_next_untap: bool = False
+    bound_player: bool = False
+    unless_controls: CardSubtype | None = None
 
     def __post_init__(self):
         _validate_creature_characteristics(self)
@@ -246,6 +276,8 @@ class StaticModifier:
     subtype: CardSubtype | None = None
     required_keywords: tuple[str, ...] = ()
     generic_discount: int = 0
+    per_basic_land: ManaType | None = None
+    characteristic_defining: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +315,9 @@ class Program:
     target_maximum_is_x: bool = False
     target_relation: RecipientController = RecipientController.ANY
     target_filter: CreatureTargetFilter | None = None
+    blocking_or_blocked: bool = False
+    second_target: Target | None = None
+    second_target_relation: RecipientController = RecipientController.ANY
 
     def __post_init__(self):
         if self.target_filter is not None and (
@@ -306,18 +341,50 @@ class SacrificeKind(Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class PaymentOption:
+    mana: str
+    life: int = 0
+    effect_bonus: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Aura:
+    power: int = 0
+    toughness: int = 0
+    grant_keywords: tuple[str, ...] = ()
+    restrict_combat: bool = False
+    skip_untap: bool = False
+    granted_trigger: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Activation:
     mana: str
     program: Program
     tap: bool = False
     sacrifice_subtype: CardSubtype | None = None
     sacrifice_kind: SacrificeKind | None = None
+    active_zones: tuple[ZoneType, ...] = (ZoneType.BATTLEFIELD,)
+    payment_options: tuple[PaymentOption, ...] = ()
+
+
+class EventBinding(Enum):
+    NONE = auto()
+    PLAYER = auto()
+    CREATURE = auto()
 
 
 @dataclass(frozen=True, slots=True)
 class Trigger:
     event: Event
     program: Program
+    maximum_event_power: int = -1
+    required_event_keywords: tuple[str, ...] = ()
+    allow_own_entry: bool = False
+    own_creature_minimum_power: int = 0
+    requires_opponent_life_loss: bool = False
+    optional: bool = False
+    binding: EventBinding = EventBinding.NONE
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +417,15 @@ class RuleCard:
     continuous: tuple[StaticModifier, ...] = ()
     mana_abilities: tuple[ManaProduction, ...] = ()
     enters_tapped: bool = False
+    basic_land: bool = False
+    token: bool = False
+    payment_options: tuple[PaymentOption, ...] = ()
+    aura: Aura | None = None
+    flash: bool = False
+    gain_replacement_bonus: int = 0
+    requires_attacker: bool = False
+    own_flying_discount: int = 0
+    discard_cost: bool = False
 
     def mode_combinations(self):
         combinations = self.choice.combinations() if self.choice else tuple((i,) for i in range(len(self.modes)))

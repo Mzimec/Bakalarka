@@ -169,6 +169,23 @@ def tail_for(pool, bundle, head):
 
 
 def classify(card):
+    from .lower import NATIVE_EXTENSION_OPS
+    programs=[p for p in (card.program,*(a.program for a in card.activations),
+                           *(t.program for t in card.triggers),*(m.program for m in card.modes)) if p]
+    if (card.token or card.basic_land or card.aura or card.flash or card.payment_options or card.gain_replacement_bonus
+        or card.requires_attacker or card.own_flying_discount or card.discard_cost
+        or any(m.characteristic_defining or m.per_basic_land for m in card.continuous)
+        or any(a.payment_options or a.active_zones!=(ZoneType.BATTLEFIELD,) for a in card.activations)
+        or any(t.maximum_event_power!=-1 or t.required_event_keywords or t.allow_own_entry
+               or t.own_creature_minimum_power or t.requires_opponent_life_loss or t.optional or t.binding.name!="NONE"
+               or t.event in (Event.NONCREATURE_CAST,Event.DAMAGED_CREATURE_DIES,Event.COMBAT_DAMAGE_PLAYER)
+               or any(c.op in (Op.SCRY,Op.DESTROY_GROUP) for c in t.program.commands) for t in card.triggers)
+        or any(p.blocking_or_blocked or p.second_target or any(c.op in NATIVE_EXTENSION_OPS
+                  or (c.op is Op.DRAW and p.target is not None and p.target.name=="PLAYER")
+                  or (c.group and (c.group.same_definition or c.group.declared_attackers_only
+                                  or c.group.skip_next_untap or c.group.bound_player or c.group.unless_controls))
+                  or "unblockable" in c.grant_keywords for c in p.commands) for p in programs)):
+        raise ValueError("native rule supported; neural projection for additional primitive not yet implemented")
     from .program_projection import classify_program
     program = classify_program(card)
     if program:

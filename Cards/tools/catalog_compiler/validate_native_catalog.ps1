@@ -1,5 +1,5 @@
 # Run from the main checkout. Never changes the live generated directory.
-param([string]$RunName = ("c38-" + (Get-Date -Format "yyyyMMdd-HHmmss")))
+param([string]$RunName = ("c39-" + (Get-Date -Format "yyyyMMdd-HHmmss")))
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path "Cards/tools/stage_native_catalog.py")) {
     throw "Run from the root of the native main checkout."
@@ -39,6 +39,10 @@ function Run-Step([string]$Name, [string]$File, [string[]]$Arguments) {
 }
 try {
     Run-Step 'compiler-tests' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_stage_native*.py','-v')
+    $Legacy = Join-Path $Run 'legacy'
+    Run-Step 'legacy-roundtrip' 'python' @('-B','Cards/tools/legacy_catalog.py','--definitions','Cards/tools/catalog_batches/legacy.json','--output',$Legacy)
+    $Results.legacy = Get-Content (Join-Path $Legacy 'summary.json') -Raw | ConvertFrom-Json
+    Save-Summary
     $Definitions = @()
     foreach ($Set in @('fdn','blb','tdm')) {
         $Source = "Cards/tools/catalog_batches/set_catalogs/$Set.json"
