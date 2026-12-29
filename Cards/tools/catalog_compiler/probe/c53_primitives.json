@@ -1,0 +1,13 @@
+{"schema_version":9,"batch":"C53_SYNTHETIC_PROBES_DO_NOT_INSTALL","cards":[
+{"id":"c53_probe_discount","name":"C53 Count Discount","kind":"CREATURE","mana":"{4}{U}","power":2,"toughness":2,"cost_modifiers":[{"stat":"MANA_COST","generic":{"op":"NEGATE","value":{"op":"COUNT","zones":["GRAVEYARD","EXILE"],"owner":"CONTROLLER","filter":{"kinds":["CREATURE"]}}}}]},
+{"id":"c53_probe_power_cost","name":"C53 Power Discount","kind":"CREATURE","mana":"{4}{G}","power":3,"toughness":3,"cost_reductions":[{"generic_discount":{"sum":{"property":"POWER","filter":{"zone":"BATTLEFIELD","controller":"OWN","kind":"CREATURE"}}}}]},
+{"id":"c53_probe_entry","name":"C53 Conditional Counter Entry","kind":"CREATURE","mana":"{1}{R}","power":1,"toughness":1,"replacement_effects":[{"event":"SELF_ENTERS","condition":{"op":"ANY_OPPONENT_LOST_LIFE_THIS_TURN"},"commands":[{"op":"ENTER_WITH_COUNTERS","counter":"+1/+1","amount":2}]}]},
+{"id":"c53_probe_zero","name":"C53 Fixed Counter Entry","kind":"CREATURE","mana":"{G}","power":0,"toughness":0,"entry_modifiers":[{"counters":[{"type":"PLUS_ONE_PLUS_ONE","amount":3}]}]},
+{"id":"c53_probe_land","name":"C53 Conditional Entry Land","kind":"LAND","mana_abilities":[{"color":"BLUE"},{"color":"RED"}],"replacement_effects":[{"event":"SELF_ENTERS","condition":{"op":"NOT_CONTROLLERS_TURN"},"commands":[{"op":"ENTER_TAPPED"}]}]},
+{"id":"c53_probe_color_token","name":"C53 Two Color Token","kind":"CREATURE","mana":"{0}","token":true,"token_colors":["BLUE","RED"],"power":2,"toughness":2},
+{"id":"c53_probe_token_spell","name":"C53 Token Spell","kind":"SORCERY","mana":"{U}","program":{"commands":[{"op":"CREATE_TOKENS","token":"c53_probe_color_token","amount":1}]}},
+{"id":"c53_probe_color_lord","name":"C53 Color Modifier","kind":"CREATURE","mana":"{R}","power":1,"toughness":1,"continuous":[{"recipient":"OTHER_OWN_CREATURES","filter":{"colors":["BLUE"]},"power":1,"toughness":1},{"recipient":"OTHER_OWN_CREATURES","filter":{"colors":["RED"]},"power":1,"toughness":1}]},
+{"id":"c53_probe_trigger","name":"C53 Bound Trigger Sequence","kind":"CREATURE","mana":"{W}","power":2,"toughness":2,"triggers":[{"event":"SELF_ENTERS","program":{"target":"CREATURE","commands":[{"op":"TAP"},{"op":"GAIN_LIFE","recipient":"CONTROLLER","amount":2}]}}]},
+{"id":"c53_probe_token_condition","name":"C53 Token Predicate","kind":"CREATURE","mana":"{G}","power":2,"toughness":2,"continuous":[{"recipient":"SELF","condition":{"op":"CONTROLLER_CONTROLS_TOKEN"},"power":2,"toughness":0}]},
+{"id":"c53_probe_second_spell","name":"C53 Second Spell Observer","kind":"CREATURE","mana":"{U}","power":2,"toughness":2,"triggers":[{"event":"CONTROLLER_CASTS_SECOND_SPELL_THIS_TURN","program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}]}
+]}

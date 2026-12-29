@@ -1,0 +1,9 @@
+{"schema_version":9,"cards":[
+{"id":"c52_probe_hybrid","name":"C52 Hybrid Sequence","kind":"SORCERY","mana":"{W/U}{W/U}","program":{"commands":[{"op":"GAIN_LIFE","amount":2},{"op":"DRAW","amount":1}]}},
+{"id":"c52_probe_draw","name":"C52 Draw Observer","kind":"CREATURE","mana":"{U}","power":2,"toughness":2,"triggers":[{"event":"CARD_DRAWN","filter":{"controller":"OWN","occurrence_this_turn":2},"program":{"commands":[{"op":"GAIN_LIFE","amount":3}]}}]},
+{"id":"c52_probe_draw_two","name":"C52 Draw Twice","kind":"SORCERY","mana":"{0}","program":{"commands":[{"op":"DRAW","amount":2}]}},
+{"id":"c52_probe_activate","name":"C52 Joint Ability","kind":"CREATURE","mana":"{G}","power":2,"toughness":2,"activations":[{"cost":{"mana":"{W/U}","tap":true,"life":1},"timing":"SORCERY","program":{"target":"CREATURE","commands":[{"op":"PLUS_COUNTER","amount":1},{"op":"TAP"},{"op":"GAIN_LIFE","amount":3,"recipient":"CONTROLLER"}]}}]},
+{"id":"c52_probe_exile","name":"C52 Graveyard Ability","kind":"CREATURE","mana":"{B}","power":2,"toughness":2,"activations":[{"active_zones":["GRAVEYARD"],"cost":{"mana":"{0}","exile_self":true},"timing":"SORCERY","program":{"commands":[{"op":"GAIN_LIFE","amount":3}]}}]},
+{"id":"c52_probe_history","name":"C52 History Predicate","kind":"CREATURE","mana":"{W}","power":2,"toughness":2,"continuous":[{"recipient":"SELF","condition":{"op":"CONTROLLER_GAINED_OR_LOST_LIFE_THIS_TURN"},"modifiers":[{"stat":"POWER","amount":2}]}]},
+{"id":"c52_probe_sacrifice","name":"C52 Tap and Sacrifice","kind":"ARTIFACT","mana":"{1}","activations":[{"cost":{"tap":true,"sacrifice":true},"program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}]}
+]}

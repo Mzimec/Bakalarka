@@ -71,12 +71,51 @@ Word PriorityPosition::land_count(Word actor, Color color) const noexcept {
     return count;
 }
 
-/*!
- * @brief Collect continuous stat changes that apply to this card.
- * @param include_cda Include characteristic-defining contributions when requested.
- *
- * Combines applicable attachment and static contributions. The caller can exclude
- * characteristic-defining abilities when evaluating a later layer.
+// Shared recipient selection and source-relative conditions.
+bool PriorityPosition::static_recipient_matches(Word source, Word card, const StaticRule& rule) const noexcept {
+    const auto actor = controller_of(card);
+    const auto who = controller_of(source);
+    const bool eligible = (rule.recipient == StaticRecipient::self && source==card)
+        || (rule.recipient == StaticRecipient::other_own_creatures && who==actor && source!=card)
+        || (rule.recipient == StaticRecipient::own_creatures && who==actor)
+        || (rule.recipient == StaticRecipient::opposing_creatures && who!=actor)
+        || (rule.recipient == StaticRecipient::all_creatures)
+        || (rule.recipient == StaticRecipient::all_other_creatures && source!=card);
+    return eligible && (!rule.any_colors || (definition(card).colors() & rule.any_colors)) && (rule.required_subtype == Subtype::none || definition(card).has_subtype(rule.required_subtype))
+        && (rule.any_subtypes.empty() || std::any_of(rule.any_subtypes.begin(),rule.any_subtypes.end(),
+            [&](Subtype subtype){return definition(card).has_subtype(subtype);}))
+        && (!rule.minimum_life || fields[life+who] >= rule.minimum_life)
+        && predicate(rule.condition,who,no_target,source);
+}
+
+// Only dependency-free grants are authored here. Predicates may read raw
+// source counters/combat state but not derived stats or keywords.
+Word PriorityPosition::static_keywords(Word card) const noexcept {
+    if (!in_zone(card,Zone::battlefield) || !is_creature(card)) return 0;
+    Word result=0;
+    if (!abilities_suppressed(card)) {
+        for (const auto& rule : definition(card).continuous)
+            if (rule.granted_keywords && rule.recipient==StaticRecipient::self && static_recipient_matches(card,card,rule))
+                result |= rule.granted_keywords;
+    }
+    const auto actor=controller_of(card);
+    if (has_shared_modifiers) for (int b=0;b<layout.blocks;++b) {
+        Mask sources=shared_modifiers[b] & mask(layout.zone(Zone::battlefield)+b);
+        if (!has_cross_controller_modifiers) sources &= controller_mask(actor,b);
+        for (;sources;sources&=sources-1) {
+            const auto source=b*block_bits+std::countr_zero(sources);
+            if (abilities_suppressed(source)) continue;
+            for (const auto& rule : definition(source).continuous)
+                if (rule.granted_keywords && rule.recipient!=StaticRecipient::self && static_recipient_matches(source,card,rule))
+                    result |= rule.granted_keywords;
+        }
+    }
+    return result;
+}
+
+/**
+ * Combines static contributions. The caller can exclude characteristic-defining
+ * abilities when evaluating a later layer.
  */
 PriorityPosition::AuraStats PriorityPosition::continuous_stats(Word card, bool include_cda) const noexcept {
     AuraStats total;
@@ -85,7 +124,8 @@ PriorityPosition::AuraStats PriorityPosition::continuous_stats(Word card, bool i
     const Word actor = controller_of(card);
     for (const auto& rule : own_rules) {
         if (rule.recipient != StaticRecipient::self || (rule.characteristic_defining && !include_cda)
-                || (rule.minimum_life && fields[life + actor] < rule.minimum_life)) continue;
+                || (rule.minimum_life && fields[life + actor] < rule.minimum_life)
+                || (rule.condition && (!in_zone(card,Zone::battlefield) || !predicate(rule.condition,actor,no_target,card)))) continue;
         const Word multiplier = rule.per_basic_land == Color::count ? 1 : land_count(actor, rule.per_basic_land);
         total.power += multiplier * rule.power_delta;
         total.toughness += multiplier * rule.toughness_delta;
@@ -93,14 +133,13 @@ PriorityPosition::AuraStats PriorityPosition::continuous_stats(Word card, bool i
     if (has_shared_modifiers) {
         const Word current_keywords = keywords(card);
         for (int b = 0; b < layout.blocks; ++b) {
-            Mask sources = shared_modifiers[b] & controller_mask(actor, b) & mask(layout.zone(Zone::battlefield) + b);
-            if (b == block(card)) sources &= ~bit(card);
+            Mask sources = shared_modifiers[b] & mask(layout.zone(Zone::battlefield) + b);
+            if (!has_cross_controller_modifiers) sources &= controller_mask(actor,b);
             for (; sources; sources &= sources - 1) {
                 const auto source = b * block_bits + std::countr_zero(sources);
                 if (abilities_suppressed(source)) continue;
                 for (const auto& rule : definition(source).continuous) {
-                    if (rule.recipient == StaticRecipient::other_own_creatures
-                            && (rule.required_subtype == Subtype::none || definition(card).has_subtype(rule.required_subtype))
+                    if ((rule.power_delta || rule.toughness_delta) && static_recipient_matches(source,card,rule)
                             && (current_keywords & rule.required_keywords) == rule.required_keywords) {
                         total.power += rule.power_delta;
                         total.toughness += rule.toughness_delta;
@@ -661,7 +700,7 @@ void PriorityPosition::creatures_die(const Masks& victims) {
         move_batch(victims, Zone::battlefield, Zone::graveyard);
         return;
     }
-    if (has_death_triggers) capture_deaths(victims);
+    if (has_death_triggers || tracks_turn_history) capture_deaths(victims);
     for (int b = 0; b < layout.blocks; ++b) {
         for (Mask ids = victims[b]; ids; ids &= ids - 1) {
             const Word victim = b * block_bits + std::countr_zero(ids);
@@ -742,12 +781,12 @@ void PriorityPosition::apply_zone_batch(std::span<ZoneMove> moves) {
             order[i] = static_cast<std::uint16_t>(i);
             if (destination == Zone::battlefield) {
                 const auto kind = moves[i].entry.copied_kind ? moves[i].entry.copied_kind : physical_definition_id(moves[i].card);
-                if (cards::definition(kind).enters_tapped) moves[i] = prepare_zone_move(moves[i]);
+                if (cards::definition(kind).has_intrinsic_entry()) moves[i] = prepare_zone_move(moves[i]);
             }
         }
     }
 
-    if (source == Zone::battlefield && has_death_triggers) {
+    if (source == Zone::battlefield && (has_death_triggers || tracks_turn_history)) {
         Masks deaths{};
         for (const auto& move : moves) {
             if (move.destination == Zone::graveyard && is_creature(move.card)) {
@@ -793,6 +832,9 @@ void PriorityPosition::return_lands(Word who) {
  * the same batch and abilities granted by attachments.
  */
 void PriorityPosition::capture_deaths(const Masks& deaths) {
+    if (tracks_turn_history && std::any_of(deaths.begin(),deaths.begin()+layout.blocks,[](Mask m){return m!=0;}))
+        write(life_lost_this_turn, fields[life_lost_this_turn] | history_died_bit);
+    if (!has_death_triggers) return;
     std::array<Masks, granted_triggers.size()> granted_hosts{};
     if (has_aura_grants) {
         for (int b = 0; b < layout.blocks; ++b) {
@@ -899,13 +941,13 @@ void PriorityPosition::detach_auras(Word card) {
  */
 void PriorityPosition::apply_zone_operation(ZoneMove operation, bool replace) {
     if (replace && ((fields[zone_replacement_count] && replaceable_zone(operation.destination))
-            || (operation.destination == Zone::battlefield && (definition(operation.card).enters_tapped || operation.entry.copied_kind
+            || (operation.destination == Zone::battlefield && (definition(operation.card).has_intrinsic_entry() || operation.entry.copied_kind
                 || (definition(operation.card).effect == Effect::aura
                     && !can_enter_battlefield(operation.card, operation.attached_to)))))) {
         operation = prepare_zone_move(operation);
     }
     // Record deaths from the final destination while the departing object is still visible.
-    if (has_death_triggers && operation.source == Zone::battlefield && operation.destination == Zone::graveyard
+    if ((has_death_triggers || tracks_turn_history) && operation.source == Zone::battlefield && operation.destination == Zone::graveyard
             && is_creature(operation.card)) {
         Masks deaths{};
         deaths[block(operation.card)] = bit(operation.card);
@@ -976,6 +1018,8 @@ void PriorityPosition::arrive_on_battlefield(Word card) {
     if (!has_triggers) return;
     if (is_creature(card)) capture_creature_entered(card);
     else capture_triggers(card, Event::self_enters);
+    if (has_land_enter_observers && (permanent_types(card) & land_type))
+        capture_object_event(card, controller_of(card), Event::land_enters, land_enter_sources);
 }
 
 /*!
@@ -1242,7 +1286,7 @@ TriggerRow PriorityPosition::pending_trigger(Word index) const noexcept {
 
 void PriorityPosition::remember_suspended_definition(TriggerFacts facts) {
     if (layout.stores_copies() && facts.kind
-            && (fields[decision] == code(Decision::scry) || fields[decision] == code(Decision::choose_move))) {
+            && (fields[decision] == code(Decision::scry) || fields[decision] == code(Decision::surveil) || fields[decision] == code(Decision::choose_move))) {
         write_trigger_facts(resolving_facts, 0, facts);
     }
 }
@@ -1276,16 +1320,35 @@ void PriorityPosition::queue_trigger(TriggerRow trigger) {
  * matching triggers. Source revision distinguishes a returned card from its previous incarnation.
  */
 void PriorityPosition::capture_triggers(Word source, Event event, Word subject, Word subject_revision,
-                                        Word event_power, Word event_keywords) {
+                                        Word event_power, Word event_keywords, Word event_actor) {
     if (abilities_suppressed(source)) return;
     const auto triggers = definition(source).triggers;
     const Word who = controller_of(source);
     for (Word ability = 0; ability < static_cast<Word>(triggers.size()); ++ability) {
         const auto& rule = triggers[ability];
-        if (rule.event != event || (rule.maximum_event_power >= 0 && event_power > rule.maximum_event_power)) continue;
+        if (rule.event != event || (rule.filter.occurrence && (event==Event::card_drawn || event==Event::spell_cast) && event_power!=rule.filter.occurrence) || (rule.maximum_event_power >= 0 && event_power > rule.maximum_event_power)) continue;
         if ((event_keywords & rule.required_event_keywords) != rule.required_event_keywords
                 || (event == Event::other_creature_enters && subject == source && !rule.allow_own_entry)) continue;
-        if (!trigger_condition(who, rule)) continue;
+        // Object filters evaluate while the event object is present. No
+        // new persistent fields are necessary for the filter itself.
+        const auto& f = rule.filter;
+        auto relation_matches = [who](Relation relation, Word actor) {
+            return relation == Relation::any || (relation == Relation::own ? actor == who : actor != who);
+        };
+        if (event_actor != no_target && (!relation_matches(f.controller, event_actor)
+                || !relation_matches(f.active_player, fields[active]))) continue;
+        if (f.minimum_power >= 0 && event_power < f.minimum_power) continue;
+        if (f.any_types || f.excluded_types || f.subtype != Subtype::none
+                || f.excluded_subtype != Subtype::none || f.nontoken) {
+            if (!valid_card(subject)) continue;
+            const auto& object = definition(subject);
+            const Word types = object_types(subject,event == Event::spell_cast ? Zone::stack : Zone::battlefield);
+            if ((f.any_types && !(types & f.any_types)) || (types & f.excluded_types)
+                    || (f.subtype != Subtype::none && !object.has_subtype(f.subtype))
+                    || (f.excluded_subtype != Subtype::none && object.has_subtype(f.excluded_subtype))
+                    || (f.nontoken && object.token)) continue;
+        }
+        if (!trigger_condition(who, rule, source)) continue;
         const bool binds = rule.binding != EventBinding::none;
         queue_trigger({source, ability, binds ? subject : no_target, fields[layout.revisions + source],
                        binds ? subject_revision : 0, source >= layout.roster ? who + 1 : controller_code(owner_of(source), who),
@@ -1297,6 +1360,20 @@ void PriorityPosition::capture_player_event(Word actor, Event event, const Masks
     for (int b = 0; b < layout.blocks; ++b) {
         Mask sources = subscribers[b] & controller_mask(actor, b) & mask(layout.zone(Zone::battlefield) + b);
         for (; sources; sources &= sources - 1) capture_triggers(b * block_bits + std::countr_zero(sources), event);
+    }
+}
+
+void PriorityPosition::capture_object_event(Word object, Word actor, Event event, const Masks& subscribers, Word occurrence) {
+    // All subscribers can have an independent controller filter.
+    const bool creature = event == Event::other_creature_enters;
+    const Word event_power = creature ? power(object) : occurrence;
+    const Word event_keywords = creature ? keywords(object) : 0;
+    for (int b = 0; b < layout.blocks; ++b) {
+        Mask sources = subscribers[b] & mask(layout.zone(Zone::battlefield) + b);
+        if (creature && !global_creature_entry_observers) sources &= controller_mask(actor, b);
+        for (; sources; sources &= sources - 1)
+            capture_triggers(b * block_bits + std::countr_zero(sources), event, object,
+                             fields[layout.revisions + object], event_power, event_keywords, actor);
     }
 }
 
@@ -1322,9 +1399,10 @@ void PriorityPosition::capture_keyword_triggers(Word actor, Event event) {
     }
 }
 
-bool PriorityPosition::trigger_condition(Word who, const Trigger& ability) const noexcept {
+bool PriorityPosition::trigger_condition(Word who, const Trigger& ability, Word source) const noexcept {
     return (!ability.own_creature_minimum_power || player_controls_power(who, ability.own_creature_minimum_power))
-        && (!ability.requires_opponent_life_loss || (fields[life_lost_this_turn] & (1 << (1 - who))));
+        && (!ability.requires_opponent_life_loss || (fields[life_lost_this_turn] & (1 << (1 - who))))
+        && predicate(ability.condition, who, no_target, source);
 }
 
 void PriorityPosition::capture_declared_attacker(Word attacker) {
@@ -1356,15 +1434,7 @@ void PriorityPosition::capture_creature_entered(Word source) {
     if (!has_triggers) return;
     const Word who = controller_of(source);
     capture_triggers(source, Event::self_enters);
-    const Word entering_keywords = keywords(source);
-    const Word entering_power = power(source);
-    for (int b = 0; b < layout.blocks; ++b) {
-        Mask triggers = enter_masks[b] & controller_mask(who, b) & mask(layout.zone(Zone::battlefield) + b);
-        for (; triggers; triggers &= triggers - 1) {
-            capture_triggers(b * block_bits + std::countr_zero(triggers), Event::other_creature_enters,
-                             source, fields[layout.revisions + source], entering_power, entering_keywords);
-        }
-    }
+    capture_object_event(source, who, Event::other_creature_enters, enter_masks);
 }
 
 /*!
@@ -1380,6 +1450,7 @@ void PriorityPosition::gain_life(Word who, Word amount) {
         }
     }
     change_life(who, amount);
+    if (amount > 0 && tracks_turn_history) write(life_lost_this_turn,fields[life_lost_this_turn] | (1 << (history_gain_shift+who)));
     for (int b = 0; b < layout.blocks; ++b) {
         Mask triggers = life_trigger_masks[b] & controller_mask(who, b) & mask(layout.zone(Zone::battlefield) + b);
         for (; triggers; triggers &= triggers - 1) {
@@ -1390,7 +1461,7 @@ void PriorityPosition::gain_life(Word who, Word amount) {
 
 void PriorityPosition::change_life(Word who, Word amount) {
     write(life + who, fields[life + who] + amount);
-    if (amount < 0 && tracks_life_loss) write(life_lost_this_turn, fields[life_lost_this_turn] | (1 << who));
+    if (amount < 0 && (tracks_life_loss || tracks_turn_history)) write(life_lost_this_turn, fields[life_lost_this_turn] | (1 << who));
 }
 
 PriorityPosition::Mask PriorityPosition::matching_creatures(Word who, int b, CreatureFilter filter) const noexcept {
@@ -1428,6 +1499,8 @@ void PriorityPosition::resolve_creature_group(Word source, Word subject, const C
     case PlayerSelector::opponent: players = 1 << (1 - controller); break;
     case PlayerSelector::bound_player: players = 1 << (subject - first_player_target); break;
     case PlayerSelector::both: players = 3; break;
+    case PlayerSelector::active_player: players = 1 << fields[active]; break;
+    case PlayerSelector::automatic: throw std::logic_error("Group requires explicit player selector");
     }
     if (group.unless_controls != Subtype::none) {
         for (Word remaining = players; remaining; remaining &= remaining - 1) {
@@ -1487,8 +1560,11 @@ void PriorityPosition::resolve_creature_group(Word source, Word subject, const C
                     set_bit(layout.tapped, card);
                     if (group.skip_next_untap) set_bit(layout.skip_untap, card);
                     break;
+                case Op::untap_group:
+                    clear_bit(layout.tapped, card);
+                    break;
                 case Op::counter_group:
-                    write(layout.counters + card, fields[layout.counters + card] + command.amount);
+                    add_plus_counters(card, command.amount);
                     break;
                 default: assert(false); break;
                 }
@@ -1520,6 +1596,13 @@ void PriorityPosition::resolve_creature_group(Word source, Word subject, const C
     }
 }
 
+void PriorityPosition::add_plus_counters(Word card, Word amount) {
+    const auto slot = layout.counters + card;
+    if (amount <= 0 || amount > stat_limit - fields[slot])
+        throw std::overflow_error("Native counters exceed their range");
+    write(slot, fields[slot] + amount);
+}
+
 void PriorityPosition::modify_creature(Word card, const Command& command, Word multiplier, bool check_survival) {
     const auto power_slot = layout.temporary + card;
     write(power_slot, fields[power_slot] + multiplier * command.amount);
@@ -1542,15 +1625,68 @@ void PriorityPosition::modify_creature(Word card, const Command& command, Word m
  * Dispatches the instruction's operation with its source and target bindings.
  * When an amount depends on the source, resolution can consult captured facts.
  */
-void PriorityPosition::resolve_command(Word source, Word revision, Command command, Word subject, Word subject_revision, Word who) {
+// All fixed player effects use the same recipient selection, including trigger
+// and activation resolution. Automatic preserves the original controller
+// binding (and the original targeted spell draw convention).
+void PriorityPosition::resolve_player_command(Command command, Word target, Word who, Word source, Word source_keywords) {
+    auto apply = [&](Word player) {
+        switch (command.op) {
+        case Op::damage: {
+            const auto amount = replace_player_damage(source, player, command.amount, who);
+            change_life(player, -amount);
+            if (amount > 0 && (source_keywords & lifelink)) gain_life(who, amount);
+            break;
+        }
+        case Op::draw: draw_cards(player, command.amount); break;
+        case Op::mill: mill_cards(player, command.amount); break;
+        case Op::gain_life: if (command.amount > 0) gain_life(player, command.amount); break;
+        case Op::lose_life:
+        case Op::both_lose_life: change_life(player, -command.amount); break;
+        default: throw std::logic_error("Not a player command");
+        }
+    };
+    const auto selector = command.op == Op::both_lose_life ? PlayerSelector::both : command.player;
+    switch (selector) {
+    case PlayerSelector::automatic:
+        apply(command.op == Op::draw && player_target(target) ? target - first_player_target : who);
+        break;
+    case PlayerSelector::controller: apply(who); break;
+    case PlayerSelector::opponent: apply(1 - who); break;
+    case PlayerSelector::active_player: apply(fields[active]); break;
+    case PlayerSelector::bound_player:
+        if (!player_target(target)) throw std::logic_error("Player command requires a bound player");
+        apply(target - first_player_target);
+        break;
+    case PlayerSelector::both:
+        // Draws and other sequential player effects follow active-player order.
+        apply(fields[active]);
+        apply(1 - fields[active]);
+        break;
+    }
+}
+
+void PriorityPosition::resolve_command(Word source, Word revision, Command command, Word subject, Word subject_revision, Word who, TriggerFacts facts) {
     if (command.condition && !predicate(command.condition, who, subject)) return;
     switch (command.op) {
-    case Op::gain_life: if (command.amount > 0) gain_life(who, command.amount); return;
-    case Op::draw: draw_cards(who, command.amount); return;
+    case Op::damage:
+        if (command.player != PlayerSelector::automatic) {
+            const bool same = in_zone(source, Zone::battlefield) && fields[layout.revisions + source] == revision;
+            const Word abilities = same || !facts.kind ? keywords(source) : facts.keywords;
+            resolve_player_command(command, subject, who, source, abilities);
+        }
+        return;
+    case Op::gain_life:
+    case Op::draw:
+    case Op::mill:
+    case Op::lose_life:
+    case Op::both_lose_life:
+        // Event subjects are not selected player targets.
+        resolve_player_command(command, no_target, who);
+        return;
     case Op::force_sacrifice: begin_move_choice(source, subject, command.amount, 0, who); return;
-    case Op::mill: mill_cards(who, command.amount); return;
     case Op::return_lands: return_lands(who); return;
-    case Op::scry: begin_scry(source, 0, command.amount, who); return;
+    case Op::scry: case Op::surveil: begin_scry(source, 0, command.amount, who, no_target, command.op == Op::surveil); return;
+    case Op::shuffle_library: shuffle_library(who); return;
     case Op::create_tokens:
     case Op::create_attacking_tokens:
         create_tokens(who, command, command.amount, subject);
@@ -1559,6 +1695,7 @@ void PriorityPosition::resolve_command(Word source, Word revision, Command comma
     case Op::damage_group:
     case Op::modify_group:
     case Op::tap_group:
+    case Op::untap_group:
     case Op::counter_group:
         resolve_creature_group(source, subject, command, who);
         return;
@@ -1588,8 +1725,10 @@ void PriorityPosition::resolve_command(Word source, Word revision, Command comma
     }
     if (!in_zone(source, Zone::battlefield) || fields[layout.revisions + source] != revision) return;
     switch (command.op) {
+    case Op::tap: set_bit(layout.tapped, source); break;
+    case Op::untap: clear_bit(layout.tapped, source); break;
     case Op::plus_counter:
-        write(layout.counters + source, fields[layout.counters + source] + command.amount);
+        add_plus_counters(source, command.amount);
         break;
     case Op::modify_self: modify_creature(source, command); break;
     case Op::modify_self_by_land_count: modify_creature(source, command, land_count(who)); break;
@@ -1602,7 +1741,7 @@ void PriorityPosition::resolve_command(Word source, Word revision, Command comma
 
 void PriorityPosition::create_tokens(Word who, Command command, Word count, Word defender) {
     assert(layout.token_storage && cards::definition(static_cast<Word>(command.token)).token);
-    if (fields[zone_replacement_count] || cards::definition(static_cast<Word>(command.token)).enters_tapped) {
+    if (fields[zone_replacement_count] || cards::definition(static_cast<Word>(command.token)).has_intrinsic_entry()) {
         create_tokens_with_replacements(who, command, count, defender);
         return;
     }
@@ -1711,10 +1850,40 @@ void PriorityPosition::commit_token_batch(Word who, Command command, Word count,
 /*!
  * @brief Evaluate a rule predicate, including compound conditions, against the current rule state.
  */
-bool PriorityPosition::predicate(const RulePredicate* condition, Word who, Word target) const noexcept {
+PriorityPosition::Word PriorityPosition::count_query(const CountSelector& query, Word who, Word source, bool sum_power) const noexcept {
+    Word value = 0;
+    for (int b = 0; b < layout.blocks; ++b) {
+        Mask objects = mask(layout.zone(query.zone) + b);
+        if (query.relation != Relation::any) {
+            const Word actor = query.relation == Relation::own ? who : 1 - who;
+            objects &= query.zone == Zone::battlefield ? controller_mask(actor,b) : owner_mask(actor,b);
+        }
+        if (query.exclude_source && valid_card(source) && block(source)==b) objects &= ~bit(source);
+        if (!sum_power && !query.types && query.subtype == Subtype::none && query.minimum_power == CreatureFilter::unbounded_min && !query.has_counter && !query.any_colors && !query.token) {
+            value += std::popcount(objects);
+            continue;
+        }
+        for (; objects; objects &= objects-1) {
+            const Word object = b*block_bits + std::countr_zero(objects);
+            const auto& def = definition(object);
+            const Word types = object_types(object,query.zone);
+            if ((query.types && !(types & query.types)) ||
+                (query.subtype != Subtype::none && !def.has_subtype(query.subtype)) ||
+                (query.minimum_power != CreatureFilter::unbounded_min &&
+                    (!is_creature(object) || power(object) < query.minimum_power)) ||
+                (query.has_counter && !fields[layout.counters + object]) ||
+                (query.any_colors && !(def.colors() & query.any_colors)) ||
+                (query.token && (cards::definition(physical_definition_id(object)).token != (query.token > 0)))) continue;
+            value += sum_power ? power(object) : 1;
+        }
+    }
+    return value;
+}
+
+bool PriorityPosition::predicate(const RulePredicate* condition, Word who, Word target, Word source) const noexcept {
     if (!condition) return true;
     const auto& rule = *condition;
-    const auto matches = [&](const RulePredicate& child) { return predicate(&child, who, target); };
+    const auto matches = [&](const RulePredicate& child) { return predicate(&child, who, target, source); };
     switch (rule.op) {
     case PredicateOp::all: return std::all_of(rule.children.begin(), rule.children.end(), matches);
     case PredicateOp::any: return std::any_of(rule.children.begin(), rule.children.end(), matches);
@@ -1727,6 +1896,17 @@ bool PriorityPosition::predicate(const RulePredicate* condition, Word who, Word 
     case PredicateField::opponent_life: value = fields[life + (1 - who)]; break;
     case PredicateField::turn: value = fields[turn]; break;
     case PredicateField::phase: value = fields[phase]; break;
+    case PredicateField::controller_turn: value = fields[active] == who; break;
+    case PredicateField::opponent_lost_life: value = (fields[life_lost_this_turn] & (1 << (1-who))) != 0; break;
+    case PredicateField::controller_attacked: value = (fields[life_lost_this_turn] & (1 << (history_attack_shift+who))) != 0; break;
+    case PredicateField::creature_died: value = (fields[life_lost_this_turn] & history_died_bit) != 0; break;
+    case PredicateField::controller_life_changed: value = (fields[life_lost_this_turn] & ((1 << who) | (1 << (history_gain_shift+who)))) != 0; break;
+    case PredicateField::controller_cast_spell: value = (fields[life_lost_this_turn] & (1 << (history_cast_shift+who))) != 0; break;
+    case PredicateField::source_counters: case PredicateField::source_attacking:
+        if (!valid_card(source) || !in_zone(source,Zone::battlefield)) return false;
+        value = rule.field==PredicateField::source_counters ? fields[layout.counters+source] : has_bit(layout.attackers,source);
+        break;
+    case PredicateField::card_count: value = count_query(rule.count, who, source); break;
     case PredicateField::target_power:
     case PredicateField::target_toughness:
         if (!valid_card(target) || !in_zone(target, Zone::battlefield) || !is_creature(target)) return false;
@@ -1845,14 +2025,23 @@ void PriorityPosition::finish_cast(PriorityAction action, std::span<const Word> 
     push_stack(action.card, action.target, StackKind::spell, no_target, action.ability, no_target, 0, action.second_target);
     const auto base = layout.bindings(fields[stack_size] - 1);
     for (std::size_t i = 0; i < extra.size(); ++i) write(base + i, extra[i]);
+    Word occurrence=0;
+    if (tracks_turn_history) {
+        const Word first=1 << (history_cast_shift+actor);
+        const Word second=1 << (history_second_cast_shift+actor);
+        const Word history=fields[life_lost_this_turn];
+        occurrence = !(history & first) ? 1 : !(history & second) ? 2 : 3;
+        write(life_lost_this_turn,history | (occurrence==1 ? first : second));
+    }
+    if (has_spell_cast_observers) capture_object_event(action.card, actor, Event::spell_cast, spell_cast_sources, occurrence);
     if ((has_cast_triggers || layout.keyword_trigger_storage) && def.effect != Effect::creature) {
         if (has_cast_triggers) capture_player_event(actor, Event::noncreature_cast, cast_sources);
         capture_keyword_triggers(actor, Event::noncreature_cast);
-        if (fields[pending_size]) {
-            write(cast_resume_player, actor + 1);
-            finish_resolution();
-            return;
-        }
+    }
+    if (fields[pending_size]) {
+        write(cast_resume_player, actor + 1);
+        finish_resolution();
+        return;
     }
     if (fields[life + actor] <= 0) finish_resolution();
     else write(passes, 0);
@@ -1895,9 +2084,19 @@ void PriorityPosition::resolve_modes(const Definition& def, Word choice, Word ca
 void PriorityPosition::resolve_spell_command(Word source, Word target, Command command, Word who, Word second_target) {
     if (command.condition && !predicate(command.condition, who, target)) return;
     switch (command.op) {
-    case Op::gain_life: if (command.amount > 0) gain_life(who, command.amount); break;
+    case Op::gain_life:
+    case Op::draw:
+    case Op::mill:
+    case Op::lose_life:
+    case Op::both_lose_life:
+        resolve_player_command(command, target, who);
+        break;
     case Op::damage: {
         const Word source_keywords = keywords(source);
+        if (command.player != PlayerSelector::automatic) {
+            resolve_player_command(command, target, who, source, source_keywords);
+            break;
+        }
         if (player_target(target)) {
             const auto recipient = target - first_player_target;
             const auto amount = replace_player_damage(source, recipient, command.amount, who);
@@ -1921,6 +2120,7 @@ void PriorityPosition::resolve_spell_command(Word source, Word target, Command c
             move_card(target, Zone::battlefield, Zone::graveyard);
         }
         break;
+    case Op::shuffle_library: shuffle_library(who); break;
     case Op::move_target: move_card(target, zone_of(target), command.destination); break;
     case Op::change_control: change_control(target, who); break;
     case Op::modify_target: modify_creature(target, command); break;
@@ -1933,29 +2133,21 @@ void PriorityPosition::resolve_spell_command(Word source, Word target, Command c
         mark_damage(second_target, amount, abilities & deathtouch);
         break;
     }
+    case Op::tap: if (in_zone(target, Zone::battlefield)) set_bit(layout.tapped,target); break;
+    case Op::untap: if (in_zone(target, Zone::battlefield)) clear_bit(layout.tapped,target); break;
     case Op::plus_counter_target:
-        if (valid_card(target) && in_zone(target, Zone::battlefield) && is_creature(target)) {
-            const auto slot = layout.counters + target;
-            if (command.amount <= 0 || command.amount > stat_limit - fields[slot]) {
-                throw std::overflow_error("Native target counters exceed their range");
-            }
-            write(slot, fields[slot] + command.amount);
-        }
+        if (valid_card(target) && in_zone(target, Zone::battlefield) && is_creature(target))
+            add_plus_counters(target,command.amount);
         break;
     case Op::counter_and_untap:
-        write(layout.counters + target, fields[layout.counters + target] + command.amount);
+        add_plus_counters(target,command.amount);
         clear_bit(layout.tapped, target);
-        break;
-    case Op::draw:
-        draw_cards(player_target(target) ? target - first_player_target : who, command.amount);
-        break;
-    case Op::both_lose_life:
-        for (Word player = 0; player < 2; ++player) change_life(player, -command.amount);
         break;
     case Op::destroy_group:
     case Op::damage_group:
     case Op::modify_group:
     case Op::tap_group:
+    case Op::untap_group:
     case Op::counter_group:
         resolve_creature_group(source, target, command, who);
         break;
@@ -2111,7 +2303,8 @@ void PriorityPosition::resolve_top() {
         const auto& ability = trigger_rule(card, ability_index, facts.kind);
         if (granted_ability(ability_index) && (!in_zone(card, Zone::battlefield)
                 || fields[layout.revisions + card] != source_revision)) return;
-        if (!trigger_condition(who, ability) || !valid_target(ability.target, target, who)
+        const Word live_source = in_zone(card, Zone::battlefield) && fields[layout.revisions + card] == source_revision ? card : no_target;
+        if (!trigger_condition(who, ability, live_source) || !valid_target(ability.target, target, who)
                 || (valid_card(target) && fields[layout.revisions + target] != revision)) return;
         if (ability.optional) {
             assert(ability.binding == EventBinding::none);
@@ -2126,14 +2319,14 @@ void PriorityPosition::resolve_top() {
             return;
         }
         if (ability.target.type != Target::none) {
-            resolve_targeted_trigger(card, source_revision, target, ability, who);
+            resolve_targeted_trigger(card, source_revision, target, ability, who, facts);
             return;
         }
         resolve_command(card, source_revision, sourced_command(card, source_revision, ability.command, facts),
-                        event_subject(event), event_revision(event), who);
+                        event_subject(event), event_revision(event), who, facts);
         for (const auto& command : ability.continuation) {
             resolve_command(card, source_revision, sourced_command(card, source_revision, command, facts),
-                            event_subject(event), event_revision(event), who);
+                            event_subject(event), event_revision(event), who, facts);
         }
         remember_suspended_definition(facts);
         return;
@@ -2144,8 +2337,24 @@ void PriorityPosition::resolve_top() {
         if (valid_target(ability.target, target, who)
                 && (!valid_card(target) || fields[layout.revisions + target] == revision)) {
             const auto command = payment_command(ability.command, ability.payments, ability_payment, ability.add_x_to_command);
-            if (ability.target.type == Target::none) resolve_command(card, source_revision, command, no_target, 0, who);
-            else resolve_spell_command(card, target, command, who);
+            auto step = [&](Command instruction) {
+                if (ability.target.type == Target::none)
+                    resolve_command(card, source_revision, instruction, no_target, 0, who, facts);
+                else {
+                    // Independent controller effects survive loss of a binding;
+                    // a later targeted instruction must not affect a new object
+                    // occupying the same physical slot.
+                    const bool departed = valid_card(target) && fields[layout.revisions + target] != revision;
+                    const bool player_effect = instruction.op == Op::draw || instruction.op == Op::gain_life
+                        || instruction.op == Op::mill || instruction.op == Op::lose_life || instruction.op == Op::both_lose_life;
+                    const bool independent = (player_effect && instruction.player != PlayerSelector::bound_player)
+                        || instruction.op == Op::create_tokens;
+                    if (!departed || (independent && !instruction.condition))
+                        resolve_spell_command(card, departed ? no_target : target, instruction, who);
+                }
+            };
+            step(command);
+            for (const auto& instruction : ability.continuation) step(instruction);
         }
         remember_suspended_definition(facts);
         return;
@@ -2199,6 +2408,20 @@ void PriorityPosition::resolve_top() {
     move_card(card, Zone::stack, destination, {}, attachment);
 }
 
+void PriorityPosition::record_draw(Word who) {
+    if (!tracks_turn_history) return;
+    const auto shift=history_draw_shift+10*who;
+    const Word old=(fields[life_lost_this_turn] >> shift) & history_draw_mask;
+    const Word now=std::min(old+1,history_draw_mask);
+    if (old!=now) write(life_lost_this_turn,fields[life_lost_this_turn]+(1<<shift));
+    if (!has_draw_observers) return;
+    for (int b=0;b<layout.blocks;++b) {
+        Mask sources=draw_observers[b] & mask(layout.zone(Zone::battlefield)+b);
+        for (;sources;sources&=sources-1)
+            capture_triggers(b*block_bits+std::countr_zero(sources),Event::card_drawn,no_target,0,now,0,who);
+    }
+}
+
 void PriorityPosition::draw_cards(Word who, Word count) {
     for (Word n = 0; n < count; ++n) {
         if (!draw_with_replacements(who)) {
@@ -2219,11 +2442,12 @@ void PriorityPosition::run_spell_program(Word card, Word next, Word target) {
     const Word who = owner_of(card);
     for (Word i = next; i < static_cast<Word>(commands.size()); ++i) {
         const auto command = commands[i];
-        if (command.op == Op::scry) {
-            if (predicate(command.condition, who, target) && begin_scry(card, i + 1, command.amount, who, target)) return;
-        } else if (command.op == Op::force_discard) {
+        if (command.op == Op::scry || command.op == Op::surveil) {
+            if (predicate(command.condition, who, target) && begin_scry(card, i + 1, command.amount, who, target, command.op == Op::surveil)) return;
+        } else if (command.op == Op::force_discard || command.op == Op::discard_cards) {
+            const Word discarder = command.op == Op::discard_cards && command.player == PlayerSelector::controller ? who : 1 - who;
             if (predicate(command.condition, who, target)
-                    && begin_move_choice(card, first_player_target + 1 - who, command.amount, i + 1, who)) return;
+                    && begin_move_choice(card, first_player_target + discarder, command.amount, i + 1, who)) return;
         } else {
             resolve_spell_command(card, target, command, who);
         }
@@ -2253,13 +2477,13 @@ bool PriorityPosition::begin_move_choice(Word source, Word target, Word amount, 
 /*!
  * @brief Open a private choice over the current library prefix.
  */
-bool PriorityPosition::begin_scry(Word source, Word next, Word amount, Word controller, Word target) {
+bool PriorityPosition::begin_scry(Word source, Word next, Word amount, Word controller, Word target, bool surveil) {
     assert(amount > 0 && amount <= max_scry_cards);
     Word count = 0;
     for (Word card = fields[library_top + controller]; card != no_target && count < amount;
          card = fields[layout.library_next + card] - 1) ++count;
     if (!count) return false;
-    write(decision, code(Decision::scry));
+    write(decision, code(surveil ? Decision::surveil : Decision::scry));
     write(resolving_card, source + 1);
     write(resolving_controller_override, source >= layout.roster ? controller + 1 : controller_code(owner_of(source), controller));
     write(program_counter, next);
@@ -2270,7 +2494,9 @@ bool PriorityPosition::begin_scry(Word source, Word next, Word amount, Word cont
 
 void PriorityPosition::apply_scry(PriorityAction action) {
     if (action.kind == code(ActionKind::scry_bottom)) move_top_to_bottom(actor());
-    if (action.kind == code(ActionKind::scry_order)) reorder_library_prefix(actor(), fields[decision_remaining], action.target);
+    if (action.kind == code(ActionKind::surveil_graveyard)) move_library_top(actor(),Zone::graveyard,true);
+    if (action.kind == code(ActionKind::scry_order) || action.kind == code(ActionKind::surveil_order))
+        reorder_library_prefix(actor(), fields[decision_remaining], action.target, action.kind == code(ActionKind::surveil_order));
     write(decision_remaining, 0);
     if (fields[program_counter]) {
         run_spell_program(fields[resolving_card] - 1, fields[program_counter], fields[resolving_target] - 1);
@@ -2303,12 +2529,12 @@ void PriorityPosition::apply_optional_effect(PriorityAction action) {
         if (ability.target.type != Target::none) {
             if (valid_target(ability.target, target, who)
                     && (!valid_card(target) || fields[layout.revisions + target] == target_revision)) {
-                resolve_targeted_trigger(source, revision, target, ability, who);
+                resolve_targeted_trigger(source, revision, target, ability, who, facts);
             }
         } else {
-            resolve_command(source, revision, sourced_command(source, revision, ability.command, facts), no_target, 0, who);
+            resolve_command(source, revision, sourced_command(source, revision, ability.command, facts), no_target, 0, who, facts);
             for (const auto& command : ability.continuation) {
-                resolve_command(source, revision, sourced_command(source, revision, command, facts), no_target, 0, who);
+                resolve_command(source, revision, sourced_command(source, revision, command, facts), no_target, 0, who, facts);
             }
         }
         remember_suspended_definition(facts);
@@ -2319,7 +2545,7 @@ void PriorityPosition::apply_optional_effect(PriorityAction action) {
 /*!
  * @brief Resolve a trigger command for its selected target, using the source incarnation when applicable.
  */
-void PriorityPosition::resolve_targeted_trigger(Word source, Word revision, Word target, const Trigger& ability, Word who) {
+void PriorityPosition::resolve_targeted_trigger(Word source, Word revision, Word target, const Trigger& ability, Word who, TriggerFacts facts) {
     switch (ability.command.op) {
     case Op::damage_by_land_count: {
         const auto recipient = target - first_player_target;
@@ -2361,9 +2587,15 @@ void PriorityPosition::resolve_targeted_trigger(Word source, Word revision, Word
         settle_lethal_moves(victims, deathtouch_victims);
         break;
     }
-    default:
-        resolve_spell_command(source, target, ability.command, who);
-        for (const auto& command : ability.continuation) resolve_spell_command(source, target, command, who);
+    default: {
+        const auto apply = [&](const Command& command) {
+            if (command.op == Op::damage && command.player != PlayerSelector::automatic)
+                resolve_command(source, revision, command, target, 0, who, facts);
+            else resolve_spell_command(source, target, command, who);
+        };
+        apply(ability.command);
+        for (const auto& command : ability.continuation) apply(command);
         break;
+    }
     }
 }

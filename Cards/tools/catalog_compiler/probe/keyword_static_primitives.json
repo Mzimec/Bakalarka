@@ -1,0 +1,6 @@
+{"schema_version":9,"cards":[
+{"id":"c51_probe_shared","name":"C51 Shared Modifier","kind":"ENCHANTMENT","mana":"{G}","continuous":[{"recipient":"FRIENDLY_CREATURES","filter":{"subtype":"CAT"},"modifiers":[{"stat":"POWER","amount":1},{"stat":"KEYWORDS","add":["trample"]}]}]},
+{"id":"c51_probe_counter","name":"C51 Conditional Keyword","kind":"CREATURE","mana":"{G}","power":2,"toughness":2,"continuous":[{"recipient":"SELF","condition":{"counter_type":"PLUS_ONE_PLUS_ONE","minimum_counters":2},"modifiers":[{"stat":"KEYWORDS","add":["flying"]}]}]},
+{"id":"c51_probe_aura","name":"C51 Attachment","kind":"ENCHANTMENT","mana":"{W}","subtypes":["AURA"],"enchant":{"target":"CREATURE"},"continuous":[{"recipient":"ENCHANTED_CREATURE","modifiers":[{"stat":"POWER","amount":2},{"stat":"KEYWORDS","add":["flying"]}]}],"triggers":[{"event":"SELF_ENTERS","program":{"commands":[{"op":"TAP","recipient":"ENCHANTED_CREATURE"}]}}]},
+{"id":"c51_probe_sacrifice","name":"C51 Sacrifice","kind":"CREATURE","mana":"{W}","power":2,"toughness":2,"activations":[{"mana":"{0}","sacrifice":"SELF","program":{"target":"CREATURE","commands":[{"op":"DESTROY"}]}}]}
+]}

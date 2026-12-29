@@ -80,14 +80,48 @@ def rows(tree):
     return tuple(result)
 
 
+def intrinsic_rule_nodes(card):
+    from .program_projection import predicate_node
+    result=[]
+    for rule in card.cast_discounts:
+        children=[predicate_node(rule.condition)] if rule.condition else []
+        for q in rule.selectors:
+            operands=[node('types',value=k.name) for k in q.kinds]
+            if q.subtype:operands.append(node('subtypes',value=q.subtype.name))
+            if q.minimum_power is not None:operands.append(node('unknown',field='power',minimum=q.minimum_power))
+            children.append(node('unknown',operands,value=q.zone.name,controlled_only=q.relation.name=='OWN'))
+        result.append(node('unknown',children,value='MANA_COST_SUM_POWER' if rule.sum_power else 'MANA_COST_DISCOUNT',amount=rule.amount,field='cmc'))
+    for rule in card.entry_rules:
+        children=[predicate_node(rule.condition)] if rule.condition else []
+        result.append(node('unknown',children,value='ENTRY_TAPPED' if rule.tapped else 'ENTRY_COUNTERS',amount=rule.plus_counters or None,entering=True))
+    return result
+
+
 def printed_facts(card, form):
     """Card facts evaluated from the authored IR, never from a witness name."""
     if card.kind.name == "LAND":
         return land_facts(card)
+    if card.token:
+        children=[node('mana',available=False),node('types',value='CREATURE')]
+        children.extend(node('subtypes',value=s.name) for s in sorted(card.subtypes,key=lambda s:s.name))
+        children.extend(node('colors',value=c.name) for c in card.printed_colors)
+        children.extend(node('keywords',value=k) for k in sorted(card.keywords))
+        children.extend(intrinsic_rule_nodes(card))
+        return node('card',children,power=card.power,toughness=card.toughness,
+                    enters_tapped=card.enters_tapped,legendary=False)
     children = [node('colored_mana', (node('color', value=c),), amount=n)
                 for c, n in zip(("WHITE","BLUE","BLACK","RED","GREEN"), form.colored) if n]
     if form.generic:
         children.append(node('generic_mana', amount=form.generic))
+    if "/" in card.mana:
+        from .lower import mana_forms
+        alternatives=[]
+        for f in mana_forms(card.mana,card.color):
+            operands=[node('colored_mana',(node('color',value=c),),amount=n)
+                      for c,n in zip(("WHITE","BLUE","BLACK","RED","GREEN"),f.colored) if n]
+            if f.generic:operands.append(node('generic_mana',amount=f.generic))
+            alternatives.append(node('mana_requirement',operands))
+        children=[node('one_of',alternatives)]
     mana = node('mana', sorted(children, key=repr), available=True)
     types = ("ARTIFACT", "CREATURE") if card.artifact else (card.kind.name,)
     groups = (('types', types), ('subtypes', tuple(s.name for s in card.subtypes)),
@@ -97,6 +131,7 @@ def printed_facts(card, form):
     children = [mana]
     for field, values in groups:
         children.extend(node(field, value=v) for v in sorted(values))
+    children.extend(intrinsic_rule_nodes(card))
     return node('card', children, power=card.power if card.kind.name == 'CREATURE' else None, toughness=card.toughness if card.kind.name == 'CREATURE' else None,
                 enters_tapped=card.enters_tapped, legendary=False, loyalty=None)
 
@@ -104,4 +139,5 @@ def land_facts(card):
     children = [node('mana', available=False), node('types', value='LAND')]
     children.extend(node('subtypes', value=s.name) for s in sorted(card.subtypes,key=lambda s:s.name))
     children.extend(node('color_identity',value=c) for c in sorted({m.color.name for m in card.mana_abilities}))
+    children.extend(intrinsic_rule_nodes(card))
     return node('card',children,enters_tapped=card.enters_tapped,legendary=False)

@@ -7,6 +7,7 @@ The legacy tactical vocabulary is deliberately lossy; missing tactical
 requirements are marked unknown, never fabricated from another card.
 """
 from copy import deepcopy
+from dataclasses import replace
 from . import ir
 from .lower import COLORS, mana_forms, needs_choice_template
 from .vocabulary import CardType, ManaType, ZoneType
@@ -17,26 +18,55 @@ from build_catalogs import NEURAL_SUBTYPE_COLUMNS
 
 # Each operation has one semantic lowering. These are shared by casts,
 # and can also be called from activation and trigger lowering.
-CONTROLLER_OPS = {ir.Op.DRAW, ir.Op.GAIN_LIFE, ir.Op.SCRY, ir.Op.CREATE_TOKENS}
-GROUP_OPS = {ir.Op.MODIFY_GROUP, ir.Op.DESTROY_GROUP, ir.Op.DESTROY_ALL_CREATURES}
+CONTROLLER_OPS = {ir.Op.DRAW, ir.Op.GAIN_LIFE, ir.Op.SCRY, ir.Op.SURVEIL,ir.Op.DISCARD,ir.Op.SHUFFLE_LIBRARY,ir.Op.CREATE_TOKENS}
+GROUP_OPS = {ir.Op.MODIFY_GROUP, ir.Op.DESTROY_GROUP, ir.Op.DESTROY_ALL_CREATURES,ir.Op.COUNTER_GROUP,ir.Op.TAP_GROUP,ir.Op.UNTAP_GROUP,ir.Op.DAMAGE_GROUP}
+
+def consumes_target(command, target):
+    if target is None:
+        return False
+    if ir.is_player_command(command):
+        return ir.player_recipient(command,target) is ir.PlayerRecipient.BOUND_PLAYER
+    if command.op in GROUP_OPS:return bool(command.group and command.group.bound_player)
+    return command.op not in CONTROLLER_OPS
+
+
+def player_semantics(command, target):
+    recipient=ir.player_recipient(command,target)
+    if recipient is ir.PlayerRecipient.CONTROLLER:
+        return 'controller', ()
+    if recipient is ir.PlayerRecipient.BOUND_PLAYER:
+        return 'target', ()
+    # The frozen feature categories have no opponent, all, or active-player
+    # recipient. Preserve explicit unknown markers rather than claim SELF.
+    return 'unspecified', (node('unknown',value=recipient.name),)
+
+
+def own_player_effect(command,target):
+    return ir.player_recipient(command,target) is ir.PlayerRecipient.CONTROLLER
+
 
 
 def selector(program):
     target = program.target
     if target is None:
         return None
+    type_nodes=[]
+    if program.target_kinds:
+        type_nodes.append(node('or_query',[node('types',value=k.name) for k in program.target_kinds]))
+    for k in program.target_excluded_kinds:
+        type_nodes.append(node('unknown',[node('types',value=k.name)],value='EXCLUDED_KIND'))
     if target is ir.Target.ANY_DAMAGEABLE:
         shape = node('any_damage_target', [node('types', value='CREATURE'),
                      node('types', value='PLANESWALKER')], includes_players=True)
     elif target is ir.Target.SPELL:
-        shape = node('spell_target', excludes_source=True)
+        shape = node('spell_target',type_nodes, excludes_source=True)
     elif target is ir.Target.PLAYER:
         shape = node('player_target',controlled_only=program.target_relation is ir.RecipientController.OWN,
                      children=[node('unknown',value=program.target_relation.name)] if program.target_relation is not ir.RecipientController.ANY else [])
     else:
         kinds = {ir.Target.CREATURE:'CREATURE', ir.Target.ARTIFACT:'ARTIFACT',
                  ir.Target.ENCHANTMENT:'ENCHANTMENT'}
-        children = []
+        children = list(type_nodes)
         if target in kinds:
             children.append(node('equals', [node('query_value', value=kinds[target])], field='type'))
         children.append(node('equals', [node('query_value', value='GRAVEYARD' if target is ir.Target.GRAVEYARD_CARD else 'BATTLEFIELD')], field='zone'))
@@ -75,14 +105,45 @@ def group_nodes(group):
     return tuple(out)
 
 
+def predicate_node(p):
+    children=[predicate_node(child) for child in p.children]
+    if p.count:
+        q=p.count
+        children.extend(node('types',value=k.name) for k in q.kinds)
+        if q.subtype:children.append(node('subtypes',value=q.subtype.name))
+        children.append(node('unknown',value=q.zone.name,controlled_only=q.relation is ir.RecipientController.OWN,excludes_source=q.exclude_source))
+        if q.minimum_power is not None:children.append(node('unknown',field='power',minimum=q.minimum_power))
+        if q.has_counter:children.append(node('unknown',value='HAS_COUNTER'))
+        if q.colors:children.append(node('or_query',[node('colors',value=c.name) for c in q.colors]))
+        if q.token is not None:children.append(node('unknown',field='is_token',amount=int(q.token)))
+    return node('unknown',children,value=p.field.name if p.op is ir.PredicateOp.COMPARE else p.op.name,amount=p.value)
+
 def command_node(command, target):
     op=command.op
-    if command.condition or command.source_amount or command.adds_x or command.layers or command.type_selector:
+    if command.condition:
+        return node('unknown',[predicate_node(command.condition),command_node(replace(command,condition=None),target)],value='CONDITIONAL_COMMAND')
+    if command.source_amount or command.adds_x or command.layers or command.type_selector:
         raise ValueError('conditional, dynamic amount or layer projection not yet implemented')
-    if op in (ir.Op.DRAW,ir.Op.GAIN_LIFE):
-        return node(op.name.lower(), amount=command.amount, recipient='controller')
+    if ir.is_player_command(command):
+        recipient, children = player_semantics(command,target)
+        if op in (ir.Op.DRAW,ir.Op.GAIN_LIFE,ir.Op.DAMAGE):
+            return node(op.name.lower(), children, amount=command.amount, recipient=recipient)
+        if op is ir.Op.MILL:
+            return node('move_zone',[node('unknown',value='TOP_OF_LIBRARY'),*children],amount=command.amount,
+                        recipient=recipient,origin='DECK',destination='GRAVEYARD')
+        # Life loss is not damage. Retain its magnitude and recipient, without
+        # pretending there is a known damage operation in the frozen schema.
+        return node('unknown',children,value='LOSE_LIFE',amount=command.amount,recipient=recipient)
     if op is ir.Op.SCRY:
         return node('unknown', amount=command.amount, recipient='controller')
+    if op is ir.Op.TAP_ATTACHED:
+        return node('tap',[node('unknown',value='ATTACHED_CREATURE')],recipient='unspecified')
+    if op is ir.Op.SURVEIL:
+        return node('unknown',value='SURVEIL',amount=command.amount,recipient='controller',destination='GRAVEYARD')
+    if op is ir.Op.DISCARD:
+        return node('unknown',value='DISCARD',amount=command.amount,recipient='controller' if command.player is ir.PlayerRecipient.CONTROLLER else 'unspecified',origin='HAND',destination='GRAVEYARD')
+    if op is ir.Op.SHUFFLE_LIBRARY:
+        return node('unknown',value='SHUFFLE_LIBRARY',recipient='controller')
     if op is ir.Op.DAMAGE:
         return node('damage', amount=command.amount, recipient='target')
     if op is ir.Op.COUNTER:
@@ -90,12 +151,25 @@ def command_node(command, target):
     if op is ir.Op.DESTROY:
         return node('destroy',recipient='target')
     if op in (ir.Op.RETURN_TO_HAND,ir.Op.EXILE):
-        return node('move_zone',recipient='target',destination='HAND' if op is ir.Op.RETURN_TO_HAND else 'EXILE')
+        return node('move_zone',recipient='target',origin='GRAVEYARD' if target is ir.Target.GRAVEYARD_CARD else 'BATTLEFIELD',destination='HAND' if op is ir.Op.RETURN_TO_HAND else 'EXILE')
+    if op is ir.Op.COUNTER_GROUP:
+        return node('put_counter',[node('counter_type',value='PLUS_ONE'),*group_nodes(command.group)],amount=command.amount)
+    if op in (ir.Op.TAP,ir.Op.UNTAP,ir.Op.TAP_GROUP,ir.Op.UNTAP_GROUP):
+        return node('tap' if op in (ir.Op.TAP,ir.Op.TAP_GROUP) else 'unknown',group_nodes(command.group),
+                    recipient='target' if target else 'source' if not command.group else None,value=op.name)
+    if op is ir.Op.DAMAGE_GROUP:
+        return node('damage',group_nodes(command.group),amount=command.amount,scope='query_at_resolution')
     if op is ir.Op.PLUS_COUNTER:
         return node('put_counter',[node('counter_type',value='PLUS_ONE')],amount=command.amount,recipient='target' if target else 'source')
     if op is ir.Op.CREATE_TOKENS:
         # Token identity is not a categorical feature in this schema; retain
         # its known subtype as a child (unknown category if absent).
+        if isinstance(command.token,ir.TokenReference):
+            token=command.token.definition
+            if token is None:
+                raise ValueError("unresolved token reference in semantic projection")
+            return node('create_token',[printed_facts(token,fixed_form(token))],
+                        amount=command.amount,recipient='controller',attacking=False)
         return node('create_token',[node('subtypes',value=command.token.name)],amount=command.amount,attacking=False)
     if op in (ir.Op.DESTROY_ALL_CREATURES,ir.Op.DESTROY_GROUP):
         return node('destroy',group_nodes(command.group),simultaneous=True,scope='all_creatures' if not command.group else 'query_at_resolution')
@@ -124,7 +198,7 @@ def spell_trees(card):
     bindings=[]
     for cmd,tree in zip(p.commands,commands):
         children=[tree]
-        if target and cmd.op not in CONTROLLER_OPS | GROUP_OPS:
+        if consumes_target(cmd,p.target):
             children.append(node('slot_reference',index=0))
         bindings.append(node('binding',children))
     bindings.append(node('binding',[move_grave]))
@@ -197,13 +271,14 @@ def pooled(card,form):
     # damage; these operations share the existing unknown channel.
     for command in card.program.commands:
         row=[0]*18
-        if command.op is ir.Op.DAMAGE: row[1]=1;row[11]=command.amount
+        if command.condition: row[10]=1
+        elif command.op is ir.Op.DAMAGE: row[1]=1;row[11]=command.amount
         elif command.op is ir.Op.COUNTER: row[3]=1
         elif command.op is ir.Op.DESTROY_ALL_CREATURES: row[4]=1
         else: row[10]=1
-        row[14 if card.program.target and command.op not in CONTROLLER_OPS|GROUP_OPS else 15]=1
+        row[14 if consumes_target(command,card.program.target) else 15]=1
         effects=[a+b for a,b in zip(effects,row)]
-        if card.program.target and command.op not in CONTROLLER_OPS|GROUP_OPS:
+        if consumes_target(command,card.program.target):
             bound=[a+b for a,b in zip(bound,row)]
     total=[a+b for a,b in zip(cost,effects)]
     if any(not -128<=v<=127 for v in total+bound):
@@ -236,22 +311,24 @@ def append_spell(compiler,card,form):
     operation_signals=[]
     for command in card.program.commands:
         op=command.op
-        targeted=bool(target and op not in CONTROLLER_OPS|GROUP_OPS)
+        targeted=consumes_target(command,card.program.target)
         sig=[]
-        if op is ir.Op.DRAW: sig=[(1,6,-1,-1,-1,-1)]
-        elif op is ir.Op.GAIN_LIFE: sig=[(0,6,-1,-1,-1,-1)]
-        elif op is ir.Op.DAMAGE: sig=[(5,7,-1,-1,-1,-1)]
+        if op is ir.Op.DRAW and own_player_effect(command,card.program.target): sig=[(1,6,-1,-1,-1,-1)]
+        elif op is ir.Op.GAIN_LIFE and own_player_effect(command,card.program.target): sig=[(0,6,-1,-1,-1,-1)]
+        elif op is ir.Op.DAMAGE and targeted: sig=[(5,7,-1,-1,-1,-1)]
         elif op is ir.Op.CREATE_TOKENS: sig=[(2,5,-1,3,1,-1)]
         elif op is ir.Op.PLUS_COUNTER: sig=[(3,7,-1,-1,1,-1)]
+        if command.condition:sig=[]
         operation_signals.extend(sig)
         kind={ir.Op.DAMAGE:4,ir.Op.DESTROY:5,ir.Op.DESTROY_ALL_CREATURES:5,
               ir.Op.DESTROY_GROUP:5,ir.Op.COUNTER:6,ir.Op.ADJUST_STATS:7,
               ir.Op.MODIFY_GROUP:7,ir.Op.RETURN_TO_HAND:1,ir.Op.EXILE:1}.get(op,0)
         dest={ir.Op.RETURN_TO_HAND:2,ir.Op.EXILE:6}.get(op,-1)
-        if op in (ir.Op.RETURN_TO_HAND,ir.Op.EXILE):
+        if not command.condition and op in (ir.Op.RETURN_TO_HAND,ir.Op.EXILE):
             sig=[(2,7,-1,dest,-1,-1)]
             operation_signals.extend(sig)
-        tactical.append(effect(kind,1,7 if targeted else 6 if op in CONTROLLER_OPS else -1,dest,sig,int(targeted),
+        if command.condition:kind=0;dest=-1
+        tactical.append(effect(kind,1,7 if targeted else 6 if (ir.is_player_command(command) and own_player_effect(command,card.program.target)) or op in (ir.Op.SCRY,ir.Op.CREATE_TOKENS) else -1,dest,sig,int(targeted),
                                bool(set(command.grant_keywords)&{'hexproof','indestructible'})))
     tactical.append(effect(1,1,1,5,[(2,1,4,5,type_index,-1)]))
     tactical.append(effect(8,2,1,-1,[(6,1,-1,-1,type_index,-1)]))
@@ -296,7 +373,12 @@ EVENTS = {
     ir.Event.SELF_ENTERS: dict(event='card_moved',destination='BATTLEFIELD',source_only=True,another=False,controlled_only=False),
     ir.Event.SELF_DIES: dict(event='card_moved',origin='BATTLEFIELD',destination='GRAVEYARD',source_only=True,another=False,controlled_only=False),
     ir.Event.LIFE_GAINED: dict(event='life_gained',controlled_only=True),
+    ir.Event.CARD_DRAWN: dict(event='card_drawn',controlled_only=True),
     ir.Event.NONCREATURE_CAST: dict(event='spell_cast',controlled_only=True),
+    ir.Event.SPELL_CAST: dict(event='spell_cast',controlled_only=True),
+    ir.Event.LAND_ENTERS: dict(event='card_moved',destination='BATTLEFIELD',card_type='LAND',controlled_only=True),
+    ir.Event.BEGIN_COMBAT: dict(event='begin_step',controlled_only=True),
+    ir.Event.COMBAT_DAMAGE_PLAYER: dict(event='damage_dealt',source_only=True),
     ir.Event.ATTACKS: dict(event='attacker_declared',source_only=True),
     ir.Event.OWN_CREATURE_ATTACKS: dict(event='attacker_declared',controlled_only=True),
     ir.Event.ANY_CREATURE_ATTACKS: dict(event='attacker_declared'),
@@ -308,16 +390,62 @@ EVENTS = {
 
 def trigger_trees(trigger):
     p=trigger.program
-    commands=[command_node(c,None) for c in p.commands]
+    target=selector(p)
+    commands=[command_node(c,p.target) for c in p.commands]
     event=EVENTS.get(trigger.event)
-    event_tree=node('trigger' if event else 'unknown',
-        [node('unknown', value='NONCREATURE_SPELL')] if trigger.event is ir.Event.NONCREATURE_CAST else [],
+    children=[]
+    if trigger.event is ir.Event.NONCREATURE_CAST:
+        children.append(node('unknown',value='NONCREATURE_SPELL'))
+    if trigger.event is ir.Event.COMBAT_DAMAGE_PLAYER:
+        children.append(node('unknown',value='COMBAT_DAMAGE_TO_PLAYER'))
+    if trigger.allow_own_entry and event:
+        event={**event,'another':False}
+    if trigger.event is ir.Event.BEGIN_COMBAT:
+        children.append(node('unknown',value='BEGIN_COMBAT'))
+    if trigger.optional:
+        children.append(node('unknown',value='OPTIONAL_RESOLUTION'))
+    if trigger.filter and trigger.filter.occurrence:children.append(node("unknown",value="CAST_OCCURRENCE" if trigger.event is ir.Event.SPELL_CAST else "DRAW_OCCURRENCE",amount=trigger.filter.occurrence))
+    if trigger.condition:children.append(predicate_node(trigger.condition))
+    if trigger.filter:
+        f=trigger.filter
+        if event:event={**event,'controlled_only':f.controller is ir.RecipientController.OWN}
+        if f.controller is not ir.RecipientController.OWN:
+            children.append(node('unknown',value=f.controller.name))
+        if f.active_player is not ir.RecipientController.ANY:
+            children.append(node('unknown',value='ACTIVE_'+f.active_player.name))
+        if f.kinds:children.append(node('or_query',[node('types',value=k.name) for k in f.kinds]))
+        for k in f.excluded_kinds:children.append(node('unknown',[node('types',value=k.name)],value='EXCLUDED_KIND'))
+        if f.subtype:children.append(node('subtypes',value=f.subtype.name))
+        if f.excluded_subtype:children.append(node('unknown',[node('subtypes',value=f.excluded_subtype.name)],value='EXCLUDED_SUBTYPE'))
+        if f.minimum_power!=-1:children.append(node('unknown',field='power',minimum=f.minimum_power))
+        if f.nontoken:children.append(node('unknown',value='NONTOKEN'))
+    if trigger.maximum_event_power!=-1:
+        children.append(node('unknown',field='power',maximum=trigger.maximum_event_power))
+    for keyword in trigger.required_event_keywords:
+        children.append(node('equals',[node('query_value',value=keyword)],field='keywords'))
+    event_tree=node('trigger' if event else 'unknown',children,
         **(event or {'event':trigger.event.name}))
+    bindings=[node('binding',[tree,*([node('slot_reference',index=0)] if consumes_target(c,p.target) else [])]) for c,tree in zip(p.commands,commands)]
+    sub=[node('sequence',bindings)]
+    if target:sub.append(node('slot',[target],index=0))
     ability=node('ability',[
-        node('cost'),node('resolution',[node('subability',[node('sequence',[node('binding',[c]) for c in commands])])]),
+        node('cost'),node('resolution',[node('subability',sub)]),
         node('allowed_zone',value='BATTLEFIELD'),event_tree],
         spell=False,uses_stack=True,sorcery_speed=False,mana_ability=False,triggered=True)
     return ability,commands
+
+
+def sacrifice_selector(activation):
+    if not (activation.sacrifice_kind or activation.sacrifice_subtype):
+        return None
+    if activation.sacrifice_kind is ir.SacrificeKind.SELF:
+        return node('target',[node('self_target')],minimum=1,maximum=1,repeatable=False)
+    children=[node('equals',[node('query_value',value='CREATURE')],field='type'),
+              node('equals',[node('query_value',value='BATTLEFIELD')],field='zone')]
+    if activation.sacrifice_subtype:
+        children.append(node('equals',[node('query_value',value=activation.sacrifice_subtype.name)],field='subtype'))
+    return node('target',[node('card_target',[node('and_query',children)],controlled_only=True,
+        excludes_source=activation.sacrifice_kind is ir.SacrificeKind.OTHER_CREATURE)],minimum=1,maximum=1,repeatable=False)
 
 
 def activation_trees(card, activation):
@@ -327,22 +455,30 @@ def activation_trees(card, activation):
     cost=[]
     if activation.tap:
         cost.append(node('tap',recipient='source'))
+    if activation.life_cost:cost.append(node('unknown',value='PAY_LIFE',amount=activation.life_cost))
+    if activation.exile_self:cost.append(node('unknown',value='EXILE_SOURCE_FROM_GRAVEYARD'))
+    sacrifice=sacrifice_selector(activation)
+    if sacrifice:
+        cost.append(node('sacrifice',[sacrifice],recipient='source' if activation.sacrifice_kind is ir.SacrificeKind.SELF else 'target'))
     # As in existing recipes, payment is supplied by the live action and
     # excluded from the command tree. Printed ability cost still carries
     # a separate mana requirement for arbitrary activated costs.
-    form=mana_forms(activation.mana,ManaType.WHITE if card.color is ManaType.COLORLESS else card.color)[0]
-    mana_children=[node('colored_mana',[node('color',value=c.name)],amount=n) for c,n in zip(COLORS,form.colored) if n]
-    if form.generic: mana_children.append(node('generic_mana',amount=form.generic))
-    mana_cost=node('mana_requirement',mana_children)
-    # A stable semantic shape: fixed mana plus tap, and resolution bindings.
-    cost_nodes=([mana_cost] if mana_children else []) + cost
-    bound=[node('binding',[cmd,*([node('slot_reference',index=0)] if target else [])]) for cmd in commands]
+    forms=mana_forms(activation.mana,ManaType.WHITE if card.color is ManaType.COLORLESS else card.color)
+    mana_nodes=[]
+    for form in forms:
+        children=[node('colored_mana',[node('color',value=c.name)],amount=n) for c,n in zip(COLORS,form.colored) if n]
+        if form.generic:children.append(node('generic_mana',amount=form.generic))
+        mana_nodes.append(node('mana_requirement',children))
+    cost_nodes=([node('one_of',mana_nodes)] if len(forms)>1 else mana_nodes if forms[0].generic or any(forms[0].colored) else []) + cost
+    bound=[node('binding',[tree,*([node('slot_reference',index=0)] if consumes_target(c,p.target) else [])]) for c,tree in zip(p.commands,commands)]
     sub=[node('sequence',bound)]
     if target: sub.append(node('slot',[target],index=0))
+    cost_sub=[node('sequence',[node('binding',[c,*([node('slot_reference',index=0)] if c.kind=='sacrifice' else [])]) for c in cost_nodes])]
+    if sacrifice:cost_sub.append(node('slot',[sacrifice],index=0))
     ability=node('ability',[
-        node('cost',[node('subability',[node('sequence',[node('binding',[c]) for c in cost_nodes])])]) if cost_nodes else node('cost'),
-        node('resolution',[node('subability',sub)]),node('allowed_zone',value='BATTLEFIELD')],
-        spell=False,uses_stack=True,sorcery_speed=False,mana_ability=False,triggered=False)
+        node('cost',[node('subability',cost_sub)]) if cost_nodes else node('cost'),
+        node('resolution',[node('subability',sub)]),node('allowed_zone',value=activation.active_zones[0].name)],
+        spell=False,uses_stack=True,sorcery_speed=activation.sorcery,mana_ability=False,triggered=False)
     action=[ability,*[node('cost',[c],index=i) for i,c in enumerate(cost)],
             *[node('resolution',[c],index=i) for i,c in enumerate(commands)]]
     return ability,action,commands,target
@@ -356,26 +492,34 @@ def static_node(modifier):
         children.append(node('unknown',amount=modifier.generic_discount,field='cmc'))
     if modifier.subtype: children.append(node('subtypes',value=modifier.subtype.name))
     children.extend(node('keywords',value=k) for k in modifier.required_keywords)
+    children.extend(node('modifier',[node('query_value',value=k)],field='keywords',operation='add') for k in modifier.grant_keywords)
     if modifier.minimum_life: children.append(node('unknown',minimum=modifier.minimum_life))
+    if modifier.any_colors:children.append(node('or_query',[node('colors',value=c.name) for c in modifier.any_colors]))
+    if modifier.any_subtypes:children.append(node('unknown',[node('subtypes',value=s.name) for s in modifier.any_subtypes],value='ANY_SUBTYPE'))
+    if modifier.condition:children.append(predicate_node(modifier.condition))
     # Static selector vocabulary is not fully represented by schema 4.
     return node('unknown',children,value=modifier.recipient.name,
-                controlled_only=modifier.recipient is not ir.StaticRecipient.SELF)
+                controlled_only=modifier.recipient in (ir.StaticRecipient.OWN_CREATURES,ir.StaticRecipient.OTHER_OWN_CREATURES,ir.StaticRecipient.OWN_SPELLS,ir.StaticRecipient.OWN_CREATURE_SPELLS,ir.StaticRecipient.OWN_ARTIFACT_SPELLS,ir.StaticRecipient.OWN_INSTANT_SORCERY_SPELLS))
 
 
 def classify_triggers(card):
-    if not (card.triggers or card.activations or card.continuous or card.flash) or card.kind is not CardType.CREATURE or card.mana_abilities:
+    if card.kind not in (CardType.CREATURE,CardType.ENCHANTMENT,CardType.ARTIFACT) or card.mana_abilities:
+        return None
+    if card.kind is CardType.CREATURE and not (card.triggers or card.activations or card.continuous or card.flash):
         return None
     if (card.program or card.modes or card.choice or card.kicker
         or card.cast_zones!=(ZoneType.HAND,) or needs_choice_template(card)
-        or any(k not in KEYWORDS and k not in TRIGGERED_KEYWORDS or k in ("can't attack","lifelink") for k in card.keywords)
+        or any(k not in KEYWORDS and k not in TRIGGERED_KEYWORDS or k=="can't attack" for k in card.keywords)
         or len(card.triggers)>4
-        or any(t.program.target is not None or t.program.target_range is not None for t in card.triggers)):
-        raise ValueError('composed trigger currently requires fixed untargeted creature programs')
+        or any(t.program.target_range is not None for t in card.triggers)):
+        raise ValueError('composed triggers require fixed creature programs and one synchronous selected target')
     form=fixed_form(card)
     if max(card.power,card.toughness,sum(form.colored)+form.generic)>127:
         raise ValueError('printed fields exceed pooled int8 contract')
-    if len(card.activations)>1 or any(a.sacrifice_kind or a.sacrifice_subtype for a in card.activations):
-        raise ValueError('fixed ordinary activation requires mana/tap costs without sacrifice')
+    if len(card.activations)>1:
+        raise ValueError('fixed ordinary activation requires one ability')
+    if card.aura and (card.aura.granted_trigger or card.activations or card.continuous):
+        raise ValueError('aura projection requires fixed attached modifiers and ordinary entry triggers')
     for activation in card.activations:
         activation_trees(card,activation)
     for trigger in card.triggers:
@@ -401,10 +545,57 @@ def flash_rows(data):
     return result
 
 
+def append_activation(compiler,card):
+    activation=card.activations[0] if card.activations else None
+    activation_tree=activation_trees(card,activation) if activation else None
+    activation_data=None
+    if activation:
+        ab,action,commands,target=activation_tree
+        act_id=bundle(compiler.pool,action)
+        stack_id=bundle(compiler.pool,commands)
+        sacrifice=sacrifice_selector(activation)
+        bindings=([[0,0,0,2,bundle(compiler.pool,[sacrifice])]] if sacrifice else [])+([[1,0,0,0,bundle(compiler.pool,[target])]] if target else [])
+        targets=append_range(compiler,'argument_templates',bindings)
+        cost=[0]*18;res=[0]*18;bound=[0]*18
+        if activation.tap: cost[0]=cost[8]=cost[14]=1
+        res[10]=len(commands)
+        if target: bound[10]=sum(consumes_target(c,activation.program.target) for c in activation.program.commands)
+        if activation.life_cost or activation.exile_self:cost[10]+=int(bool(activation.life_cost))+int(activation.exile_self)
+        cost_bound=[0]*18
+        if sacrifice: cost[2]=cost[14]=cost_bound[2]=1
+        compiler.rows['activation_templates'].append([True,[2 if target else 0,0,1 if sacrifice else 0],[cost,res,bound,[],cost_bound]])
+        tactical=[]
+        if activation.tap:
+            rg=append_range(compiler,'mechanic_signals',[(4,1,-1,-1,1,-1)])
+            # A native tap cost recipe is shared by all sources.
+            req=next(i for i,r in enumerate(compiler.base['req_templates']) if r[0]==7 and r[5][0]==r[5][1])
+            tactical.append([2,0,1,-1,req,rg,0,False])
+        empty=append_range(compiler,'mechanic_signals',[])
+        if sacrifice:
+            # Cost object comes from the actual legal menu (selector 2).
+            # Do not invent exact subtype requirements in the frozen schema.
+            unknown=next(i for i,r in enumerate(compiler.base['req_templates']) if r[0]==16 and r[5][0]==r[5][1])
+            tactical.append([3,0,7,5,unknown,empty,4,False])
+        if activation.life_cost or activation.exile_self:
+            unknown=next(i for i,r in enumerate(compiler.base['req_templates']) if r[0]==16 and r[5][0]==r[5][1])
+            tactical.append([0,0,-1,-1,unknown,empty,0,False])
+        for command in activation.program.commands:
+            bound_command=bool(target and consumes_target(command,activation.program.target))
+            tactical.append([0,1,7 if bound_command else -1,-1,-1,empty,int(bound_command),False])
+        activation_data=[True,act_id,targets,[1,1],stack_id,[0 if target else -1,-1],append_range(compiler,'tactical_effects',tactical),True]
+    else:
+        compiler.rows['activation_templates'].append([])
+    return activation,activation_tree,activation_data
+
+
 def append_triggers(compiler,card,form):
+    if card.kind is not CardType.CREATURE:
+        return append_noncreature_permanent(compiler,card,form)
     from .neural_tables import PASSIVE,ARTIFACT
     from .mana_projection import embed
-    base=compiler.ids[ARTIFACT if card.artifact else PASSIVE]
+    base=compiler.ids[("Cat" if "lifelink" in card.keywords else "Goblin") if card.token else
+                      ARTIFACT if card.artifact else PASSIVE]
+    first_bit=1 if card.token else 2
     fields,effects,continuous,replacements=deepcopy(compiler.base['card_templates'][base])
     fields[9:14]=[card.power,1,card.toughness,1,sum(form.colored)+form.generic]
     fields[16]+=len(card.activations)
@@ -419,33 +610,10 @@ def append_triggers(compiler,card,form):
     effects[16]+=len(card.triggers)
     if max(effects)>127: raise ValueError('pooled trigger count exceeds int8 contract')
     compiler.rows['template_names'].append(card.name)
-    effects[10]+=len(card.activations)+len(card.continuous)
+    effects[10]+=sum(len(a.program.commands) for a in card.activations)+len(card.continuous)
     compiler.rows['card_templates'].append([fields,effects,continuous,replacements])
     compiler.rows['spell_templates'].append(compiler.base['spell_templates'][base])
-    activation=card.activations[0] if card.activations else None
-    activation_tree=activation_trees(card,activation) if activation else None
-    activation_data=None
-    if activation:
-        ab,action,commands,target=activation_tree
-        act_id=bundle(compiler.pool,action)
-        stack_id=bundle(compiler.pool,commands)
-        targets=append_range(compiler,'argument_templates',[[1,0,0,0,bundle(compiler.pool,[target])]] if target else [])
-        cost=[0]*18;res=[0]*18;bound=[0]*18
-        if activation.tap: cost[0]=cost[8]=cost[14]=1
-        res[10]=1
-        if target: bound[10]=1
-        compiler.rows['activation_templates'].append([True,[2 if target else 0,0,0],[cost,res,bound,[],[]]])
-        tactical=[]
-        if activation.tap:
-            rg=append_range(compiler,'mechanic_signals',[(4,1,-1,-1,1,-1)])
-            # A native tap cost recipe is shared by all sources.
-            req=next(i for i,r in enumerate(compiler.base['req_templates']) if r[0]==7 and r[5][0]==r[5][1])
-            tactical.append([2,0,1,-1,req,rg,0,False])
-        empty=append_range(compiler,'mechanic_signals',[])
-        tactical.append([0,1,7 if target else -1,-1,-1,empty,int(bool(target)),False])
-        activation_data=[True,act_id,targets,[1,1],stack_id,[0 if target else -1,-1],append_range(compiler,'tactical_effects',tactical),True]
-    else:
-        compiler.rows['activation_templates'].append([])
+    activation,activation_tree,activation_data=append_activation(compiler,card)
     trigger_parts=[trigger_trees(t) for t in card.triggers]
     trees=[t[0] for t in trigger_parts]
     static_trees=[static_node(m) for m in card.continuous]
@@ -481,12 +649,12 @@ def append_triggers(compiler,card,form):
             # shifting printed indices to make space for the actual triggers.
             profiles=[]
             unknown=next(i for i,r in enumerate(compiler.base['req_templates']) if r[0]==16 and r[5][0]==r[5][1])
-            for variant in compiler.profile(schema,base,card):
+            for variant in compiler.profile(schema,base,replace(card,triggers=(),activations=())):
                 a,b=variant[0]
                 all_abilities=compiler.base['live_abilities']+compiler.rows['live_abilities']
                 existing=deepcopy(all_abilities[a:b])
                 for ability in existing:
-                    if ability[3]>=2: ability[3]<<=(len(trees)+len(ability_trees))
+                    if ability[3]>=first_bit: ability[3]<<=(len(trees)+len(ability_trees))
                 extra=[]
                 if activation:
                     empty=append_range(compiler,'mechanic_signals',[])
@@ -494,17 +662,19 @@ def append_triggers(compiler,card,form):
                 for idx,trigger in enumerate(card.triggers):
                     empty=append_range(compiler,'mechanic_signals',[])
                     produce=[]
-                    for cmd in trigger.program.commands:
-                        if cmd.op is ir.Op.DRAW: produce.append((1,6,-1,-1,-1,-1))
-                        elif cmd.op is ir.Op.GAIN_LIFE: produce.append((0,6,-1,-1,-1,-1))
+                    for cmd in (() if trigger.optional or trigger.condition else trigger.program.commands):
+                        if cmd.condition:continue
+                        if cmd.op is ir.Op.DRAW and own_player_effect(cmd,trigger.program.target): produce.append((1,6,-1,-1,-1,-1))
+                        elif cmd.op is ir.Op.GAIN_LIFE and own_player_effect(cmd,trigger.program.target): produce.append((0,6,-1,-1,-1,-1))
                         elif cmd.op is ir.Op.CREATE_TOKENS: produce.append((2,5,-1,3,1,-1))
-                        elif cmd.op is ir.Op.PLUS_COUNTER: produce.append((3,1,-1,-1,1,-1))
+                        elif cmd.op is ir.Op.PLUS_COUNTER and trigger.program.target is None: produce.append((3,1,-1,-1,1,-1))
                     produces=append_range(compiler,'mechanic_signals',sorted(set(produce)))
                     # Do not advertise a trigger-event relation without its
                     # exact tactical prerequisite and event filtering.
-                    extra.append([produces,empty,8,2<<(idx+len(ability_trees)),0,unknown,[0,0],False,[0,-1,-1,-1,-1,-1]])
+                    extra.append([produces,empty,8,first_bit<<(idx+len(ability_trees)),0,unknown,[0,0],False,[0,-1,-1,-1,-1,-1]])
                 variant=deepcopy(variant)
-                variant[0]=append_range(compiler,'live_abilities',existing[:1]+extra+existing[1:])
+                insertion=0 if card.token else 1
+                variant[0]=append_range(compiler,'live_abilities',existing[:insertion]+extra+existing[insertion:])
                 variant[2]+=len(extra_trees)
                 profiles.append(variant)
             compiler.rows[f'profiles_{schema}'].append(profiles)
@@ -535,6 +705,122 @@ def append_triggers(compiler,card,form):
         values=sorted([*inherited,*(bundle(compiler.ability_pool,[tree]) for tree in extra_trees)])
         start=len(compiler.members);compiler.members.extend(values);groups.append([start,start+len(values)])
     compiler.rows['ability_groups'].append(groups)
-    return {'recipe_family':'composed_permanent','operations':[c.op.name for t in (*card.activations,*card.triggers) for c in t.program.commands],
+    return {'recipe_family':'composed_permanent','auxiliary':card.token,'operations':[c.op.name for t in (*card.activations,*card.triggers) for c in t.program.commands],
             'tactical_projection':'explicit_unknown_trigger_prerequisites',
             'projected_subtypes':[s.name for s in card.subtypes if s.name not in NEURAL_SUBTYPE_COLUMNS]}
+
+
+def permanent_cast_trees(card):
+    """One cast/entry program for unbound permanents and fixed creature auras."""
+    target=None
+    if card.aura:
+        target=node('target',[node('card_target',[node('and_query',[
+            node('equals',[node('query_value',value='CREATURE')],field='type'),
+            node('equals',[node('query_value',value='BATTLEFIELD')],field='zone')])])],
+            minimum=1,maximum=1,repeatable=False)
+    cast=node('move_zone',recipient='source',destination='STACK')
+    enter=node('move_zone',recipient='source',origin='STACK',destination='BATTLEFIELD',entering=True)
+    results=[enter]
+    bindings=[node('binding',[enter])]
+    if target:
+        attach=node('attach',recipient='target')
+        results.append(attach)
+        bindings.append(node('binding',[attach,node('slot_reference',index=0)]))
+    sub=[node('sequence',bindings)]
+    if target:sub.append(node('slot',[target],index=0))
+    ability=node('ability',[
+        node('cost',[node('subability',[node('sequence',[node('binding',[cast])])])]),
+        node('resolution',[node('subability',sub)]),node('allowed_zone',value='HAND')],
+        spell=True,uses_stack=True,sorcery_speed=not card.flash,mana_ability=False,triggered=False)
+    return ability,[ability,node('cost',[cast],index=0),*(node('resolution',[c],index=i) for i,c in enumerate(results))],results,target
+
+
+def aura_node(aura):
+    children=[node('unknown',value='ATTACHED_CREATURE')]
+    for field,amount in (('power',aura.power),('toughness',aura.toughness)):
+        if amount:children.append(node('modifier',field=field,amount=amount,operation='add'))
+    children.extend(node('modifier',[node('query_value',value=k)],field='keywords',operation='add') for k in aura.grant_keywords)
+    if aura.restrict_combat:children.append(node('unknown',value='CANNOT_ATTACK_OR_BLOCK'))
+    if aura.skip_untap:children.append(node('unknown',value='SKIP_UNTAP'))
+    return node('unknown',children,value='AURA_ATTACHMENT_MODIFIERS')
+
+
+def append_noncreature_permanent(compiler,card,form):
+    """Project the actual native permanent cast recipe, not a creature witness
+    or a named enchantment's unrelated triggered abilities.
+    """
+    cast,action,result,target=permanent_cast_trees(card)
+    ability=None
+    fields=[0]*52
+    fields[:3]=[1,1,1]
+    fields[13]=sum(form.colored)+form.generic
+    fields[16]=1+len(card.activations)
+    fields[17]=len(card.triggers)
+    fields[18]=len(card.continuous)
+    fields[19]=len(card.keywords)+int(card.flash)
+    type_index=TYPES.index(card.kind.name)
+    fields[25+type_index]=1
+    fields[32:38]=[int(c in card.printed_colors) for c in (*COLORS,ManaType.COLORLESS)]
+    effects=[0]*18;effects[7]=2;effects[13]=effects[14]=1
+    effects[10]=len(card.activations)+len(card.continuous)+sum(len(t.program.commands) for t in card.triggers)+int(bool(card.aura))
+    compiler.rows['template_names'].append(card.name)
+    compiler.rows['card_templates'].append([fields,effects,[0]*5,[0]*5])
+    cost=[0]*18;cost[0]=cost[7]=cost[14]=1
+    res=[0]*18;res[7]=res[13]=1
+    target_effect=[0]*18
+    if target:res[10]=res[15]=target_effect[10]=1
+    compiler.rows['spell_templates'].append([True,[2 if target else 0,0,0],[cost,res,target_effect,[],[]]])
+    activation,activation_tree,activation_data=append_activation(compiler,card)
+    if activation_tree:ability=activation_tree[0]
+    trigger_parts=[trigger_trees(t) for t in card.triggers]
+    triggers=[a for a,_ in trigger_parts]
+    static=[static_node(m) for m in card.continuous]
+    if card.aura:static.append(aura_node(card.aura))
+    abilities=[cast,*([ability] if ability else [])]
+    all_trees=[*abilities,*triggers,*static]
+    intrinsic=bundle(compiler.pool,all_trees)
+    action_id=bundle(compiler.pool,action)
+    stack_id=bundle(compiler.pool,result)
+    targets=append_range(compiler,'argument_templates',[[1,0,0,0,bundle(compiler.pool,[target])]] if target else [])
+    def signals(rows):return append_range(compiler,'mechanic_signals',rows)
+    # Exact generic cast/zone events; attachment and general static
+    # relationships use the explicit unknown tactical requirement.
+    enter_signal=(2,1,4,3,type_index,-1)
+    cast_signal=(2,1,-1,4,type_index,-1)
+    spell_signal=(6,1,-1,-1,type_index,-1)
+    unknown=next(i for i,r in enumerate(compiler.base['req_templates']) if r[0]==16 and r[5][0]==r[5][1])
+    tactics=[[1,0,1,4,19,signals([cast_signal]),0,False],
+             [1,1,1,3,-1,signals([enter_signal]),0,False],
+             [8,2,1,-1,-1,signals([spell_signal]),0,False]]
+    if target:tactics.append([0,1,7,-1,unknown,signals([]),1,False])
+    tactic_range=append_range(compiler,'tactical_effects',tactics)
+    mask=sum(1<<NEURAL_SUBTYPE_COLUMNS.index(s.name) for s in card.subtypes if s.name in NEURAL_SUBTYPE_COLUMNS)
+    for schema in SCHEMAS:
+        compiler.rows[f'cards_v{schema}'].append([mask,[intrinsic]*5,0,[bundle(compiler.pool,c) for _,c in trigger_parts],0])
+        compiler.rows[f'spell_v{schema}'].append([True,action_id,targets,[1,1],stack_id,
+            [0 if target else -1,-1],tactic_range if schema==4 else [0,0],schema==4])
+        compiler.rows[f'mana_v{schema}'].append([])
+        a=deepcopy(activation_data) if activation_data else []
+        if a and schema<4:a[6]=[0,0];a[7]=False
+        compiler.rows[f'activation_v{schema}'].append(a)
+        if schema>=3:
+            empty=signals([])
+            live=[[signals([cast_signal,enter_signal]),empty,4,1,20,unknown,[0,0],False,[0,-1,-1,-1,-1,-1]],
+                  [signals([spell_signal]),empty,4,1,4,unknown,[0,0],False,[0,-1,-1,-1,-1,-1]]]
+            if activation:live.append([empty,empty,8,2,0,unknown,[0,0],activation.tap,[0,-1,-1,-1,-1,-1]])
+            for i,t in enumerate(card.triggers):
+                live.append([empty,empty,8,1<<(len(abilities)+i),0,unknown,[0,0],False,[0,-1,-1,-1,-1,-1]])
+            profile=[append_range(compiler,'live_abilities',live),[0]*12,len(triggers)+len(static)+int(bool(activation)),1<<type_index]
+            compiler.rows[f'profiles_{schema}'].append([profile,deepcopy(profile)])
+            printed=printed_facts(card,form)
+            tree=node('card',(*printed.children,node('abilities',abilities),node('triggers',triggers),*static),**dict(printed.attributes))
+            compiler.printed[schema-3].append(bundle(compiler.pool,[tree]))
+    members=sorted(bundle(compiler.ability_pool,[tree]) for tree in all_trees)
+    groups=[]
+    for _ in range(7):
+        a=len(compiler.members);compiler.members.extend(members);groups.append([a,a+len(members)])
+    compiler.rows['ability_groups'].append(groups)
+    return {'recipe_family':'composed_permanent','auxiliary':False,
+        'operations':[c.op.name for t in (*card.activations,*card.triggers) for c in t.program.commands],
+        'tactical_projection':'explicit_unknown_permanent_requirements',
+        'projected_subtypes':[s.name for s in card.subtypes if s.name not in NEURAL_SUBTYPE_COLUMNS]}

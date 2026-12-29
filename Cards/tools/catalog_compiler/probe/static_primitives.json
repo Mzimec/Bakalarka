@@ -1,0 +1,6 @@
+{"schema_version":9,"cards":[
+{"id":"c49_probe_union","name":"C49 Union Static","kind":"CREATURE","mana":"{G}","power":2,"toughness":2,"subtypes":["CAT","DOG"],"continuous":[{"recipient":"FRIENDLY_CREATURES","filter":{"any_subtypes":["CAT","DOG"]},"modifiers":[{"stat":"POWER","amount":1},{"stat":"TOUGHNESS","amount":1}]}]},
+{"id":"c49_probe_cross","name":"C49 Opposing Static","kind":"CREATURE","mana":"{B}","power":2,"toughness":2,"continuous":[{"recipient":"OPPOSING_CREATURES","condition":{"graveyard_count":{"controller":"OWN","minimum_count":1}},"modifiers":[{"stat":"POWER","amount":-1},{"stat":"TOUGHNESS","amount":-1}]}]},
+{"id":"c49_probe_self","name":"C49 Conditional Static","kind":"CREATURE","mana":"{G}","power":2,"toughness":2,"continuous":[{"recipient":"SELF","condition":{"op":"IS_CONTROLLERS_TURN"},"modifiers":[{"stat":"POWER","amount":2},{"stat":"TOUGHNESS","amount":1}]}]},
+{"id":"c49_probe_all_other","name":"C49 All Other Static","kind":"CREATURE","mana":"{G}","power":2,"toughness":2,"continuous":[{"recipient":"ALL_CREATURES","filter":{"exclude_self":true},"power":1,"toughness":0}]}
+]}

@@ -170,23 +170,34 @@ def tail_for(pool, bundle, head):
 
 
 def classify(card):
+    if card.token:
+        if (card.kind is not CardType.CREATURE or card.artifact or card.mana!="{0}"
+                or not 1<=len(card.printed_colors)<=5 or card.triggers or card.activations or card.continuous
+                or card.mana_abilities or card.flash or card.enters_tapped or card.aura or card.cast_discounts or card.entry_rules
+                or card.payment_options or card.gain_replacement_bonus or card.requires_attacker
+                or card.own_flying_discount or card.discard_cost or card.basic_land or card.cast_zones!=(ZoneType.HAND,)
+                or card.program or card.modes or card.choice or card.kicker
+                or any(k not in KEYWORDS and k not in TRIGGERED_KEYWORDS or k=="can't attack" for k in card.keywords)
+                or max(card.power,card.toughness)>127):
+            raise ValueError("fixed creature token requires one printed color, supported keywords and no explicit abilities")
+        form,=mana_forms(card.mana,card.color)
+        return ("composed_permanent" if any(k in TRIGGERED_KEYWORDS for k in card.keywords)
+                else "token_creature"),form
     card = projected_card(card)
     from .lower import NATIVE_EXTENSION_OPS
     programs=[p for p in (card.program,*(a.program for a in card.activations),
                            *(t.program for t in card.triggers),*(m.program for m in card.modes)) if p]
-    if (card.token or card.basic_land or card.aura or (card.flash and card.kind is not CardType.CREATURE) or card.payment_options or card.gain_replacement_bonus
+    if (card.token or card.basic_land or card.payment_options or card.gain_replacement_bonus
         or card.requires_attacker or card.own_flying_discount or card.discard_cost
         or any(m.characteristic_defining or m.per_basic_land for m in card.continuous)
-        or any(a.payment_options or a.active_zones!=(ZoneType.BATTLEFIELD,) for a in card.activations)
-        or any(t.maximum_event_power!=-1 or t.required_event_keywords or t.allow_own_entry
-               or t.own_creature_minimum_power or t.requires_opponent_life_loss or t.optional or t.binding.name!="NONE"
-               or t.event in (Event.DAMAGED_CREATURE_DIES,Event.COMBAT_DAMAGE_PLAYER)
-               or any(c.op in (Op.SCRY,Op.DESTROY_GROUP) for c in t.program.commands) for t in card.triggers)
-        or any(p.blocking_or_blocked or p.second_target or any(c.op in NATIVE_EXTENSION_OPS
-                  or (c.op is Op.DRAW and p.target is not None and p.target.name=="PLAYER")
+        or any(a.payment_options or (a.active_zones!=(ZoneType.BATTLEFIELD,) and not a.exile_self) for a in card.activations)
+        or any(t.own_creature_minimum_power or t.requires_opponent_life_loss or t.binding.name!="NONE"
+               or t.event is Event.DAMAGED_CREATURE_DIES
+               or any(c.op is Op.DESTROY_GROUP for c in t.program.commands) for t in card.triggers)
+        or any(p.blocking_or_blocked or p.second_target or any((c.op in NATIVE_EXTENSION_OPS and c.op not in (Op.MILL,Op.LOSE_LIFE,Op.TAP,Op.UNTAP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.COUNTER_GROUP,Op.DAMAGE_GROUP,Op.SURVEIL,Op.DISCARD,Op.SHUFFLE_LIBRARY,Op.TAP_ATTACHED))
                   or (c.group and (c.group.same_definition or c.group.declared_attackers_only
                                   or c.group.skip_next_untap or c.group.bound_player or c.group.unless_controls))
-                  or "unblockable" in c.grant_keywords for c in p.commands) for p in programs)):
+                  for c in p.commands) for p in programs)):
         raise ValueError("native rule supported; neural projection for additional primitive not yet implemented")
     from .program_projection import classify_program
     program = classify_program(card)
@@ -197,8 +208,8 @@ def classify(card):
     if family:
         return family
     # Keep exact old witnesses for the two original intrinsic profiles.
-    if (card.activations or card.continuous or card.triggers or card.flash) and not (not card.flash and not card.activations and not card.continuous and len(card.triggers)==1 and card.triggers[0].event is Event.SELF_ENTERS
-            and card.triggers[0].program.target is None and card.triggers[0].program.commands in
+    if (card.activations or card.continuous or card.triggers or card.flash or card.kind in (CardType.ENCHANTMENT,CardType.ARTIFACT)) and not (card.kind is CardType.CREATURE and not card.flash and not card.activations and not card.continuous and len(card.triggers)==1 and card.triggers[0].event is Event.SELF_ENTERS
+            and not card.triggers[0].optional and card.triggers[0].filter is None and card.triggers[0].condition is None and card.triggers[0].program.target is None and card.triggers[0].program.commands in
             ((Command(Op.DRAW,amount=1),),(Command(Op.GAIN_LIFE,amount=4),))):
         from .program_projection import classify_triggers
         family=classify_triggers(card)
@@ -206,7 +217,7 @@ def classify(card):
             return family
     if (card.kind is not CardType.CREATURE or card.program or card.modes or card.choice
             or card.kicker or card.activations or card.mana_abilities or card.continuous
-            or card.enters_tapped or card.cast_zones != (ZoneType.HAND,)
+            or card.cast_zones != (ZoneType.HAND,)
             or needs_choice_template(card)):
         raise ValueError("no complete C36 recipe for this mechanic family")
     if any(k not in KEYWORDS or k == "can't attack" for k in card.keywords):
@@ -227,7 +238,7 @@ def classify(card):
     else:
         witness = ARTIFACT if card.artifact else PASSIVE
     preferred = ManaType.WHITE if card.color is ManaType.COLORLESS else card.color
-    form, = mana_forms(card.mana, preferred)
+    form = mana_forms(card.mana, preferred)[0]
     if max(card.power, card.toughness, sum(form.colored)+form.generic) > 127:
         raise ValueError("printed fields exceed pooled int8 contract")
     return witness, form
@@ -303,7 +314,7 @@ class NeuralCompiler:
     def profile(self, schema, i, card):
         key = f'profiles_{schema}'
         variants = deepcopy(self.base[key][i])
-        if 'lifelink' not in card.keywords:
+        if card.token or 'lifelink' not in card.keywords:
             return variants
         bit = 1 << (1 + len(card.triggers))
         extra = self.lifelink_ability(schema)
@@ -331,6 +342,34 @@ class NeuralCompiler:
         return variants
 
     def add(self, card):
+        result = self._add(card)
+        if card.cast_discounts or card.entry_rules:
+            # Frozen schema: project unrepresented intrinsic rules explicitly,
+            # while the native action supplies the actual live payment.
+            from .semantic_rows import intrinsic_rule_nodes
+            data=[r for tree in intrinsic_rule_nodes(card) for r in rows(tree)]
+            count=len(card.cast_discounts)+len(card.entry_rules)
+            row=self.rows['card_templates'][-1]
+            row[1][10]+=count
+            if row[1][10]>127:raise ValueError("pooled intrinsic rule count overflow")
+            for schema in SCHEMAS:
+                entity=self.rows[f'cards_v{schema}'][-1]
+                entity[1]=[self.pool.add([*self.pool.decode(b),*data]) for b in entity[1]]
+                if entity[2]:entity[2]=self.pool.add([*self.pool.decode(entity[2]),*data])
+                spell=deepcopy(self.rows[f'spell_v{schema}'][-1])
+                if spell and spell[0]:
+                    for col in (1,4):
+                        if spell[col]:spell[col]=self.pool.add([*self.pool.decode(spell[col]),*data])
+                    self.rows[f'spell_v{schema}'][-1]=spell
+            spell=deepcopy(self.rows['spell_templates'][-1])
+            if spell and card.cast_discounts:
+                spell[2][0][10]+=len(card.cast_discounts)
+                if spell[2][0][10]>127:raise ValueError("pooled cost rule count overflow")
+                self.rows['spell_templates'][-1]=spell
+            result['intrinsic_rule_projection']='explicit_unknown_conditions_and_costs'
+        return result
+
+    def _add(self, card):
         witness, form = classify(card)
         card = projected_card(card)
         if 'prowess' in card.keywords:
@@ -346,6 +385,8 @@ class NeuralCompiler:
         if witness in ('explicit_land','mana_creature'):
             from .mana_projection import append_mana_card
             return append_mana_card(self,card,witness,form)
+        if witness=='token_creature':
+            return self.add_token(card,form)
         i = self.ids[witness]
         fields, effects, continuous, replacements = deepcopy(self.base['card_templates'][i])
         fields[9:14] = [card.power,1,card.toughness,1,sum(form.colored)+form.generic]
@@ -373,6 +414,31 @@ class NeuralCompiler:
                                   "Elvish Visionary":"enter_draw_one","Spiritual Guardian":"enter_gain_four"}[witness],
                 "lifelink": 'lifelink' in card.keywords,
                 "projected_subtypes": [s.name for s in card.subtypes if s.name not in NEURAL_SUBTYPE_COLUMNS]}
+
+    def add_token(self,card,form):
+        i=self.ids["Cat" if "lifelink" in card.keywords else "Goblin"]
+        fields,effects,continuous,replacements=deepcopy(self.base['card_templates'][i])
+        fields[9:14]=[card.power,1,card.toughness,1,0]
+        fields[32:38]=[int(c in card.printed_colors) for c in (*COLORS,ManaType.COLORLESS)]
+        fields[38:52]=[int(k in card.keywords) for k in KEYWORDS]
+        if fields[5]!=1 or any(fields[16:19]) or self.base['spell_templates'][i]:
+            raise ValueError("token witness has a cast or non-token contract")
+        self.rows['template_names'].append(card.name)
+        self.rows['card_templates'].append([fields,effects,continuous,replacements])
+        for key in ('spell_templates','activation_templates','ability_groups'):
+            self.rows[key].append(self.base[key][i])
+        mask=sum(1<<NEURAL_SUBTYPE_COLUMNS.index(s.name) for s in card.subtypes if s.name in NEURAL_SUBTYPE_COLUMNS)
+        head=rows(printed_facts(card,form))
+        for schema in SCHEMAS:
+            entry=deepcopy(self.base[f'cards_v{schema}'][i]);entry[0]=mask
+            self.rows[f'cards_v{schema}'].append(entry)
+            for family in ('spell','activation','mana'):
+                self.rows[f'{family}_v{schema}'].append(self.base[f'{family}_v{schema}'][i])
+            if schema>=3:
+                self.rows[f'profiles_{schema}'].append(self.base[f'profiles_{schema}'][i])
+                self.printed[schema-3].append(self.pool.add(tail_for(self.pool,self.printed[schema-3][i],head)))
+        return {'recipe_family':'token_creature','auxiliary':True,
+                'projected_subtypes':[s.name for s in card.subtypes if s.name not in NEURAL_SUBTYPE_COLUMNS]}
 
     def export(self):
         labels = self.rows['template_names']

@@ -13,13 +13,14 @@ from pathlib import Path
 import re
 import tempfile
 
-from build_catalogs import (CPP_SUBTYPE_KEYWORDS, digest, inside, native_subtype_names,
+from build_catalogs import (CPP_SUBTYPE_KEYWORDS, check_definition_capacity, digest, inside, native_subtype_names,
                             read_catalogs, shared_ids)
 from catalog_manifest import identity_rows, identity_sha256
 from catalog_input import SCHEMA_VERSION, load_cards
 from catalog_compiler import ir
 from catalog_compiler.lower import compile_card, needs_choice_template
 from catalog_compiler.vocabulary import native_enums
+from catalog_compiler.token_registry import link_batch
 
 RULE_FILES = ("rule_definitions.inc", "rule_card_order.inc")
 DECLARATION = re.compile(r"(?m)^inline constexpr [\w:]+ (\w+)\s*(?:\[|\{|=)")
@@ -33,6 +34,8 @@ def compile_rules(native, paths):
     cards = load_cards(paths, ir, native_enums(native),
                        reserved_ids=[row["id"] for row in installed] + ["count"],
                        reserved_names=[row["name"] for row in installed])
+    check_definition_capacity(len(installed) + len(cards))
+    cards=link_batch(native,cards,[row["id"] for row in installed])
     for card in cards:
         if card.id in CPP_SUBTYPE_KEYWORDS:
             raise ValueError(f"{card.id}: reserved C++ identifier")

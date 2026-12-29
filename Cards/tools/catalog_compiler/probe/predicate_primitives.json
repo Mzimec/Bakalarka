@@ -1,0 +1,5 @@
+{"schema_version":9,"cards":[
+{"id":"c46_probe_count","name":"C46 Count Watcher","kind":"CREATURE","mana":"{G}","power":3,"toughness":3,"triggers":[{"event":"BEGIN_COMBAT","condition":{"controls":{"kind":"CREATURE","minimum_power":2,"exclude_source":true,"minimum_count":1}},"program":{"commands":[{"op":"PLUS_COUNTER","amount":1}]}}]},
+{"id":"c46_probe_graveyard","name":"C46 Graveyard Test","kind":"INSTANT","mana":"{U}","program":{"commands":[{"op":"DRAW","amount":1,"condition":{"graveyard_count":{"controller":"OWN","minimum_count":2}}}]}},
+{"id":"c46_probe_turn_loss","name":"C46 Turn Loss Test","kind":"INSTANT","mana":"{B}","program":{"commands":[{"op":"GAIN_LIFE","amount":2,"condition":{"op":"ALL","children":[{"op":"IS_CONTROLLERS_TURN"},{"op":"ANY_OPPONENT_LOST_LIFE_THIS_TURN"}]}}]}}
+]}

@@ -174,7 +174,7 @@ void PriorityPosition::move_top_to_bottom(Word actor) {
  *
  * Applies a choice to a bounded segment of the library while retaining the other cards.
  */
-void PriorityPosition::reorder_library_prefix(Word actor, Word count, Word choice) {
+void PriorityPosition::reorder_library_prefix(Word actor, Word count, Word choice, bool surveil) {
     std::array<Word, max_scry_cards> viewed{}, order{};
     Word remainder = fields[library_top + actor];
     for (Word index = 0; index < count; ++index) {
@@ -201,6 +201,17 @@ void PriorityPosition::reorder_library_prefix(Word actor, Word count, Word choic
     write(layout.library_next + tail, 0);
     write(library_top + actor, head);
     write(layout.library_tail + actor, tail + 1);
+    // The chosen rejected partition is now at the bottom, still in the
+    // same library. Normal zone batch execution unlinks it, applies
+    // replacements, and publishes simultaneous move events.
+    if (surveil && top_count < count) {
+        Masks rejected{};
+        for (Word i=top_count;i<count;++i) {
+            const Word card=viewed[order[i]];
+            rejected[block(card)] |= bit(card);
+        }
+        move_batch(rejected,Zone::library,Zone::graveyard);
+    }
 }
 
 void PriorityPosition::deal_opening_hand(Word actor) {

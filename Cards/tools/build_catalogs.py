@@ -24,6 +24,9 @@ FILES = (
     "entity_catalog.inc",
     "ability_bundles.inc",
 )
+# Matches the native immutable roster's uint16_t definition storage
+# (CardKind::count includes the absent sentinel).
+NATIVE_DEFINITION_ID_MAX = 65535
 NAME_ARRAY = "template_names"
 RULE_ID = re.compile(r"^\s*CARDS_SHARED_CARD\((\w+)\)\s*$", re.M)
 RULE_NAME = re.compile(
@@ -127,6 +130,7 @@ def audit(old: dict[str, str], new: dict[str, str]) -> dict:
         if not re.search(rf"\bDefinition\s+rule_{re.escape(key)}\s*\{{",
                          new["rule_definitions.inc"]):
             raise ValueError(f"shared rule ID lacks its definition: {key}")
+    check_definition_capacity(len(new_names))
     check_tables(old, old_names)
     check_tables(new, new_names)
     width = re.search(r"\bentity_semantic_width\s*=\s*(\d+)",
@@ -134,7 +138,20 @@ def audit(old: dict[str, str], new: dict[str, str]) -> dict:
     # The identity-only ablation cannot represent a larger catalog, but the
     # semantic feature vocabulary and weights are independent of card count.
     identity_capacity = int(width.group(1)) if width else None
+    if not identity_capacity:
+        raise ValueError("unrecognized neural semantic feature width")
+    identity_only_supported = len(new_names) <= identity_capacity
     return {
+        "definition_id_storage_max": NATIVE_DEFINITION_ID_MAX,
+        "definition_id_storage_remaining": NATIVE_DEFINITION_ID_MAX - len(new_names),
+        "semantic_input_width": identity_capacity,
+        "semantic_catalog_has_identity_column_limit": False,
+        "identity_only_input_width": identity_capacity,
+        "identity_only_supported": identity_only_supported,
+        "identity_only_remaining_columns": max(0, identity_capacity - len(new_names)),
+        "identity_only_overflow": max(0, len(new_names) - identity_capacity),
+        "catalog_model_families": ["semantic", "identity_only"] if identity_only_supported else ["semantic"],
+        "identity_capacity_scope": "legacy_identity_only_ablation_not_semantic_evaluation",
         "existing_count": len(old_names),
         "generated_count": len(new_names),
         "appended": [
@@ -159,6 +176,11 @@ def audit(old: dict[str, str], new: dict[str, str]) -> dict:
             for name in FILES
         },
     }
+
+
+def check_definition_capacity(count: int) -> None:
+    if type(count) is not int or not 1 <= count <= NATIVE_DEFINITION_ID_MAX:
+        raise ValueError(f"catalog definition count {count} exceeds native uint16 ID storage bound {NATIVE_DEFINITION_ID_MAX}")
 
 
 def digest(source: str) -> str:
@@ -341,7 +363,7 @@ def check_overlay_recipes(catalogs: dict[str, str], overlay: list[dict], *,
                          + "; use --allow-rules-only for isolated rules testing")
     if allow_entity_choices and dynamic:
         check_choice_recipes(catalogs["entity_catalog.inc"], overlay)
-    fixed = [card["name"] for card in overlay if card["name"] not in dynamic and card.get("kind") != "LAND"]
+    fixed = [card["name"] for card in overlay if card["name"] not in dynamic and card.get("kind") != "LAND" and not card.get("token")]
     ids = [card["id"] for card in overlay]
     if names(catalogs["encoder_catalog.inc"])[-len(labels):] != labels or shared_ids(
         catalogs["rule_card_order.inc"]

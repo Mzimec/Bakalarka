@@ -1,0 +1,10 @@
+{
+  "schema_version": 9,
+  "cards": [
+    {"id":"c44_probe_player_spell","name":"C44 Player Sequence","kind":"SORCERY","mana":"{B}","program":{"target":"OPPONENT","commands":[{"op":"DRAW","recipient":"CONTROLLER","amount":1},{"op":"MILL","recipient":"TARGET_PLAYER","amount":1},{"op":"LOSE_LIFE","recipient":"TARGET_PLAYER","amount":3},{"op":"GAIN_LIFE","recipient":"CONTROLLER","amount":2},{"op":"DRAW","recipient":"ALL_PLAYERS","amount":1},{"op":"GAIN_LIFE","recipient":"OPPONENT","amount":1}]}},
+    {"id":"c44_probe_target_entry","name":"C44 Player Entry","kind":"CREATURE","mana":"{W}","power":1,"toughness":1,"triggers":[{"event":"SELF_ENTERS","program":{"target":"PLAYER","commands":[{"op":"GAIN_LIFE","recipient":"TARGET_PLAYER","amount":3}]}}]},
+    {"id":"c44_probe_mill_activation","name":"C44 Player Activation","kind":"CREATURE","mana":"{U}","power":1,"toughness":1,"activations":[{"cost":{"mana":"{1}","tap":true},"program":{"target":"PLAYER","commands":[{"op":"MILL","recipient":"TARGET_PLAYER","amount":2}]}}]},
+    {"id":"c44_probe_target_token","name":"C44 Target and Token","kind":"INSTANT","mana":"{R}","program":{"target":"CREATURE","commands":[{"op":"DAMAGE","amount":1},{"op":"CREATE_TOKENS","recipient":"CONTROLLER","token":"GOBLIN","amount":1}]}},
+    {"id":"c44_probe_active_player","name":"C44 Active Player","kind":"INSTANT","mana":"{B}","program":{"commands":[{"op":"LOSE_LIFE","recipient":"ACTIVE_PLAYER","amount":1}]}}
+  ]
+}

@@ -64,24 +64,28 @@ TYPED = {
      'triggers':['Trigger'],'activations':['Activation'],'continuous':['StaticRule'],
      'spell_commands':['Command'],'immediate':'Command','subtype':'Subtype','aura':'AuraRule',
      'second_target':'TargetSpec','payments':['PaymentForm'],'modes':['SpellMode'],
-     'additional_subtypes':'subtype_mask','cast_zones':'zones'},
+     'additional_subtypes':'subtype_mask','cast_zones':'zones','cast_discounts':['CastDiscount'],'entry_rules':['EntryRule']},
  'TargetSpec': {'type':'Target','relation':'Relation','zone':'Zone','creature_filter':'CreatureFilter'},
  'CreatureFilter': {'subtype':'Subtype','excluded_keywords':'keywords','required_keywords':'keywords'},
  'CreatureGroup': {'player':'PlayerSelector','members':'CreatureFilter','unless_controls':'Subtype'},
  'Command': {'op':'Op','token':'identity','group':'CreatureGroup','granted_keywords':'keywords',
-             'destination':'Zone','source_amount':'SourceCharacteristic','layers':'LayerProgram','condition':'RulePredicate'},
+             'destination':'Zone','source_amount':'SourceCharacteristic','layers':'LayerProgram','condition':'RulePredicate','player':'PlayerSelector'},
  'AuraRule': {'modifier':'Command','grant':'GrantedTrigger'},
+ 'TriggerFilter': {'controller':'Relation','active_player':'Relation','subtype':'Subtype','excluded_subtype':'Subtype'},
  'Trigger': {'event':'Event','command':'Command','binding':'EventBinding','required_event_keywords':'keywords',
-             'continuation':['Command'],'target':'TargetSpec'},
+             'continuation':['Command'],'target':'TargetSpec','filter':'TriggerFilter','condition':'RulePredicate'},
  'ManaCost': {'color':'Color'},
  'PaymentForm': {'mana':'ManaCost'},
  'SpellTargets': {'first':'TargetSpec','second':'TargetSpec'},
  'SpellMode': {'targets':'SpellTargets','commands':['Command'],'condition':'RulePredicate'},
  'ManaProduction': {'color':'Color'},
  'Activation': {'cost':'ManaCost','command':'Command','zones':'zones','target':'TargetSpec',
-                'mana':'ManaProduction','sacrifice_subtype':'Subtype','payments':['PaymentForm'],'sacrifice_kind':'SacrificeKind'},
- 'StaticRule': {'recipient':'StaticRecipient','required_keywords':'keywords','per_basic_land':'Color','required_subtype':'Subtype'},
- 'RulePredicate': {'op':'PredicateOp','field':'PredicateField','comparison':'Comparison','children':['RulePredicate']},
+                'mana':'ManaProduction','sacrifice_subtype':'Subtype','payments':['PaymentForm'],'sacrifice_kind':'SacrificeKind','continuation':['Command']},
+ 'StaticRule': {'recipient':'StaticRecipient','required_keywords':'keywords','per_basic_land':'Color','required_subtype':'Subtype','any_subtypes':['Subtype'],'granted_keywords':'keywords','condition':'RulePredicate'},
+ 'CastDiscount': {'condition':'RulePredicate','selectors':['CountSelector']},
+ 'EntryRule': {'condition':'RulePredicate'},
+ 'CountSelector': {'zone':'Zone','relation':'Relation','subtype':'Subtype'},
+ 'RulePredicate': {'op':'PredicateOp','field':'PredicateField','comparison':'Comparison','children':['RulePredicate'],'count':'CountSelector'},
  'LayerProgram': {'changes':['LayerChange'],'selector':'TypeSelector'},
  'LayerChange': {'layer':'CharacteristicLayer'},
  'TypeSelector': {'controller':'Relation'},
@@ -161,6 +165,9 @@ def command_program(target,commands,*,adds_x=False):
     filters=creature_filter(target['creature_filter']) if target['creature_filter'] else {}
     if target['maximum_power']>=0:
         filters['maximum_power']=min(filters.get('maximum_power',32767),target['maximum_power'])
+    for field,key in (("any_types","kinds"),("excluded_types","excluded_kinds")):
+        if target[field]:
+            filters[key]=[n for i,n in enumerate(('CREATURE','LAND','ARTIFACT','ENCHANTMENT','INSTANT','SORCERY')) if target[field]&(1<<i)]
     if filters:program['target_filter']=filters
     program['commands']=[command_definition(c,adds_x=adds_x) for c in commands]
     return program
@@ -188,10 +195,16 @@ def group_definition(g):
 def command_definition(c,*,adds_x=False):
     op=c['op']
     require(not c['use_second_target'],'second target operand')
-    if op in ('GAIN_LIFE','DRAW','DAMAGE','SCRY','PLUS_COUNTER','PLUS_COUNTER_TARGET','MILL','DRAIN_LIFE',
+    if op in ('GAIN_LIFE','DRAW','DAMAGE','SCRY','PLUS_COUNTER','PLUS_COUNTER_TARGET','MILL','LOSE_LIFE','DRAIN_LIFE',
               'FORCE_DISCARD','BOTH_LOSE_LIFE','COUNTER_AND_UNTAP','DAMAGE_EVENT_SUBJECT','FORCE_SACRIFICE'):
         result={'op':'PLUS_COUNTER' if op=='PLUS_COUNTER_TARGET' else op,'amount':c['amount']}
         if adds_x:result['adds_x']=True
+    elif op=='DISCARD_CARDS':
+        result={'op':'DISCARD','amount':c['amount']}
+    elif op=='SURVEIL':
+        result={'op':'SURVEIL','amount':c['amount']}
+    elif op=='SHUFFLE_LIBRARY':
+        result={'op':'SHUFFLE_LIBRARY'}
     elif op in ('DESTROY','DESTROY_PERMANENT'):
         result={'op':'DESTROY'}
     elif op=='MOVE_TARGET':
@@ -202,13 +215,13 @@ def command_definition(c,*,adds_x=False):
                 'amount':c['amount'],'toughness':c['toughness_delta'],'duration':'UNTIL_CLEANUP'}
         if c['granted_keywords']:result['grant_keywords']=c['granted_keywords']
         if op=='MODIFY_GROUP':result['group']=group_definition(c['group'])
-    elif op in ('DESTROY_GROUP','TAP_GROUP','COUNTER_GROUP','DAMAGE_GROUP'):
+    elif op in ('DESTROY_GROUP','TAP_GROUP','COUNTER_GROUP','DAMAGE_GROUP','UNTAP_GROUP'):
         result={'op':op,'group':group_definition(c['group'])}
         if op in ('COUNTER_GROUP','DAMAGE_GROUP'):result['amount']=c['amount']
     elif op in ('CREATE_TOKENS','CREATE_TOKENS_FROM_GRAVEYARD_COUNT','CREATE_ATTACKING_TOKENS'):
         require(c['token'].endswith('_token'),'unrecognized token reference')
         result={'op':op,'token':c['token'][:-6].upper(),'amount':c['amount']}
-    elif op in ('RETURN_LANDS','RETURN_DEAD_SOURCE','RETURN_SELF','FIGHT_TARGET','DAMAGE_BY_LAND_COUNT','CREATURE_DEALS_DAMAGE','TAP_ATTACHED'):
+    elif op in ('RETURN_LANDS','RETURN_DEAD_SOURCE','RETURN_SELF','FIGHT_TARGET','DAMAGE_BY_LAND_COUNT','CREATURE_DEALS_DAMAGE','TAP_ATTACHED','TAP','UNTAP'):
         result={'op':op}
     elif op=='APPLY_LAYERS':
         layer=c['layers']
@@ -240,6 +253,12 @@ def command_definition(c,*,adds_x=False):
                                      'required':bit_names(selector['required'],types),'excluded':bit_names(selector['excluded'],types)}
     else:
         raise Unsupported('operation '+op)
+    if c.get('player','AUTOMATIC')!='AUTOMATIC':
+        recipients={'CONTROLLER':'CONTROLLER','OPPONENT':'OPPONENT','BOUND_PLAYER':'TARGET_PLAYER',
+                    'BOTH':'ALL_PLAYERS','ACTIVE_PLAYER':'ACTIVE_PLAYER'}
+        require(op in ('DRAW','MILL','GAIN_LIFE','LOSE_LIFE','DAMAGE','DISCARD_CARDS') and c['player'] in recipients,
+                'unsupported player recipient on '+op)
+        result['recipient']=recipients[c['player']]
     if c['condition']:result['condition']=predicate_definition(c['condition'])
     if c['source_amount']!='NONE':
         require(op=='GAIN_LIFE','source characteristic on '+op)
@@ -249,6 +268,16 @@ def command_definition(c,*,adds_x=False):
 
 
 def predicate_definition(p):
+    if p['op']=='COMPARE' and p['field']=='CARD_COUNT':
+        q=p['count'];f={}
+        if q['types']:f['kinds']=[name for i,name in enumerate(('CREATURE','LAND','ARTIFACT','ENCHANTMENT','INSTANT','SORCERY')) if q['types']&(1<<i)]
+        if q['subtype']!='NONE':f['subtype']=q['subtype']
+        if q['minimum_power']!=-2**31:f['minimum_power']=q['minimum_power']
+        if q['has_counter']:f['has_any_counter']=True
+        if q['exclude_source']:f['exclude_source']=True
+        if q.get('any_colors'):f['colors']=[c for i,c in enumerate(('WHITE','BLUE','BLACK','RED','GREEN')) if q['any_colors']&(1<<i)]
+        if q.get('token'):f['token']=q['token']>0
+        return {'op':'COUNT','zone':q['zone'],'relation':q['relation'],'comparison':p['comparison'],'value':p['value'],'filter':f}
     if p['op']=='COMPARE':
         return {key:p[key] for key in ('op','field','comparison','value')}
     return {'op':p['op'],'children':[predicate_definition(c) for c in p['children']]}
@@ -269,6 +298,8 @@ def payment_definitions(payments):
 def authored(row):
     d=row['rule']
     result={key:row[key] for key in ('id','name')}
+    require(not d.get('cast_discounts') and not d.get('entry_rules'),'intrinsic cost/entry rules require authored definition')
+    require(not d.get('printed_color_mask',0),'hybrid cost needs authored definition')
     if d['token']:
         result.update(kind='CREATURE',mana='{0}',token=True,token_color=d['color'])
     if d['effect']=='NONE':
@@ -338,6 +369,19 @@ def authored(row):
             for key,default in (('maximum_event_power',-1),('required_event_keywords',[]),('allow_own_entry',False),
                                 ('own_creature_minimum_power',0),('requires_opponent_life_loss',False),('optional',False)):
                 if t[key]!=default:trigger[key]=t[key]
+            f=t.get('filter')
+            if f:
+                out={}
+                for key,default in (('controller','OWN'),('active_player','ANY'),('subtype','NONE'),('minimum_power',-1)):
+                    if f[key]!=default:out[key]=f[key]
+                if f['excluded_subtype']!='NONE':out['excluded_subtypes']=[f['excluded_subtype']]
+                for native,json_key in (('any_types','kinds'),('excluded_types','excluded_kinds')):
+                    if f[native]:
+                        require(f[native] <64,'unknown event type filter bits')
+                        out[json_key]=[n for i,n in enumerate(('CREATURE','LAND','ARTIFACT','ENCHANTMENT','INSTANT','SORCERY')) if f[native]&(1<<i)]
+                if f['nontoken']:out['token']=False
+                if out:trigger['filter']=out
+            if t['condition']:trigger['condition']=predicate_definition(t['condition'])
             triggers.append(trigger)
         result['triggers']=triggers
     if d['activations']:
@@ -352,8 +396,10 @@ def authored(row):
             require(not a['add_x_to_command'],'X activation')
             c=a['cost']
             ability={'mana':mana_text(c['color'],c['colored'],c['generic'],c['extra']),
-                     'program':command_program(a['target'],[a['command']])}
+                     'program':command_program(a['target'],[a['command'],*a.get('continuation',[])])}
             if a['payments']:ability['payment_options']=payment_definitions(a['payments'])
+            if a.get('sorcery'):ability['sorcery']=True
+            if a.get('exile_self'):ability['exile_self']=True
             if a['tap']:ability['tap']=True
             if a['zones']!=['BATTLEFIELD']:ability['active_zones']=a['zones']
             if a['sacrifice_subtype']!='NONE':ability['sacrifice_subtype']=a['sacrifice_subtype']
@@ -369,6 +415,9 @@ def authored(row):
                                       ('minimum_life','minimum_life',0),('required_subtype','subtype','NONE'),
                                       ('generic_discount','generic_discount',0),('required_keywords','required_keywords',[]),('per_basic_land','per_basic_land','COUNT'),('characteristic_defining','characteristic_defining',False)):
                 if s[key]!=default:modifier[alias]=s[key]
+            if s["any_subtypes"]:modifier["any_subtypes"]=s["any_subtypes"]
+            if s.get("any_colors"):modifier["colors"]=[c for i,c in enumerate(("WHITE","BLUE","BLACK","RED","GREEN")) if s["any_colors"]&(1<<i)]
+            if s["condition"]:modifier["condition"]=predicate_definition(s["condition"])
             modifiers.append(modifier)
         result['continuous']=modifiers
     return result

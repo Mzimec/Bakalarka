@@ -1,0 +1,10 @@
+{
+  "schema_version":9,
+  "cards":[
+    {"id":"c45_probe_foreign_entry","name":"C45 Foreign Entry","kind":"CREATURE","mana":"{W}","power":1,"toughness":2,"triggers":[{"event":"OTHER_CREATURE_ENTERS","filter":{"controller":"OPPOSING","subtype":"CAT","minimum_power":2,"token":false},"program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}]},
+    {"id":"c45_probe_cat","name":"C45 Entry Object","kind":"CREATURE","mana":"{W}","power":2,"toughness":2,"subtypes":["CAT"]},
+    {"id":"c45_probe_gate_watcher","name":"C45 Land Watcher","kind":"CREATURE","mana":"{G}","power":1,"toughness":2,"triggers":[{"event":"LAND_ENTERS","filter":{"controller":"OWN","subtype":"GATE"},"program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}]},
+    {"id":"c45_probe_opposing_cast","name":"C45 Opposing Cast","kind":"CREATURE","mana":"{U}","power":1,"toughness":2,"triggers":[{"event":"SPELL_CAST","filter":{"controller":"OPPOSING","excluded_kinds":["CREATURE"]},"program":{"commands":[{"op":"PLUS_COUNTER","amount":1}]}}]},
+    {"id":"c45_probe_direct_damage","name":"C45 Damage Test","kind":"INSTANT","mana":"{R}","program":{"commands":[{"op":"DEAL_DAMAGE","source":"SELF","recipient":"EACH_OPPONENT","amount":3}]}}
+  ]
+}

@@ -1,0 +1,7 @@
+{"schema_version":9,"cards":[
+{"id":"c48_probe_surveil_one","name":"C48 Survey Entry","kind":"CREATURE","mana":"{U}","power":1,"toughness":2,"triggers":[{"event":"SELF_ENTERS","program":{"commands":[{"op":"SURVEIL","amount":1}]}}]},
+{"id":"c48_probe_surveil_two","name":"C48 Survey and Draw","kind":"INSTANT","mana":"{U}","program":{"commands":[{"op":"SURVEIL","amount":2},{"op":"DRAW","amount":1}]}},
+{"id":"c48_probe_loot","name":"C48 Draw and Discard","kind":"SORCERY","mana":"{U}","program":{"commands":[{"op":"DRAW","amount":1},{"op":"DISCARD","amount":1,"recipient":"CONTROLLER"}]}},
+{"id":"c48_probe_discard","name":"C48 Opponent Discard","kind":"SORCERY","mana":"{B}","program":{"commands":[{"op":"DISCARD","amount":2,"recipient":"OPPONENT"}]}},
+{"id":"c48_probe_shuffle","name":"C48 Library Shuffle","kind":"INSTANT","mana":"{G}","program":{"commands":[{"op":"SHUFFLE_LIBRARY","recipient":"CONTROLLER"}]}}
+]}

@@ -1,0 +1,8 @@
+{"schema_version":9,"cards":[
+{"id":"c47_probe_nonland","name":"C47 Nonland Target","kind":"INSTANT","mana":"{U}","program":{"target":"PERMANENT","target_filter":{"excluded_kinds":["LAND"]},"commands":[{"op":"MOVE_TARGET","destination":"HAND","recipient":"OWNER"}]}},
+{"id":"c47_probe_grave_return","name":"C47 Graveyard Return","kind":"SORCERY","mana":"{B}","program":{"target":"GRAVEYARD_CARD","target_relation":"OWN","target_filter":{"kind":"CREATURE"},"commands":[{"op":"RETURN_TO_HAND"}]}},
+{"id":"c47_probe_tap","name":"C47 Tap Object","kind":"INSTANT","mana":"{W}","program":{"target":"PERMANENT","target_filter":{"kinds":["ARTIFACT","ENCHANTMENT"]},"commands":[{"op":"TAP"}]}},
+{"id":"c47_probe_group","name":"C47 Counter Group","kind":"SORCERY","mana":"{G}","program":{"commands":[{"op":"ADD_COUNTERS","counter":"+1/+1","recipient":"FRIENDLY_CREATURES","amount":2},{"op":"UNTAP","recipient":"FRIENDLY_CREATURES"}]}},
+{"id":"c47_probe_counter","name":"C47 Counter Spell","kind":"INSTANT","mana":"{U}","program":{"target":"SPELL","target_filter":{"excluded_kinds":["CREATURE"]},"commands":[{"op":"COUNTER"}]}},
+{"id":"c47_probe_self","name":"C47 Untap Source","kind":"CREATURE","mana":"{W}","power":1,"toughness":2,"triggers":[{"event":"BEGIN_COMBAT","program":{"commands":[{"op":"UNTAP","recipient":"SELF"}]}}]}
+]}

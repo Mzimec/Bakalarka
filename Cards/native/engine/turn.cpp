@@ -66,6 +66,11 @@ void PriorityPosition::advance_window() {
     case Phase::declare_blockers: begin_declaration(Decision::blockers); return;
     case Phase::first_combat_damage: record_first_damage(); [[fallthrough]];
     case Phase::combat_damage: begin_damage(no_target); return;
+    case Phase::begin_combat:
+        if (has_combat_start_observers) capture_player_event(actor, cards::Event::begin_combat, combat_start_sources);
+        if (fields[pending_size]) finish_resolution();
+        else open_priority();
+        break;
     case Phase::end_step:
         if (has_end_triggers) capture_player_event(actor, cards::Event::end_step, end_sources);
         if (fields[pending_size]) finish_resolution();

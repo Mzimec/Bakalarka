@@ -139,6 +139,8 @@ void PriorityPosition::finish_declaration(Decision type) {
     if (type == Decision::attackers) {
         Word attacker = next_in_mask(layout.attackers, no_target);
         write(had_attackers, attacker != no_target);
+        if (attacker != no_target && tracks_turn_history)
+            write(life_lost_this_turn,fields[life_lost_this_turn] | (1 << (history_attack_shift+fields[active])));
         if (attacker != no_target && layout.attack_group_storage) {
             for (int b = 0; b < layout.blocks; ++b) write(layout.declared_attackers + b, fields[layout.attackers + b]);
             capture_player_event(fields[active], cards::Event::own_attack_group, attack_group_sources);

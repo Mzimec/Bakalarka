@@ -41,15 +41,15 @@ def classify_mana(card):
                     or len(t.program.commands)!=1):
                 raise ValueError('C37 requires untargeted SELF_ENTERS')
             cmd,=t.program.commands
-            if (cmd.op not in (ir.Op.GAIN_LIFE,ir.Op.DRAW) or not 1<=cmd.amount<=127
+            if (cmd.op not in (ir.Op.GAIN_LIFE,ir.Op.DRAW,ir.Op.SCRY) or not 1<=cmd.amount<=(4 if cmd.op is ir.Op.SCRY else 127)
                     or cmd!=ir.Command(cmd.op,amount=cmd.amount)):
-                raise ValueError('C37 requires a plain positive draw or gain-life amount')
+                raise ValueError('requires a plain positive draw, gain-life or scry amount')
         return 'explicit_land',None
     # The first mana creature family has no additional printed mechanics.
     if (card.triggers or card.enters_tapped or needs_choice_template(card)
             or any(k not in KEYWORDS or k in ("can't attack","lifelink") for k in card.keywords)):
         raise ValueError('C37 mana creature requires fixed cast and no additional mechanics')
-    form,=mana_forms(card.mana,ManaType.WHITE if card.color is ManaType.COLORLESS else card.color)
+    form=mana_forms(card.mana,ManaType.WHITE if card.color is ManaType.COLORLESS else card.color)[0]
     if max(card.power,card.toughness,sum(form.colored)+form.generic)>127:
         raise ValueError('printed fields exceed pooled int8 contract')
     return 'mana_creature',form
@@ -108,7 +108,12 @@ def spell_part(pool,entry):
     return root_ability(pool.decode(entry[1][0]),'move_zone')
 
 
-def trigger_part(compiler,command,schema):
+def trigger_part(compiler,trigger,schema):
+    command=trigger.program.commands[0]
+    if command.op is ir.Op.SCRY:
+        from .program_projection import trigger_trees, bundle
+        ability,commands=trigger_trees(trigger)
+        return ('scry',None,rows(ability),bundle(compiler.pool,commands))
     witness=GAIN_FOUR if command.op is ir.Op.GAIN_LIFE else DRAW_ONE
     op='gain_life' if command.op is ir.Op.GAIN_LIFE else 'draw'
     index=compiler.ids[witness]
@@ -161,12 +166,21 @@ def append_profile(compiler,schema,base_index,card,land):
         tail=abilities[mana_index+1:]
         trigger=card.triggers[0].program.commands[0] if card.triggers else None
         if trigger:
-            name=GAIN_FOUR if trigger.op is ir.Op.GAIN_LIFE else DRAW_ONE
-            trigger_profile,trigger_rows=profile_rows(compiler,schema,compiler.ids[name],granted)
-            t,=[r for r in trigger_rows if r[3]==2 and r[8][0]==1]
-            t[3]=first_bit<<n
-            added.append(t)
-            profile[1]=[a+b for a,b in zip(profile[1],trigger_profile[1])]
+            if trigger.op is ir.Op.SCRY:
+                # The frozen tactical vocabulary has no Scry producer.
+                # Preserve a distinct trigger, with no fictitious draw signal.
+                from .program_projection import append_range
+                empty=append_range(compiler,'mechanic_signals',[])
+                unknown=next(i for i,r in enumerate(compiler.base['req_templates']) if r[0]==16 and r[5][0]==r[5][1])
+                t=[empty,empty,8,first_bit<<n,0,unknown,[0,0],False,[0,-1,-1,-1,-1,-1]]
+                added.append(t)
+            else:
+                name=GAIN_FOUR if trigger.op is ir.Op.GAIN_LIFE else DRAW_ONE
+                trigger_profile,trigger_rows=profile_rows(compiler,schema,compiler.ids[name],granted)
+                t,=[r for r in trigger_rows if r[3]==2 and r[8][0]==1]
+                t[3]=first_bit<<n
+                added.append(t)
+                profile[1]=[a+b for a,b in zip(profile[1],trigger_profile[1])]
         for row in tail:
             if row[3]:
                 row[3] <<= n+(1 if trigger else 0) if land else n-1
@@ -194,10 +208,13 @@ def append_groups(compiler,base_index,card,land,trigger_data):
             match,=matches
             added.append(match)
         if trigger_data:
-            op,index,_,_=trigger_data
-            start,end=compiler.base['ability_groups'][index][slot]
-            match,=[m for m in compiler.members[start:end] if any(kind(r)==op and r[DEPTH]>0 for r in compiler.ability_pool.decode(m))]
-            added.append(compiler.ability_pool.add(change_amount(compiler.ability_pool.decode(match),op,card.triggers[0].program.commands[0].amount)))
+            op,index,ability_rows,_=trigger_data
+            if op=='scry':
+                added.append(compiler.ability_pool.add(ability_rows))
+            else:
+                start,end=compiler.base['ability_groups'][index][slot]
+                match,=[m for m in compiler.members[start:end] if any(kind(r)==op and r[DEPTH]>0 for r in compiler.ability_pool.decode(m))]
+                added.append(compiler.ability_pool.add(change_amount(compiler.ability_pool.decode(match),op,card.triggers[0].program.commands[0].amount)))
         # Retain deterministic bundle order comparable to reference grouping.
         values=sorted(retained+added)
         start=len(compiler.members)
@@ -214,7 +231,7 @@ def append_mana_card(compiler,card,family,form):
     fields[16]+=count-1
     fields[17]=len(card.triggers)
     effects[8]=count
-    effects[10]=count
+    effects[10]=count+sum(t.program.commands[0].op is ir.Op.SCRY for t in card.triggers)
     if land:
         if fields[28]!=1 or any(fields[32:38]):
             raise ValueError('baseline land field contract changed')
@@ -232,7 +249,7 @@ def append_mana_card(compiler,card,family,form):
         mana_parts,recipes=zip(*(mana_part(compiler,m.color,schema) for m in card.mana_abilities))
         primary=compiler.pool.decode(entry[1][0])
         retained=[part for part in roots(primary) if not any(kind(r)=='add_mana' for r in part)]
-        trigger_data=trigger_part(compiler,card.triggers[0].program.commands[0],schema) if card.triggers else None
+        trigger_data=trigger_part(compiler,card.triggers[0],schema) if card.triggers else None
         printed_abilities=([*mana_parts] if land else [*retained,*mana_parts])
         trigger_parts=[trigger_data[2]] if trigger_data else []
         # The land play action is a separate special action, not a spell.
@@ -264,4 +281,5 @@ def append_mana_card(compiler,card,family,form):
     compiler.rows['ability_groups'].append(append_groups(compiler,base_index,card,land,trigger_data))
     return {'recipe_family':family,'lifelink':False,
             'mana_colors':[m.color.name for m in card.mana_abilities],
+            **({'tactical_projection':'explicit_unknown_scry'} if any(t.program.commands[0].op is ir.Op.SCRY for t in card.triggers) else {}),
             'projected_subtypes':[s.name for s in card.subtypes if s.name not in NEURAL_SUBTYPE_COLUMNS]}

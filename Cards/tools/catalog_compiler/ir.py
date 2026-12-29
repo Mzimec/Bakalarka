@@ -58,12 +58,47 @@ class Op(Enum):
     FORCE_SACRIFICE = auto()
     CREATURE_DEALS_DAMAGE = auto()
     TAP_ATTACHED = auto()
+    LOSE_LIFE = auto()
+    TAP = auto()
+    UNTAP = auto()
+    UNTAP_GROUP = auto()
+    SURVEIL = auto()
+    DISCARD = auto()
+    SHUFFLE_LIBRARY = auto()
+
+
+class PlayerRecipient(Enum):
+    CONTROLLER = auto()
+    OPPONENT = auto()
+    BOUND_PLAYER = auto()
+    BOTH = auto()
+    ACTIVE_PLAYER = auto()
+
+
+PLAYER_OPS = frozenset((Op.DRAW, Op.GAIN_LIFE, Op.LOSE_LIFE, Op.MILL))
+
+
+def is_player_command(command):
+    return command.op in PLAYER_OPS or (command.op is Op.DAMAGE and command.player is not None)
+
+
+def player_recipient(command, target):
+    """Effective receiver; the old DRAW with a player slot remains targeted."""
+    return command.player or (PlayerRecipient.BOUND_PLAYER
+        if command.op is Op.DRAW and target is Target.PLAYER else PlayerRecipient.CONTROLLER)
 
 
 class TokenKind(Enum):
     GOBLIN = auto()
     SPIRIT = auto()
     CAT = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class TokenReference:
+    """A stable authored token identity; its definition is bound by the catalog linker."""
+    id: str
+    definition: RuleCard | None = None
 
 
 class Event(Enum):
@@ -84,6 +119,10 @@ class Event(Enum):
     NONCREATURE_CAST = auto()
     DAMAGED_CREATURE_DIES = auto()
     COMBAT_DAMAGE_PLAYER = auto()
+    SPELL_CAST = auto()
+    LAND_ENTERS = auto()
+    BEGIN_COMBAT = auto()
+    CARD_DRAWN = auto()
 
 
 class Duration(Enum):
@@ -132,6 +171,15 @@ class PredicateField(Enum):
     TARGET_COUNTERS = auto()
     TARGET_CONTROLLER = auto()
     TARGET_TAPPED = auto()
+    CONTROLLER_TURN = auto()
+    OPPONENT_LOST_LIFE = auto()
+    CARD_COUNT = auto()
+    SOURCE_COUNTERS = auto()
+    SOURCE_ATTACKING = auto()
+    CONTROLLER_ATTACKED = auto()
+    CREATURE_DIED = auto()
+    CONTROLLER_LIFE_CHANGED = auto()
+    CONTROLLER_CAST_SPELL = auto()
 
     @property
     def needs_target(self):
@@ -150,6 +198,25 @@ class Comparison(Enum):
     AT_MOST = auto()
 
 
+class RecipientController(Enum):
+    ANY = auto()
+    OWN = auto()
+    OPPOSING = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class CountSelector:
+    zone: ZoneType = ZoneType.BATTLEFIELD
+    relation: RecipientController = RecipientController.OWN
+    kinds: tuple[CardType, ...] = ()
+    subtype: CardSubtype | None = None
+    minimum_power: int | None = None
+    has_counter: bool = False
+    exclude_source: bool = False
+    colors: tuple[ManaType, ...] = ()
+    token: bool | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class Predicate:
     op: PredicateOp
@@ -157,6 +224,7 @@ class Predicate:
     field: PredicateField = PredicateField.CONTROLLER_LIFE
     comparison: Comparison = Comparison.EQUAL
     value: int = 0
+    count: CountSelector | None = None
 
     def __post_init__(self):
         if self.op is PredicateOp.COMPARE and self.children:
@@ -165,8 +233,8 @@ class Predicate:
             raise ValueError("negation requires one operand")
 
     @classmethod
-    def compare(cls, field, comparison, value):
-        return cls(PredicateOp.COMPARE, field=field, comparison=comparison, value=value)
+    def compare(cls, field, comparison, value, *, count=None):
+        return cls(PredicateOp.COMPARE, field=field, comparison=comparison, value=value, count=count)
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,12 +256,6 @@ class Choice:
                 raise ValueError("a combined branch must select each mode at most once")
             result.append(selected)
         return tuple(dict.fromkeys(result))
-
-
-class RecipientController(Enum):
-    ANY = auto()
-    OWN = auto()
-    OPPOSING = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,6 +327,10 @@ class StaticRecipient(Enum):
     OWN_ARTIFACT_SPELLS = auto()
     OWN_INSTANT_SORCERY_SPELLS = auto()
     OWN_SPELLS = auto()
+    OWN_CREATURES = auto()
+    OPPOSING_CREATURES = auto()
+    ALL_CREATURES = auto()
+    ALL_OTHER_CREATURES = auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,6 +344,10 @@ class StaticModifier:
     generic_discount: int = 0
     per_basic_land: ManaType | None = None
     characteristic_defining: bool = False
+    condition: Predicate | None = None
+    any_subtypes: tuple[CardSubtype, ...] = ()
+    grant_keywords: tuple[str, ...] = ()
+    any_colors: tuple[ManaType, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,9 +369,10 @@ class Command:
     condition: Predicate | None = None
     source_amount: SourceCharacteristic | None = None
     type_selector: TypeSelector | None = None
-    token: TokenKind | None = None
+    token: TokenKind | TokenReference | None = None
     group: CreatureGroup | None = None
     grant_keywords: tuple[str, ...] = ()
+    player: PlayerRecipient | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,6 +389,8 @@ class Program:
     blocking_or_blocked: bool = False
     second_target: Target | None = None
     second_target_relation: RecipientController = RecipientController.ANY
+    target_kinds: tuple[CardType, ...] = ()
+    target_excluded_kinds: tuple[CardType, ...] = ()
 
     def __post_init__(self):
         if self.target_filter is not None and (
@@ -366,12 +439,28 @@ class Activation:
     sacrifice_kind: SacrificeKind | None = None
     active_zones: tuple[ZoneType, ...] = (ZoneType.BATTLEFIELD,)
     payment_options: tuple[PaymentOption, ...] = ()
+    sorcery: bool = False
+    exile_self: bool = False
+    life_cost: int = 0
 
 
 class EventBinding(Enum):
     NONE = auto()
     PLAYER = auto()
     CREATURE = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class TriggerFilter:
+    controller: RecipientController = RecipientController.OWN
+    active_player: RecipientController = RecipientController.ANY
+    kinds: tuple[CardType, ...] = ()
+    excluded_kinds: tuple[CardType, ...] = ()
+    subtype: CardSubtype | None = None
+    excluded_subtype: CardSubtype | None = None
+    minimum_power: int = -1
+    nontoken: bool = False
+    occurrence: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,12 +474,29 @@ class Trigger:
     requires_opponent_life_loss: bool = False
     optional: bool = False
     binding: EventBinding = EventBinding.NONE
+    filter: TriggerFilter | None = None
+    condition: Predicate | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class Kicker:
     mana: str
     amount_bonus: int
+
+
+@dataclass(frozen=True, slots=True)
+class CastDiscount:
+    amount: int
+    condition: Predicate | None = None
+    selectors: tuple[CountSelector, ...] = ()
+    sum_power: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class EntryRule:
+    tapped: bool = False
+    plus_counters: int = 0
+    condition: Predicate | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -426,6 +532,8 @@ class RuleCard:
     requires_attacker: bool = False
     own_flying_discount: int = 0
     discard_cost: bool = False
+    cast_discounts: tuple[CastDiscount, ...] = ()
+    entry_rules: tuple[EntryRule, ...] = ()
 
     def mode_combinations(self):
         combinations = self.choice.combinations() if self.choice else tuple((i,) for i in range(len(self.modes)))

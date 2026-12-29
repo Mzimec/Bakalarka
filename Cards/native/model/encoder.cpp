@@ -340,7 +340,7 @@ bool PooledEncoder::encode_action(PriorityAction action, std::span<double, poole
         if (casting && (position.definition(action.card).has_target_range()
                 || position.definition(action.card).spell_binding_count(action.ability) > 2)) return false;
         const auto& recipe = casting ? spell_templates[kind] : activation_templates[kind];
-        if (!recipe.supported || (!casting && action.ability != 0)) return false;
+        if (!recipe.supported || (!casting && action.ability != 0 && !position.definition(action.card).activations[cards::activation_index(action.ability)].fixed_payment_recipe(action.ability))) return false;
         row[ability_action] = row[uses_stack] = 1;
         add(row + action_source, node(action.card));
         add(row + action_effects, recipe.effects[0]);

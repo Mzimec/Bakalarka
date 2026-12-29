@@ -11,6 +11,7 @@
 
 #include "priority.hpp"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <span>
@@ -39,15 +40,17 @@ struct CreatureFilter;
 struct TargetSpec {
     constexpr TargetSpec(Target type = Target::none, Relation relation = Relation::any,
                          std::int8_t maximum_power = -1, bool blocking_or_blocked = false,
-                         Zone zone = Zone::battlefield, const CreatureFilter* creature_filter = nullptr)
+                         Zone zone = Zone::battlefield, const CreatureFilter* creature_filter = nullptr,
+                         std::uint8_t any_types = 0, std::uint8_t excluded_types = 0)
         : type(type), relation(relation), maximum_power(maximum_power), blocking_or_blocked(blocking_or_blocked),
-          zone(zone), creature_filter(creature_filter) {}
+          zone(zone), creature_filter(creature_filter), any_types(any_types), excluded_types(excluded_types) {}
     Target type;
     Relation relation;
     std::int8_t maximum_power;
     bool blocking_or_blocked;
     Zone zone;
     const CreatureFilter* creature_filter; // Immutable definition metadata; null for legacy targets.
+    std::uint8_t any_types, excluded_types; // EventCardType bits; zero means unrestricted.
 };
 enum Keyword : std::uint16_t {
     flying = 1, reach = 2, vigilance = 4, haste = 8, first_strike = 16, double_strike = 32, deathtouch = 64,
@@ -58,7 +61,8 @@ inline constexpr std::uint16_t all_keywords = (static_cast<unsigned>(prowess) <<
 enum class Event : std::uint8_t {
     self_enters, other_creature_enters, life_gained, becomes_blocked, attacks, own_creature_attacks,
     self_dies, opposing_creature_dies, upkeep, end_step, noncreature_cast, own_attack_group, any_creature_attacks,
-    combat_damage_player, damaged_creature_dies, other_own_creature_dies, other_creature_dies
+    combat_damage_player, damaged_creature_dies, other_own_creature_dies, other_creature_dies,
+    spell_cast, land_enters, begin_combat, card_drawn
 };
 // Keep the original values stable; the remaining names mirror the reference
 // vocabulary without changing its independent neural feature column order.
@@ -200,7 +204,7 @@ constexpr SubtypeMask subtype_bit(Subtype subtype) noexcept {
     const auto index = static_cast<unsigned>(subtype);
     return index < static_cast<unsigned>(Subtype::count) ? SubtypeMask::single(index) : SubtypeMask{};
 }
-enum class PlayerSelector : std::uint8_t { opponent, bound_player, controller, both };
+enum class PlayerSelector : std::uint8_t { opponent, bound_player, controller, both, automatic, active_player };
 enum class EventBinding : std::uint8_t { none, player, creature };
 enum class Op : std::uint8_t {
     none, gain_life, plus_counter, modify_self, scry, draw, damage, destroy, move_target, counter_and_untap, drain_life,
@@ -208,10 +212,10 @@ enum class Op : std::uint8_t {
     destroy_group, damage_group, damage_event_subject, modify_event_creature, modify_target, modify_target_by_graveyard_count,
     tap_attached, tap_group, counter_group, modify_self_by_land_count, return_dead_source, creature_deals_damage,
     mill, return_lands, damage_by_land_count, fight_target, force_discard, force_sacrifice, both_lose_life, destroy_permanent,
-    change_control, apply_layers, plus_counter_target
+    change_control, apply_layers, plus_counter_target, lose_life, tap, untap, untap_group, surveil, discard_cards, shuffle_library
 };
 
-constexpr bool reads_library(Op op) { return op == Op::draw || op == Op::scry || op == Op::mill; }
+constexpr bool reads_library(Op op) { return op == Op::draw || op == Op::scry || op == Op::mill || op == Op::surveil || op == Op::shuffle_library; }
 
 /*!
  * @brief Describes which characteristics a creature must satisfy for a group effect.
@@ -263,7 +267,8 @@ struct CreatureGroup {
 enum class PredicateOp : std::uint8_t { compare, all, any, negate };
 enum class PredicateField : std::uint8_t {
     controller_life, opponent_life, turn, phase, target_power, target_toughness, target_damage,
-    target_counters, target_controller, target_tapped
+    target_counters, target_controller, target_tapped,
+    controller_turn, opponent_lost_life, card_count, source_counters, source_attacking, controller_attacked, creature_died, controller_life_changed, controller_cast_spell
 };
 enum class SourceCharacteristic : std::uint8_t { none, power, toughness, counters };
 enum class Comparison : std::uint8_t { equal, at_least, at_most };
@@ -274,12 +279,36 @@ enum class Comparison : std::uint8_t { equal, at_least, at_most };
  * Leaves compare a live value with a constant. Composite nodes combine child
  * predicates to express conditions for commands and selectable modes.
  */
+struct CountSelector {
+    Zone zone = Zone::battlefield;
+    Relation relation = Relation::own;
+    std::uint8_t types = 0;
+    Subtype subtype = Subtype::none;
+    int minimum_power = CreatureFilter::unbounded_min;
+    bool has_counter = false, exclude_source = false;
+    std::uint8_t any_colors = 0;
+    std::int8_t token = 0; // 0: any, 1: token, -1: nontoken
+};
+
 struct RulePredicate {
     PredicateOp op = PredicateOp::compare;
     PredicateField field{};
     Comparison comparison{};
     std::int32_t value = 0;
     std::span<const RulePredicate> children{};
+    CountSelector count{};
+    constexpr bool reads_turn_history() const noexcept {
+        if (op == PredicateOp::compare && (field == PredicateField::controller_attacked
+            || field == PredicateField::creature_died || field == PredicateField::controller_life_changed
+            || field == PredicateField::controller_cast_spell)) return true;
+        for (const auto& child : children) if (child.reads_turn_history()) return true;
+        return false;
+    }
+    constexpr bool reads_life_loss() const noexcept {
+        if (op == PredicateOp::compare && field == PredicateField::opponent_lost_life) return true;
+        for (const auto& child : children) if (child.reads_life_loss()) return true;
+        return false;
+    }
 };
 
 /*!
@@ -321,6 +350,7 @@ struct Command {
     SourceCharacteristic source_amount = SourceCharacteristic::none;
     const LayerProgram* layers = nullptr;
     const RulePredicate* condition = nullptr;
+    PlayerSelector player = PlayerSelector::automatic;
 
     constexpr bool creates_tokens() const { return token != CardKind{}; }
 };
@@ -343,6 +373,22 @@ struct AuraRule {
  * Describes which event activates the ability and what it binds from the event.
  * A queued trigger carries runtime facts separately from this shared definition.
  */
+// Shared object/actor selection at capture time. The default retains the
+// original controller-only entry and cast semantics.
+enum EventCardType : std::uint8_t {
+    event_creature = 1, event_land = 2, event_artifact = 4,
+    event_enchantment = 8, event_instant = 16, event_sorcery = 32
+};
+struct TriggerFilter {
+    Relation controller = Relation::own;
+    Relation active_player = Relation::any;
+    std::uint8_t any_types = 0, excluded_types = 0;
+    Subtype subtype = Subtype::none, excluded_subtype = Subtype::none;
+    std::int16_t minimum_power = -1;
+    bool nontoken = false;
+    std::uint16_t occurrence = 0; // 0: every event, otherwise exact draw number or first/second cast in turn
+};
+
 struct Trigger {
     Event event;
     Command command{};
@@ -356,10 +402,16 @@ struct Trigger {
     std::span<const Command> continuation{};
     bool optional = false;
     TargetSpec target{};
+    TriggerFilter filter{};
+    const RulePredicate* condition = nullptr;
 
     constexpr bool reads_source_facts() const noexcept {
-        if (command.source_amount != SourceCharacteristic::none) return true;
-        for (const auto& step : continuation) if (step.source_amount != SourceCharacteristic::none) return true;
+        auto reads = [](const Command& step) {
+            return step.source_amount != SourceCharacteristic::none
+                || (step.op == Op::damage && step.player != PlayerSelector::automatic);
+        };
+        if (reads(command)) return true;
+        for (const auto& step : continuation) if (reads(step)) return true;
         return false;
     }
 };
@@ -533,14 +585,22 @@ struct Activation {
     std::span<const PaymentForm> payments{};
     bool add_x_to_command = false;
     SacrificeKind sacrifice_kind = SacrificeKind::none;
+    std::span<const Command> continuation{};
+    bool sorcery = false, exile_self = false;
 
+    constexpr bool fixed_payment_recipe(int key) const noexcept {
+        return activation_index(key)==0 && accepts_payment(payments,activation_payment(key))
+            && !add_x_to_command && std::all_of(payments.begin(),payments.end(),[](const PaymentForm& p) {
+                return !p.generic_per_x && !p.effect_bonus;
+            });
+    }
     constexpr bool requires_sacrifice() const noexcept {
         return sacrifice_subtype != Subtype::none || sacrifice_kind != SacrificeKind::none;
     }
 };
 
 enum class StaticRecipient : std::uint8_t { self, other_own_creatures, own_creature_spells,
-    own_artifact_spells, own_instant_sorcery_spells, own_spells };
+    own_artifact_spells, own_instant_sorcery_spells, own_spells, own_creatures, opposing_creatures, all_creatures, all_other_creatures };
 /*!
  * @brief Supported continuous modifier evaluated from battlefield facts.
  */
@@ -553,6 +613,10 @@ struct StaticRule {
     Color per_basic_land = Color::count;
     Subtype required_subtype = Subtype::none;
     bool characteristic_defining = false;
+    std::span<const Subtype> any_subtypes{};
+    std::uint16_t granted_keywords = 0;
+    const RulePredicate* condition = nullptr;
+    std::uint8_t any_colors = 0;
 };
 
 /*!
@@ -562,6 +626,20 @@ struct StaticRule {
  * Maps a catalog ID to the card's printed characteristics and shared rule programs.
  * A position can refer to an alternate definition for a copied permanent.
  */
+// Shared intrinsic rules. Both use the same predicates and count selectors
+// as commands; neither introduces a card-specific dispatch.
+struct CastDiscount {
+    std::uint8_t amount = 0;
+    const RulePredicate* condition = nullptr;
+    std::span<const CountSelector> selectors{};
+    bool sum_power = false;
+};
+struct EntryRule {
+    bool tapped = false;
+    std::uint8_t plus_counters = 0;
+    const RulePredicate* condition = nullptr;
+};
+
 struct Definition {
     Color color;
     std::uint8_t colored_cost = 0;
@@ -599,6 +677,26 @@ struct Definition {
     std::uint16_t minimum_targets = 0, maximum_targets = 0;
     bool target_maximum_is_x = false;
     bool enters_tapped = false;
+    std::uint8_t printed_color_mask = 0; // zero: infer from ordinary printed cost
+
+    std::span<const CastDiscount> cast_discounts{};
+    std::span<const EntryRule> entry_rules{};
+    constexpr bool has_intrinsic_entry() const noexcept { return enters_tapped || !entry_rules.empty(); }
+
+    constexpr unsigned colors() const noexcept {
+        if (printed_color_mask) return printed_color_mask;
+        if (token) return 1u << static_cast<unsigned>(color);
+        unsigned result=0;
+        for (int c=0;c<color_count;++c) if (cost().required(c)) result|=1u<<c;
+        return result;
+    }
+    // A selected payment form changes only cost, never target or resolution.
+    constexpr bool fixed_payment_recipe(int key) const noexcept {
+        if (!accepts_cast(key) || cast_mode(key) || payment_x(key)) return false;
+        return std::all_of(payments.begin(),payments.end(),[](const PaymentForm& f){
+            return !f.life && !f.generic_per_x && !f.effect_bonus;
+        });
+    }
 
     constexpr int target_limit(int key) const noexcept {
         return target_maximum_is_x ? std::min<int>(maximum_targets, payment_x(key)) : maximum_targets;
@@ -734,7 +832,10 @@ struct Definition {
             if (matches(trigger.command)) return true;
             for (const auto& command : trigger.continuation) if (matches(command)) return true;
         }
-        for (const auto& ability : activations) if (matches(ability.command)) return true;
+        for (const auto& ability : activations) {
+            if (matches(ability.command)) return true;
+            for (const auto& command : ability.continuation) if (matches(command)) return true;
+        }
         for (const auto& command : spell_commands) if (matches(command)) return true;
         for (const auto& mode : modes) {
             for (const auto& command : mode.commands) if (matches(command)) return true;

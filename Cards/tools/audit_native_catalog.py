@@ -25,6 +25,7 @@ from catalog_input import (SCHEMA_VERSION, decode_card, decode_command,
 from stage_native_catalog import fresh, normalize_reviewable, publish, encode_json
 from build_catalogs import read_catalogs
 from catalog_manifest import identity_rows
+from catalog_compiler.token_registry import screen_registry
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -107,7 +108,7 @@ def event_check(event, *, version, kind):
         raise ValueError('creature-only event on a noncreature permanent')
 
 
-def inspect_row(original, index, set_name, version, enums):
+def inspect_row(original, index, set_name, version, enums, registry=None, token_status=None):
     where = f'{set_name}:cards[{index}]'
     result = {'set': set_name, 'index': index, 'checks': [], 'features': {}}
     checks = result['checks']
@@ -120,14 +121,24 @@ def inspect_row(original, index, set_name, version, enums):
     context = {'version': version, 'enums': enums}
     card = original
     try:
-        card, changes = normalize_reviewable(original, where)
-        result['normalizations'] = changes
-        decoded = decode_card(card, where, ir, enums, version=version)
+        if token_status:
+            status,detail=token_status
+            if status=='unresolved':raise ValueError(detail)
+            decoded=registry.by_id[detail]
+            card=registry.raw[detail]
+            result['normalizations']=['auxiliary token declaration linked']
+            result['auxiliary']=True
+        else:
+            card, changes = normalize_reviewable(original, where, version)
+            result['normalizations'] = changes
+            if registry is not None:card=registry.canonicalize(card)
+            decoded = decode_card(card, where, ir, enums, version=version)
     except EXPECTED_ERRORS as error:
         result.update(strict_stage='decode_blocked', first_error=reason(error, where),
                       strict_diagnostic=str(error))
     else:
         try:
+            if registry is not None:decoded=registry.bind(decoded)
             compile_card(decoded)
         except EXPECTED_ERRORS as error:
             result.update(strict_stage='rules_blocked', first_error=reason(error, where),
@@ -163,6 +174,7 @@ def inspect_row(original, index, set_name, version, enums):
                                           else '<invalid>' for c in value['commands'])
     result['features'] = {key: sorted(values) for key, values in sorted(features.items())}
 
+    raw_kind=name(card.get("kind"))
     # Probe every program and command in the normalized tree, even when the
     # program shell is invalid. No stub cards are generated and no effects are
     # silently dropped. Isolated checks intentionally cannot establish runtime
@@ -208,7 +220,7 @@ def inspect_row(original, index, set_name, version, enums):
         if path and path[-1] == 'condition':
             op = name(value.get('op')) if isinstance(value, dict) else '<invalid>'
             checks.append(run_check('predicate', op, location, lambda:
-                decode_predicate(value, location, ir)))
+                decode_predicate(value, location, ir, enums=enums, allow_source=True)))
         if len(path) == 2 and path[0] == 'continuous' and isinstance(path[1], int):
             checks.append(run_check('continuous', 'static_modifier', location, lambda:
                 decode_static(value, location, raw_kind, ir, enums, version)))
@@ -277,7 +289,8 @@ def audit(native, sets, output):
             or type(batch.get('schema_version')) is not int
             or not 1<=batch['schema_version']<=SCHEMA_VERSION or not isinstance(batch.get('cards'),list)):
             raise ValueError(f'{filename}: invalid authored set batch')
-        rows = [inspect_row(row,i,set_name,batch['schema_version'],enums) for i,row in enumerate(batch['cards'])]
+        registry,_,token_status = screen_registry(native,batch['cards'],batch['schema_version'],installed_ids)
+        rows = [inspect_row(row,i,set_name,batch['schema_version'],enums,registry,token_status.get(i)) for i,row in enumerate(batch['cards'])]
         repeated_ids = Counter(r['id'] for r in rows if isinstance(r.get('id'),str))
         repeated_names = Counter(r['name'].casefold() for r in rows if isinstance(r.get('name'),str))
         for row in rows:

@@ -54,18 +54,21 @@ constexpr bool valid_catalog() {
         for (const auto& mode : card.modes) {
             if (mode.commands.empty()) return false;
             for (const auto& command : mode.commands) {
-                if (command.op == Op::scry || command.op == Op::force_discard || command.op == Op::force_sacrifice) return false;
+                if (command.op == Op::scry || command.op == Op::surveil || command.op == Op::discard_cards || command.op == Op::force_discard || command.op == Op::force_sacrifice) return false;
                 if (command.use_second_target && mode.targets.second.type == Target::none) return false;
             }
         }
-        if (card.effect == Effect::program && (card.spell_commands.empty() || !card.payments.empty())) return false;
+        if (card.effect == Effect::program && (card.spell_commands.empty()
+                || (!card.payments.empty() && !card.fixed_payment_recipe(0)))) return false;
         if (!valid_payment_forms(card.payments, card.immediate, card.add_x_to_immediate)) return false;
         for (const auto& ability : card.activations) {
             if (!ability.zones || (ability.zones & ~(battlefield_zone | castable))
                     || ((ability.tap || ability.mana || ability.requires_sacrifice())
                         && ability.zones != battlefield_zone)
                     || (ability.mana && (!ability.payments.empty() || ability.requires_sacrifice()))
-                    || (ability.sacrifice_kind != SacrificeKind::none && (ability.tap || ability.sacrifice_subtype != Subtype::none))
+                    || (ability.sacrifice_kind != SacrificeKind::none && ((ability.tap && ability.sacrifice_kind != SacrificeKind::self) || ability.sacrifice_subtype != Subtype::none))
+                    || (ability.exile_self && ability.zones != zone_bit(Zone::graveyard))
+                    || (ability.mana && (ability.sorcery || ability.exile_self || !ability.continuation.empty()))
                     || !valid_payment_forms(ability.payments, ability.command, ability.add_x_to_command)) return false;
         }
         if (card.triggers.size() > first_granted_ability || card.activations.size() > 32) return false;

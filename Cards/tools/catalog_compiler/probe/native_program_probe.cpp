@@ -164,7 +164,12 @@ int main() {
         const auto& d=cards::definition(id);
         if (d.effect==cards::Effect::creature && !d.token && d.activations.size()==1 && d.triggers.empty() && d.continuous.empty()) {
             const auto& a=d.activations[0];
+            // This fixture puts the source on the battlefield and assumes
+            // one instruction and no life payment; C52's capacity probe
+            // separately exercises graveyard, life and compound abilities.
             if (!a.mana && !a.requires_sacrifice() && !a.add_x_to_command
+                && a.zones==cards::battlefield_zone && !a.exile_self && a.continuation.empty()
+                && std::ranges::none_of(a.payments,[](const auto& form){return form.life!=0;})
                 && (a.target.type==cards::Target::none || (a.target.type==cards::Target::creature && a.target.relation!=cards::Relation::opposing && !a.target.creature_filter))
                 && (simple(a.command) || a.command.op==cards::Op::modify_self)
                 && a.command.amount<6 && a.command.toughness_delta>-3) {

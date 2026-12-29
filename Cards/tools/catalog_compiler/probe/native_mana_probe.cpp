@@ -93,7 +93,22 @@ void test_entry(int id) {
         }
         cards_priority_image(h.get(),image.get());
         const auto cmd=def.triggers[0].command;
-        require(image->stack_size==0,id,"trigger resolved");
+        require(cmd.op==cards::Op::scry || image->stack_size==0,id,"trigger resolved");
+        if (cmd.op==cards::Op::scry) {
+            require(image->decision==static_cast<int>(Decision::scry)
+                    && image->library_top[0]==1,id,"scry waits for a decision without drawing");
+            auto replay=import(*image,id);
+            require(cards_priority_hash(replay.get())==cards_priority_hash(h.get()),id,"suspended scry snapshot");
+            auto bottom=menu(h.get());
+            auto choice=std::find_if(bottom.begin(),bottom.end(),[](auto action){
+                return action.kind==static_cast<int>(ActionKind::scry_bottom);
+            });
+            require(choice!=bottom.end() && cards_priority_apply(h.get(),*choice),id,"scry bottom choice");
+            require(cards_priority_apply(replay.get(),*choice) && cards_priority_hash(replay.get())==cards_priority_hash(h.get()),id,"scry replay");
+            cards_priority_image(h.get(),image.get());
+            require(image->library_top[0]==2 && image->cards[1].zone==static_cast<int>(Zone::library)
+                    && image->decision==static_cast<int>(Decision::priority),id,"scry does not draw and changes top");
+        }
         if (cmd.op==cards::Op::gain_life) require(image->life[0]==20+cmd.amount,id,"gain-life amount");
         if (cmd.op==cards::Op::draw) {
             for (int i=1;i<=cmd.amount;++i)
@@ -116,7 +131,8 @@ int main() {
         if (d.land() && (d.triggers.empty() || (d.triggers.size()==1
                 && d.triggers[0].continuation.empty() &&
                 (d.triggers[0].command.op==cards::Op::gain_life ||
-                 (d.triggers[0].command.op==cards::Op::draw && d.triggers[0].command.amount<=2))))) {
+                 (d.triggers[0].command.op==cards::Op::draw && d.triggers[0].command.amount<=2) ||
+                 (d.triggers[0].command.op==cards::Op::scry && d.triggers[0].command.amount==1))))) {
             test_entry(id);
             test_mana(id);
             ++lands;

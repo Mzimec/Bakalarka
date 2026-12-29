@@ -7,6 +7,7 @@ import unittest
 
 from build_catalogs import read_catalogs
 from catalog_compiler import ir
+from catalog_compiler.paths import legacy_definitions_path
 from catalog_compiler.lower import compile_card
 from catalog_compiler.neural_tables import classify
 from catalog_compiler.vocabulary import native_enums
@@ -16,13 +17,12 @@ from legacy_catalog import LIMIT, prepare
 
 TOOLS = Path(__file__).resolve().parent
 NATIVE = TOOLS.parent / "native"
-LEGACY = TOOLS / "catalog_batches/legacy.json"
 
 
 class LegacyDefinitionsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.batch = json.loads(LEGACY.read_text(encoding="utf-8"))
+        cls.batch = json.loads(legacy_definitions_path(TOOLS).read_text(encoding="utf-8-sig"))
         cls.cards = cls.batch["cards"]
         cls.enums = native_enums(NATIVE)
         cls.ids = identity_rows(NATIVE, read_catalogs(NATIVE / "generated"))[:LIMIT]
@@ -88,13 +88,14 @@ class LegacyDefinitionsTests(unittest.TestCase):
             self.decode(row)
 
     def test_new_native_roles_do_not_bypass_neural_gate(self):
-        for row in (self.card(lambda c: c.get("token")),
-                    self.card(lambda c: any(t.get("optional") for t in c.get("triggers", []))),
-                    self.card(lambda c: bool(c.get("payment_options")))):
-            with self.subTest(id=row["id"]):
-                compile_card(self.decode(row))
-                with self.assertRaisesRegex(ValueError, "neural projection"):
-                    classify(self.decode(row))
+        self.assertEqual(classify(self.decode(self.card(lambda c: c.get("token"))))[0],"token_creature")
+        optional=self.card(lambda c: any(t.get("optional") for t in c.get("triggers", [])))
+        compile_card(self.decode(optional))
+        self.assertEqual(classify(self.decode(optional))[0],"composed_permanent")
+        row=self.card(lambda c: bool(c.get("payment_options")))
+        compile_card(self.decode(row))
+        with self.assertRaisesRegex(ValueError, "neural projection"):
+            classify(self.decode(row))
 
     def test_unknown_field_is_not_ignored(self):
         row = deepcopy(self.cards[0])

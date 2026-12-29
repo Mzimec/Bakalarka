@@ -786,13 +786,36 @@ bool PriorityPosition::matches_zone_move(const ReplacementEvent& event, const Zo
  * Finds usable providers for the event as currently rewritten. When an affected player
  * must choose, the replay mechanism supplies the answer or suspends the action.
  */
-bool PriorityPosition::intrinsic_entry_tapped(const ReplacementEvent& event) const noexcept {
+const cards::Definition* PriorityPosition::intrinsic_entry_definition(const ReplacementEvent& event) const noexcept {
     if (event.type != PlayerEvent::none || event.destination != Zone::battlefield
-            || event.source == Zone::battlefield || event.entry.tapped) return false;
+            || event.source == Zone::battlefield) return nullptr;
     const auto kind = event.entry.copied_kind ? event.entry.copied_kind
         : event.incoming_token_kind ? event.incoming_token_kind
         : valid_card(event.subject) ? physical_definition_id(event.subject) : 0;
-    return cards::valid_definition(kind) && cards::definition(kind).enters_tapped;
+    return cards::valid_definition(kind) ? &cards::definition(kind) : nullptr;
+}
+
+bool PriorityPosition::intrinsic_entry_applies(const ReplacementEvent& event) const noexcept {
+    const auto* def = intrinsic_entry_definition(event);
+    if (!def) return false;
+    if (def->enters_tapped && !event.entry.tapped) return true;
+    for (const auto& rule : def->entry_rules)
+        if ((rule.plus_counters || (rule.tapped && !event.entry.tapped))
+                && predicate(rule.condition, event.actor)) return true;
+    return false;
+}
+
+void PriorityPosition::apply_intrinsic_entry(ReplacementEvent& event) const {
+    const auto* def = intrinsic_entry_definition(event);
+    if (!def) return;
+    if (def->enters_tapped) event.entry.tapped = 1;
+    for (const auto& rule : def->entry_rules) {
+        if (!predicate(rule.condition, event.actor)) continue;
+        if (rule.tapped) event.entry.tapped = 1;
+        if (event.entry.plus_counters > stat_limit - rule.plus_counters)
+            throw std::overflow_error("Native entry counters exceed their range");
+        event.entry.plus_counters += rule.plus_counters;
+    }
 }
 
 PriorityPosition::Word PriorityPosition::choose_replacement(const ReplacementEvent& event, Mask& considered) {
@@ -835,7 +858,7 @@ PriorityPosition::Word PriorityPosition::choose_replacement(const ReplacementEve
         // Entry characteristics participate in the ordinary replacement ordering.
         // Control (1) and copy (2) replacements precede ordinary effects (4).
         constexpr Word ordinary_priority = 4;
-        if (!(considered & bit(intrinsic_entry_replacement)) && intrinsic_entry_tapped(event)) {
+        if (!(considered & bit(intrinsic_entry_replacement)) && intrinsic_entry_applies(event)) {
             if (chosen == no_target || ordinary_priority < priority_value) {
                 chosen = intrinsic_entry_replacement;
                 options[0] = bit(chosen);
@@ -918,8 +941,11 @@ PriorityPosition::ReplacementEvent PriorityPosition::rewrite_event(ReplacementEv
         if (event.type == PlayerEvent::none) {
             // Use the same zone transform as an installed tap-on-entry provider.
             ZoneReplacement rule{};
-            if (chosen == intrinsic_entry_replacement) rule.transform = ZoneMoveTransform::tap_on_entry;
-            else rule = zone_replacement(chosen);
+            if (chosen == intrinsic_entry_replacement) {
+                apply_intrinsic_entry(event);
+                continue;
+            }
+            rule = zone_replacement(chosen);
             if (!run_event_program(rule.program, event, chosen)) switch (rule.transform) {
             case ZoneMoveTransform::redirect: event.destination = rule.destination; break;
             case ZoneMoveTransform::tap_on_entry: event.entry.tapped = 1; break;
@@ -984,7 +1010,11 @@ PriorityPosition::Word PriorityPosition::replace_damage(Word source, Word target
  * @brief Process a draw and the follow-up operations emitted by its replacements.
  */
 bool PriorityPosition::draw_with_replacements(Word who, Mask considered) {
-    if (!fields[player_replacement_count]) return draw_top(who);
+    if (!fields[player_replacement_count]) {
+        const bool drew=draw_top(who);
+        if (drew) record_draw(who);
+        return drew;
+    }
     DrawReplacement replacement{{}, considered};
     const auto event = rewrite_event({
         .type = PlayerEvent::draw, .actor = who, .subject = no_target, .destination = Zone::hand,
@@ -1007,7 +1037,9 @@ bool PriorityPosition::draw_with_replacements(Word who, Mask considered) {
     }
     if (event.destination == Zone::absent) return true;
     // Draw applies its ordinary move internally, while an exile replacement yields a new zone operation.
-    return move_library_top(who, event.destination, event.destination != Zone::hand);
+    const bool drew=move_library_top(who, event.destination, event.destination != Zone::hand);
+    if (drew && event.destination==Zone::hand) record_draw(who);
+    return drew;
 }
 
 /*!

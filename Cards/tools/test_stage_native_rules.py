@@ -137,7 +137,7 @@ class NativeRulesTests(unittest.TestCase):
         form, = mana_forms("{3}{U}{G}{X}", ManaType.BLUE)
         self.assertEqual((form.colored, form.generic, form.life, form.per_x),
                          ((0, 1, 0, 0, 1), 3, 0, 1))
-        for cost in ("{U/B}", "{W/P}", "{C}", "{256}", "{X}{X}", "WU"):
+        for cost in ("{W/W}", "{W/P}", "{C}", "{256}", "{X}{X}", "WU"):
             with self.subTest(cost=cost), self.assertRaises(ValueError):
                 mana_forms(cost, ManaType.WHITE)
 

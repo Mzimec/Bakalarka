@@ -1118,7 +1118,7 @@ struct EntityEncoder {
         case Decision::bottom: if (opening) request = 5; break;
         case Decision::priority: request = 0; break;
         case Decision::attackers: case Decision::blockers: request = 17; break; // CombatNextRequest
-        case Decision::scry: request = 7; break;
+        case Decision::scry: case Decision::surveil: request = 7; break;
         case Decision::optional_effect: request = 11; break;
         case Decision::combat_damage: if (model.extended_entities) request = 12; break;
         case Decision::trigger_order: if (model.extended_entities) request = 14; break;
@@ -2275,10 +2275,12 @@ struct EntityEncoder {
             if (model.schema == 4 && model.live_features) action_tactics(owner, move, nullptr);
             return true;
         }
-        if (kind == ActionKind::scry_keep || kind == ActionKind::scry_bottom || kind == ActionKind::scry_order) {
+        if (kind == ActionKind::scry_keep || kind == ActionKind::scry_bottom || kind == ActionKind::scry_order
+                || kind == ActionKind::surveil_keep || kind == ActionKind::surveil_graveyard || kind == ActionKind::surveil_order) {
             actions.append()[15] = one;
             const int count = p.fields[decision_remaining];
-            const int top = kind == ActionKind::scry_keep ? 1 : kind == ActionKind::scry_bottom ? 0 : move.target % (count + 1);
+            const int top = kind == ActionKind::scry_keep || kind == ActionKind::surveil_keep ? 1 :
+                kind == ActionKind::scry_bottom || kind == ActionKind::surveil_graveyard ? 0 : move.target % (count + 1);
             for (int i = 0; i < top; ++i) argument(owner, 3, 2, 1, i);
             for (int i = 0; i < count - top; ++i) argument(owner, 3, 2, 2, i);
             if (model.schema == 4 && model.live_features) action_tactics(owner, move, nullptr);
@@ -2324,7 +2326,10 @@ struct EntityEncoder {
             : (kind == ActionKind::cast ? spell_entities : activation_entities)[schema_index][card_kind]);
         int chosen_x = 0;
         unsigned x_roles = 0;
-        if (!selected->supported || (!mana_move && move.ability != 0)) {
+        const bool same_paid_recipe = selected->supported && (kind == ActionKind::cast
+            ? p.definition(move.card).fixed_payment_recipe(move.ability)
+            : !mana_move && p.definition(move.card).activations[cards::activation_index(move.ability)].fixed_payment_recipe(move.ability));
+        if (!selected->supported || (!mana_move && move.ability != 0 && !same_paid_recipe)) {
             if (kind != ActionKind::cast || model.identity_semantics
                     || !p.definition(move.card).accepts_cast(move.ability)) return false;
             const auto* choice = authored_choice(model.schema, card_kind, move.ability);

@@ -387,12 +387,16 @@ bool cards::detail::valid(const PositionImage& image) {
             || image.cast_resume_player > 2
             || image.cast_resume_player != image.priority + 1 || image.trigger_player != image.priority
             || !image.stack_size || (image.passes & (1 << image.priority)))) return false;
-    if (image.life_lost_this_turn < 0 || image.life_lost_this_turn > 3 || (pregame && image.life_lost_this_turn)) return false;
+    if (image.life_lost_this_turn < 0 || image.life_lost_this_turn > cards::detail::history_mask || (pregame && image.life_lost_this_turn)) return false;
+    // A second-cast bit is valid only after the first cast of that player.
+    if (((image.life_lost_this_turn >> cards::detail::history_second_cast_shift) & 3)
+            & ~((image.life_lost_this_turn >> cards::detail::history_cast_shift) & 3)) return false;
     const bool choosing_move = choice == Decision::choose_move;
     const bool choosing_sacrifice = choosing_move && !image.program_counter;
     if (image.failed_draw_players < 0 || image.failed_draw_players > 3
             || (image.failed_draw_players && (!choosing_move || choosing_sacrifice))) return false;
-    const bool suspended = choice == Decision::scry || choice == Decision::optional_effect || choosing_move;
+    const bool library_choice = choice == Decision::scry || choice == Decision::surveil;
+    const bool suspended = library_choice || choice == Decision::optional_effect || choosing_move;
     if (!suspended && (image.resolving_card || image.program_counter || image.resolving_target)) return false;
     if (image.resolving_controller_override < 0 || image.resolving_controller_override > 2
             || (!suspended && image.resolving_controller_override)) return false;
@@ -410,7 +414,7 @@ bool cards::detail::valid(const PositionImage& image) {
                     || image.resolving_target > first_player_target + 2 || image.decision_remaining < 1
                     || image.decision_card < 0 || image.decision_card > image.card_count) return false;
         } else if (image.decision_card) return false;
-        if (choice == Decision::scry && (isolated || image.resolving_card < 1 || image.resolving_card > image.card_count
+        if (library_choice && (isolated || image.resolving_card < 1 || image.resolving_card > image.card_count
                 || image.program_counter < 0 || image.decision_remaining < 1 || image.decision_remaining > max_scry_cards)) return false;
         if (choice == Decision::optional_effect && (image.resolving_card < 1 || image.resolving_card > image.card_count
                 || image.program_counter < 1 || image.decision_remaining || image.resolving_target < 0
@@ -780,7 +784,7 @@ bool cards::detail::valid(const PositionImage& image) {
         const auto& source = image.cards[image.resolving_card - 1];
         const Word who = override_controller(source.owner, image.resolving_controller_override);
         const Word kind = image.resolving_facts.kind ? image.resolving_facts.kind : source.kind;
-        if (!valid_definition(kind) || choosing_player == who
+        if (!valid_definition(kind) || (choosing_sacrifice && choosing_player == who)
                 || (image.failed_draw_players && (image.failed_draw_players != (1 << who)
                     || image.library_top[who] != no_target))) return false;
         const auto& def = definition(kind);
@@ -793,14 +797,17 @@ bool cards::detail::valid(const PositionImage& image) {
             if (image.resolving_controller_override || source.zone != code(Zone::stack) || def.effect != Effect::program
                     || image.program_counter > static_cast<Word>(def.spell_commands.size())) return false;
             const auto& command = def.spell_commands[image.program_counter - 1];
-            if (command.op == Op::force_discard) required = command.amount;
+            if (command.op == Op::force_discard && choosing_player != who) required = command.amount;
+            if (command.op == Op::discard_cards && def.target.type == Target::none
+                && choosing_player == (command.player == PlayerSelector::controller ? who : 1-who))
+                required = command.amount;
             on_stack[image.resolving_card - 1] = true;
         }
         if (image.decision_remaining != std::min(move_candidates, required) - move_drafted) return false;
     }
     if (choice != Decision::optional_effect && image.resolving_facts != TriggerFacts{}) {
         const auto kind = image.resolving_facts.kind;
-        if (!image.copy_entries || image.program_counter || (choice != Decision::scry && !choosing_sacrifice)
+        if (!image.copy_entries || image.program_counter || (!library_choice && !choosing_sacrifice)
                 || !copyable_permanent(kind) || !valid_facts(image.resolving_facts, kind, true)) return false;
     }
     if (choice == Decision::optional_effect) {
@@ -816,14 +823,14 @@ bool cards::detail::valid(const PositionImage& image) {
                 || !valid_binding(triggers[image.program_counter - 1].target.type,
                                   image.resolving_target - 1, image.resolving_target_revision)) return false;
     }
-    if (choice == Decision::scry) {
+    if (library_choice) {
         const auto& spell = image.cards[image.resolving_card - 1];
         const Word who = override_controller(spell.owner, image.resolving_controller_override);
         const Word kind = image.resolving_facts.kind ? image.resolving_facts.kind : spell.kind;
         if (!valid_definition(kind) || image.library_top[who] == no_target) return false;
         const auto& def = definition(kind);
         const auto matches_scry = [&](const Command& command) {
-            if (command.op != Op::scry) return false;
+            if (command.op != (choice == Decision::surveil ? Op::surveil : Op::scry)) return false;
             Word count = 0;
             for (Word card = image.library_top[who]; card != no_target && count < command.amount;
                  card = image.cards[card].next_in_library) ++count;
@@ -972,10 +979,36 @@ void PriorityPosition::classify_card(Word card, const cards::Definition& def) no
         has_death_triggers = true;
         if (layout.stores_copies()) damage_rows[card] = static_cast<std::uint16_t>(card + 1);
     }
+    auto track_predicate = [&](const cards::RulePredicate* p) { tracks_life_loss |= p && p->reads_life_loss(); tracks_turn_history |= p && p->reads_turn_history(); };
+    for (const auto& discount : def.cast_discounts) track_predicate(discount.condition);
+    for (const auto& rule : def.entry_rules) track_predicate(rule.condition);
+    track_predicate(def.immediate.condition);
+    for (const auto& command : def.spell_commands) track_predicate(command.condition);
+    for (const auto& mode : def.modes) {
+        track_predicate(mode.condition);
+        for (const auto& command : mode.commands) track_predicate(command.condition);
+    }
     for (const auto& rule : def.triggers) {
+        track_predicate(rule.condition);
+        track_predicate(rule.command.condition);
+        for (const auto& command : rule.continuation) track_predicate(command.condition);
         has_targeted_triggers |= rule.target.type != cards::Target::none;
         has_combat_damage_triggers |= rule.event == cards::Event::combat_damage_player;
-        if (rule.event == cards::Event::other_creature_enters) enter_masks[block(card)] |= bit(card);
+        if (rule.event == cards::Event::other_creature_enters) {
+            enter_masks[block(card)] |= bit(card);
+            global_creature_entry_observers |= rule.filter.controller != cards::Relation::own;
+        }
+        if (rule.event == cards::Event::land_enters) {
+            land_enter_sources[block(card)] |= bit(card); has_land_enter_observers = true;
+        }
+        if (rule.event == cards::Event::begin_combat) {
+            combat_start_sources[block(card)] |= bit(card); has_combat_start_observers = true;
+        }
+        if (rule.event == cards::Event::spell_cast) {
+            spell_cast_sources[block(card)] |= bit(card); has_spell_cast_observers = true;
+            tracks_turn_history |= rule.filter.occurrence != 0;
+        }
+        if (rule.event == cards::Event::card_drawn) { draw_observers[block(card)] |= bit(card); has_draw_observers = tracks_turn_history = true; }
         if (rule.event == cards::Event::life_gained) life_trigger_masks[block(card)] |= bit(card);
         if (rule.event == cards::Event::own_creature_attacks) attack_observers[block(card)] |= bit(card);
         if (rule.event == cards::Event::any_creature_attacks) {
@@ -1004,6 +1037,8 @@ void PriorityPosition::classify_card(Word card, const cards::Definition& def) no
         tracks_life_loss |= rule.requires_opponent_life_loss;
     }
     for (const auto& ability : def.activations) {
+        track_predicate(ability.command.condition);
+        for (const auto& instruction : ability.continuation) track_predicate(instruction.condition);
         if (ability.zones & cards::battlefield_zone) activation_masks[block(card)] |= bit(card);
         for (const auto zone : cards::permission_zones) {
             if (!(ability.zones & cards::zone_bit(zone))) continue;
@@ -1018,10 +1053,19 @@ void PriorityPosition::classify_card(Word card, const cards::Definition& def) no
     }
     if (def.gain_replacement_bonus) gain_modifier_masks[block(card)] |= bit(card);
     for (const auto& rule : def.continuous) {
+        track_predicate(rule.condition);
+        has_static_keywords |= rule.granted_keywords != 0;
         if (rule.recipient == cards::StaticRecipient::self && rule.toughness_delta) {
             continuous_masks[block(card)] |= bit(card);
             has_continuous = true;
-        } else if (rule.recipient == cards::StaticRecipient::other_own_creatures) {
+        } else if (rule.recipient == cards::StaticRecipient::other_own_creatures
+                || rule.recipient == cards::StaticRecipient::own_creatures
+                || rule.recipient == cards::StaticRecipient::opposing_creatures
+                || rule.recipient == cards::StaticRecipient::all_creatures
+                || rule.recipient == cards::StaticRecipient::all_other_creatures) {
+            has_cross_controller_modifiers |= rule.recipient == cards::StaticRecipient::opposing_creatures
+                || rule.recipient == cards::StaticRecipient::all_creatures
+                || rule.recipient == cards::StaticRecipient::all_other_creatures;
             shared_modifiers[block(card)] |= bit(card);
             has_shared_modifiers = true;
             if (rule.toughness_delta) has_continuous = has_shared_toughness = true;
@@ -1045,7 +1089,8 @@ void PriorityPosition::rebuild_copy_classification(Word card) noexcept {
     // Membership must be exact. Capability flags may stay true after the last copy leaves.
     for (auto* masks : {&creature_masks, &noncreature_tokens, &aura_masks, &artifact_masks, &enchantment_masks, &aura_grant_masks,
                         &enter_masks, &life_trigger_masks, &attack_observers, &activation_masks, &death_observers, &other_death_observers,
-                        &upkeep_sources, &end_sources, &cast_sources, &attack_group_sources, &global_attack_observers,
+                        &upkeep_sources, &end_sources, &cast_sources, &attack_group_sources, &global_attack_observers, &draw_observers,
+                        &land_enter_sources, &combat_start_sources, &spell_cast_sources,
                         &damage_observers, &mana_creatures, &gain_modifier_masks, &continuous_masks, &shared_modifiers,
                         &cost_reducers}) (*masks)[group] &= keep;
     for (auto& masks : land_masks) masks[group] &= keep;
@@ -1086,7 +1131,7 @@ PriorityPosition::PriorityPosition(const PositionImage& image)
     std::uint16_t damage_row = 0;
     has_triggers = layout.keyword_trigger_storage;
     if (layout.stores_copies()) {
-        tracks_life_loss = true;
+        tracks_life_loss = tracks_turn_history = true;
         has_triggers = has_targeted_triggers = true;
     }
     for (Word card = 0; card < image.card_count; ++card) {
