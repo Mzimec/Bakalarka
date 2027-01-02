@@ -1,9 +1,12 @@
 # Stage and compare complete reference/semantic catalogs, without installing.
 param([string]$RunName = ("r1j-" + (Get-Date -Format "yyyyMMdd-HHmmss")),
       [string]$Definitions = '', [switch]$EventProbes, [switch]$RuntimeOnly,
-      [switch]$BuildPlayable)
+      [switch]$BuildPlayable, [switch]$ActivateRuntime)
 $ErrorActionPreference = 'Stop'
 if ($BuildPlayable -and -not $RuntimeOnly) { throw 'BuildPlayable requires RuntimeOnly.' }
+if ($ActivateRuntime -and (-not $RuntimeOnly -or -not $BuildPlayable -or -not $EventProbes -or $Definitions)) {
+    throw 'ActivateRuntime requires RuntimeOnly, BuildPlayable, EventProbes and the complete default corpus.'
+}
 if (-not (Test-Path "Cards/tools/stage_r1_catalog.py")) { throw "Run from the native repository root." }
 if ($RunName -notmatch '^[A-Za-z0-9_-]+$') { throw "Invalid run name." }
 $Run = Join-Path (Get-Location) "Cards/artifacts/$RunName"
@@ -23,6 +26,7 @@ function Step([string]$Name,[string]$File,[string[]]$Arguments) {
 Step 'linker-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_r1_catalog.py','-v')
 Step 'event-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_r1j_events.py','-v')
 Step 'semantic-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_rules_ir.py','-v')
+Step 'result-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_r1t_results.py','-v')
 Step 'runtime-admission-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_r1s_runtime_admission.py','-v')
 $RuntimeArgs = @()
 if ($RuntimeOnly) { $RuntimeArgs = @('--runtime-only') }
@@ -51,7 +55,7 @@ $ProbeStage = "$Run/staged"
 if ($EventProbes) {
     $ProbeStage = "$Run/staged-test"
     $FixtureArgs = @()
-    if ($RuntimeOnly) { $FixtureArgs = @('--definitions','Cards/tools/rules_ir/fixtures/r1s_runtime.json') }
+    if ($RuntimeOnly) { $FixtureArgs = @('--definitions','Cards/tools/rules_ir/fixtures/r1s_runtime.json','--definitions','Cards/tools/rules_ir/fixtures/r1t_results.json') }
     Step 'stage-event-fixtures' 'python' (@('-B','Cards/tools/stage_r1_catalog.py',
         '--definitions',$Definitions,'--definitions','Cards/tools/rules_ir/fixtures/r1j_events.json',
         '--output',$ProbeStage) + $RuntimeArgs + $FixtureArgs)
@@ -98,6 +102,15 @@ if ($BuildPlayable) {
     if (-not (Test-Path $PlayableExe)) { $PlayableExe = Join-Path $PlayableBuild 'cards_native.exe' }
     if (-not (Test-Path $PlayableExe)) { throw "Playable native executable not found: $PlayableExe" }
     Write-Host "Runtime-only console executable: $PlayableExe"
+    if ($ActivateRuntime) {
+        # An actual fixture-free match containing newly admitted cards, not the legacy demo.
+        $DeckA = Join-Path $Run 'runtime-smoke-a.txt'
+        $DeckB = Join-Path $Run 'runtime-smoke-b.txt'
+        @('4 Fabled Passage','4 Trade Route Envoy','52 Forest') | Set-Content -Encoding ASCII $DeckA
+        @('4 Shock','4 Nest Robber','52 Mountain') | Set-Content -Encoding ASCII $DeckB
+        Step 'playable-smoke' $PlayableExe @('--auto','--decks',$DeckA,$DeckB,'--seed','41',
+            '--search','modular','--worlds','0','--max-turns','100','--max-decisions','10000')
+    }
 }
 $Stage = Get-Content "$Run/staged/summary.json" -Raw | ConvertFrom-Json
 $Diff = Get-Content "$Run/differential.json" -Raw | ConvertFrom-Json
@@ -111,5 +124,23 @@ $Blocked = $Corpus.strict_outcomes.decode_blocked + $Corpus.strict_outcomes.rule
 Write-Host "Staged $($Stage.staged_count) definitions, $($Stage.linked_bodies) bodies; $($Diff.matching_success) matching scenarios."
 Write-Host "Draft records blocked: $Blocked; primary blocker types: $($Corpus.primary_blockers.Count)"
 $Corpus.primary_blockers | Select-Object -First 20 | Format-Table -AutoSize | Out-Host
-Write-Host "R1 linked catalog passed: $Run. Nothing installed."
+if ($ActivateRuntime) {
+    # Keep the original generated directory as the compiler baseline. Change
+    # the active runtime pointer only after all checks and the match pass.
+    if ($Stage.blocked_bodies -ne 0 -or $Diff.status -ne 'passed' -or -not $Stage.runtime_only) {
+        throw 'Runtime promotion gates failed.'
+    }
+    $Active = Join-Path (Get-Location) 'Cards/artifacts/active-runtime.json'
+    $Temporary = "$Active.$RunName.tmp"
+    @{
+        schema_version=10; mode='runtime_only'; neural_ready=$false;
+        deck_eligible_count=$Stage.deck_eligible_count; token_count=$Stage.token_count;
+        executable=$PlayableExe; executable_sha256=(Get-FileHash $PlayableExe -Algorithm SHA256).Hash;
+        stage_summary=(Join-Path $Run 'staged/summary.json'); validation_summary=(Join-Path $Run 'summary.json');
+        selected_definitions=$Definitions; smoke_log=(Join-Path $Run 'playable-smoke.log')
+    } | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 $Temporary
+    if (Test-Path -LiteralPath $Active) { [System.IO.File]::Replace($Temporary,$Active,"$Active.$RunName.previous") }
+    else { [System.IO.File]::Move($Temporary,$Active) }
+    Write-Host "Active runtime catalog: $Active"
+} else { Write-Host "R1 linked catalog passed: $Run. Nothing activated." }
 if ($RuntimeOnly) { Write-Host 'Runtime-only catalog: neural model loading and feature extraction disabled.' }

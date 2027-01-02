@@ -1011,10 +1011,10 @@ PriorityPosition::Word PriorityPosition::replace_damage(Word source, Word target
 /*!
  * @brief Process a draw and the follow-up operations emitted by its replacements.
  */
-bool PriorityPosition::draw_with_replacements(Word who, Mask considered) {
+bool PriorityPosition::draw_with_replacements(Word who, Mask considered, Word* drawn) {
     if (!fields[player_replacement_count]) {
         const bool drew=draw_top(who);
-        if (drew) record_draw(who);
+        if (drew) { if (drawn) ++*drawn; record_draw(who); }
         return drew;
     }
     DrawReplacement replacement{{}, considered};
@@ -1027,7 +1027,7 @@ bool PriorityPosition::draw_with_replacements(Word who, Mask considered) {
         for (const auto& operation : replacement.operations) {
             if (operation.op == EventOp::emit_draw) {
                 for (Word i = 0; i < operation.value; ++i) {
-                    drew = draw_with_replacements(who, replacement.considered) && drew;
+                    drew = draw_with_replacements(who, replacement.considered, drawn) && drew;
                 }
             } else if (operation.value > 0) {
                 gain_life(who, operation.value);
@@ -1040,7 +1040,7 @@ bool PriorityPosition::draw_with_replacements(Word who, Mask considered) {
     if (event.destination == Zone::absent) return true;
     // Draw applies its ordinary move internally, while an exile replacement yields a new zone operation.
     const bool drew=move_library_top(who, event.destination, event.destination != Zone::hand);
-    if (drew && event.destination==Zone::hand) record_draw(who);
+    if (drew && event.destination==Zone::hand) { if (drawn) ++*drawn; record_draw(who); }
     return drew;
 }
 

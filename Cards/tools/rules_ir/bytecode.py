@@ -239,6 +239,17 @@ class Compiler:
             for child in n.args:
                 self.node(child)
             self.choice(path, n.value)
+        elif n.op == "effect_result":
+            player,amount,condition=n.args
+            self.node(condition)
+            skip=self.emit("jump_false")
+            self.node(player);self.node(amount)
+            self.reads_library |= n.value=="draw"
+            self.emit("effect",n.value,1)
+            end=self.emit("jump")
+            self.patch(skip)
+            self.emit("push",0)
+            self.patch(end)
         elif n.op == "effect":
             for child in n.args:
                 self.node(child)

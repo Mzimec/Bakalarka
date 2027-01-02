@@ -556,7 +556,11 @@ def decode_count_selector(f,where,rules,enums,allow_source):
         if "subtype" in query_raw:fail(where,"duplicate subtype filter")
         query_raw={**query_raw,"subtype":query_raw["subtypes"][0]}
         del query_raw["subtypes"]
-    query=obj(query_raw,where,optional=("kind","kinds","subtype","minimum_power","has_any_counter","exclude_source","colors","token","excluded_kinds","attacking"))
+    if isinstance(query_raw,dict) and "exclude_self" in query_raw:
+        if "exclude_source" in query_raw:fail(where,"duplicate source exclusion")
+        query_raw={**query_raw,"exclude_source":query_raw["exclude_self"]}
+        del query_raw["exclude_self"]
+    query=obj(query_raw,where,optional=("kind","kinds","subtype","minimum_power","has_any_counter","exclude_source","colors","token","excluded_kinds","attacking","any_subtypes"))
     if "kind" in query and "kinds" in query:fail(where,"choose one type spelling")
     names=unique_strings([query["kind"]] if "kind" in query else query.get("kinds",[]),where,normalize=str.upper)
     allowed={"CREATURE","LAND","ARTIFACT","ENCHANTMENT"}
@@ -577,15 +581,24 @@ def decode_count_selector(f,where,rules,enums,allow_source):
     if "colors" in query and (not colors or not set(colors)<=set(COLOR_NAMES.values())):fail(where,"requires nonempty printed color filter")
     token=boolean(query["token"],where) if "token" in query else None
     if token is not None and z!="BATTLEFIELD":fail(where,"token query requires battlefield")
+    any_subtypes=unique_strings(query.get("any_subtypes",[]),where,normalize=str.upper)
+    if "any_subtypes" in query and (not any_subtypes or "subtype" in query or any(v.startswith("CHOSEN_") for v in any_subtypes)):
+        fail(where,"invalid subtype disjunction")
     selector=rules.CountSelector(enum_value(enums.ZoneType,z,where),enum_value(rules.RecipientController,rel,where),
         tuple(enum_value(enums.CardType,n,where) for n in names),
-        enum_value(enums.CardSubtype,query["subtype"],where) if "subtype" in query else None,minimum,counter,exclude,tuple(enum_value(enums.ManaType,c,where) for c in colors),token,tuple(enum_value(enums.CardType,n,where) for n in excluded),attacking)
+        enum_value(enums.CardSubtype,query["subtype"],where) if "subtype" in query else None,minimum,counter,exclude,tuple(enum_value(enums.ManaType,c,where) for c in colors),token,tuple(enum_value(enums.CardType,n,where) for n in excluded),attacking,tuple(enum_value(enums.CardSubtype,v,where) for v in any_subtypes))
     if selector.subtype and selector.subtype.name.startswith("CHOSEN_"):fail(where,"dynamic subtype requires a binding")
     return selector
 
 
-def decode_predicate(raw,where,rules,depth=0,*,enums=None,allow_source=False):
+def decode_predicate(raw,where,rules,depth=0,*,enums=None,allow_source=False,allow_result=False):
     if depth>8:fail(where,"predicate nesting exceeds 8")
+    if isinstance(raw,dict) and raw.get("op")=="SCALAR_RESULT_COMPARE":
+        if not allow_result:fail(where,"result predicate requires a command-local binding")
+        f=obj(raw,where,required=("op","slot","comparison","value"))
+        return rules.Predicate.compare(rules.PredicateField.SCALAR_RESULT,enum_value(rules.Comparison,f["comparison"],where),
+            int_range(f["value"],where,-2**31,2**31-1),result_slot=int_range(f["slot"],where,0,7))
+
     if not isinstance(raw,dict):fail(where,"expected predicate object")
     if hasattr(rules,"CountSelector"):
         # Normalize only complete, unambiguous aliases of the shared query.
@@ -660,14 +673,14 @@ def decode_predicate(raw,where,rules,depth=0,*,enums=None,allow_source=False):
     if op.name=="COMPARE":
         obj(fields,where,required=("op","field","comparison","value"))
         field=enum_value(rules.PredicateField,fields["field"],where)
-        if field.name in ("CARD_COUNT","CARD_POWER_SUM"):fail(where,"use COUNT or SUM_POWER with a query")
+        if field.name in ("CARD_COUNT","CARD_POWER_SUM","SCALAR_RESULT"):fail(where,"use a typed query or result comparison")
         if field.name.startswith("SOURCE_") and not allow_source:fail(where,"field requires a bound source")
         return rules.Predicate.compare(field,enum_value(rules.Comparison,fields["comparison"],where),int_range(fields["value"],where,-2**31,2**31-1))
     obj(fields,where,required=("op","children"))
     children=sequence(fields["children"],where)
     if (op.name=="NEGATE" and len(children)!=1) or not 1<=len(children)<=16:
         fail(where,"invalid predicate operands")
-    return rules.Predicate(op,tuple(decode_predicate(c,where,rules,depth+1,enums=enums,allow_source=allow_source) for c in children))
+    return rules.Predicate(op,tuple(decode_predicate(c,where,rules,depth+1,enums=enums,allow_source=allow_source,allow_result=allow_result) for c in children))
 
 
 def decode_layer_command(raw,where,target,rules,enums):
@@ -766,14 +779,14 @@ def decode_scalar(raw,where,rules,enums,depth=0):
         if "minimum_power" in q:fail(where,"duplicate power filter")
         q["minimum_power"]=q.pop("min_power")
     return rules.ScalarExpr("distinct_mana_values" if distinct else "count",
-        count=decode_count_selector({"zone":zone,"relation":relation,"filter":q},where,rules,enums,False))
+        count=decode_count_selector({"zone":zone,"relation":relation,"filter":q},where,rules,enums,True))
 
 
 def decode_library_search(raw, where, rules, enums):
     prefix=raw.get("op")=="SELECT_LIBRARY_PREFIX"
     common=("filter","minimum_count","maximum_count","min_selected","max_selected","reveal","tapped","optional")
     f=obj(raw,where,required=("op","destination","look_count","remaining_destination") if prefix else ("op","destination","shuffle"),
-          optional=common+("remaining_bottom_random",) if prefix else common)
+          optional=common+("remaining_bottom_random",) if prefix else common+("post_untap_minimum_lands",))
     if not prefix and f["shuffle"] is not True:fail(where,"library selection requires explicit shuffle")
     look=int_range(f["look_count"],where,1,8) if prefix else 0
     remaining=f.get("remaining_destination","ABSENT")
@@ -834,15 +847,23 @@ def decode_library_search(raw, where, rules, enums):
         fail(where,"battlefield search currently requires land-only selection")
     if prefix and destination=="LIBRARY" and f.get("reveal",False):
         fail(where,"public reveal of retained library card unsupported")
+    post=int_range(f.get("post_untap_minimum_lands",0),where,0,255)
+    if post and (prefix or destination!="BATTLEFIELD" or maximum!=1 or not tapped):
+        fail(where,"post-search untap requires one selected tapped battlefield land")
     return rules.Command(rules.Op.SEARCH_LIBRARY,search=rules.LibrarySearch(kinds,subtypes,basic,basic_or,lo,hi,minimum,maximum,destination,
-        boolean(f.get("reveal",False),where),tapped,boolean(f.get("optional",False),where),look,remaining,bottom,either))
+        boolean(f.get("reveal",False),where),tapped,boolean(f.get("optional",False),where),look,remaining,bottom,either,post))
 
 
 def decode_command(raw: Any, where: str, target: str | None, rules, *, enums=None, allow_x=False, allow_source_amount=False, version=1):
     condition=None
+    result_slot=-1
+    if version>=9 and isinstance(raw,dict) and "result_slot" in raw:
+        raw=dict(raw)
+        if raw.get("op") not in ("DRAW","LOSE_LIFE"):fail(where,"unsupported operation result")
+        result_slot=int_range(raw.pop("result_slot"),where,0,7)
     if version>=9 and isinstance(raw,dict) and "condition" in raw:
         raw=dict(raw)
-        condition=decode_predicate(raw.pop("condition"),where+".condition",rules,enums=enums)
+        condition=decode_predicate(raw.pop("condition"),where+".condition",rules,enums=enums,allow_source=True,allow_result=True)
     raw=normalize_instruction(raw,where,target,version)
     if version>=9 and isinstance(raw,dict) and "delay" in raw:
         f=obj(raw,where,required=("op","amount","token","delay"))
@@ -938,6 +959,7 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, enums=Non
         command=replace(command,**scalars,**{field:0 for field in ("amount","toughness") if field+"_expr" in scalars})
     if player is not None:
         command=replace(command,player=player)
+    if result_slot!=-1:command=replace(command,result_slot=result_slot)
     return replace(command,condition=condition) if condition is not None else command
 
 
@@ -1108,6 +1130,26 @@ def normalize_library_prefix(rows, where):
              "remaining_bottom_random":rem=="LIBRARY","reveal":reveal,"tapped":tapped}]
 
 
+def normalize_search_result(rows,where):
+    """Lower a bound search result's supported post-selection operation."""
+    if len(rows)!=3 or not all(isinstance(row,dict) for row in rows):return rows
+    search,shuffle,post=rows
+    if (search.get("op")!="SEARCH_LIBRARY" or "store_result" not in search
+            or shuffle!={"op":"SHUFFLE_LIBRARY"} or "shuffle" in search
+            or search.get("optional",False) or search.get("destination")!="BATTLEFIELD"
+            or search.get("tapped") is not True or search.get("max_selected",search.get("maximum_count",1))!=1):
+        return rows
+    name=search["store_result"]
+    if not isinstance(name,str) or not name or set(post)!={"op","recipient","condition"} or post["op"]!="UNTAP" or post["recipient"]!=name:
+        return rows
+    cond=post["condition"]
+    if not isinstance(cond,dict) or set(cond)!={"op","value"} or cond["op"]!="CONTROLLER_LAND_COUNT_GE":
+        return rows
+    threshold=int_range(cond["value"],where,1,255)
+    return [{**{k:v for k,v in search.items() if k!="store_result"},"shuffle":True,
+             "post_untap_minimum_lands":threshold}]
+
+
 def normalize_scalar_results(rows, where):
     """Resolve author-defined names within one command sequence, not globally."""
     names={}
@@ -1116,7 +1158,7 @@ def normalize_scalar_results(rows, where):
         if isinstance(value,str) and value in names:
             return {"op":"SCALAR_RESULT","slot":names[value]}
         if isinstance(value,dict):
-            if value.get("op")=="RESULT":
+            if value.get("op") in ("RESULT","COUNT_RESULT"):
                 f=obj(value,where,required=("op","result"))
                 name=string(f["result"],where)
                 if name not in names:fail(where,"scalar result read before store")
@@ -1128,10 +1170,26 @@ def normalize_scalar_results(rows, where):
             return value
         if isinstance(value,list):return [operand(v) for v in value]
         return value
+    def condition(value):
+        if not isinstance(value,dict):return value
+        kind=value.get("op")
+        if kind in ("RESULT_EQ","RESULT_LT","RESULT_COUNT_GE","RESULT_TRUE","RESULT_FALSE","RESULT_EMPTY"):
+            expected=("op","result","value") if kind in ("RESULT_EQ","RESULT_LT","RESULT_COUNT_GE") else ("op","result")
+            f=obj(value,where,required=expected)
+            name=string(f["result"],where)
+            if name not in names:fail(where,"scalar result read before store")
+            n=f.get("value",1 if kind=="RESULT_TRUE" else 0)
+            if kind=="RESULT_LT":n=int_range(n,where,-2**31+1,2**31-1)-1
+            cmp={"RESULT_LT":"AT_MOST","RESULT_COUNT_GE":"AT_LEAST","RESULT_TRUE":"AT_LEAST"}.get(kind,"EQUAL")
+            return {"op":"SCALAR_RESULT_COMPARE","slot":names[name],"comparison":cmp,"value":n}
+        if "children" in value and isinstance(value["children"],list):
+            return {**value,"children":[condition(v) for v in value["children"]]}
+        return value
     for row in rows:
         if not isinstance(row,dict):
             result.append(row);continue
         row=dict(row)
+        if "condition" in row:row["condition"]=condition(row["condition"])
         if "store_result" in row:
             name=string(row.pop("store_result"),where)
             if name in names or len(names)>=8:fail(where,"duplicate or excessive named scalar result")
@@ -1140,6 +1198,12 @@ def normalize_scalar_results(rows, where):
                 expr=row
             elif row.get("op")=="STORE_VALUE":
                 expr=obj(row,where,required=("op","value"))["value"]
+            elif row.get("op") in ("DRAW","LOSE_LIFE"):
+                if "result_slot" in row:fail(where,"conflicting result declarations")
+                if "amount" in row:row["amount"]=operand(row["amount"])
+                slot=len(names);names[name]=slot
+                row["result_slot"]=slot
+                result.append(row);continue
             else:fail(where,"unsupported named result producer")
             expr=operand(expr)
             slot=len(names)
@@ -1321,7 +1385,7 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
         if (creature_filter or not type_filters) and (target!="CREATURE" or role=="mode"):
             fail(where + ".target_filter","characteristic filter requires a nonmodal battlefield creature target")
     rows=sequence(fields["commands"],where+".commands")
-    if version>=9:rows=normalize_scalar_results(normalize_library_prefix(rows,where),where)
+    if version>=9:rows=normalize_scalar_results(normalize_search_result(normalize_library_prefix(rows,where),where),where)
     commands = tuple(
         decode_command(row, f"{where}.commands[{index}]", target, rules, allow_x=allow_x,
                        allow_source_amount=allow_source_amount, version=version, enums=enums)
@@ -1700,6 +1764,8 @@ def normalize_trigger_syntax(row):
     if event=="CREATURE_DIES" and filter=={"damaged_by_source_this_turn":True}:
         result["event"]="DAMAGED_CREATURE_DIES"
         result.pop("filter")
+    if event=="CONTROLLER_OTHER_BIRD_ENTERS" and "filter" not in row:
+        result.update(event="OTHER_CREATURE_ENTERS",filter={"controller":"OWN","subtype":"BIRD"})
     if event=="SELF_BECOMES_TAPPED" and "filter" not in row:
         result["event"]="SELF_TAPPED"
     # Controller-scoped subscriptions are equivalent to fixed own scopes.

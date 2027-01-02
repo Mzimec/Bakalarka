@@ -14,7 +14,8 @@ import re
 from collections import defaultdict
 
 from build_catalogs import NEURAL_SUBTYPE_COLUMNS, array_body, names, feature_width_contract
-from .ir import Event, Op, Command
+from .ir import Event, Op, Command, PredicateField, Predicate, CountSelector, LibrarySearch, SCALAR_RESULT_OPS
+from dataclasses import fields, is_dataclass
 from .keywords import projected_card, TRIGGERED_KEYWORDS
 from .lower import mana_forms, COLORS, needs_choice_template
 from .vocabulary import CardType, ZoneType, ManaType
@@ -170,6 +171,23 @@ def tail_for(pool, bundle, head):
 
 
 def classify(card):
+    def has_unprojected_result(value):
+        if isinstance(value, Command) and value.op in SCALAR_RESULT_OPS and value.result_slot != -1:
+            return True
+        if isinstance(value, Predicate) and value.field is PredicateField.SCALAR_RESULT:
+            return True
+        if isinstance(value, CountSelector) and value.any_subtypes:
+            return True
+        if isinstance(value, LibrarySearch) and value.post_untap_minimum_lands:
+            return True
+        if is_dataclass(value):
+            return any(has_unprojected_result(getattr(value, f.name)) for f in fields(value))
+        if isinstance(value, (tuple, list)):
+            return any(has_unprojected_result(v) for v in value)
+        return False
+
+    if has_unprojected_result(card):
+        raise ValueError("native rule supported; legacy neural projection for bound results not implemented")
     if card.token and card.kind is CardType.ARTIFACT:
         if (card.printed_colors or card.artifact or card.mana!="{0}" or card.power or card.toughness
                 or card.triggers or card.continuous or card.keywords or card.flash

@@ -1,0 +1,7 @@
+{
+  "schema_version": 9,
+  "cards": [
+    {"id":"r1t_draw_result","name":"R1T Draw Result","kind":"SORCERY","mana":"{U}","program":{"commands":[{"op":"DRAW","amount":2,"store_result":"DRAWN"},{"op":"GAIN_LIFE","amount":{"op":"RESULT","result":"DRAWN"}}]}},
+    {"id":"r1t_life_result","name":"R1T Life Result","kind":"SORCERY","mana":"{B}","program":{"commands":[{"op":"LOSE_LIFE","amount":3,"recipient":"OPPONENT","store_result":"LOST"},{"op":"GAIN_LIFE","amount":"LOST"}]}}
+  ]
+}

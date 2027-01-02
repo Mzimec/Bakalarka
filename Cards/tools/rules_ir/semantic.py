@@ -355,7 +355,7 @@ class Decoder:
                     "minimum_mana_value":-1, "maximum_mana_value":-1, "minimum":0, "maximum":1,
                     "destination":"HAND", "reveal":False, "tapped":False, "optional":False,
                     "look_count":0, "remaining_destination":"ABSENT", "remaining_bottom_random":False,
-                    "types_or_subtypes":False}
+                    "types_or_subtypes":False,"post_untap_minimum_lands":0}
         fields(raw,path,(),defaults)
         q={**defaults,**raw}
         for key, allowed in (("kinds",TYPES),("subtypes",self.subtypes)):
@@ -366,7 +366,7 @@ class Decoder:
             value=q[key]
             if type(default) is bool and type(value) is not bool:
                 error(path,"expected bool "+key)
-            if type(default) is int and (type(value) is not int or not (-1 if "mana_value" in key else 0)<=value<=(255 if "mana_value" in key else 8)):
+            if type(default) is int and (type(value) is not int or not (-1 if "mana_value" in key else 0)<=value<=(255 if "mana_value" in key or key=="post_untap_minimum_lands" else 8)):
                 error(path,"invalid selection bound "+key)
         if not 0<=q["minimum"]<=q["maximum"] or not q["maximum"]:
             error(path,"invalid selection cardinality")
@@ -387,10 +387,12 @@ class Decoder:
             error(path,"unsupported selection destination")
         if (q["tapped"] and d!="BATTLEFIELD") or (d=="BATTLEFIELD" and q["kinds"]!=["LAND"]):
             error(path,"battlefield selection requires land-only filter")
+        if q["post_untap_minimum_lands"] and (q["look_count"] or q["maximum"]!=1 or not q["tapped"] or d!="BATTLEFIELD"):
+            error(path,"post-search untap requires one selected tapped battlefield land")
         # Each named field is a semantic graph node, preserving filter meaning.
         return Node("library_selection",Type.UNIT,tuple(
             Node(key,Type.UNIT,tuple(Node("symbol",Type.UNIT,value=v) for v in value)) if isinstance(value,list)
-            else Node(key,Type.UNIT,value=value) for key,value in q.items()))
+            else Node(key,Type.UNIT,value=value) for key,value in q.items() if key!="post_untap_minimum_lands" or value))
 
     def sequence(self, raw, env, path, depth=0):
         self.visit(path, depth)
@@ -406,8 +408,18 @@ class Decoder:
             if not isinstance(row, dict):
                 error(at, "expected statement object")
             if "let" in row:
-                fields(row, at, ("let", "value"))
-                expr = self.expr(row["value"], env, at+".value", depth+1)
+                if "effect" in row:
+                    fields(row,at,("let","effect"))
+                    f=row["effect"]
+                    fields(f,at+".effect",("op","player","amount","condition"))
+                    if f["op"] not in ("draw","lose_life"):error(at,"unsupported result-producing effect")
+                    expr=Node("effect_result",Type.INT,(
+                        self.expect(self.expr(f["player"],env,at+".player",depth+1),Type.PLAYER,at),
+                        self.expect(self.expr(f["amount"],env,at+".amount",depth+1),Type.INT,at),
+                        self.expect(self.expr(f["condition"],env,at+".condition",depth+1),Type.BOOL,at)),f["op"])
+                else:
+                    fields(row, at, ("let", "value"))
+                    expr = self.expr(row["value"], env, at+".value", depth+1)
                 slot = self.alloc(row["let"], env, at+".let", expr.type)
                 out.append(Node("let", Type.UNIT, (expr,), slot))
             elif "choose" in row:

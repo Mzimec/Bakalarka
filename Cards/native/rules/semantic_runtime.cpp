@@ -297,6 +297,12 @@ struct PriorityPosition::SemanticHost {
         } else if (std::any_of(moves.begin(), moves.end(), [](Mask m){return m!=0;}))
             p.move_batch(moves, zone, op==O::exile ? Zone::exile : op==O::return_hand ? Zone::hand : Zone::graveyard);
     }
+    Word effect_result(r1::Effect op, Word who, Word amount) {
+        if (op!=r1::Effect::draw && op!=r1::Effect::lose_life) throw std::logic_error("R1 unsupported effect result");
+        return p.resolve_player_command({.op=op==r1::Effect::draw?cards::Op::draw:cards::Op::lose_life,
+                                          .amount=amount,.player=cards::PlayerSelector::bound_player,.result_slot=0},
+                                         first_player_target+who, actor);
+    }
     void effect(r1::Effect op, Word who, Word amount) {
         cards::Op primitive;
         switch (op) {

@@ -150,6 +150,86 @@ void mixed_abilities(CardKind kind, std::initializer_list<Color> colors) {
     }
 }
 #ifdef CARDS_RUNTIME_ONLY_CATALOG
+void bound_results() {
+    for (int skipped : {0,1,2}) {
+        auto x=board(static_cast<int>(CardKind::r1t_draw_result),Zone::hand);
+        auto p=load(*x);require(bool(p),"draw result setup");
+        if (skipped) {
+            PlayerEventReplacement rule{};
+            rule.transform=PlayerEventTransform::skip_draw;
+            rule.player=0;rule.uses=skipped;rule.budget=-1;
+            require(cards_priority_install_player_replacement(p.get(),&rule),"skip draw replacement");
+        }
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,0);settle(p.get());
+        auto after=image(p.get());
+        require(after->life[0]==22-skipped&&after->library_top[0]==x->library_top[0]+2-skipped,"observed draw count, including replacements");
+        restore(p.get(),mark,hash);
+    }
+    for (bool accept : {false,true}) {
+        auto x=board(static_cast<int>(CardKind::r1t_draw_result),Zone::hand);
+        auto p=load(*x);require(bool(p),"optional result replacement setup");
+        PlayerEventReplacement rule{};
+        rule.transform=PlayerEventTransform::skip_draw;
+        rule.player=0;rule.uses=1;rule.budget=-1;rule.optional=1;
+        require(cards_priority_install_player_replacement(p.get(),&rule),"optional skip replacement");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,0);
+        auto waiting=[&] {
+            auto state=image(p.get());
+            return state->decision==static_cast<int>(Decision::replacement_acceptance)
+                ||state->replacement.decision==static_cast<int>(Decision::replacement_acceptance);
+        };
+        for (int n=0;n<10&&!waiting()&&image(p.get())->decision==static_cast<int>(Decision::priority);++n)
+            apply(p.get(),ActionKind::pass);
+        require(waiting(),"draw replacement decision");
+        apply(p.get(),accept?ActionKind::accept_replacement:ActionKind::decline_replacement);
+        // A declined one-use replacement may still be offered for the second draw.
+        if (waiting())
+            apply(p.get(),ActionKind::decline_replacement);
+        settle(p.get());
+        require(image(p.get())->life[0]==22-(accept?1:0),"observed result survives replacement replay");
+        restore(p.get(),mark,hash);
+    }
+    {
+        auto x=board(static_cast<int>(CardKind::r1t_life_result),Zone::hand);
+        auto p=load(*x);require(bool(p),"life result setup");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,0);settle(p.get());
+        require(image(p.get())->life[0]==23&&image(p.get())->life[1]==17,"observed life loss");
+        restore(p.get(),mark,hash);
+    }
+    for (bool counter : {false,true}) {
+        auto x=board(static_cast<int>(CardKind::trade_route_envoy),Zone::hand);
+        x->cards[1].plus_counters=counter?1:0;
+        auto p=load(*x);require(bool(p),"conditional result setup");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,0);settle(p.get());
+        auto after=image(p.get());
+        require(after->library_top[0]==x->library_top[0]+(counter?1:0)&&after->cards[0].plus_counters==(counter?0:1),"guarded effect result and zero default");
+        restore(p.get(),mark,hash);
+    }
+    for (bool high : {false,true}) {
+        auto x=board(static_cast<int>(CardKind::fabled_passage),Zone::battlefield);
+        if (high) for (int slot : {8,11}) {
+            x->cards[slot].zone=static_cast<int>(Zone::battlefield);
+            x->cards[slot].controlled_since=1;
+        }
+        auto p=load(*x);require(bool(p),"bound search setup");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::activate,0,0);
+        for (int n=0;n<10&&image(p.get())->decision==static_cast<int>(Decision::priority);++n)
+            apply(p.get(),ActionKind::pass);
+        require(image(p.get())->decision==static_cast<int>(Decision::library_search),"search selection");
+        int selected=x->library_top[0];
+        apply(p.get(),ActionKind::search_select,selected);settle(p.get());
+        auto after=image(p.get());
+        require(after->cards[0].zone==static_cast<int>(Zone::graveyard)&&after->cards[selected].zone==static_cast<int>(Zone::battlefield)
+                    && bool(after->cards[selected].tapped)==!high,"only selected land untaps at post-search threshold");
+        restore(p.get(),mark,hash);
+    }
+    std::cout<<"R1T bound draw/life results, zero on skipped effect, library selection and undo passed\n";
+}
 void runtime_only_predicates() {
     require(cards_catalog_legacy_projection_available()==0,"runtime-only catalog advertises no model projection");
     std::size_t rows=0;
@@ -244,6 +324,7 @@ int main() {
     mixed_abilities(CardKind::r1r_mixed_artifact,{Color::black});
 #ifdef CARDS_RUNTIME_ONLY_CATALOG
     runtime_only_predicates();
+    bound_results();
 #endif
     std::cout<<"R1R ordinary/mana activation dispatch, source tap, no intrinsic phantom mana and undo passed\n";
     std::cout<<"R1J event regression passed: death, attack count/color, tap transitions, undo and snapshots\n";

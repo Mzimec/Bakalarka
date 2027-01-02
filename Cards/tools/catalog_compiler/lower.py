@@ -100,6 +100,9 @@ def count_selector_literal(q):
     parts=[f".zone = Zone::{q.zone.name.lower()}",f".relation = Relation::{q.relation.name.lower()}"]
     if q.kinds:parts.append(".types = "+" | ".join(types[k] for k in q.kinds))
     if q.subtype:parts.append(".subtype = Subtype::"+subtype_identifier(q.subtype))
+    if q.any_subtypes:
+        if q.subtype or len(set(q.any_subtypes))!=len(q.any_subtypes):raise ValueError("invalid subtype disjunction")
+        parts.append(".any_subtypes = "+" | ".join("subtype_bit(Subtype::"+subtype_identifier(v)+")" for v in q.any_subtypes))
     if q.minimum_power is not None:parts.append(f".minimum_power = {q.minimum_power}")
     if q.has_counter:parts.append(".has_counter = true")
     if q.exclude_source:parts.append(".exclude_source = true")
@@ -136,6 +139,10 @@ def predicate_literal(rule, name, output, *, allow_target, allow_source=False):
             value += ", .count = "+count_selector_literal(q)
         elif rule.count is not None:
             raise ValueError("count selector requires CARD_COUNT")
+        if rule.field is PredicateField.SCALAR_RESULT:
+            if not 0<=rule.result_slot<8:raise ValueError("invalid result slot")
+            value += f", .result_slot = {rule.result_slot}"
+        elif rule.result_slot != -1:raise ValueError("unexpected predicate result slot")
     else:
         children = [predicate_literal(child, f"{name}_{i}", output, allow_target=allow_target, allow_source=allow_source)[1:]
                     for i, child in enumerate(rule.children)]
@@ -614,7 +621,8 @@ def program_literals(program, output, name, *, reads_source_facts=False, role="s
                     f".minimum = {q.minimum}",f".maximum = {q.maximum}",f".destination = Zone::{q.destination.lower()}",
                     f".reveal = {str(q.reveal).lower()}",f".tapped = {str(q.tapped).lower()}",f".optional = {str(q.optional).lower()}"]+
                     ([f".look_count = {q.look_count}",f".remaining_destination = Zone::{q.remaining_destination.lower()}",
-                      f".remaining_bottom_random = {str(q.remaining_bottom_random).lower()}",f".types_or_subtypes = {str(q.types_or_subtypes).lower()}"] if q.look_count else []))+";")
+                      f".remaining_bottom_random = {str(q.remaining_bottom_random).lower()}",f".types_or_subtypes = {str(q.types_or_subtypes).lower()}"] if q.look_count else [])+
+                    ([f".post_untap_minimum_lands = {q.post_untap_minimum_lands}"] if q.post_untap_minimum_lands else []))+";")
                 literal=f"{{.op = Op::search_library, .search = &{search_name}}}"
             elif command.op is Op.STORE_SCALAR:
                 pointer=scalar_literal(command.amount_expr,key+"_store",output,allow_target=False)
@@ -643,9 +651,11 @@ def program_literals(program, output, name, *, reads_source_facts=False, role="s
                         or command.amount_expr or command.condition or command.adds_x or not command.token):
                     raise ValueError("invalid bounded delayed token batch")
                 assignments.append(f"step.delay = DelayedAction::{command.delay.lower()};")
+            if command.result_slot!=-1 and command.op is not Op.STORE_SCALAR:
+                assignments.append(f"step.result_slot = {command.result_slot};")
             if command.condition:
                 condition = predicate_literal(command.condition, f"{key}_condition", output,
-                                              allow_target=program.target is not None)
+                                              allow_target=program.target is not None,allow_source=role in ("trigger","activation"))
                 assignments.append(f"step.condition = {condition};")
             if assignments:
                 literal = f"[] {{ Command step = {literal}; {' '.join(assignments)} return step; }}()"

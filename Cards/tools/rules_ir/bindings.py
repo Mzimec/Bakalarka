@@ -136,7 +136,14 @@ class _Analyzer:
                 value, = child.args
                 self.node(value, at + (0,))
                 # Initializers run before the declaration becomes visible.
-                self.visit(value, scope, at + (0,))
+                if value.op=="effect_result":
+                    self.shape(value,at+(0,),"effect_result",Type.INT,3)
+                    if child.op!="let" or value.value not in ("draw","lose_life"):
+                        fail(at,"invalid result-producing effect")
+                    for j,kind in enumerate((Type.PLAYER,Type.INT,Type.BOOL)):
+                        self.require(value.args[j],at+(0,j),kind)
+                        self.visit(value.args[j],scope,at+(0,j))
+                else:self.visit(value, scope, at + (0,))
                 if child.op == "choose_binary":
                     self.require(value, at + (0,), Type.PLAYER)
                     kind = Type.BOOL
@@ -176,7 +183,7 @@ class _Analyzer:
 
     def visit(self, n, env, path, query_depth=0, *, statement=False):
         self.node(n, path)
-        if n.op in _DECLARATIONS or n.op in ("sequence", "branch"):
+        if n.op in _DECLARATIONS or n.op in ("sequence", "branch","effect_result"):
             fail(path, f"misplaced {n.op} declaration or statement")
         if n.op in ("choice", "search_library") and not statement:
             fail(path, "suspension must be a sequence statement")

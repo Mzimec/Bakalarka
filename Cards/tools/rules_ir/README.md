@@ -670,3 +670,33 @@ The power-sum comparison is prohibited for static derived-stat conditions to
 avoid recursive characteristic calculations. Bound player life requires a
 player target. Arbitrary operation-result and choice bindings remain a
 separate problem; unsupported programs still fail closed.
+
+### R1-T: bound operation results and active runtime catalog
+
+`store_result` on synchronous `DRAW` and `LOSE_LIFE` binds a local integer
+representing the observed effect, not its requested amount. A false command
+condition binds zero. Later commands may use `RESULT` operands or named
+`RESULT_EQ`, `RESULT_LT`, `RESULT_COUNT_GE`, `RESULT_TRUE`, `RESULT_FALSE`,
+`RESULT_EMPTY` predicates in the same fixed program. Forward references,
+unused names, multi-recipient producers, and cross-choice lifetimes are rejected.
+`any_subtypes` in count selectors denotes a disjunction; `exclude_self` is
+normalized to source exclusion. A bounded library search may return one chosen
+tapped land and untap that exact result after the shuffle if a controller land
+count threshold is met. This last form is a narrow reviewed lowering, not yet
+an arbitrary post-search object continuation.
+
+To build and activate the full fixture-free runtime catalog from the repository
+root on Windows (the original generated tables stay as the immutable compiler
+baseline, and old neural models remain disabled):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File Cards/tools/rules_ir/validate_r1_linked.ps1 -RuntimeOnly -EventProbes -BuildPlayable -ActivateRuntime
+$Runtime = Get-Content Cards/artifacts/active-runtime.json -Raw | ConvertFrom-Json
+& $Runtime.executable --auto --decks path/to/deck-a.txt path/to/deck-b.txt --search modular --worlds 0
+```
+
+Activation is explicit and happens only after the two native variants, event
+probes, whole-corpus audit, fixture-free executable and expanded-card smoke
+match all pass. The active manifest records the executable hash and validation
+paths. It does not replace the ordinary legacy CMake build or claim neural
+training readiness. Retain the referenced run directory while it is active.

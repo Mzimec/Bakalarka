@@ -209,6 +209,10 @@ struct SubtypeMask {
         for (std::size_t i = 0; i < lhs.words.size(); ++i) lhs.words[i] |= rhs.words[i];
         return lhs;
     }
+    constexpr bool intersects(const SubtypeMask& rhs) const noexcept {
+        for (std::size_t i=0;i<words.size();++i) if (words[i]&rhs.words[i]) return true;
+        return false;
+    }
     constexpr bool operator==(const SubtypeMask&) const noexcept = default;
 };
 
@@ -282,7 +286,7 @@ enum class PredicateField : std::uint8_t {
     controller_life, opponent_life, turn, phase, target_power, target_toughness, target_damage,
     target_counters, target_controller, target_tapped,
     controller_turn, opponent_lost_life, card_count, source_counters, source_attacking, controller_attacked, creature_died, controller_life_changed, controller_cast_spell, target_life,
-    controller_life_gained_amount, controller_life_lost_amount, opponent_life_gained_amount, opponent_life_lost_amount, card_power_sum
+    controller_life_gained_amount, controller_life_lost_amount, opponent_life_gained_amount, opponent_life_lost_amount, card_power_sum, scalar_result
 };
 enum class SourceCharacteristic : std::uint8_t { none, power, toughness, counters };
 enum class Comparison : std::uint8_t { equal, at_least, at_most };
@@ -304,6 +308,7 @@ struct CountSelector {
     std::int8_t token = 0; // 0: any, 1: token, -1: nontoken
     std::uint8_t excluded_types = 0;
     bool attacking = false;
+    SubtypeMask any_subtypes{};
 };
 
 struct RulePredicate {
@@ -313,6 +318,7 @@ struct RulePredicate {
     std::int32_t value = 0;
     std::span<const RulePredicate> children{};
     CountSelector count{};
+    std::int32_t result_slot = -1;
     constexpr bool reads_turn_history() const noexcept {
         if (op == PredicateOp::compare && (field == PredicateField::controller_attacked
             || field == PredicateField::creature_died || field == PredicateField::controller_life_changed
@@ -379,6 +385,7 @@ struct LibrarySearch {
     int look_count = 0;
     Zone remaining_destination = Zone::absent;
     bool remaining_bottom_random = false, types_or_subtypes = false;
+    int post_untap_minimum_lands = 0;
     constexpr bool valid() const {
         return minimum >= 0 && maximum >= 1 && maximum <= 8 && minimum <= maximum
             && (!basic_or_subtype || (basic && !subtypes.empty()))
@@ -392,6 +399,8 @@ struct LibrarySearch {
                 || (destination == Zone::battlefield && any_types == 2 && !types_or_subtypes)
                 || (destination == Zone::library && look_count && maximum == 1 && !remaining_bottom_random && !reveal))
             && (!tapped || destination == Zone::battlefield)
+            && (post_untap_minimum_lands>=0 && post_untap_minimum_lands<=255)
+            && (!post_untap_minimum_lands || (!look_count && maximum==1 && tapped && destination==Zone::battlefield))
             && (minimum_mana_value < 0 || maximum_mana_value < 0 || minimum_mana_value <= maximum_mana_value);
     }
 };

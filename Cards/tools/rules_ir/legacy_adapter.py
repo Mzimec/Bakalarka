@@ -69,6 +69,8 @@ class Translator:
             conditions.append(op("not", merge("or", [type_test(t) for t in q.excluded_kinds], False)))
         if q.subtype:
             conditions.append({"op":"has_subtype", "object":obj, "subtype":q.subtype.name})
+        if q.any_subtypes:
+            conditions.append(merge("or",[{"op":"has_subtype","object":obj,"subtype":v.name} for v in q.any_subtypes],False))
         if q.minimum_power is not None:
             conditions.extend((type_test(ir.CardType.CREATURE), op("ge", op("power", obj), q.minimum_power)))
         if q.token is not None:
@@ -100,7 +102,9 @@ class Translator:
             return {"op":"if_live","object":ref("target"),"zone":"BATTLEFIELD","bind":name,
                     "then":op({"EQUAL":"eq","AT_LEAST":"ge","AT_MOST":"le"}[p.comparison.name],op("power",ref(name)),p.value),
                     "else":False}
-        if field in ("CARD_COUNT","CARD_POWER_SUM"):
+        if field == "SCALAR_RESULT":
+            value=ref(f"result_{p.result_slot}")
+        elif field in ("CARD_COUNT","CARD_POWER_SUM"):
             value = self.count(p.count)
             if field=="CARD_POWER_SUM":
                 value["op"]="sum"
@@ -237,7 +241,7 @@ class Translator:
             if c.condition or c.player or c.result_slot < 0:
                 raise Unsupported("conditional or invalid scalar store")
             return [{"let":f"result_{c.result_slot}", "value":amount}]
-        if c.result_slot != -1:
+        if c.result_slot != -1 and c.op not in ir.SCALAR_RESULT_OPS:
             raise Unsupported("unexpected scalar result slot")
         if c.op in (ir.Op.DAMAGE,ir.Op.DAMAGE_EVENT_SUBJECT,ir.Op.DAMAGE_GROUP):
             if c.op is ir.Op.DAMAGE_GROUP:
@@ -428,6 +432,10 @@ class Translator:
             if player not in recipients:
                 raise Unsupported("bound player")
             effect = "lose_life" if c.op is ir.Op.BOTH_LOSE_LIFE else c.op.name.lower()
+            if c.result_slot!=-1:
+                if player is ir.PlayerRecipient.BOTH:raise Unsupported("multi-player effect result")
+                return [{"let":f"result_{c.result_slot}","effect":{"op":effect,"player":recipients[player],"amount":amount,
+                          "condition":self.predicate(c.condition) if c.condition else True}}]
             if player is ir.PlayerRecipient.BOTH:
                 name = self.name("amount")
                 rows = [{"let":name, "value":amount}] + [

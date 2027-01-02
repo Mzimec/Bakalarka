@@ -201,6 +201,7 @@ class PredicateField(Enum):
     OPPONENT_LIFE_GAINED_AMOUNT = auto()
     OPPONENT_LIFE_LOST_AMOUNT = auto()
     CARD_POWER_SUM = auto()
+    SCALAR_RESULT = auto()
 
     @property
     def needs_target(self):
@@ -238,6 +239,7 @@ class CountSelector:
     token: bool | None = None
     excluded_kinds: tuple[CardType, ...] = ()
     attacking: bool = False
+    any_subtypes: tuple[CardSubtype, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +250,7 @@ class Predicate:
     comparison: Comparison = Comparison.EQUAL
     value: int = 0
     count: CountSelector | None = None
+    result_slot: int = -1
 
     def __post_init__(self):
         if self.op is PredicateOp.COMPARE and self.children:
@@ -256,8 +259,8 @@ class Predicate:
             raise ValueError("negation requires one operand")
 
     @classmethod
-    def compare(cls, field, comparison, value, *, count=None):
-        return cls(PredicateOp.COMPARE, field=field, comparison=comparison, value=value, count=count)
+    def compare(cls, field, comparison, value, *, count=None, result_slot=-1):
+        return cls(PredicateOp.COMPARE, field=field, comparison=comparison, value=value, count=count, result_slot=result_slot)
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,6 +416,7 @@ class LibrarySearch:
     remaining_destination: str = "ABSENT"
     remaining_bottom_random: bool = False
     types_or_subtypes: bool = False
+    post_untap_minimum_lands: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -646,6 +650,33 @@ SCALAR_OPERAND_OPS = frozenset({
     Op.ADJUST_STATS, Op.MODIFY_GROUP,
 })
 SCALAR_STAT_OPS = frozenset({Op.ADJUST_STATS, Op.MODIFY_GROUP})
+# Only effects with a precisely defined observed scalar result are admitted.
+SCALAR_RESULT_OPS = frozenset({Op.DRAW, Op.LOSE_LIFE})
+
+
+def predicate_result_slots(predicate):
+    if predicate is None:
+        return ()
+    own = ()
+    if predicate.field is PredicateField.SCALAR_RESULT:
+        if predicate.op is not PredicateOp.COMPARE or type(predicate.result_slot) is not int or not 0 <= predicate.result_slot < SCALAR_FRAME_CAPACITY:
+            raise ValueError("invalid predicate result slot")
+        own=(predicate.result_slot,)
+    elif predicate.result_slot != -1:
+        raise ValueError("unexpected predicate result slot")
+    return own + tuple(slot for child in predicate.children for slot in predicate_result_slots(child))
+
+
+def command_result_reads(c):
+    for slot in predicate_result_slots(c.condition):
+        yield slot, "condition"
+    for operand in ("amount_expr", "toughness_expr"):
+        expr=getattr(c,operand)
+        if expr is not None:
+            if expr.kind=="result":
+                yield expr.slot,operand
+            for slot in predicate_result_slots(expr.condition):
+                yield slot,operand+".condition"
 
 
 @dataclass(frozen=True, slots=True)
@@ -704,9 +735,10 @@ def validate_scalar_frame(commands, target, role):
         at = f"command[{index}]"
         if type(c.result_slot) is not int:
             raise ValueError(f"{at}: invalid result slot type")
-        if c.op is not Op.STORE_SCALAR and c.result_slot != -1:
-            raise ValueError(f"{at}: result slot requires STORE_SCALAR")
-        has_frame |= c.op is Op.STORE_SCALAR
+        if c.result_slot != -1 and c.op not in SCALAR_RESULT_OPS | {Op.STORE_SCALAR}:
+            raise ValueError(f"{at}: result slot requires a supported producer")
+        has_frame |= c.result_slot != -1 or c.op is Op.STORE_SCALAR
+        has_frame |= bool(predicate_result_slots(c.condition))
         for operand, constant in (("amount_expr", c.amount), ("toughness_expr", c.toughness)):
             expr = getattr(c, operand)
             if expr is None:
@@ -715,7 +747,7 @@ def validate_scalar_frame(commands, target, role):
                 validate_scalar_expr(expr)
             except ValueError as exc:
                 raise ValueError(f"{at}.{operand}: {exc}") from exc
-            has_frame |= expr.kind == "result"
+            has_frame |= expr.kind == "result" or bool(predicate_result_slots(expr.condition))
             if c.op not in SCALAR_OPERAND_OPS or (operand == "toughness_expr" and c.op not in SCALAR_STAT_OPS):
                 raise ValueError(f"{at}.{operand}: dynamic scalar unsupported for operation")
             if constant != 0 or c.adds_x or c.source_amount is not None:
@@ -736,12 +768,10 @@ def validate_scalar_frame(commands, target, role):
         at = f"command[{index}]"
         if c.op not in SCALAR_FRAME_OPS or c.adds_x or c.source_amount or (c.group and c.group.bound_player):
             raise ValueError(f"{at}: stored scalars cannot cross a choice or use a dynamic binding")
-        for operand in ("amount_expr", "toughness_expr"):
-            expr = getattr(c, operand)
-            if expr is not None and expr.kind == "result":
-                if expr.slot not in producers:
-                    raise ValueError(f"{at}.{operand}: scalar result read before store (slot {expr.slot})")
-                readers[expr.slot].append(ScalarUse(index, operand))
+        for slot, operand in command_result_reads(c):
+            if slot not in producers:
+                raise ValueError(f"{at}.{operand}: scalar result read before store (slot {slot})")
+            readers[slot].append(ScalarUse(index, operand))
         if c.op is Op.STORE_SCALAR:
             if (not 0 <= c.result_slot < SCALAR_FRAME_CAPACITY
                     or c.result_slot in producers or c.condition or not c.amount_expr
@@ -752,6 +782,14 @@ def validate_scalar_frame(commands, target, role):
                 raise ValueError(f"{at}: invalid or duplicate scalar store (slot {c.result_slot})")
             producers[c.result_slot] = index
             readers[c.result_slot] = []
+        elif c.result_slot != -1:
+            if (not 0 <= c.result_slot < SCALAR_FRAME_CAPACITY or c.result_slot in producers
+                    or c.player is PlayerRecipient.BOTH or c.source_amount or c.adds_x or c.toughness_expr
+                    or c.group or c.token or c.duration or c.layers or c.type_selector or c.grant_keywords or c.search or c.delay
+                    or c.amount < 0):
+                raise ValueError(f"{at}: invalid or duplicate effect result slot")
+            producers[c.result_slot]=index
+            readers[c.result_slot]=[]
 
     for slot, i in producers.items():
         if not readers[slot]:
@@ -762,7 +800,7 @@ def validate_scalar_frame(commands, target, role):
 def validate_scalar_program(program, role):
     """Match the decoder's fixed-binding contract for directly supplied IR."""
     bindings = validate_scalar_frame(program.commands, program.target, role)
-    if any(c.amount_expr is not None or c.toughness_expr is not None for c in program.commands):
+    if bindings or any(c.amount_expr is not None or c.toughness_expr is not None for c in program.commands):
         if (role == "mode" or program.target_optional or program.second_target is not None
                 or program.target_range is not None or program.target_maximum_is_x):
             raise ValueError("scalar program requires ordinary fixed bindings")

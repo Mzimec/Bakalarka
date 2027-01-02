@@ -1747,7 +1747,9 @@ void PriorityPosition::modify_creature(Word card, const Command& command, Word m
 // All fixed player effects use the same recipient selection, including trigger
 // and activation resolution. Automatic preserves the original controller
 // binding (and the original targeted spell draw convention).
-void PriorityPosition::resolve_player_command(Command command, Word target, Word who, Word source, Word source_keywords) {
+PriorityPosition::Word PriorityPosition::resolve_player_command(Command command, Word target, Word who, Word source, Word source_keywords) {
+    Word result=0;
+    const bool captures=command.result_slot>=0;
     auto apply = [&](Word player) {
         switch (command.op) {
         case Op::damage: {
@@ -1756,11 +1758,16 @@ void PriorityPosition::resolve_player_command(Command command, Word target, Word
             if (amount > 0 && (source_keywords & lifelink)) gain_life(who, amount);
             break;
         }
-        case Op::draw: draw_cards(player, command.amount); break;
+        case Op::draw: draw_cards(player, command.amount,captures?&result:nullptr); break;
         case Op::mill: mill_cards(player, command.amount); break;
         case Op::gain_life: if (command.amount > 0) gain_life(player, command.amount); break;
         case Op::lose_life:
-        case Op::both_lose_life: change_life(player, -command.amount); break;
+        case Op::both_lose_life: {
+            const Word before=fields[life+player];
+            change_life(player, -command.amount);
+            if (captures) result+=before-fields[life+player];
+            break;
+        }
         default: throw std::logic_error("Not a player command");
         }
     };
@@ -1782,10 +1789,13 @@ void PriorityPosition::resolve_player_command(Command command, Word target, Word
         apply(1 - fields[active]);
         break;
     }
+    return result;
 }
 
 void PriorityPosition::resolve_command(Word source, Word revision, Command command, Word subject, Word subject_revision, Word who, TriggerFacts facts, ScalarFrame* frame) {
-    if (command.condition && !predicate(command.condition, who, subject)) return;
+    if (frame && command.result_slot>=0 && command.result_slot<static_cast<Word>(frame->size()))
+        (*frame)[command.result_slot]=0;
+    if (command.condition && !predicate(command.condition, who, subject, live_target_source(source,revision), frame)) return;
     if (!evaluate_scalars(command,who,live_target_source(source,revision),subject,frame)) return;
     switch (command.op) {
     case Op::semantic_program:
@@ -1805,7 +1815,10 @@ void PriorityPosition::resolve_command(Word source, Word revision, Command comma
     case Op::lose_life:
     case Op::both_lose_life:
         // Event subjects are not selected player targets.
-        resolve_player_command(command, no_target, who);
+        {
+            const Word result=resolve_player_command(command, no_target, who);
+            if (frame && command.result_slot>=0 && command.result_slot<static_cast<Word>(frame->size())) (*frame)[command.result_slot]=result;
+        }
         return;
     case Op::force_sacrifice: begin_move_choice(source, subject, command.amount, 0, who); return;
     case Op::discard_cards: {
@@ -2057,7 +2070,7 @@ PriorityPosition::Word PriorityPosition::count_query(const CountSelector& query,
             objects &= query.zone == Zone::battlefield ? controller_mask(actor,b) : owner_mask(actor,b);
         }
         if (query.exclude_source && valid_card(source) && block(source)==b) objects &= ~bit(source);
-        if (!sum_power && !distinct_mana && !query.excluded_types && !query.attacking && !query.types && query.subtype == Subtype::none && query.minimum_power == CreatureFilter::unbounded_min && !query.has_counter && !query.any_colors && !query.token) {
+        if (!sum_power && !distinct_mana && !query.excluded_types && !query.attacking && !query.types && query.subtype == Subtype::none && query.any_subtypes == SubtypeMask{} && query.minimum_power == CreatureFilter::unbounded_min && !query.has_counter && !query.any_colors && !query.token) {
             value += std::popcount(objects);
             continue;
         }
@@ -2068,6 +2081,7 @@ PriorityPosition::Word PriorityPosition::count_query(const CountSelector& query,
             if ((query.types && !(types & query.types)) || (types & query.excluded_types) ||
                 (query.attacking && !has_bit(layout.attackers,object)) ||
                 (query.subtype != Subtype::none && !def.has_subtype(query.subtype)) ||
+                (query.any_subtypes != SubtypeMask{} && !(def.additional_subtypes | subtype_bit(def.subtype)).intersects(query.any_subtypes)) ||
                 (query.minimum_power != CreatureFilter::unbounded_min &&
                     (!is_creature(object) || power(object) < query.minimum_power)) ||
                 (query.has_counter && !fields[layout.counters + object]) ||
@@ -2095,7 +2109,7 @@ PriorityPosition::Word PriorityPosition::scalar_value(const ScalarExpr& expr, Wo
     case ScalarKind::target_power: if (valid_card(target) && in_zone(target,Zone::battlefield) && is_creature(target)) value=power(target); break;
     case ScalarKind::source_counters: if (valid_card(source) && in_zone(source,Zone::battlefield)) value=fields[layout.counters+source]; break;
     case ScalarKind::result: if (frame && expr.slot>=0 && expr.slot<static_cast<Word>(frame->size())) value=(*frame)[expr.slot]; break;
-    case ScalarKind::conditional: value=predicate(expr.condition,who,target,source)?expr.when_true:expr.when_false; break;
+    case ScalarKind::conditional: value=predicate(expr.condition,who,target,source,frame)?expr.when_true:expr.when_false; break;
     }
     return (expr.minimum_zero ? std::max(0,value) : value)*expr.multiplier;
 }
@@ -2117,10 +2131,10 @@ bool PriorityPosition::evaluate_scalars(Command& command, Word who, Word source,
     }
 }
 
-bool PriorityPosition::predicate(const RulePredicate* condition, Word who, Word target, Word source) const noexcept {
+bool PriorityPosition::predicate(const RulePredicate* condition, Word who, Word target, Word source, const ScalarFrame* frame) const noexcept {
     if (!condition) return true;
     const auto& rule = *condition;
-    const auto matches = [&](const RulePredicate& child) { return predicate(&child, who, target, source); };
+    const auto matches = [&](const RulePredicate& child) { return predicate(&child, who, target, source, frame); };
     switch (rule.op) {
     case PredicateOp::all: return std::all_of(rule.children.begin(), rule.children.end(), matches);
     case PredicateOp::any: return std::any_of(rule.children.begin(), rule.children.end(), matches);
@@ -2151,6 +2165,9 @@ bool PriorityPosition::predicate(const RulePredicate* condition, Word who, Word 
         if (!valid_card(source) || !in_zone(source,Zone::battlefield)) return false;
         value = rule.field==PredicateField::source_counters ? fields[layout.counters+source] : has_bit(layout.attackers,source);
         break;
+    case PredicateField::scalar_result:
+        if (!frame || rule.result_slot<0 || rule.result_slot>=static_cast<Word>(frame->size())) return false;
+        value=(*frame)[rule.result_slot];break;
     case PredicateField::card_count: value = count_query(rule.count, who, source); break;
     case PredicateField::card_power_sum: value = count_query(rule.count, who, source, true); break;
     case PredicateField::target_power:
@@ -2333,7 +2350,9 @@ void PriorityPosition::resolve_modes(const Definition& def, Word choice, Word ca
  * @brief Dispatch one spell instruction using its resolved target bindings.
  */
 void PriorityPosition::resolve_spell_command(Word source, Word target, Command command, Word who, Word second_target, ScalarFrame* frame) {
-    if (command.condition && !predicate(command.condition, who, target)) return;
+    if (frame && command.result_slot>=0 && command.result_slot<static_cast<Word>(frame->size()))
+        (*frame)[command.result_slot]=0;
+    if (command.condition && !predicate(command.condition, who, target, source, frame)) return;
     if (!evaluate_scalars(command,who,source,target,frame)) return;
     switch (command.op) {
     case Op::semantic_program:
@@ -2346,7 +2365,10 @@ void PriorityPosition::resolve_spell_command(Word source, Word target, Command c
     case Op::mill:
     case Op::lose_life:
     case Op::both_lose_life:
-        resolve_player_command(command, target, who);
+        {
+            const Word result=resolve_player_command(command, target, who);
+            if (frame && command.result_slot>=0 && command.result_slot<static_cast<Word>(frame->size())) (*frame)[command.result_slot]=result;
+        }
         break;
     case Op::damage: {
         const Word source_keywords = keywords(source);
@@ -2752,9 +2774,9 @@ void PriorityPosition::record_draw(Word who) {
     }
 }
 
-void PriorityPosition::draw_cards(Word who, Word count) {
+void PriorityPosition::draw_cards(Word who, Word count, Word* drawn) {
     for (Word n = 0; n < count; ++n) {
-        if (!draw_with_replacements(who)) {
+        if (!draw_with_replacements(who,0,drawn)) {
             write(failed_draw_players, fields[failed_draw_players] | (1 << who));
             return;
         }
@@ -2908,6 +2930,13 @@ void PriorityPosition::apply_library_search(PriorityAction action) {
             }
         }
     }
+    // The chosen card is still an explicit result of this search, not a
+    // fresh query for an arbitrary land. Entry replacements may redirect it.
+    if (query.post_untap_minimum_lands && action.kind!=code(ActionKind::search_decline) && size==1
+            && in_zone(moves[0].card,Zone::battlefield)
+            && count_query({.zone=Zone::battlefield,.relation=Relation::own,.types=event_land},who,source)
+                >=query.post_untap_minimum_lands)
+        clear_bit(layout.tapped,moves[0].card);
     if (fields[semantic_frame]) {
         resume_semantic_program();
     } else if (pc > 0) {

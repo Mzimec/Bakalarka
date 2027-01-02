@@ -259,7 +259,16 @@ class Machine {
                 const auto amount = pop(), player = pop();
                 if (player < 0 || player > 1 || i.a < 0 || i.a > static_cast<int>(Effect::mill))
                     throw std::logic_error("R1 invalid effect operands");
-                if (amount > 0) host.effect(static_cast<Effect>(i.a), static_cast<int>(player), static_cast<int>(amount));
+                if (i.b==1) {
+                    if (i.a!=static_cast<int>(Effect::draw) && i.a!=static_cast<int>(Effect::lose_life))
+                        throw std::logic_error("R1 invalid effect result");
+                    if (amount<=0) push(0);
+                    else if constexpr (requires { host.effect_result(static_cast<Effect>(i.a),static_cast<int>(player),static_cast<int>(amount)); })
+                        push(host.effect_result(static_cast<Effect>(i.a),static_cast<int>(player),static_cast<int>(amount)));
+                    else throw std::logic_error("R1 host cannot capture effect result");
+                } else if (i.b==0) {
+                    if (amount > 0) host.effect(static_cast<Effect>(i.a), static_cast<int>(player), static_cast<int>(amount));
+                } else throw std::logic_error("R1 invalid effect mode");
                 break;
             }
             case Opcode::choice: {

@@ -1376,7 +1376,7 @@ private:
         if (layout.damage_sources) record_damage(source, target, amount);
         return amount;
     }
-    bool draw_with_replacements(Word who, Mask considered = 0);
+    bool draw_with_replacements(Word who, Mask considered = 0, Word* drawn = nullptr);
     void expire_player_replacements();
     void retire_bound_replacements(Word card, Zone source);
     void apply_zone_operation(ZoneMove move, bool replace);
@@ -1418,7 +1418,7 @@ private:
     bool open_trigger_target(Word who);
     void apply_trigger_target(Word target);
     void resolve_targeted_trigger(Word source, Word revision, Word target, const cards::Trigger& ability, Word controller, TriggerFacts facts = {}, Word subject = no_target, Word subject_revision = 0);
-    void resolve_player_command(cards::Command command, Word target, Word controller, Word source = no_target, Word source_keywords = 0);
+    Word resolve_player_command(cards::Command command, Word target, Word controller, Word source = no_target, Word source_keywords = 0);
     struct SemanticHost;
     void resolve_semantic_program(const cards::r1::Program&, Word who, Word source, Word revision, Word target = no_target,
                                   Word kind = 0, Word role = 0, Word ability = 0, TriggerFacts facts = {},
@@ -1534,7 +1534,7 @@ private:
     Word count_query(const cards::CountSelector& query, Word who, Word source = no_target, bool sum_power = false, bool distinct_mana = false) const noexcept;
     Word scalar_value(const cards::ScalarExpr&, Word who, Word source, Word target, const ScalarFrame* frame = nullptr) const noexcept;
     bool evaluate_scalars(cards::Command&, Word who, Word source, Word target, ScalarFrame* frame = nullptr) const noexcept;
-    bool predicate(const cards::RulePredicate* condition, Word who, Word target = no_target, Word source = no_target) const noexcept;
+    bool predicate(const cards::RulePredicate* condition, Word who, Word target = no_target, Word source = no_target, const ScalarFrame* frame = nullptr) const noexcept;
     bool mode_conditions(const cards::Definition& def, Word choice, Word who) const noexcept;
     Word free_spell_binding_slots() const noexcept;
     bool available_spell_bindings(const cards::Definition& def, Word choice, Word who, Word source) const noexcept;
@@ -1600,7 +1600,7 @@ private:
     void deal_opening_hand(Word actor);
     bool draw_top(Word actor);
     bool move_library_top(Word actor, Zone destination, bool replace_move = true);
-    void draw_cards(Word actor, Word count);
+    void draw_cards(Word actor, Word count, Word* drawn = nullptr);
     template<class Consumer> void enumerate_discard(Consumer consume) const;
     void apply_discard(Word card);
     Mask move_choices(Word who, bool sacrifice, int block) const noexcept;
