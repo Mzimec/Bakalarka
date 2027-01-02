@@ -30,6 +30,13 @@ inline constexpr unsigned hand_zone = zone_bit(Zone::hand);
 inline constexpr unsigned battlefield_zone = zone_bit(Zone::battlefield);
 inline constexpr std::array permission_zones{Zone::hand, Zone::graveyard, Zone::exile};
 struct CreatureFilter;
+enum class Subtype : std::uint16_t;
+struct CardTargetFilter {
+    bool exclude_source = false;
+    bool attacking_or_blocking = false;
+    std::int16_t minimum_mana_value = -1, maximum_mana_value = -1;
+    std::span<const Subtype> any_subtypes{}, excluded_subtypes{};
+};
 /*!
  * @brief Definition-level match for one legal target.
  * Expresses the object type, zone and relationship to the actor.
@@ -41,9 +48,10 @@ struct TargetSpec {
     constexpr TargetSpec(Target type = Target::none, Relation relation = Relation::any,
                          std::int8_t maximum_power = -1, bool blocking_or_blocked = false,
                          Zone zone = Zone::battlefield, const CreatureFilter* creature_filter = nullptr,
-                         std::uint8_t any_types = 0, std::uint8_t excluded_types = 0)
+                         std::uint8_t any_types = 0, std::uint8_t excluded_types = 0,
+                         const CardTargetFilter* card_filter = nullptr)
         : type(type), relation(relation), maximum_power(maximum_power), blocking_or_blocked(blocking_or_blocked),
-          zone(zone), creature_filter(creature_filter), any_types(any_types), excluded_types(excluded_types) {}
+          zone(zone), creature_filter(creature_filter), any_types(any_types), excluded_types(excluded_types), card_filter(card_filter) {}
     Target type;
     Relation relation;
     std::int8_t maximum_power;
@@ -51,6 +59,8 @@ struct TargetSpec {
     Zone zone;
     const CreatureFilter* creature_filter; // Immutable definition metadata; null for legacy targets.
     std::uint8_t any_types, excluded_types; // EventCardType bits; zero means unrestricted.
+    const CardTargetFilter* card_filter;
+    bool optional = false; // zero or one binding, distinct from optional resolution.
 };
 enum Keyword : std::uint16_t {
     flying = 1, reach = 2, vigilance = 4, haste = 8, first_strike = 16, double_strike = 32, deathtouch = 64,
@@ -62,7 +72,8 @@ enum class Event : std::uint8_t {
     self_enters, other_creature_enters, life_gained, becomes_blocked, attacks, own_creature_attacks,
     self_dies, opposing_creature_dies, upkeep, end_step, noncreature_cast, own_attack_group, any_creature_attacks,
     combat_damage_player, damaged_creature_dies, other_own_creature_dies, other_creature_dies,
-    spell_cast, land_enters, begin_combat, card_drawn
+    spell_cast, land_enters, begin_combat, card_drawn,
+    life_changed, self_targeted, graveyard_leaves, self_counters_added
 };
 // Keep the original values stable; the remaining names mirror the reference
 // vocabulary without changing its independent neural feature column order.
@@ -212,10 +223,10 @@ enum class Op : std::uint8_t {
     destroy_group, damage_group, damage_event_subject, modify_event_creature, modify_target, modify_target_by_graveyard_count,
     tap_attached, tap_group, counter_group, modify_self_by_land_count, return_dead_source, creature_deals_damage,
     mill, return_lands, damage_by_land_count, fight_target, force_discard, force_sacrifice, both_lose_life, destroy_permanent,
-    change_control, apply_layers, plus_counter_target, lose_life, tap, untap, untap_group, surveil, discard_cards, shuffle_library
+    change_control, apply_layers, plus_counter_target, lose_life, tap, untap, untap_group, surveil, discard_cards, shuffle_library, return_battlefield_source, sacrifice_source, store_scalar, search_library, counter_or_token
 };
 
-constexpr bool reads_library(Op op) { return op == Op::draw || op == Op::scry || op == Op::mill || op == Op::surveil || op == Op::shuffle_library; }
+constexpr bool reads_library(Op op) { return op == Op::draw || op == Op::scry || op == Op::mill || op == Op::surveil || op == Op::shuffle_library || op == Op::search_library; }
 
 /*!
  * @brief Describes which characteristics a creature must satisfy for a group effect.
@@ -262,6 +273,7 @@ struct CreatureGroup {
     bool same_definition = false;
     bool skip_next_untap = false;
     bool declared_attackers_only = false;
+    bool attacking = false;
 };
 
 enum class PredicateOp : std::uint8_t { compare, all, any, negate };
@@ -288,6 +300,8 @@ struct CountSelector {
     bool has_counter = false, exclude_source = false;
     std::uint8_t any_colors = 0;
     std::int8_t token = 0; // 0: any, 1: token, -1: nontoken
+    std::uint8_t excluded_types = 0;
+    bool attacking = false;
 };
 
 struct RulePredicate {
@@ -338,21 +352,76 @@ struct LayerProgram {
  * The operation chooses how to interpret the operands. A command may bind a group,
  * a selected target or a characteristic of the source as its amount.
  */
+enum class ScalarKind : std::uint8_t { count, distinct_mana_values, source_power, target_power, source_counters, conditional, result };
+struct ScalarExpr {
+    ScalarKind kind = ScalarKind::count;
+    CountSelector count{};
+    std::int32_t multiplier = 1;
+    const RulePredicate* condition = nullptr;
+    std::int32_t when_true = 0, when_false = 0;
+    bool minimum_zero = false;
+    std::int32_t slot = -1;
+};
+
+// Shared immutable query: fixed characteristic filters and bounded selection.
+struct LibrarySearch {
+    std::uint8_t any_types = 0;
+    std::span<const Subtype> subtypes{};
+    bool basic = false, basic_or_subtype = false;
+    int minimum_mana_value = -1, maximum_mana_value = -1;
+    int minimum = 0, maximum = 1;
+    Zone destination = Zone::hand;
+    bool reveal = false, tapped = false, optional = false;
+    int look_count = 0;
+    Zone remaining_destination = Zone::absent;
+    bool remaining_bottom_random = false, types_or_subtypes = false;
+    constexpr bool valid() const {
+        return minimum >= 0 && maximum >= 1 && maximum <= 8 && minimum <= maximum
+            && (!basic_or_subtype || (basic && !subtypes.empty()))
+            && (!types_or_subtypes || (any_types && !subtypes.empty() && !basic))
+            && (look_count == 0 ? remaining_destination == Zone::absent && !remaining_bottom_random && !types_or_subtypes
+                 : look_count >= 1 && look_count <= 8 && !optional
+                   && (remaining_destination == Zone::graveyard || remaining_destination == Zone::exile
+                       || remaining_destination == Zone::library)
+                   && remaining_bottom_random == (remaining_destination == Zone::library))
+            && (destination == Zone::hand || destination == Zone::graveyard || destination == Zone::exile
+                || (destination == Zone::battlefield && any_types == 2 && !types_or_subtypes)
+                || (destination == Zone::library && look_count && maximum == 1 && !remaining_bottom_random && !reveal))
+            && (!tapped || destination == Zone::battlefield)
+            && (minimum_mana_value < 0 || maximum_mana_value < 0 || minimum_mana_value <= maximum_mana_value);
+    }
+};
 struct Command {
     Op op = Op::none;
     std::int32_t amount = 0;
     CardKind token{};
     CreatureGroup group{};
     std::uint16_t granted_keywords = 0;
-    std::int8_t toughness_delta = 0;
+    std::int32_t toughness_delta = 0;
     Zone destination = Zone::absent;
     bool use_second_target = false;
     SourceCharacteristic source_amount = SourceCharacteristic::none;
     const LayerProgram* layers = nullptr;
     const RulePredicate* condition = nullptr;
     PlayerSelector player = PlayerSelector::automatic;
+    const ScalarExpr* amount_expr = nullptr;
+    const ScalarExpr* toughness_expr = nullptr;
+    std::int32_t result_slot = -1;
+    const LibrarySearch* search = nullptr;
 
     constexpr bool creates_tokens() const { return token != CardKind{}; }
+    // Only the synchronous operations admitted by the optional-target compiler
+    // may use this helper. Automatic draw with a player target binds to it.
+    constexpr bool independent_of_target(Target type) const noexcept {
+        switch(op) {
+        case Op::draw: return player != PlayerSelector::bound_player && !(player == PlayerSelector::automatic && type == Target::player);
+        case Op::gain_life: case Op::mill: case Op::lose_life:
+            return player != PlayerSelector::bound_player;
+        case Op::damage: return player != PlayerSelector::bound_player && player != PlayerSelector::automatic;
+        case Op::create_tokens: return true;
+        default: return false;
+        }
+    }
 };
 
 enum class GrantedTrigger : std::uint8_t { none, opposing_death_counter, count };
@@ -404,7 +473,12 @@ struct Trigger {
     TargetSpec target{};
     TriggerFilter filter{};
     const RulePredicate* condition = nullptr;
+    bool once_per_turn = false;
 
+    constexpr const Command* counter_choice() const noexcept {
+        const auto& last = continuation.empty() ? command : continuation.back();
+        return last.op == Op::counter_or_token ? &last : nullptr;
+    }
     constexpr bool reads_source_facts() const noexcept {
         auto reads = [](const Command& step) {
             return step.source_amount != SourceCharacteristic::none
@@ -589,7 +663,7 @@ struct Activation {
     bool sorcery = false, exile_self = false;
 
     constexpr bool fixed_payment_recipe(int key) const noexcept {
-        return activation_index(key)==0 && accepts_payment(payments,activation_payment(key))
+        return accepts_payment(payments,activation_payment(key))
             && !add_x_to_command && std::all_of(payments.begin(),payments.end(),[](const PaymentForm& p) {
                 return !p.generic_per_x && !p.effect_bonus;
             });
@@ -677,14 +751,15 @@ struct Definition {
     std::uint16_t minimum_targets = 0, maximum_targets = 0;
     bool target_maximum_is_x = false;
     bool enters_tapped = false;
-    std::uint8_t printed_color_mask = 0; // zero: infer from ordinary printed cost
+    std::uint8_t printed_color_mask = 0; // zero: infer; bit color_count: explicitly colorless
 
     std::span<const CastDiscount> cast_discounts{};
     std::span<const EntryRule> entry_rules{};
+    bool legendary = false;
     constexpr bool has_intrinsic_entry() const noexcept { return enters_tapped || !entry_rules.empty(); }
 
     constexpr unsigned colors() const noexcept {
-        if (printed_color_mask) return printed_color_mask;
+        if (printed_color_mask) return printed_color_mask & ((1u << color_count) - 1);
         if (token) return 1u << static_cast<unsigned>(color);
         unsigned result=0;
         for (int c=0;c<color_count;++c) if (cost().required(c)) result|=1u<<c;
@@ -864,7 +939,7 @@ struct Definition {
         return any_command([](Command cmd) { return cmd.granted_keywords != 0; });
     }
     constexpr bool can_modify_toughness() const {
-        return any_command([](Command cmd) { return cmd.toughness_delta != 0; });
+        return any_command([](Command cmd) { return cmd.toughness_delta != 0 || cmd.toughness_expr; });
     }
 };
 
@@ -1278,6 +1353,39 @@ inline constexpr auto catalog = [] {
 }();
 
 constexpr const Definition& definition(int id) { return catalog[id - 1]; }
+constexpr bool matches_library_search(const LibrarySearch& query, int id) noexcept {
+    if (!valid_definition(id)) return false;
+    const auto& def = definition(id);
+    if (def.token) return false;
+    const auto permanent_types = printed_permanent_types(def);
+    const auto types = permanent_types ? permanent_types : def.instant ? event_instant : event_sorcery;
+    if (!query.types_or_subtypes && query.any_types && !(types & query.any_types)) return false;
+    const bool basic = id == static_cast<int>(CardKind::plains) || id == static_cast<int>(CardKind::island)
+        || id == static_cast<int>(CardKind::swamp) || id == static_cast<int>(CardKind::mountain)
+        || id == static_cast<int>(CardKind::forest);
+    bool subtype = false;
+    for (auto value : query.subtypes) subtype |= def.has_subtype(value);
+    if (query.types_or_subtypes ? !(types & query.any_types) && !subtype
+            : query.basic_or_subtype ? !(basic || subtype)
+            : ((query.basic && !basic) || (!query.subtypes.empty() && !subtype))) return false;
+    int mana = def.cost().generic;
+    for (int c = 0; c < color_count; ++c) mana += def.cost().required(c);
+    return (query.minimum_mana_value < 0 || mana >= query.minimum_mana_value)
+        && (query.maximum_mana_value < 0 || mana <= query.maximum_mana_value);
+}
+constexpr const LibrarySearch* library_search_spec(const Definition& def, int pc) noexcept {
+    if (pc > 0) return def.effect == Effect::program && static_cast<std::size_t>(pc) <= def.spell_commands.size()
+        ? def.spell_commands[pc - 1].search : nullptr;
+    if (pc <= -1 && pc >= -32) {
+        const auto i = -pc - 1;
+        return static_cast<std::size_t>(i) < def.triggers.size() ? def.triggers[i].command.search : nullptr;
+    }
+    if (pc <= -33 && pc >= -64) {
+        const auto i = -pc - 33;
+        return static_cast<std::size_t>(i) < def.activations.size() ? def.activations[i].command.search : nullptr;
+    }
+    return nullptr;
+}
 constexpr bool observes_damage(const Definition& card) {
     for (const auto& trigger : card.triggers) if (trigger.event == Event::damaged_creature_dies) return true;
     return false;

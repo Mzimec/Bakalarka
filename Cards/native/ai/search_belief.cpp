@@ -56,6 +56,27 @@ bool sample_player(PositionImage& image, Word owner, Word observer,
         bottom = std::min(bottom, original.size - top);
     }
 
+    // A searching player knows the available multiset and their draft, not the order.
+    if (image.decision == code(Decision::library_search)
+            && owner == override_controller(image.cards[image.resolving_card-1].owner, image.resolving_controller_override)) {
+        if (owner == observer) {
+            if (!observed_draws.empty()) return false;
+            const auto* query = library_search_spec_for_image(image);
+            if (!query) return false;
+            top = std::max(top, std::min(original.size, static_cast<Word>(query->look_count)));
+            bottom = std::min(bottom, original.size - top);
+            auto shuffled = original;
+            for (Word i = original.size - bottom - 1; i > top; --i)
+                std::swap(shuffled.slots[i], shuffled.slots[top + bounded_random(config.seed, cursor, i - top + 1)]);
+            for (Word i = 0; i < shuffled.size; ++i)
+                image.cards[shuffled.slots[i]].next_in_library = i + 1 < shuffled.size ? shuffled.slots[i+1] : no_target;
+            image.library_top[owner] = shuffled.size ? shuffled.slots[0] : no_target;
+            return true;
+        }
+        // Never reconstruct another player's unobserved, partially selected query.
+        for (Word i = 0; i < original.size; ++i)
+            if (image.cards[original.slots[i]].discard_selected) return false;
+    }
     std::array<bool, cards_capacity> known{};
     for (Word i = 0; i < top; ++i) known[original.slots[i]] = true;
     for (Word i = original.size - bottom; i < original.size; ++i) known[original.slots[i]] = true;
@@ -169,17 +190,42 @@ void cards_priority_update_knowledge(SearchKnowledge* knowledge, const PositionI
         std::copy_n(before->replacement.action, words.size(), words.begin());
         action = std::bit_cast<PriorityAction>(words);
     }
+    const auto* search = library_search_spec_for_image(*before);
+    const bool completed_search = search && (action.kind == code(ActionKind::search_finish)
+        || (action.kind == code(ActionKind::search_select) && before->decision_remaining == 1));
     for (Word slot = 0; slot < after->card_count; ++slot) {
         auto& public_hand = knowledge->public_hand[block(slot)];
         if (!in_hand(*after, slot)) {
             public_hand &= ~bit(slot);
-        } else if (slot < before->card_count && public_zone(static_cast<Zone>(before->cards[slot].zone))) {
+        } else if (slot < before->card_count && (public_zone(static_cast<Zone>(before->cards[slot].zone))
+                || (completed_search && search->reveal && before->cards[slot].zone == code(Zone::library)
+                    && (before->cards[slot].discard_selected || (action.kind == code(ActionKind::search_select) && action.card == slot))))) {
             public_hand |= bit(slot);
         }
     }
     for (Word owner = 0; owner < 2; ++owner) {
         auto& top = knowledge->library_top[owner];
         auto& bottom = knowledge->library_bottom[owner];
+        if (completed_search && owner == override_controller(before->cards[before->resolving_card-1].owner, before->resolving_controller_override)) {
+            if (search->look_count && !search->remaining_bottom_random) {
+                const auto original = library_order(*before, owner);
+                const auto updated = library_order(*after, owner);
+                const Word viewed = std::min(original.size, std::max(top, static_cast<Word>(search->look_count)));
+                std::array<bool, cards_capacity> known_prefix{};
+                for (Word i = 0; i < viewed; ++i) known_prefix[original.slots[i]] = true;
+                top = 0;
+                while (top < updated.size && known_prefix[updated.slots[top]]) ++top;
+                Word retained_bottom = 0;
+                for (Word i = original.size - 1, j = updated.size - 1;
+                     i >= original.size - bottom && j >= top && i >= 0; --i) {
+                    if (!still_in_library(*after, original.slots[i])) continue;
+                    if (updated.slots[j] != original.slots[i]) break;
+                    ++retained_bottom; --j;
+                }
+                bottom = retained_bottom;
+            } else top = bottom = 0;
+            continue;
+        }
         if (before->mulligans[owner] != after->mulligans[owner]) {
             top = bottom = 0;
             continue;

@@ -51,7 +51,7 @@ class ReusablePrimitiveTests(unittest.TestCase):
 
     def test_mana_non_equivalent_never_normalizes(self):
         for cmd in (activation(colors=['RED','BLUE']),activation(color='RED',restriction='CREATURE'),
-                    activation(color='RED',amount=2),activation(colors=['RED','RED'],choose_color=True)):
+                    activation(color='RED',amount=9),activation(colors=['RED','RED'],choose_color=True)):
             raw=creature()
             raw['activations']=[cmd]
             canonical,_=normalize_card_syntax(raw)

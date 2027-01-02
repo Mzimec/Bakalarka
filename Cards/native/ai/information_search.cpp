@@ -245,7 +245,8 @@ private:
                 }
                 if (zone == Zone::hand) ++hand_counts[owner];
                 if (zone == Zone::hand && public_zone(previous)) known.public_hand[block(slot)] |= bit(slot);
-                if (zone != Zone::hand) known.public_hand[block(slot)] &= ~bit(slot);
+                if (zone != Zone::hand && !(zone == Zone::library && f[decision] == code(Decision::library_search)
+                        && f[replacement_decision])) known.public_hand[block(slot)] &= ~bit(slot);
                 if (slot >= position.layout.roster && f[position.layout.revisions + slot] != token_revision[slot]) {
                     public_id[slot] = 0;
                     token_revision[slot] = f[position.layout.revisions + slot];
@@ -461,7 +462,7 @@ private:
                 for (int b = 0; b < block_count; ++b) {
                     for (Mask options = position.mask(replacement_options + b); options; options &= options - 1) {
                         const Word option = b * block_bits + std::countr_zero(options);
-                        if (choice == Decision::replacement_order || choice == Decision::damage_order || choice == Decision::entry_copy || choice == Decision::entry_attachment) append_slot(option);
+                        if (choice == Decision::replacement_order || choice == Decision::damage_order || choice == Decision::entry_copy || choice == Decision::entry_attachment || choice == Decision::legend_keep) append_slot(option);
                         else visible.add(option);
                     }
                 }
@@ -530,6 +531,31 @@ private:
                     if (const Word slot = f[start + i] - 1; slot >= 0) personal.add(ref(slot));
                 }
             }
+            if (choice == Decision::library_search && position.actor() == owner) {
+                const auto& query = *position.current_library_search();
+                if (query.look_count) {
+                    personal.add(query.look_count);
+                    personal.add(f[decision_remaining]);
+                    Word slot = f[library_top + owner];
+                    for (Word i = 0; i < query.look_count && slot != no_target; ++i) {
+                        personal.add(position.definition_id(slot));
+                        personal.add(position.has_bit(position.layout.discarded, slot));
+                        slot = f[position.layout.library_next + slot] - 1;
+                    }
+                } else {
+                std::array<Word, catalog.size()+1> copies{}, drafted{};
+                for (Word slot = 0; slot < count; ++slot) {
+                    if (zones[slot] != Zone::library || position.owner_of(slot) != owner) continue;
+                    const auto id = position.definition_id(slot);
+                    ++copies[id];
+                    if (position.has_bit(position.layout.discarded, slot)) ++drafted[id];
+                }
+                personal.add(f[decision_remaining]);
+                for (Word id = 1; id <= static_cast<Word>(catalog.size()); ++id) {
+                    if (copies[id]) { personal.add(id); personal.add(copies[id]); personal.add(drafted[id]); }
+                }
+                }
+            }
             if ((choice == Decision::discard || choice == Decision::choose_move) && position.actor() == owner) {
                 personal.add(ref(f[decision_card] - 1));
                 std::array<Word, cards_capacity> drafted{};
@@ -569,6 +595,12 @@ public:
             return {move.kind, subject ? subject : player_address - cards_capacity + move.card,
                     kind == ActionKind::order_player_damage ? public_ref(move.target) : move.target};
         }
+        if (kind == ActionKind::search_select) return {move.kind, position.definition_id(move.card)};
+        if (kind == ActionKind::search_finish || kind == ActionKind::search_decline) return {move.kind};
+        if (kind == ActionKind::choose_legend) {
+            const Word reference = ref(move.card);
+            return {move.kind, reference ? reference : player_address - cards_capacity + move.card};
+        }
         const bool scalar_target = kind == ActionKind::assign_damage || kind == ActionKind::scry_order;
         return {move.kind, ref(move.card), scalar_target ? move.target : ref(move.target),
                 move.ability, ref(move.second_target), ref(move.cost_card)};
@@ -582,7 +614,7 @@ public:
         case ActionKind::decline_effect: case ActionKind::attack: case ActionKind::block:
         case ActionKind::skip_combat_card: case ActionKind::assign_damage: case ActionKind::tap_mana:
         case ActionKind::sacrifice: case ActionKind::choose_starter: case ActionKind::keep:
-        case ActionKind::mulligan: case ActionKind::concede: case ActionKind::bind_spell_target: case ActionKind::choose_entry_copy: case ActionKind::choose_entry_attachment:
+        case ActionKind::mulligan: case ActionKind::concede: case ActionKind::bind_spell_target: case ActionKind::choose_entry_copy: case ActionKind::choose_entry_attachment: case ActionKind::choose_legend:
             break;
         default:
             return std::nullopt;
@@ -590,7 +622,7 @@ public:
         for (std::size_t field = 1; field < key.size(); ++field) {
             if (key[field] < private_hand) continue;
             // The cast card, its discarded cost, and a played land are announced by name.
-            const bool revealed = (field == 1 && (type == ActionKind::cast || type == ActionKind::play_land))
+            const bool revealed = (field == 1 && (type == ActionKind::cast || type == ActionKind::play_land || type == ActionKind::choose_legend))
                 || (field == 5 && type == ActionKind::cast);
             key[field] = revealed
                 ? private_hand + (key[field] - private_hand) / (cards_capacity + 1) * (cards_capacity + 1) : 0;
@@ -613,6 +645,25 @@ public:
             for (const Word entry : *visible) announced.add(entry);
             public_history.recall.add(announced);
             if (track_public_features) record_public_features(position, move, actor);
+        }
+        if (position.current_decision() == Decision::library_search) {
+            const auto kind = static_cast<ActionKind>(move.kind);
+            const auto& q = *position.current_library_search();
+            if (kind == ActionKind::search_finish || (kind == ActionKind::search_select && position.fields[decision_remaining] == 1)) {
+                if (q.look_count && !q.remaining_bottom_random) {
+                    // The observed prefix is private known information. observe()
+                    // subtracts the number of cards that leave the library.
+                    known.library_top[actor] = std::max(known.library_top[actor],
+                        std::min(static_cast<Word>(q.look_count), library_count[actor]));
+                    known.library_bottom[actor] = std::min(known.library_bottom[actor],
+                        library_count[actor] - known.library_top[actor]);
+                } else known.library_top[actor] = known.library_bottom[actor] = 0;
+                if (q.reveal)
+                    for (Word slot = 0; slot < position.fields[card_count]; ++slot)
+                        if (position.has_bit(position.layout.discarded, slot) || (kind == ActionKind::search_select && slot == move.card))
+                            known.public_hand[block(slot)] |= bit(slot);
+            }
+            return;
         }
         if (position.current_decision() != Decision::scry) return;
         const auto type = static_cast<ActionKind>(move.kind);
@@ -696,6 +747,7 @@ private:
     }
     Word public_ref(Word id) const noexcept {
         if (id == no_target) return id;
+        if (id == skipped_trigger_target) return -3;
         if (player_target(id)) return player_address + id - first_player_target;
         return id >= 0 && id < cards_capacity ? public_id[id] : 0;
     }
@@ -720,6 +772,7 @@ private:
         visible.add(l.untap_storage && p.has_bit(l.skip_untap, slot));
         for (const auto field : {l.damage, l.controlled, l.assignment, l.counters, l.temporary}) visible.add(f[field + slot]);
         visible.add(p.temporary_keywords(slot));
+        visible.add(l.stores_trigger_limits() ? f[l.triggered_this_turn + slot] : 0);
         visible.add(p.temporary_toughness(slot));
         visible.add(public_ref(f[l.attached + slot] - 1));
         visible.add(public_ref(f[l.blocking + slot] - 1));
@@ -777,22 +830,22 @@ private:
         }
         visible.add(f[pending_size]);
         // Native pending order uses slot IDs. Its public identity is an unordered multiset.
-        std::array<std::array<Word, 5 + trigger_fact_words>, cards_capacity> pending;
+        std::array<std::array<Word, 6 + trigger_fact_words>, cards_capacity> pending;
         for (Word i = 0; i < f[pending_size]; ++i) {
             const auto row = p.pending_trigger(i);
             pending[i] = {public_ref(row.card), row.ability, bound_ref(p, row.event_subject, row.event_revision),
-                          f[l.revisions + row.card] - row.source_revision, p.trigger_controller(row)};
+                          f[l.revisions + row.card] - row.source_revision, p.trigger_controller(row), row.deferred};
             if (l.stores_trigger_facts()) {
                 const auto facts = std::bit_cast<std::array<Word, trigger_fact_words>>(row.source_facts);
-                std::copy(facts.begin(), facts.end(), pending[i].begin() + 5);
+                std::copy(facts.begin(), facts.end(), pending[i].begin() + 6);
             }
         }
         std::sort(pending.begin(), pending.begin() + f[pending_size]);
         for (Word i = 0; i < f[pending_size]; ++i) {
-            for (const auto entry : std::span(pending[i]).first(5)) visible.add(entry);
-            if (pending[i][5]) {
+            for (const auto entry : std::span(pending[i]).first(6)) visible.add(entry);
+            if (pending[i][6]) {
                 visible.add(-2);
-                for (const auto entry : std::span(pending[i]).subspan(5)) visible.add(entry);
+                for (const auto entry : std::span(pending[i]).subspan(6)) visible.add(entry);
             }
         }
     }
@@ -1102,7 +1155,7 @@ double terminal_reward(Word lost, Word observer) noexcept {
 /*! @brief Learn rollout weights from the terminal returns of this search. */
 class MoveAverages {
     static constexpr auto definitions = cards::catalog.size() + 1;
-    static constexpr auto action_kinds = static_cast<std::size_t>(ActionKind::choose_entry_attachment) + 1;
+    static constexpr auto action_kinds = static_cast<std::size_t>(ActionKind::search_decline) + 1;
     std::vector<UctMastBucket> table;
     const UctMastBucket* frozen;
     UctMastBucket* aggregate;

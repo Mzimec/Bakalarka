@@ -320,7 +320,7 @@ struct PooledEncoder {
 private:
     friend struct EntityEncoder;
     const Node& node(int reference) const noexcept;
-    bool payment(PriorityAction action, double* row, double* sources, int* source_indices = nullptr) const;
+    bool payment(PriorityAction action, double* row, double* sources, int* source_indices = nullptr, int* source_abilities = nullptr) const;
     const PriorityPosition& position;
     int viewer;
     std::array<Node, cards_capacity + 2> nodes{};

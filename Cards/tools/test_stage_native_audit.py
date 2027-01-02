@@ -20,7 +20,7 @@ class CorpusAuditTests(unittest.TestCase):
         return inspect_row(card, 0, 'test', 9, native_enums(NATIVE))
 
     def test_strict_failure_does_not_hide_sibling_programs_or_commands(self):
-        card = creature('audit_multi', supertypes=['LEGENDARY'], triggers=[
+        card = creature('audit_multi', supertypes=['UNSUPPORTED_SUPERTYPE'], triggers=[
             {'event':'UNKNOWN_EVENT', 'filter':{'controller':'OWN'}, 'program':{
                 'commands':[{'op':'DRAW','amount':1}, {'op':'UNKNOWN_OP'},
                             {'op':'GAIN_LIFE','amount':2}]}},
@@ -73,6 +73,10 @@ class CorpusAuditTests(unittest.TestCase):
             before=source.read_bytes()
             report=audit(NATIVE,{'test':source},base/'output')
             result=json.loads((base/'output'/'records.json').read_text())
+            missing=json.loads((base/'output'/'missing_decodings.json').read_text())
+            self.assertEqual(missing['blocked_record_count'],sum(r['strict_stage']!='classification_passed' for r in result))
+            self.assertIn(2,[r['index'] for r in missing['records']])
+            self.assertTrue((base/'output'/'missing_decodings.csv').read_text().startswith('set,index,id,name'))
             self.assertEqual(report['record_count'],4)
             self.assertEqual(sum(report['strict_outcomes'].values()),4)
             self.assertEqual(result[0]['identity_status'],'same_set_duplicate')

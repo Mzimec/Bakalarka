@@ -1,5 +1,5 @@
 # Run from the main checkout. Never changes the live generated directory.
-param([string]$RunName = ("c53-" + (Get-Date -Format "yyyyMMdd-HHmmss")), [switch]$BuildSelected)
+param([string]$RunName = ("c64-" + (Get-Date -Format "yyyyMMdd-HHmmss")), [switch]$BuildSelected)
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path "Cards/tools/stage_native_catalog.py")) {
     throw "Run from the root of the native main checkout."
@@ -52,9 +52,12 @@ try {
     $Results.corpus_audit = [ordered]@{
         record_count = $AuditSummary.record_count
         strict_outcomes = $AuditSummary.strict_outcomes
+        primary_blockers = $AuditSummary.primary_blockers
         identity_outcomes = $AuditSummary.identity_outcomes
         summary = 'all-card-audit/summary.json'
         records = 'all-card-audit/records.json'
+        missing_decodings = 'all-card-audit/missing_decodings.json'
+        missing_decodings_csv = 'all-card-audit/missing_decodings.csv'
     }
     Save-Summary
     $Definitions = @()
@@ -78,7 +81,7 @@ try {
     # Disposable 1024-definition capacity fixture (including previous probes).
     # $Stage alone remains the real installation candidate.
     $Fixture = Join-Path $Run 'fixture'
-    Run-Step 'fixture-stage' 'python' @('-B','Cards/tools/stage_catalog_capacity.py','--target-count','1024','--output',$Fixture,'--definitions',(Join-Path $Merged 'selected_definitions.json'),'--definitions','Cards/tools/catalog_compiler/probe/player_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/event_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/predicate_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/target_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/library_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/static_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/keyword_static_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c52_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c53_primitives.json')
+    Run-Step 'fixture-stage' 'python' @('-B','Cards/tools/stage_catalog_capacity.py','--target-count','1024','--output',$Fixture,'--definitions',(Join-Path $Merged 'selected_definitions.json'),'--definitions','Cards/tools/catalog_compiler/probe/player_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/event_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/predicate_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/target_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/library_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/static_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/keyword_static_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c52_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c53_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c54_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c55_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c56_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c57_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c58_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c59_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c60_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c61_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c62_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c63_primitives.json','--definitions','Cards/tools/catalog_compiler/probe/c64_primitives.json')
     $Results.fixture_catalog = Get-Content (Join-Path $Fixture 'summary.json') -Raw | ConvertFrom-Json
     $Scratch = Join-Path $Run 'native'
     Copy-Item Cards/native -Destination $Scratch -Recurse
@@ -95,6 +98,7 @@ try {
     Copy-Item Cards/tools/catalog_compiler/probe/native_library_probe.cpp (Join-Path $Scratch 'checks/native_library_probe.cpp')
     Copy-Item Cards/tools/catalog_compiler/probe/native_static_probe.cpp (Join-Path $Scratch 'checks/native_static_probe.cpp')
     Copy-Item Cards/tools/catalog_compiler/probe/native_capacity_probe.cpp (Join-Path $Scratch 'checks/native_capacity_probe.cpp')
+    Copy-Item Cards/tools/catalog_compiler/probe/native_c54_probe.cpp (Join-Path $Scratch 'checks/native_c54_probe.cpp')
     # Add the regression executable only in the scratch tree. The DLL/API
     # are unmodified; the probe exercises public native actions and undo.
     Add-Content -Encoding ASCII (Join-Path $Scratch 'CMakeLists.txt') @'
@@ -143,6 +147,10 @@ if(BUILD_TESTING)
     target_include_directories(cards_catalog_static_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(cards_catalog_static_probe PRIVATE cards_priority)
     add_test(NAME cards_catalog_static_probe COMMAND cards_catalog_static_probe)
+    add_executable(cards_catalog_c54_probe checks/native_c54_probe.cpp)
+    target_include_directories(cards_catalog_c54_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(cards_catalog_c54_probe PRIVATE cards_priority)
+    add_test(NAME cards_catalog_c54_probe COMMAND cards_catalog_c54_probe)
     add_executable(cards_catalog_capacity_probe checks/native_capacity_probe.cpp)
     target_include_directories(cards_catalog_capacity_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(cards_catalog_capacity_probe PRIVATE cards_priority)
@@ -165,6 +173,7 @@ endif()
     Run-Step 'library-probe' 'ctest' @('--test-dir',$Build,'-C','Release','-R','^cards_catalog_library_probe$','-V')
     Run-Step 'static-probe' 'ctest' @('--test-dir',$Build,'-C','Release','-R','^cards_catalog_static_probe$','-V')
     Run-Step 'capacity-probe' 'ctest' @('--test-dir',$Build,'-C','Release','-R','^cards_catalog_capacity_probe$','-V')
+    Run-Step 'c54-probe' 'ctest' @('--test-dir',$Build,'-C','Release','-R','^cards_catalog_c54_probe$','-V')
     if ($BuildSelected) {
         # Build the actual selected catalog separately, never the capacity
         # fixture. No generated tables in the working tree are overwritten.
@@ -191,7 +200,7 @@ endif()
         $Results.selected_neural_certification = 'menu_smoke_only; legacy gaps reported in selected-menu-probe.log'
     }
     $Results.status = 'passed'
-    $Results.runtime_semantics = 'native_regression_suite_and_mana_program_keyword_c42_token_player_event_predicate_target_library_static_capacity_c52_c53_behavior_probes_passed; other_selected_card_behavior_not_individually_validated'
+    $Results.runtime_semantics = 'native_regression_suite_and_mana_program_keyword_c42_token_player_event_predicate_target_library_static_capacity_c52_c53_c54_c55_c56_c57_c58_c59_c60_c61_c62_behavior_probes_passed; other_selected_card_behavior_not_individually_validated'
     $Results.installation = 'staged_only; review authored definitions before copying all five tables from selected, never fixture'
     Save-Summary
     Write-Host "Review $Run/summary.json and each selected_definitions.json. No live catalog modified."

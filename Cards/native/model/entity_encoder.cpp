@@ -158,6 +158,7 @@ struct EntityActionTemplate {
     Range effects;
     bool has_mana;
 };
+struct ExtraEntityActivation { int definition, index; EntityActionTemplate recipe; };
 struct ChoiceActionTemplate {
     CardKind definition;
     int mode;
@@ -217,6 +218,20 @@ struct TacticalEffect {
 };
 #include "generated/entity_catalog.inc"
 #include "generated/ability_bundles.inc"
+
+const EntityActionTemplate* activation_recipe(int schema, int definition, int index) noexcept {
+    if (!index) return &activation_entities[schema-2][definition];
+#ifdef CARDS_EXTRA_ENTITY_ACTIVATIONS
+    const auto table=schema==2 ? std::span<const ExtraEntityActivation>(extra_activation_v2)
+        : schema==3 ? std::span<const ExtraEntityActivation>(extra_activation_v3)
+        : std::span<const ExtraEntityActivation>(extra_activation_v4);
+    const auto key=std::pair{definition,index};
+    const auto it=std::lower_bound(table.begin(),table.end(),key,
+        [](const auto& row,const auto& k){return std::pair{row.definition,row.index}<k;});
+    if (it!=table.end() && it->definition==definition && it->index==index) return &it->recipe;
+#endif
+    return nullptr;
+}
 
 // Generated only for explicitly enabled authored choice definitions.
 // Ordinary casts keep the direct indexed static recipe path.
@@ -1105,10 +1120,12 @@ struct EntityEncoder {
         const auto boundary = p.current_decision();
         const bool opening = model.pregame_features && p.fields[phase] == code(Phase::pregame);
         const bool effect_move = boundary == Decision::choose_move;
+        const bool legend_choice = boundary == Decision::legend_keep;
+        const bool search_choice = boundary == Decision::library_search;
         const bool partial_discard = boundary == Decision::discard
             && (p.fields[decision_remaining] != 1 || p.next_in_mask(p.layout.discarded, no_target) >= 0);
         // Preserve the original feature contract on ordinary single-card cleanup.
-        const bool compound_move = model.compound_move_features && (effect_move || partial_discard);
+        const bool compound_move = model.compound_move_features && (effect_move || partial_discard || legend_choice || search_choice);
         const bool sacrifice = effect_move && !p.fields[program_counter];
         const int move_actor = compound_move ? p.actor() : -1;
         int request = -1;
@@ -1130,6 +1147,10 @@ struct EntityEncoder {
             }
             request = 6;
             break;
+        case Decision::legend_keep:
+            if (compound_move) request = 6;
+            break;
+        case Decision::library_search:
         case Decision::choose_move:
             // Same selection request family, distinguished by typed player context below.
             if (compound_move) request = 6;
@@ -1181,6 +1202,27 @@ struct EntityEncoder {
         for (std::size_t order = 0; order < ordered_count; ++order) {
             const int slot = ordered_slots[order];
             const auto& node = view.node(slot);
+            if (p.zone_of(slot) == Zone::library) {
+                if (!search_choice || !compound_move || viewer != move_actor) continue;
+                const int id = p.definition_id(slot);
+                const auto& entry = card_entities[model.schema - 2][id];
+                fill_entity(slot, 0, card_bundle(model, id, entry.semantics[0]));
+                const auto index = entities.owner.size() - 1;
+                for (auto flags = entry.subtypes; flags; flags &= flags - 1)
+                    entities.set_feature(index, node.size() + std::countr_zero(flags), one);
+                entities.set_feature(index, 54, p.has_bit(p.layout.discarded, slot) ? one : 0.);
+                entities.set_feature(index, 57, one); // Private inspected object, not a hand/permanent.
+                const auto& q = *p.current_library_search();
+                if (q.look_count) {
+                    entities.set_feature(index, 58, matches_library_search(q, id) ? one : 0.);
+                    Word current = f[library_top + viewer];
+                    for (Word i = 0; i < q.look_count && current != no_target; ++i) {
+                        if (current == slot) { entities.set_feature(index, 59, norm_integer(i + 1)); break; }
+                        current = f[p.layout.library_next + current] - 1;
+                    }
+                }
+                continue;
+            }
             const auto zone = code(p.zone_of(slot)) - code(Zone::hand);
             const auto definition = p.definition_id(slot);
             const auto& entry = card_entities[model.schema - 2][definition];
@@ -1220,7 +1262,7 @@ struct EntityEncoder {
                 // Do not expose the other player's uncommitted selections to a value viewer.
                 entities.set_feature(entity_row, 54, viewer == move_actor && p.has_bit(p.layout.discarded, slot) ? one : 0.);
                 // A suspended source is encoded only if already visible in this view.
-                entities.set_feature(entity_row, 56, effect_move && f[resolving_card] == slot + 1 ? one : 0.);
+                entities.set_feature(entity_row, 56, (effect_move || search_choice) && f[resolving_card] == slot + 1 ? one : 0.);
             }
             if (model.schema >= 3 && model.live_features) insert_live(slot, zone + code(Zone::hand), granted);
             ability_entities(entity(slot), group, definition, granted ? 5 : zone);
@@ -1229,7 +1271,7 @@ struct EntityEncoder {
             // The simulator's exact staged menu captures both the cursor and the
             // requirement to leave enough later cards. Never encode a raw slot ID.
             p.enumerate([&](PriorityAction move) {
-                if (move.kind != code(ActionKind::discard) && move.kind != code(ActionKind::sacrifice)) return;
+                if (move.kind != code(ActionKind::discard) && move.kind != code(ActionKind::sacrifice) && move.kind != code(ActionKind::choose_legend) && move.kind != code(ActionKind::search_select)) return;
                 const int index = entity(move.card);
                 if (index >= 0) entities.set_feature(static_cast<std::size_t>(index), 55, one);
             });
@@ -1255,7 +1297,21 @@ struct EntityEncoder {
                 // Player rows do not use the card-stat columns 2â€“53.
                 if (seat == move_actor) {
                     entities.set_feature(player_row, 2, norm_integer(f[decision_remaining]));
-                    entities.set_feature(player_row, effect_move ? (sacrifice ? 5 : 4) : 3, one);
+                    entities.set_feature(player_row, search_choice ? 15 : legend_choice ? 14 : effect_move ? (sacrifice ? 5 : 4) : 3, one);
+                    if (search_choice && viewer == move_actor) {
+                        const auto& q = *p.current_library_search();
+                        entities.set_feature(player_row, 16, norm_integer(q.minimum));
+                        entities.set_feature(player_row, 17, norm_integer(q.maximum));
+                        entities.set_feature(player_row, 18, norm_integer(code(q.destination)));
+                        entities.set_feature(player_row, 19, q.optional ? one : 0.);
+                        entities.set_feature(player_row, 20, q.reveal ? one : 0.);
+                        entities.set_feature(player_row, 21, q.tapped ? one : 0.);
+                        if (q.look_count) {
+                            entities.set_feature(player_row, 22, norm_integer(q.look_count));
+                            entities.set_feature(player_row, 23, norm_integer(code(q.remaining_destination)));
+                            entities.set_feature(player_row, 24, q.remaining_bottom_random ? one : 0.);
+                        }
+                    }
                     if (effect_move && !sacrifice) entities.set_feature(player_row, 6, norm_integer(f[program_counter]));
                 }
                 if (effect_move && (f[failed_draw_players] & (1 << seat))) entities.set_feature(player_row, 7, one);
@@ -1304,10 +1360,11 @@ struct EntityEncoder {
         for (int i = 0; i < f[stack_size]; ++i) {
             const int packed = f[p.layout.stack + i], source = p.stack_card(i);
             const auto kind = stack_kind(packed);
-            const int definition = p.definition_id(source);
+            const int origin=kind==StackKind::spell ? 0 : p.stack_source_kind(i);
+            const int definition=origin ? origin : p.definition_id(source);
             int bundle = unknown_semantics;
             const EntityActionTemplate* spell_recipe = nullptr;
-            if (definition && entity(source) >= 0) {
+            if (definition && (kind!=StackKind::spell || entity(source)>=0)) {
                 if (kind == StackKind::spell) {
                     spell_recipe = &spell_entities[model.schema - 2][definition];
                     if (!spell_recipe->supported && p.layout.stores_sources()) {
@@ -1320,7 +1377,10 @@ struct EntityEncoder {
                         }
                     }
                     bundle = spell_recipe->stack_semantics;
-                } else if (kind == StackKind::activated) bundle = activation_entities[model.schema - 2][definition].stack_semantics;
+                } else if (kind == StackKind::activated) {
+                    if (const auto* recipe=activation_recipe(model.schema,definition,stack_ability(packed)))
+                        bundle=recipe->stack_semantics;
+                }
                 else {
                     const auto& entry = card_entities[model.schema - 2][definition];
                     const auto ability = stack_ability(packed);
@@ -1337,7 +1397,12 @@ struct EntityEncoder {
             entities.set_feature(from, entity_base_width - 3, one);
             entities.set_feature(from, entity_base_width - 2, norm_integer(i));
             entities.set_feature(from, entity_base_width - 1, i + 1 == f[stack_size] ? one : 0.);
-            relation(stack_source_column, from, entity(source), i);
+            // A reused token slot represents a new object, not the source
+            // of the older activated ability. Keep the captured bundle but
+            // do not attach its stack entity to the replacement permanent.
+            const bool stale_token = kind != StackKind::spell && source >= p.layout.roster
+                && p.layout.stores_sources() && f[p.layout.stack_sources + i] != f[p.layout.revisions + source];
+            if (!stale_token) relation(stack_source_column, from, entity(source), i);
             if (model.stack_context == StackContext::arguments && kind == StackKind::spell && entity(source) >= 0) {
                 stack_spell_indices[source] = i;
             }
@@ -2106,16 +2171,34 @@ struct EntityEncoder {
     /*!
      * @brief Attach prospective tactical effects and requirements to the encoded action.
      */
+    const EntityActionTemplate* consumable_mana_recipe(int source, int ability) const {
+        const auto& def = p.definition(source);
+        if (ability < 0 || static_cast<std::size_t>(ability) >= def.activations.size()) return nullptr;
+        if (!def.activations[ability].mana || !def.activations[ability].requires_sacrifice()) return nullptr;
+        return &mana_entities[model.schema-2][p.definition_id(source)][ability];
+    }
+
     void action_tactics(int owner, PriorityAction move, const EntityActionTemplate* recipe,
-                        std::span<const double> numeric = {}, std::span<const int> mana_sources = {}) {
+                        std::span<const double> numeric = {}, std::span<const int> mana_sources = {},
+                        std::span<const int> mana_abilities = {}) {
         const int source = recipe || move.kind == code(ActionKind::play_land) ? move.card : -1;
         auto& effects = workspace.bound_effects;
         effects.clear();
         Check costs{sequence_requirement};
         costs.subjects[0] = source;
-        for (const int mana_source : mana_sources) {
+        for (std::size_t slot=0; slot<mana_sources.size(); ++slot) {
+            const int mana_source=mana_sources[slot];
             const std::array refs{mana_source, -1, -1};
             costs.children.push_back(assess(mana_tap.requirement, mana_source, viewer, refs));
+            if (slot < mana_abilities.size()) {
+                if (const auto* consumed=consumable_mana_recipe(mana_source,mana_abilities[slot])) {
+                    for (int i=consumed->effects.begin; i<consumed->effects.end; ++i) {
+                        const auto& effect=tactical_effects[i];
+                        if (effect.role==phase_cost && effect.kind==sacrifice_effect)
+                            costs.children.push_back(assess(effect.requirement,mana_source,viewer,refs));
+                    }
+                }
+            }
         }
         if (recipe && recipe->has_mana) {
             Check payment{paid_requirement};
@@ -2136,7 +2219,18 @@ struct EntityEncoder {
                 if (action.role == phase_cost) costs.children.push_back(assess(action.requirement, source, viewer, effect.targets));
             }
         }
-        for (const int mana_source : mana_sources) effects.push_back({&mana_tap, mana_source, {mana_source, -1, -1}});
+        for (std::size_t slot=0; slot<mana_sources.size(); ++slot) {
+            const int mana_source=mana_sources[slot];
+            effects.push_back({&mana_tap,mana_source,{mana_source,-1,-1}});
+            if (slot>=mana_abilities.size()) continue;
+            if (const auto* consumed=consumable_mana_recipe(mana_source,mana_abilities[slot])) {
+                for (int i=consumed->effects.begin; i<consumed->effects.end; ++i) {
+                    const auto& effect=tactical_effects[i];
+                    if (effect.role==phase_cost && effect.kind==sacrifice_effect)
+                        effects.push_back({&effect,mana_source,{mana_source,-1,-1}});
+                }
+            }
+        }
         costs.status = conjunction(costs);
         account(costs);
         const int costs_id = static_cast<int>(checks.size());
@@ -2269,9 +2363,25 @@ struct EntityEncoder {
             return true;
         }
         if (kind == ActionKind::accept_effect || kind == ActionKind::decline_effect) {
-            auto row = actions.append();
+            const auto* choice = p.current_counter_choice();
+            const Word source = p.fields[resolving_card] - 1;
+            int bundle = 0;
+            if (choice) {
+                const int saved = p.fields[resolving_facts];
+                const int definition = saved ? saved : p.definition_id(source);
+                const auto& entry = card_entities[model.schema - 2][definition];
+                const int ability = p.fields[program_counter] - 1;
+                const int semantic = ability >= 0 && ability < static_cast<int>(entry.triggered_stack.size())
+                    ? entry.triggered_stack[ability] : unknown_semantics;
+                bundle = card_bundle(model, definition, semantic ? semantic : unknown_semantics);
+            }
+            auto row = actions.append(0, choice ? entity(source) : -1, -1, bundle);
             row[13] = row[33] = one;
             row[32] = kind == ActionKind::accept_effect ? one : 0.;
+            if (choice) {
+                row[31] = one;  // A mandatory two-branch choice, not a may-effect.
+                row[34] = norm_integer(choice->amount);
+            }
             if (model.schema == 4 && model.live_features) action_tactics(owner, move, nullptr);
             return true;
         }
@@ -2284,6 +2394,27 @@ struct EntityEncoder {
             for (int i = 0; i < top; ++i) argument(owner, 3, 2, 1, i);
             for (int i = 0; i < count - top; ++i) argument(owner, 3, 2, 2, i);
             if (model.schema == 4 && model.live_features) action_tactics(owner, move, nullptr);
+            return true;
+        }
+        if (model.compound_move_features && p.current_decision() == Decision::library_search
+                && (kind == ActionKind::search_select || kind == ActionKind::search_finish || kind == ActionKind::search_decline)) {
+            if (viewer != p.actor() || (kind == ActionKind::search_select && entity(move.card) < 0)) return false;
+            auto row = actions.append(0, entity(p.fields[resolving_card] - 1));
+            row[9] = one;
+            row[32] = norm(p.fields[decision_remaining]);
+            row[33] = kind != ActionKind::search_select ? one : 0.;
+            row[34] = kind == ActionKind::search_decline ? one : 0.;
+            if (kind == ActionKind::search_select) argument(owner, 0, 2, 0, 0, entity(move.card));
+            return true;
+        }
+        if (model.compound_move_features && kind == ActionKind::choose_legend && p.current_decision() == Decision::legend_keep) {
+            // A replayed choice can refer to a newly produced token that is not
+            // present in the pre-action snapshot. Fail closed rather than invent features.
+            if (entity(move.card) < 0) return false;
+            auto row = actions.append();
+            row[9] = one;
+            argument(owner, 0, 2, 0, 0, entity(move.card));
+            argument(owner, 3, 2, 0, 0, entity(move.card));
             return true;
         }
         if (model.compound_move_features && p.current_decision() == Decision::choose_move
@@ -2322,8 +2453,10 @@ struct EntityEncoder {
         const int card_kind = p.definition_id(move.card);
         const bool mana_move = kind == ActionKind::tap_mana || (kind == ActionKind::activate
             && p.definition(move.card).activations[cards::activation_index(move.ability)].mana);
-        const auto* selected = &(mana_move ? mana_entities[schema_index][card_kind][cards::activation_index(move.ability)]
-            : (kind == ActionKind::cast ? spell_entities : activation_entities)[schema_index][card_kind]);
+        const auto* selected = mana_move ? &mana_entities[schema_index][card_kind][cards::activation_index(move.ability)]
+            : kind==ActionKind::cast ? &spell_entities[schema_index][card_kind]
+            : activation_recipe(model.schema,card_kind,cards::activation_index(move.ability));
+        if (!selected) return false;
         int chosen_x = 0;
         unsigned x_roles = 0;
         const bool same_paid_recipe = selected->supported && (kind == ActionKind::cast
@@ -2344,8 +2477,8 @@ struct EntityEncoder {
         auto row = actions.append(0, entity(move.card), -1, card_bundle(model, card_kind, recipe.semantics));
         row[mana_move ? 1 : 0] = 1.;
         row[21] = mana_move ? 0. : 1.;
-        std::array<int, cards_capacity> sources;
-        if (!mana_move && !view.payment(move, row.data(), nullptr, sources.data())) return false;
+        std::array<int, cards_capacity> sources, source_abilities;
+        if (!mana_move && !view.payment(move, row.data(), nullptr, sources.data(),source_abilities.data())) return false;
         const std::array targets{move.target, move.second_target, move.cost_card};
         for (int i = recipe.bindings.begin; i < recipe.bindings.end; ++i) {
             const auto& ref = argument_templates[i];
@@ -2355,12 +2488,16 @@ struct EntityEncoder {
                 stack_target_arguments(owner, targets[ref.selector], ref, parent);
             }
         }
-        for (int i = 0; i < static_cast<int>(row[23]); ++i) argument(owner, 1, 0, 0, i, entity(sources[i]));
+        for (int i = 0; i < static_cast<int>(row[23]); ++i) {
+            const auto* consumed=consumable_mana_recipe(sources[i],source_abilities[i]);
+            argument(owner,1,0,0,i,entity(sources[i]),consumed ? consumed->semantics : 0);
+        }
         for (int role = 0; role < 2; ++role) {
             for (int i = 0; i < recipe.x_counts[role]; ++i) argument(owner, 2, role, i, 0, -1, 0, x_roles & (1u << role) ? chosen_x : 0);
         }
         if (model.schema == 4 && model.live_features) action_tactics(owner, move, &recipe, row,
-            std::span(sources).first(static_cast<std::size_t>(row[23])));
+            std::span(sources).first(static_cast<std::size_t>(row[23])),
+            std::span(source_abilities).first(static_cast<std::size_t>(row[23])));
         std::transform(row.begin(), row.end(), row.begin(), norm);
         return true;
     }

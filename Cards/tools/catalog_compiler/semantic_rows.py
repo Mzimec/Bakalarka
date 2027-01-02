@@ -102,13 +102,13 @@ def printed_facts(card, form):
     if card.kind.name == "LAND":
         return land_facts(card)
     if card.token:
-        children=[node('mana',available=False),node('types',value='CREATURE')]
+        children=[node('mana',available=False),node('types',value=card.kind.name)]
         children.extend(node('subtypes',value=s.name) for s in sorted(card.subtypes,key=lambda s:s.name))
         children.extend(node('colors',value=c.name) for c in card.printed_colors)
         children.extend(node('keywords',value=k) for k in sorted(card.keywords))
         children.extend(intrinsic_rule_nodes(card))
-        return node('card',children,power=card.power,toughness=card.toughness,
-                    enters_tapped=card.enters_tapped,legendary=False)
+        return node('card',children,power=card.power if card.kind.name=='CREATURE' else None,toughness=card.toughness if card.kind.name=='CREATURE' else None,
+                    enters_tapped=card.enters_tapped,legendary=card.legendary)
     children = [node('colored_mana', (node('color', value=c),), amount=n)
                 for c, n in zip(("WHITE","BLUE","BLACK","RED","GREEN"), form.colored) if n]
     if form.generic:
@@ -133,11 +133,11 @@ def printed_facts(card, form):
         children.extend(node(field, value=v) for v in sorted(values))
     children.extend(intrinsic_rule_nodes(card))
     return node('card', children, power=card.power if card.kind.name == 'CREATURE' else None, toughness=card.toughness if card.kind.name == 'CREATURE' else None,
-                enters_tapped=card.enters_tapped, legendary=False, loyalty=None)
+                enters_tapped=card.enters_tapped, legendary=card.legendary, loyalty=None)
 
 def land_facts(card):
     children = [node('mana', available=False), node('types', value='LAND')]
     children.extend(node('subtypes', value=s.name) for s in sorted(card.subtypes,key=lambda s:s.name))
     children.extend(node('color_identity',value=c) for c in sorted({m.color.name for m in card.mana_abilities}))
     children.extend(intrinsic_rule_nodes(card))
-    return node('card',children,enters_tapped=card.enters_tapped,legendary=False)
+    return node('card',children,enters_tapped=card.enters_tapped,legendary=card.legendary)

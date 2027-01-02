@@ -35,7 +35,7 @@ void write(std::ostream& out, T n) {
     else out << static_cast<unsigned long long>(n);
 }
 #define DECL(T) void write(std::ostream&, const T&);
-DECL(CreatureFilter) DECL(TargetSpec) DECL(CreatureGroup) DECL(CountSelector) DECL(RulePredicate)
+DECL(CreatureFilter) DECL(CardTargetFilter) DECL(TargetSpec) DECL(CreatureGroup) DECL(CountSelector) DECL(RulePredicate) DECL(ScalarExpr)
 DECL(TypeSelector) DECL(LayerChange) DECL(LayerProgram) DECL(Command) DECL(AuraRule)
 DECL(TriggerFilter) DECL(Trigger) DECL(ManaCost) DECL(PaymentForm) DECL(SpellTargets) DECL(SpellMode)
 DECL(ManaProduction) DECL(Activation) DECL(StaticRule) DECL(CastDiscount) DECL(EntryRule) DECL(Definition)
@@ -79,14 +79,17 @@ START(CreatureFilter)
 F(subtype) F(excluded_keywords) F(required_keywords)
 F(minimum_power) F(maximum_power) F(minimum_toughness) F(maximum_toughness)
 END
+START(CardTargetFilter)
+F(exclude_source) F(attacking_or_blocking) F(minimum_mana_value) F(maximum_mana_value) F(any_subtypes) F(excluded_subtypes)
+END
 START(TargetSpec)
-F(type) F(relation) F(maximum_power) F(blocking_or_blocked) F(zone) F(creature_filter) F(any_types) F(excluded_types)
+F(type) F(relation) F(maximum_power) F(blocking_or_blocked) F(zone) F(creature_filter) F(any_types) F(excluded_types) F(card_filter) F(optional)
 END
 START(CreatureGroup)
-F(player) F(members) F(unless_controls) F(exclude_source) F(same_definition) F(skip_next_untap) F(declared_attackers_only)
+F(player) F(members) F(unless_controls) F(exclude_source) F(same_definition) F(skip_next_untap) F(declared_attackers_only) F(attacking)
 END
 START(CountSelector)
-F(zone) F(relation) F(types) F(subtype) F(minimum_power) F(has_counter) F(exclude_source) F(any_colors) F(token)
+F(zone) F(relation) F(types) F(subtype) F(minimum_power) F(has_counter) F(exclude_source) F(any_colors) F(token) F(excluded_types) F(attacking)
 END
 START(RulePredicate)
 F(op) F(field) F(comparison) F(value) F(children) F(count)
@@ -100,9 +103,12 @@ END
 START(LayerProgram)
 F(changes) F(until_cleanup) F(selector)
 END
+START(ScalarExpr)
+F(kind) F(count) F(multiplier) F(condition) F(when_true) F(when_false) F(minimum_zero) F(slot)
+END
 START(Command)
 F(op) F(amount) F(token) F(group) F(granted_keywords) F(toughness_delta) F(destination)
-F(use_second_target) F(source_amount) F(layers) F(condition) F(player)
+F(use_second_target) F(source_amount) F(layers) F(condition) F(player) F(amount_expr) F(toughness_expr) F(result_slot)
 END
 START(AuraRule)
 F(modifier) F(restrict_combat) F(skip_untap) F(grant)
@@ -112,7 +118,7 @@ F(controller) F(active_player) F(any_types) F(excluded_types) F(subtype) F(exclu
 END
 START(Trigger)
 F(event) F(command) F(binding) F(maximum_event_power) F(required_event_keywords)
-F(allow_own_entry) F(own_creature_minimum_power) F(requires_opponent_life_loss) F(continuation) F(optional) F(target) F(filter) F(condition)
+F(allow_own_entry) F(own_creature_minimum_power) F(requires_opponent_life_loss) F(continuation) F(optional) F(target) F(filter) F(condition) F(once_per_turn)
 END
 START(ManaCost)
 F(color) F(colored) F(generic) F(extra)
@@ -149,7 +155,7 @@ F(spell_commands) F(immediate) F(uncounterable) F(requires_attacker) F(token) F(
 F(subtype) F(aura) F(extra_mana) F(second_target) F(discard_cost) F(artifact) F(payments)
 F(add_x_to_immediate) F(modes) F(non_aura_enchantment) F(cast_zones)
 o.add("additional_subtypes",d.additional_subtypes.words);
-F(mode_combinations) F(minimum_targets) F(maximum_targets) F(target_maximum_is_x) F(enters_tapped) F(printed_color_mask) F(cast_discounts) F(entry_rules)
+F(mode_combinations) F(minimum_targets) F(maximum_targets) F(target_maximum_is_x) F(enters_tapped) F(printed_color_mask) F(cast_discounts) F(entry_rules) F(legendary)
 END
 #undef F
 #undef START

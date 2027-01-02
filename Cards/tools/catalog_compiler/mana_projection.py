@@ -23,10 +23,20 @@ def classify_mana(card):
     land = card.kind is CardType.LAND
     if not land and not card.mana_abilities:
         return None
+    if card.kind in (CardType.ARTIFACT,CardType.ENCHANTMENT):
+        if (card.program or card.modes or card.choice or card.kicker or card.activations or card.continuous
+                or card.triggers or card.aura or card.flash or card.enters_tapped or card.entry_rules
+                or card.cast_discounts or card.payment_options or card.keywords
+                or card.cast_zones != (ZoneType.HAND,) or needs_choice_template(card)
+                or not card.mana_abilities or any(m.color not in LAND_WITNESSES or not 1<=m.amount<=8
+                    or m.power_threshold or m.enhanced_amount for m in card.mana_abilities)):
+            raise ValueError('fixed noncreature mana sources require simple unconditional tap production')
+        from .program_projection import fixed_form
+        return 'composed_permanent',fixed_form(card)
     if (card.kind not in (CardType.LAND,CardType.CREATURE) or card.artifact
             or card.program or card.modes or card.choice or card.kicker or card.activations or card.continuous
             or card.cast_zones != (ZoneType.HAND,) or not card.mana_abilities
-            or any(m.color not in LAND_WITNESSES or m.amount != 1 or m.power_threshold or m.enhanced_amount
+            or any(m.color not in LAND_WITNESSES or m.amount != 1 or m.power_threshold or m.enhanced_amount or m.sacrifice_self
                    for m in card.mana_abilities)):
         raise ValueError('C37 requires unconditional single colored mana per tap')
     if land:
@@ -283,3 +293,30 @@ def append_mana_card(compiler,card,family,form):
             'mana_colors':[m.color.name for m in card.mana_abilities],
             **({'tactical_projection':'explicit_unknown_scry'} if any(t.program.commands[0].op is ir.Op.SCRY for t in card.triggers) else {}),
             'projected_subtypes':[s.name for s in card.subtypes if s.name not in NEURAL_SUBTYPE_COLUMNS]}
+
+def composed_mana_ability(compiler,card,production):
+    """Fixed tap production, with an explicit optional source-consuming cost."""
+    from .program_projection import append_range, bundle, TYPES
+    tap=node('tap',recipient='source')
+    costs=[tap]
+    target=node('target',[node('self_target')],minimum=1,maximum=1,repeatable=False)
+    if production.sacrifice_self:
+        costs.append(node('sacrifice',[target],recipient='source'))
+    cost_sub=[node('sequence',[node('binding',[c,*([node('slot_reference',index=0)] if c.kind=='sacrifice' else [])]) for c in costs])]
+    if production.sacrifice_self:cost_sub.append(node('slot',[target],index=0))
+    produce=node('add_mana',color=production.color.name,amount=production.amount,recipient='controller')
+    ability=node('ability',[node('cost',[node('subability',cost_sub)]),
+        node('resolution',[node('subability',[node('sequence',[node('binding',[produce])])])]),
+        node('allowed_zone',value='BATTLEFIELD')],spell=False,uses_stack=False,sorcery_speed=False,mana_ability=True,triggered=False)
+    action=[ability,*[node('cost',[c],index=i) for i,c in enumerate(costs)],node('resolution',[produce],index=0)]
+    bind=append_range(compiler,'argument_templates',[[0,0,0,2,bundle(compiler.pool,[target])]] if production.sacrifice_self else [])
+    signals=append_range(compiler,'mechanic_signals',[(4,1,-1,-1,TYPES.index(card.kind.name),-1)])
+    tap_req=next(i for i,r in enumerate(compiler.base['req_templates']) if r[0]==7 and r[5][0]==r[5][1])
+    tactics=[[2,0,1,-1,tap_req,signals,0,False]]
+    if production.sacrifice_self:
+        unknown=next(i for i,r in enumerate(compiler.base['req_templates']) if r[0]==16 and r[5][0]==r[5][1])
+        moved=append_range(compiler,'mechanic_signals',[(2,1,3,5,TYPES.index(card.kind.name),-1)])
+        tactics.append([3,0,7,5,unknown,moved,4,False])
+    recipe=[True,bundle(compiler.pool,action),bind,[1,1],bundle(compiler.pool,[produce]),[-1,-1],
+            append_range(compiler,'tactical_effects',tactics),True]
+    return ability,recipe

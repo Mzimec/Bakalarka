@@ -1,0 +1,8 @@
+{"schema_version":9,"batch":"C56_SYNTHETIC_PROBES_DO_NOT_INSTALL","cards":[
+{"id":"c56_probe_return","name":"C56 Recall Charm","kind":"SORCERY","mana":"{W}","program":{"target":"CARD_IN_GRAVEYARD","target_relation":"FRIENDLY","target_filter":{"kind":"CREATURE","max_mana_value":2,"any_subtypes":["SOLDIER","CAT"],"excluded_subtypes":["BIRD"]},"commands":[{"op":"RETURN_TO_BATTLEFIELD"}]}},
+{"id":"c56_probe_other","name":"C56 Other Sentinel","kind":"CREATURE","mana":"{W}","power":2,"toughness":2,"triggers":[{"event":"SELF_ENTERS","program":{"target":"CREATURE","target_relation":"OWN","target_filter":{"exclude_self":true},"commands":[{"op":"PLUS_COUNTER","amount":1}]}}]},
+{"id":"c56_probe_combat","name":"C56 Combat Charm","kind":"INSTANT","mana":"{W}","program":{"target":"CREATURE","target_filter":{"combat_status":["ATTACKING","BLOCKING"]},"commands":[{"op":"DAMAGE","amount":2}]}},
+{"id":"c56_probe_counter","name":"C56 Small Spell Counter","kind":"INSTANT","mana":"{U}","program":{"target":"SPELL","target_filter":{"mana_value_max":2},"commands":[{"op":"COUNTER"}]}},
+{"id":"c56_probe_permanent","name":"C56 Permanent Recall","kind":"SORCERY","mana":"{G}","program":{"target":"CARD_IN_GRAVEYARD","target_relation":"OWN","target_filter":{"permanent":true,"excluded_kinds":["LAND"]},"commands":[{"op":"RETURN_TO_HAND"}]}},
+{"id":"c56_probe_cat","name":"C56 Small Cat","kind":"CREATURE","mana":"{2/W}","power":2,"toughness":2,"subtypes":["CAT"],"entry_modifiers":[{"enters_tapped":true}],"triggers":[{"event":"SELF_ENTERS","program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}]}
+]}

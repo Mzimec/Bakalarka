@@ -1,0 +1,6 @@
+{"schema_version":9,"cards":[
+{"id":"c61_probe_mana_token","name":"C61 Mana Token","kind":"ARTIFACT","mana":"{0}","token":true,"token_color":"COLORLESS","subtypes":["TREASURE"],"mana_abilities":[{"color":"BLUE","sacrifice_self":true},{"color":"RED","sacrifice_self":true}]},
+{"id":"c61_probe_make_mana","name":"C61 Make Mana","kind":"SORCERY","mana":"{0}","program":{"commands":[{"op":"CREATE_TOKENS","token":"c61_probe_mana_token","amount":2}]}},
+{"id":"c61_probe_pay_mana","name":"C61 Pay Mana","kind":"SORCERY","mana":"{U}{R}","program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}},
+{"id":"c61_probe_double_mana","name":"C61 Double Mana","kind":"ARTIFACT","mana":"{0}","mana_abilities":[{"color":"RED","amount":2}]}
+]}

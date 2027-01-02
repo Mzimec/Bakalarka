@@ -170,6 +170,20 @@ def tail_for(pool, bundle, head):
 
 
 def classify(card):
+    if card.token and card.kind is CardType.ARTIFACT:
+        if (card.printed_colors or card.artifact or card.mana!="{0}" or card.power or card.toughness
+                or card.triggers or card.continuous or card.keywords or card.flash
+                or card.enters_tapped or card.aura or card.cast_discounts or card.entry_rules
+                or card.payment_options or card.gain_replacement_bonus or card.requires_attacker
+                or card.own_flying_discount or card.discard_cost or card.basic_land or card.legendary
+                or card.cast_zones!=(ZoneType.HAND,) or card.program or card.modes or card.choice or card.kicker
+                or any(a.payment_options or a.active_zones!=(ZoneType.BATTLEFIELD,) for a in card.activations)):
+            raise ValueError("fixed artifact token requires colorless printed facts and ordinary battlefield abilities")
+        if card.mana_abilities:
+            from .mana_projection import classify_mana
+            return classify_mana(card)
+        from .program_projection import classify_triggers
+        return classify_triggers(card)
     if card.token:
         if (card.kind is not CardType.CREATURE or card.artifact or card.mana!="{0}"
                 or not 1<=len(card.printed_colors)<=5 or card.triggers or card.activations or card.continuous
@@ -194,7 +208,7 @@ def classify(card):
         or any(t.own_creature_minimum_power or t.requires_opponent_life_loss or t.binding.name!="NONE"
                or t.event is Event.DAMAGED_CREATURE_DIES
                or any(c.op is Op.DESTROY_GROUP for c in t.program.commands) for t in card.triggers)
-        or any(p.blocking_or_blocked or p.second_target or any((c.op in NATIVE_EXTENSION_OPS and c.op not in (Op.MILL,Op.LOSE_LIFE,Op.TAP,Op.UNTAP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.COUNTER_GROUP,Op.DAMAGE_GROUP,Op.SURVEIL,Op.DISCARD,Op.SHUFFLE_LIBRARY,Op.TAP_ATTACHED))
+        or any(p.blocking_or_blocked or (p.second_target and tuple(c.op for c in p.commands)!=(Op.CREATURE_DEALS_DAMAGE,)) or any((c.op in NATIVE_EXTENSION_OPS and c.op not in (Op.RETURN_CREATURE_TO_BATTLEFIELD,Op.MILL,Op.LOSE_LIFE,Op.TAP,Op.UNTAP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.COUNTER_GROUP,Op.DAMAGE_GROUP,Op.SURVEIL,Op.DISCARD,Op.SHUFFLE_LIBRARY,Op.TAP_ATTACHED,Op.RETURN_BATTLEFIELD_SOURCE,Op.SACRIFICE_SOURCE,Op.CREATURE_DEALS_DAMAGE,Op.STORE_SCALAR,Op.SEARCH_LIBRARY,Op.COUNTER_OR_TOKEN))
                   or (c.group and (c.group.same_definition or c.group.declared_attackers_only
                                   or c.group.skip_next_untap or c.group.bound_player or c.group.unless_controls))
                   for c in p.commands) for p in programs)):
@@ -209,7 +223,7 @@ def classify(card):
         return family
     # Keep exact old witnesses for the two original intrinsic profiles.
     if (card.activations or card.continuous or card.triggers or card.flash or card.kind in (CardType.ENCHANTMENT,CardType.ARTIFACT)) and not (card.kind is CardType.CREATURE and not card.flash and not card.activations and not card.continuous and len(card.triggers)==1 and card.triggers[0].event is Event.SELF_ENTERS
-            and not card.triggers[0].optional and card.triggers[0].filter is None and card.triggers[0].condition is None and card.triggers[0].program.target is None and card.triggers[0].program.commands in
+            and not card.triggers[0].optional and not card.triggers[0].once_per_turn and card.triggers[0].filter is None and card.triggers[0].condition is None and card.triggers[0].program.target is None and card.triggers[0].program.commands in
             ((Command(Op.DRAW,amount=1),),(Command(Op.GAIN_LIFE,amount=4),))):
         from .program_projection import classify_triggers
         family=classify_triggers(card)
@@ -343,6 +357,7 @@ class NeuralCompiler:
 
     def add(self, card):
         result = self._add(card)
+        self.rows['card_templates'][-1][0][6] = int(card.legendary)
         if card.cast_discounts or card.entry_rules:
             # Frozen schema: project unrepresented intrinsic rules explicitly,
             # while the native action supplies the actual live payment.
@@ -459,6 +474,18 @@ class NeuralCompiler:
         for key in ('profiles_3','profiles_4','live_abilities','mechanic_signals','argument_templates','tactical_effects'):
             self.entity = append(self.entity,key,['    '+cpp(row)+',' for row in self.rows[key]])
         self.entity = PRINTED.sub(lambda match: match.group(0)[:match.start(1)-match.start()] + cpp(self.printed)+';',self.entity)
+        # Index 0 remains the historical dense table. Higher indices are
+        # sorted by (native definition, activation index); old rows never move.
+        def extra_table(source,key,ctype,marker):
+            values=self.rows[key]
+            if not values:return source
+            lines=['    '+cpp(row)+',' for row in values]
+            if re.search(r'(?m)^constexpr '+ctype+r' '+key+r'\[\]',source):
+                return append(source,key,lines)
+            return source+('\n#define '+marker+' 1\n' if '#define '+marker+' 1' not in source else '\n')+'constexpr '+ctype+' '+key+'[] = {\n'+'\n'.join(lines)+'\n};\n'
+        self.encoder=extra_table(self.encoder,'extra_activation_pooled','ExtraPooledActivation','CARDS_EXTRA_POOLED_ACTIVATIONS')
+        for schema in SCHEMAS:
+            self.entity=extra_table(self.entity,f'extra_activation_v{schema}','ExtraEntityActivation','CARDS_EXTRA_ENTITY_ACTIVATIONS')
         self.entity = self.pool.export(self.entity)
         if self.prowess_stack is not None:
             marker = f'#define CARDS_PROWESS_STACK_BUNDLE {self.prowess_stack}'

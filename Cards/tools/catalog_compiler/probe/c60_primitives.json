@@ -1,0 +1,6 @@
+{"schema_version":9,"cards":[
+{"id":"c60_probe_multi","name":"C60 Multi Activation","kind":"CREATURE","mana":"{1}","power":1,"toughness":2,"activations":[{"mana":"{1}","program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}},{"mana":"{2}","program":{"commands":[{"op":"DRAW","amount":1}]}}]},
+{"id":"c60_probe_supply","name":"C60 Supply Token","kind":"ARTIFACT","mana":"{0}","token":true,"token_color":"COLORLESS","subtypes":["FOOD"],"activations":[{"cost":{"mana":"{2}","tap":true,"sacrifice_self":true},"program":{"commands":[{"op":"GAIN_LIFE","amount":3}]}}]},
+{"id":"c60_probe_create_supply","name":"C60 Create Supply","kind":"SORCERY","mana":"{1}","program":{"commands":[{"op":"CREATE_TOKENS","token":"c60_probe_supply","amount":1}]}},
+{"id":"c60_probe_multi_artifact","name":"C60 Multi Artifact","kind":"ARTIFACT","mana":"{1}","activations":[{"mana":"{1}","program":{"commands":[{"op":"DRAW","amount":1}]}},{"mana":"{2}","program":{"commands":[{"op":"GAIN_LIFE","amount":4}]}},{"mana":"{3}","program":{"commands":[{"op":"GAIN_LIFE","amount":5}]}}]}
+]}

@@ -8,6 +8,8 @@ the only admission gate.
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 from collections import Counter, defaultdict
 from hashlib import sha256
 import json
@@ -192,11 +194,14 @@ def inspect_row(original, index, set_name, version, enums, registry=None, token_
                 checks.append(dict(check='program', family='unclassified_role',
                     path=location, status='not_probed', reason='no recognized program context'))
         if isinstance(value, dict) and 'commands' in value:
-            normalized = normalize_program(value, version)
+            try:
+                normalized = normalize_program(value, version)
+            except ValueError:
+                normalized = value
             target = normalized.get('target')
             target = name(target) if target is not None else None
             role, event = role_at(path, parents, raw_kind, version)
-            commands = value['commands']
+            commands = normalized['commands']
             if not isinstance(commands, list):
                 checks.append(dict(check='command_list', family='invalid', path=location+'.commands',
                     status='blocked', reason='expected an array'))
@@ -218,6 +223,18 @@ def inspect_row(original, index, set_name, version, enums, registry=None, token_
                 checks.append(run_check('trigger_event', name(event), location+'.event', lambda:
                     event_check(event, version=version, kind=raw_kind)))
         if path and path[-1] == 'condition':
+            if value == {"search_performed":True} and len(parents)>=3:
+                program=parents[-3]
+                if isinstance(program,dict) and isinstance(program.get("commands"),list):
+                    try:normalized=normalize_program(program,version)
+                    except ValueError:normalized=program
+                    commands=normalized.get("commands")
+                    if (len(program["commands"])==2 and isinstance(commands,list) and len(commands)==1
+                            and isinstance(commands[0],dict) and commands[0].get("op")=="SEARCH_LIBRARY"
+                            and commands[0].get("shuffle") is True):
+                        checks.append(dict(check='predicate',family='SEARCH_PERFORMED',path=location,
+                                           status='passed',reason='absorbed into bounded search and shuffle'))
+                        continue
             op = name(value.get('op')) if isinstance(value, dict) else '<invalid>'
             checks.append(run_check('predicate', op, location, lambda:
                 decode_predicate(value, location, ir, enums=enums, allow_source=True)))
@@ -258,8 +275,13 @@ def summarize(records):
                                           {'occurrences': 0, 'records': set()})
                 issue['occurrences'] += 1
                 issue['records'].add(identity)
+    first = Counter((r['strict_stage'],r['first_error']) for r in records
+                    if r['strict_stage'] != 'classification_passed')
     return {
         'strict_outcomes': dict(strict),
+        'primary_blockers': [
+            {'stage':stage,'reason':reason,'records':count}
+            for (stage,reason),count in sorted(first.items(),key=lambda entry:(-entry[1],entry[0]))],
         'component_checks': [{'check':k[0], 'status':k[1], 'count':n} for k,n in sorted(checks.items())],
         'backlog_families': [
             {'check':k[0], 'family':k[1], 'counts':dict(v['counts']),
@@ -316,8 +338,48 @@ def audit(native, sets, output):
               **summarize(records),
               'meaning':'Fragment checks are independent diagnostics, not acceptance. Strict classification is not full neural generation, identity admission, runtime behavior or official mechanics validation.',
               'source_changed':False, 'runtime_semantics':'not_validated', 'installable':False}
-    publish(output, {'summary.json':encode_json(report), 'records.json':encode_json(records)})
+    missing = missing_report(report, records)
+    publish(output, {'summary.json':encode_json(report), 'records.json':encode_json(records),
+                     'missing_decodings.json':encode_json(missing),
+                     'missing_decodings.csv':missing_csv(missing['records'])})
     return report
+
+
+def missing_report(report, records):
+    """Report one row per blocked authored record, not per unique identity.
+    Retain strict failures, independent blocked/not-probed components and
+    identity status. Successful fragment probes are deliberately not blockers.
+    """
+    blocked = []
+    for row in records:
+        if row['strict_stage'] == 'classification_passed':
+            continue
+        reduced = {key:value for key,value in row.items()
+                   if key not in ('checks','features')}
+        reduced['blocked_components'] = [c for c in row['checks'] if c['status']!='passed']
+        blocked.append(reduced)
+    return {
+        'status':'passed', 'mode':'missing_decodings', 'record_count':len(records),
+        'blocked_record_count':len(blocked), 'source_sets':report['source_sets'],
+        'strict_outcomes':report['strict_outcomes'],
+        'primary_blockers':report['primary_blockers'],
+        'backlog_families':report['backlog_families'],
+        'blocker_details':report['blocker_details'],
+        'meaning':report['meaning'] + ' Records that classify successfully can still be excluded by set membership, identity or full catalog staging.',
+        'records':blocked,
+    }
+
+
+def missing_csv(records):
+    output=io.StringIO(newline='')
+    fields=['set','index','id','name','kind','identity_status','strict_stage','first_error','strict_diagnostic','blocked_components']
+    writer=csv.DictWriter(output,fieldnames=fields,extrasaction='ignore',lineterminator='\n')
+    writer.writeheader()
+    for row in records:
+        # Keep machine-readable diagnostic paths in a single quoted cell.
+        writer.writerow(dict(row,blocked_components=json.dumps(row['blocked_components'],ensure_ascii=False)))
+    return output.getvalue()
+
 
 
 def main():

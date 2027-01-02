@@ -36,11 +36,13 @@ class Op(Enum):
     MODIFY_GROUP = auto()
     DESTROY_GROUP = auto()
     RETURN_TO_HAND = auto()
+    RETURN_CREATURE_TO_BATTLEFIELD = auto()
     MILL = auto()
     DRAIN_LIFE = auto()
     RETURN_LANDS = auto()
     RETURN_DEAD_SOURCE = auto()
     RETURN_SELF = auto()
+    RETURN_BATTLEFIELD_SOURCE = auto()
     FORCE_DISCARD = auto()
     BOTH_LOSE_LIFE = auto()
     COUNTER_AND_UNTAP = auto()
@@ -65,6 +67,10 @@ class Op(Enum):
     SURVEIL = auto()
     DISCARD = auto()
     SHUFFLE_LIBRARY = auto()
+    SACRIFICE_SOURCE = auto()
+    STORE_SCALAR = auto()
+    SEARCH_LIBRARY = auto()
+    COUNTER_OR_TOKEN = auto()
 
 
 class PlayerRecipient(Enum):
@@ -123,6 +129,10 @@ class Event(Enum):
     LAND_ENTERS = auto()
     BEGIN_COMBAT = auto()
     CARD_DRAWN = auto()
+    LIFE_CHANGED = auto()
+    SELF_TARGETED = auto()
+    GRAVEYARD_LEAVES = auto()
+    SELF_COUNTERS_ADDED = auto()
 
 
 class Duration(Enum):
@@ -215,6 +225,8 @@ class CountSelector:
     exclude_source: bool = False
     colors: tuple[ManaType, ...] = ()
     token: bool | None = None
+    excluded_kinds: tuple[CardType, ...] = ()
+    attacking: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +293,7 @@ class CreatureGroup:
     skip_next_untap: bool = False
     bound_player: bool = False
     unless_controls: CardSubtype | None = None
+    attacking: bool = False
 
     def __post_init__(self):
         _validate_creature_characteristics(self)
@@ -356,6 +369,39 @@ class ManaProduction:
     amount: int = 1
     power_threshold: int = 0
     enhanced_amount: int = 0
+    sacrifice_self: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ScalarExpr:
+    kind: str
+    count: CountSelector | None = None
+    multiplier: int = 1
+    condition: Predicate | None = None
+    when_true: int = 0
+    when_false: int = 0
+    minimum_zero: bool = False
+    slot: int = -1
+
+
+@dataclass(frozen=True, slots=True)
+class LibrarySearch:
+    kinds: tuple[CardType, ...] = ()
+    subtypes: tuple[CardSubtype, ...] = ()
+    basic: bool = False
+    basic_or_subtype: bool = False
+    minimum_mana_value: int = -1
+    maximum_mana_value: int = -1
+    minimum: int = 0
+    maximum: int = 1
+    destination: str = "HAND"
+    reveal: bool = False
+    tapped: bool = False
+    optional: bool = False
+    look_count: int = 0
+    remaining_destination: str = "ABSENT"
+    remaining_bottom_random: bool = False
+    types_or_subtypes: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,6 +419,10 @@ class Command:
     group: CreatureGroup | None = None
     grant_keywords: tuple[str, ...] = ()
     player: PlayerRecipient | None = None
+    amount_expr: ScalarExpr | None = None
+    toughness_expr: ScalarExpr | None = None
+    result_slot: int = -1
+    search: LibrarySearch | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,6 +441,13 @@ class Program:
     second_target_relation: RecipientController = RecipientController.ANY
     target_kinds: tuple[CardType, ...] = ()
     target_excluded_kinds: tuple[CardType, ...] = ()
+    target_exclude_source: bool = False
+    target_minimum_mana_value: int | None = None
+    target_maximum_mana_value: int | None = None
+    target_any_subtypes: tuple[CardSubtype, ...] = ()
+    target_excluded_subtypes: tuple[CardSubtype, ...] = ()
+    target_attacking_or_blocking: bool = False
+    target_optional: bool = False
 
     def __post_init__(self):
         if self.target_filter is not None and (
@@ -476,6 +533,7 @@ class Trigger:
     binding: EventBinding = EventBinding.NONE
     filter: TriggerFilter | None = None
     condition: Predicate | None = None
+    once_per_turn: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -534,6 +592,7 @@ class RuleCard:
     discard_cost: bool = False
     cast_discounts: tuple[CastDiscount, ...] = ()
     entry_rules: tuple[EntryRule, ...] = ()
+    legendary: bool = False
 
     def mode_combinations(self):
         combinations = self.choice.combinations() if self.choice else tuple((i,) for i in range(len(self.modes)))
@@ -548,3 +607,46 @@ class RuleCard:
 
 # The shared decoder reserves these plus the caller-supplied installed identities.
 RULE_CARDS = ()
+
+
+SCALAR_FRAME_CAPACITY = 8
+# Only operations which cannot suspend a resolution are admitted. A local
+# frame is recreated on replacement replay and never needs position storage.
+SCALAR_FRAME_OPS = frozenset({
+    Op.STORE_SCALAR, Op.DRAW, Op.GAIN_LIFE, Op.MILL, Op.LOSE_LIFE, Op.DAMAGE,
+    Op.PLUS_COUNTER, Op.CREATE_TOKENS, Op.COUNTER_GROUP, Op.DAMAGE_GROUP,
+    Op.ADJUST_STATS, Op.MODIFY_GROUP, Op.DESTROY_GROUP, Op.DESTROY_ALL_CREATURES,
+    Op.TAP, Op.UNTAP, Op.TAP_GROUP, Op.UNTAP_GROUP, Op.SHUFFLE_LIBRARY,
+})
+
+
+def validate_scalar_frame(commands, target, role):
+    """Check dominance and synchronous lifetime at both input and lowering."""
+    if not any(c.op is Op.STORE_SCALAR or any(e and e.kind == "result" for e in
+               (c.amount_expr, c.toughness_expr)) for c in commands):
+        return
+    if role not in ("spell", "trigger", "activation"):
+        raise ValueError("stored scalars require a synchronous nonmodal program")
+    defined = set()
+    used = set()
+    for c in commands:
+        if c.op not in SCALAR_FRAME_OPS or c.adds_x or c.source_amount or (c.group and c.group.bound_player):
+            raise ValueError("stored scalars cannot cross a choice or use a dynamic binding")
+        for expr in (c.amount_expr, c.toughness_expr):
+            if expr and expr.kind == "result":
+                if type(expr.slot) is not int or expr.slot not in defined:
+                    raise ValueError("scalar result read before store")
+                used.add(expr.slot)
+        if c.op is Op.STORE_SCALAR:
+            if (type(c.result_slot) is not int or not 0 <= c.result_slot < SCALAR_FRAME_CAPACITY
+                    or c.result_slot in defined or c.condition or not c.amount_expr
+                    or c.amount_expr.kind not in ("count", "distinct_mana_values", "conditional")
+                    or (c.amount_expr.kind=="conditional" and min(c.amount_expr.when_true,c.amount_expr.when_false)<0)
+                    or c.toughness_expr or c.amount or c.toughness or c.player or c.group or c.token
+                    or c.duration or c.layers or c.type_selector or c.grant_keywords):
+                raise ValueError("invalid or duplicate scalar store")
+            defined.add(c.result_slot)
+        elif c.result_slot != -1:
+            raise ValueError("result slot requires STORE_SCALAR")
+    if used != defined:
+        raise ValueError("unused stored scalar")

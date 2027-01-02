@@ -367,6 +367,7 @@ PriorityAction PriorityPosition::replacement_option(Word option) const noexcept 
             ? ActionKind::choose_entry_copy : ActionKind::choose_entry_attachment;
         return {code(kind), fields[replacement_card], option};
     }
+    if (current_decision() == Decision::legend_keep) return {code(ActionKind::choose_legend), option, no_target};
     if (current_decision() == Decision::replacement_order) {
         return {code(ActionKind::order_zone_move), option, no_target};
     }
@@ -386,7 +387,7 @@ PriorityAction PriorityPosition::replacement_option(Word option) const noexcept 
 }
 
 Word PriorityPosition::replacement_selection(PriorityAction action) const noexcept {
-    if (current_decision() == Decision::replacement_order || current_decision() == Decision::damage_order) return action.card;
+    if (current_decision() == Decision::replacement_order || current_decision() == Decision::damage_order || current_decision() == Decision::legend_keep) return action.card;
     if (current_decision() == Decision::replacement_acceptance) return action.kind == code(ActionKind::accept_replacement);
     return action.target;
 }

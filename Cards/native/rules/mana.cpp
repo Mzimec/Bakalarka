@@ -25,7 +25,8 @@ using Pool = std::array<Word, color_count>;
  */
 struct Source {
     Word card;
-    std::array<std::uint8_t, color_count> output{};
+    std::array<std::uint8_t, color_count> output{}, abilities{};
+    unsigned sacrifice_mask = 0;
     Word choices = 0;
     Word maximum = 0;
     std::uint64_t signature = 0;
@@ -92,6 +93,7 @@ std::vector<PriorityPosition::SearchManaPayment> PriorityPosition::search_mana_p
     Word reserved;
     if (!search_payment_request(action, cost, reserved)) return results;
     const Word who = actor();
+    const Word protected_cost = action.kind == code(ActionKind::activate) ? action.cost_card : no_target;
     const auto get_pool = [&] {
         Pool pool{};
         for (int c = 0; c < color_count; ++c) pool[c] = fields[mana + 2 * c + who];
@@ -134,9 +136,11 @@ std::vector<PriorityPosition::SearchManaPayment> PriorityPosition::search_mana_p
                     const auto& ability = def.activations[i];
                     if (!ability.mana || !ability.tap || ability.cost.generic || ability.cost.colored
                             || ability.cost.multicolored() || !ability.payments.empty()
-                            || ability.requires_sacrifice()) continue;
-                    const PriorityAction use{code(ActionKind::activate), card, no_target, i};
+                            || (ability.requires_sacrifice() && (ability.sacrifice_kind != SacrificeKind::self || card == protected_cost))) continue;
+                    const PriorityAction use{code(ActionKind::activate), card, no_target, i, no_target,
+                                             ability.requires_sacrifice() ? card : no_target};
                     if (legal(use)) {
+                        distinguish_land_outcomes |= ability.requires_sacrifice();
                         source.options.push_back({use, static_cast<Word>(ability.mana.color), produced_mana(who, ability.mana)});
                     }
                 }
@@ -164,7 +168,7 @@ std::vector<PriorityPosition::SearchManaPayment> PriorityPosition::search_mana_p
     };
     const auto mark = changes.size();
     const auto saved_key = key;
-    pay_mana(who, cost, reserved);
+    pay_mana(who, cost, reserved, protected_cost);
     std::set seen{signature()};
     restore(mark, saved_key);
     std::set<std::vector<std::pair<Word, Word>>> tried;
@@ -188,7 +192,7 @@ std::vector<PriorityPosition::SearchManaPayment> PriorityPosition::search_mana_p
         }
         auto pool = get_pool();
         if (valid && consume_mana(pool, cost) && legal(action)) {
-            pay_mana(who, cost, reserved);
+            pay_mana(who, cost, reserved, protected_cost);
             if (seen.insert(signature()).second) results.push_back({path, -penalty});
         }
         restore(mark, saved_key);
@@ -259,10 +263,11 @@ Word PriorityPosition::produced_mana(Word actor, ManaProduction production) cons
  * @param reserved Source excluded from the plan, such as a card tapped for a separate cost.
  * @param result Payment sources and remaining pool when planning succeeds.
  */
-bool PriorityPosition::plan_mana(Word actor, ManaCost cost, Word reserved, ManaPayment& result) const noexcept {
+bool PriorityPosition::plan_mana(Word actor, ManaCost cost, Word reserved, ManaPayment& result, Word protected_cost) const noexcept {
     Pool current;
     for (int color = 0; color < color_count; ++color) current[color] = fields[mana + 2 * color + actor];
     result.pool = current;
+    result.size = 0;
     if (consume_mana(result.pool, cost)) return true;
 
     std::array<Source, cards_capacity> sources;
@@ -281,12 +286,15 @@ bool PriorityPosition::plan_mana(Word actor, ManaCost cost, Word reserved, ManaP
                 source.output[static_cast<int>(def.color)] = 1;
             } else {
                 if (!can_pay_tap_cost(card)) continue;
-                for (const auto& ability : def.activations) {
+                for (Word i=0; i<static_cast<Word>(def.activations.size()); ++i) {
+                    const auto& ability=def.activations[i];
                     if (!ability.mana || !ability.tap || ability.cost.generic || ability.cost.colored
-                            || ability.cost.multicolored() || !ability.payments.empty()
-                            || ability.requires_sacrifice() || !can_use_activation(card, actor, ability)) continue;
+                            || ability.cost.multicolored() || !ability.payments.empty() || !can_use_activation(card, actor, ability)
+                            || (ability.requires_sacrifice() && (ability.sacrifice_kind != SacrificeKind::self || card == protected_cost))) continue;
                     const auto color = static_cast<int>(ability.mana.color);
                     source.output[color] = static_cast<std::uint8_t>(produced_mana(actor, ability.mana));
+                    source.abilities[color] = static_cast<std::uint8_t>(i);
+                    if (ability.requires_sacrifice()) source.sacrifice_mask |= 1u << color;
                 }
                 has_creature_source = true;
             }
@@ -295,31 +303,42 @@ bool PriorityPosition::plan_mana(Word actor, ManaCost cost, Word reserved, ManaP
                 source.maximum = std::max(source.maximum, static_cast<Word>(source.output[color]));
                 source.signature |= static_cast<std::uint64_t>(source.output[color]) << (8 * color);
             }
+            source.signature |= static_cast<std::uint64_t>(source.sacrifice_mask) << (8 * color_count);
             if (source.choices) sources[count++] = source;
         }
     }
-    if (!has_creature_source) return false;  // Keep the direct basic-land payment path.
+    if (!has_creature_source && reserved == no_target) return false;  // Keep the direct basic-land payment path.
 
     // Try fixed-color sources first. For bundles, minimize the number of taps
     // by searching lower activation budgets before larger ones.
     std::sort(sources.begin(), sources.begin() + count, [](const Source& a, const Source& b) {
+        if (bool(a.sacrifice_mask) != bool(b.sacrifice_mask)) return !a.sacrifice_mask;
         if (a.choices != b.choices) return a.choices < b.choices;
         if (a.maximum != b.maximum) return a.maximum > b.maximum;
         return a.card < b.card;
     });
     // Precompute optimistic bounds for the unused sources to prune impossible branches.
-    std::array<Pool, cards_capacity + 1> upper{};
-    std::array<Word, cards_capacity + 1> total{}, largest{};
+    std::array<Pool, cards_capacity + 1> upper{}, reusable_upper{};
+    std::array<Word, cards_capacity + 1> total{}, largest{}, reusable_total{}, consumable_count{}, largest_consumable{};
     for (Word i = count; i-- > 0;) {
+        Word reusable=0, consumable=0;
         for (int color = 0; color < color_count; ++color) {
             upper[i][color] = upper[i + 1][color] + sources[i].output[color];
+            const bool consumed=(sources[i].sacrifice_mask & (1u<<color))!=0;
+            const Word output=sources[i].output[color];
+            reusable_upper[i][color]=reusable_upper[i+1][color]+(consumed ? 0 : output);
+            if (consumed) consumable=std::max(consumable,output);
+            else reusable=std::max(reusable,output);
         }
         total[i] = total[i + 1] + sources[i].maximum;
         largest[i] = std::max(largest[i + 1], sources[i].maximum);
+        reusable_total[i]=reusable_total[i+1]+reusable;
+        consumable_count[i]=consumable_count[i+1]+(consumable!=0);
+        largest_consumable[i]=std::max(largest_consumable[i+1],consumable);
     }
     Word cost_size = cost.generic;
     for (int color = 0; color < color_count; ++color) cost_size += cost.required(color);
-    const auto search = [&](auto&& self, Word first, Word budget, Word selected) noexcept -> bool {
+    const auto search = [&](auto&& self, Word first, Word budget, Word selected, Word sacrifice_budget) noexcept -> bool {
         auto remaining_pool = current;
         if (consume_mana(remaining_pool, cost)) {
             result.size = selected;
@@ -329,12 +348,13 @@ bool PriorityPosition::plan_mana(Word actor, ManaCost cost, Word reserved, ManaP
         if (!budget || first == count) return false;
         Word existing = 0, colored_deficit = 0;
         for (int color = 0; color < color_count; ++color) {
-            if (current[color] + upper[first][color] < cost.required(color)) return false;
+            if (current[color] + (sacrifice_budget ? upper[first][color] : reusable_upper[first][color]) < cost.required(color)) return false;
             existing += current[color];
             colored_deficit += std::max(0, cost.required(color) - current[color]);
         }
         const auto lower = std::max(cost_size - existing, colored_deficit);
-        if (std::min(total[first], budget * largest[first]) < lower) return false;
+        if (std::min({total[first], budget * largest[first],
+                      reusable_total[first] + sacrifice_budget*largest_consumable[first]}) < lower) return false;
 
         // Explore one representative of each equivalent output at this search depth.
         std::array<std::uint64_t, cards_capacity> equivalent;
@@ -345,19 +365,28 @@ bool PriorityPosition::plan_mana(Word actor, ManaCost cost, Word reserved, ManaP
                     != equivalent.begin() + distinct) continue;
             equivalent[distinct++] = source.signature;
             for (int color = 0; color < color_count; ++color) {
-                if (!source.output[color] || current[color] >= cost.required(color) + cost.generic) continue;
+                const Word sacrifice=(source.sacrifice_mask & (1u<<color))!=0;
+                if (!source.output[color] || sacrifice > sacrifice_budget
+                        || current[color] >= cost.required(color) + cost.generic
+                        || current[color] > pool_limit - source.output[color]) continue;
                 current[color] += source.output[color];
                 result.sources[selected] = source.card;
                 result.colors[selected] = static_cast<std::uint8_t>(color);
                 result.amounts[selected] = source.output[color];
-                if (self(self, i + 1, budget - 1, selected + 1)) return true;
+                result.abilities[selected] = source.abilities[color];
+                result.sacrifices[selected] = static_cast<std::uint8_t>(sacrifice);
+                if (self(self, i + 1, budget - 1, selected + 1, sacrifice_budget-sacrifice)) return true;
                 current[color] -= source.output[color];
             }
         }
         return false;
     };
-    for (Word budget = 1; budget <= std::min(cost_size, count); ++budget) {
-        if (search(search, 0, budget, 0)) return true;
+    // Spend as few permanents as possible, then as few taps as possible.
+    // In the old non-consumable case there is exactly one outer iteration.
+    for (Word sacrifice_budget=0; sacrifice_budget<=std::min(cost_size,consumable_count[0]); ++sacrifice_budget) {
+        for (Word budget = 1; budget <= std::min(cost_size, count); ++budget) {
+            if (search(search, 0, budget, 0, sacrifice_budget)) return true;
+        }
     }
     return false;
 }

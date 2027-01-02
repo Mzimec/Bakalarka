@@ -61,7 +61,18 @@ struct ActionTemplate {
     std::array<std::int8_t, 3> roles;
     std::int8_t effects[5][effects_width];
 };
+struct ExtraPooledActivation { int definition, index; ActionTemplate recipe; };
 #include "generated/encoder_catalog.inc"
+const ActionTemplate* activation_recipe(int definition, int index) noexcept {
+    if (!index) return &activation_templates[definition];
+#ifdef CARDS_EXTRA_POOLED_ACTIVATIONS
+    const auto key=std::pair{definition,index};
+    const auto it=std::lower_bound(std::begin(extra_activation_pooled),std::end(extra_activation_pooled),key,
+        [](const auto& row,const auto& k){ return std::pair{row.definition,row.index}<k; });
+    if (it!=std::end(extra_activation_pooled) && it->definition==definition && it->index==index) return &it->recipe;
+#endif
+    return nullptr;
+}
 static_assert(std::size(card_templates) == static_cast<std::size_t>(CardKind::count));
 static_assert(std::size(spell_templates) == std::size(card_templates));
 static_assert(std::size(activation_templates) == std::size(card_templates));
@@ -144,6 +155,17 @@ PooledEncoder::PooledEncoder(const PriorityPosition& p, int actor, const SearchK
         auto& player = nodes[first_player_target + owner];
         if (zone == Zone::library) {
             ++player[2 + card_width + 4];
+            // Only the searching actor receives eligible card identities; never the order.
+            if (!pool && owner == actor && p.current_decision() == Decision::library_search && p.actor() == actor
+                    && (p.current_library_search()->look_count
+                        ? p.library_search_visible(card, *p.current_library_search())
+                        : matches_library_search(*p.current_library_search(), kind))) {
+                auto& row = nodes[card];
+                row[0] = 1;
+                const auto& entry = card_templates[kind];
+                std::copy(entry.fields.begin(), entry.fields.end(), row.begin() + 2);
+                row[2 + own_controller] = row[2 + own_owner] = 1;
+            }
             continue;
         }
         if (zone == Zone::hand) {
@@ -246,7 +268,7 @@ const PooledEncoder::Node& PooledEncoder::node(int reference) const noexcept {
  *
  * Produces features from the payment plan, including mana source slots when requested.
  */
-bool PooledEncoder::payment(PriorityAction action, double* row, double* sources, int* source_indices) const {
+bool PooledEncoder::payment(PriorityAction action, double* row, double* sources, int* source_indices, int* source_abilities) const {
     const auto& p = position;
     const auto& definition = p.definition(action.card);
     const bool casting = action.kind == code(ActionKind::cast);
@@ -255,20 +277,21 @@ bool PooledEncoder::payment(PriorityAction action, double* row, double* sources,
         : cards::payment_cost(definition.activations[index].cost, definition.activations[index].payments,
                               cards::activation_payment(action.ability));
     const auto reserved = !casting && definition.activations[index].tap ? action.card : no_target;
-    const auto record = [&](int source) {
+    const auto record = [&](int source, int ability = -1) {
+        if (source_abilities) source_abilities[static_cast<std::size_t>(row[mana_activations])] = ability;
         if (source_indices) source_indices[static_cast<std::size_t>(row[mana_activations])] = source;
         ++row[mana_activations];
         if (sources) add(sources, node(source));
     };
     if (p.has_mana_creatures) {
         PriorityPosition::ManaPayment plan;
-        if (p.plan_mana(viewer, cost, reserved, plan)) {
+        if (p.plan_mana(viewer, cost, reserved, plan, casting ? no_target : action.cost_card)) {
             for (int color = 0; color < color_count; ++color) {
                 row[first_paid_color + color] = p.fields[mana + 2 * color + viewer] - plan.pool[color];
             }
             for (int slot = 0; slot < plan.size; ++slot) {
                 row[first_paid_color + plan.colors[slot]] += plan.amounts[slot];
-                record(plan.sources[slot]);
+                record(plan.sources[slot], plan.abilities[slot]);
             }
             return true;
         }
@@ -339,8 +362,9 @@ bool PooledEncoder::encode_action(PriorityAction action, std::span<double, poole
         const bool casting = action.kind == code(ActionKind::cast);
         if (casting && (position.definition(action.card).has_target_range()
                 || position.definition(action.card).spell_binding_count(action.ability) > 2)) return false;
-        const auto& recipe = casting ? spell_templates[kind] : activation_templates[kind];
-        if (!recipe.supported || (!casting && action.ability != 0 && !position.definition(action.card).activations[cards::activation_index(action.ability)].fixed_payment_recipe(action.ability))) return false;
+        const auto* selected = casting ? &spell_templates[kind] : activation_recipe(kind,cards::activation_index(action.ability));
+        if (!selected || !selected->supported || (!casting && action.ability != 0 && !position.definition(action.card).activations[cards::activation_index(action.ability)].fixed_payment_recipe(action.ability))) return false;
+        const auto& recipe=*selected;
         row[ability_action] = row[uses_stack] = 1;
         add(row + action_source, node(action.card));
         add(row + action_effects, recipe.effects[0]);

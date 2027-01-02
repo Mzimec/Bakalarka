@@ -752,3 +752,378 @@ Run `validate_native_catalog.ps1 -BuildSelected` to validate the synthetic
 capacity catalog and the real selected catalog independently. Only the
 selected catalog is a potential installation candidate; never install
 capacity fixtures.
+
+### C54: occurrence-limited subscriptions and terminal ability choices
+
+Schema 9 now accepts a reusable trigger-level frequency:
+```json
+{"event":"SELF_TARGETED","filter":{"controller":"OWN"},"frequency":"ONCE_PER_TURN","program":{"commands":[{"op":"PLUS_COUNTER","amount":1}]}}
+```
+For currently supported nonland permanent triggers, the limit is specific to the printed ability of the current permanent
+incarnation, not to the global event type, and is consumed at capture (even
+if the trigger later fails or its optional effect is declined). A zone change
+or the next turn clears it. Multiple copies and multiple printed abilities
+have independent limits. This is separate from the existing event filter
+`occurrence_this_turn` (e.g. the controller's actual second spell). The draft
+filter `first_time_each_turn: true` is normalized to this ability-level limit.
+
+New events: `LIFE_CHANGED` (nonzero effective change to the controller's life),
+`SELF_TARGETED` (one event per spell/ability and distinct battlefield target;
+controller and active-player filters supported), `GRAVEYARD_LEAVES` (each
+card leaving the controller's graveyard), and `SELF_COUNTERS_ADDED` (positive
++1/+1 counter placement on this permanent). Target events generated while
+putting triggered abilities on the stack are deferred until the previous APNAP
+batch has been put on the stack. They are then ordered by the same normal
+trigger machinery. Unlimited direct self-feedback is conservatively rejected.
+
+An untargeted activated or triggered program can end in DISCARD, SCRY or
+SURVEIL after a synchronous supported prefix. In particular DRAW followed by
+DISCARD presents a real choice, not a random discard, and resumes without
+replaying the draw. Targeted or nonterminal choices still require more
+general continuation support. RETURN_BATTLEFIELD_SOURCE moves the actual
+source incarnation to its owner's hand; exact draft RETURN_TO_HAND SELF
+is normalized for that case. These work through the existing zone-move
+and choice paths.
+
+The runtime journal, snapshot and information-state digest distinguish used
+trigger limits and deferred rows. Rebuild the native DLL and all callers
+of the snapshot ABI: CardRow and TriggerRow gained fields, so old binary
+PositionImage dumps/struct layouts are not interchangeable. Existing native
+definition IDs, feature widths and schema 9 are preserved. The semantic
+projection marks frequency and the new event types as unknown where there
+is no dedicated neural column; this is static/explicitly lossy, not a
+claim that an old trained model understands the new constraints.
+
+`validate_native_catalog.ps1 -BuildSelected` stages the selected set pool,
+compiles the disposable 1024-definition capacity fixture and C54 behavior
+probe, and separately builds the actual selected catalog. It never installs
+the generated tables or replaces the old 113-card catalog.
+
+### C55: legendary permanents, phase relations and source sacrifice
+
+Supported schema-9 permanent definitions may declare `"legendary":true` or
+`"supertypes":["LEGENDARY"]`. Other supertypes remain fail-closed. The native
+state-based check groups canonical definitions by controller, asks that player
+which physical permanent to keep, and sends the others to their owners'
+graveyards using the ordinary zone-batch path. This is neither destruction nor
+sacrifice. Choice replay, snapshots, undo and information keys use the existing
+rule-choice boundary. Copy-capable positions may introduce legendary copies.
+The catalog has a preexisting semantic legendary attribute and pooled column.
+The entity selection request uses a distinct player-row context marker and
+existing option relations without increasing feature widths. If an option
+does not yet exist in the replay snapshot (e.g. a newly produced token), the
+entity encoder refuses that menu rather than fabricate an entity.
+
+`UPKEEP`, `END_STEP`, and `BEGIN_COMBAT` subscriptions default to the
+controller's turn; a `filter: {"active_player":"ANY"}` or `"OPPOSING"`
+subscribes to the corresponding other phase boundaries. The phase event is
+published once and matching subscriptions are captured through the common
+trigger queue. Exact `SELF_ENTERS_OR_ATTACKS` programs without shared
+frequency/conditional metadata may expand into two ordinary subscriptions.
+
+`{"op":"SACRIFICE_SOURCE"}` (or `{"op":"SACRIFICE","recipient":"SELF"}`)
+uses the same source-incarnation and zone-move checks as other source moves.
+It cannot sacrifice the source if another player now controls it. Ordinary
+death events still occur, including for indestructible creatures. These
+operations are authored IR primitives rather than name-specific handlers.
+
+The C55 capacity fixture tests both semantic formats, player choices, control
+changes, noncreature permanents, death triggers, phase subscriptions and
+undo. Selected catalogs are staged separately; the live generated native
+tables are not overwritten. New definitions are selected only from the
+existing authored batches, not independently verified against printed rules.
+
+### C56: composable card target predicates and creature return
+
+Schema-9 programs may combine existing kind/controller filters with
+`minimum_mana_value` / `maximum_mana_value` (aliases `min_mana_value`,
+`max_mana_value`, `mana_value_min`, `mana_value_max`), `any_subtypes`,
+`excluded_subtypes`, `permanent: true`, and the battlefield-creature
+`combat_status: ["ATTACKING","BLOCKING"]` or `attacking_or_blocking: true`.
+An ability may use `exclude_source: true` (alias `exclude_self`).
+The latter checks the bound source incarnation, not a card name. These
+predicates are shared by menu enumeration, legality and resolution.
+Mana value uses the printed base cost (not discounts or the actual paid
+hybrid alternative) and adds the chosen X for a spell on the stack.
+The older `blocking_or_blocked` filter retains its distinct meaning.
+
+`RETURN_CREATURE_TO_BATTLEFIELD` (or the exact schema-9 return/move aliases)
+requires a single creature card target in the acting player's graveyard.
+The ordinary zone-move pipeline handles entry replacements, summoning
+sickness, entry triggers and undo. Aura selection, unrestricted reanimation,
+entry counters, source-dependent amounts, optional/multiple targets and
+modal neural recipes are not admitted by this batch.
+
+New target predicates are represented using the existing semantic-query
+vocabulary and explicit unknown markers where that vocabulary is lossy.
+No schema version, existing definition IDs, or feature widths change.
+The selected order only appends admitted records; staged files remain
+separate from the installed native catalog.
+
+Every validation run now writes `all-card-audit/missing_decodings.json` and
+`all-card-audit/missing_decodings.csv` in addition to the lossless
+`records.json` and `summary.json`. Both missing-decoding files enumerate
+each blocked authored record with its strict stage, identity status,
+first failure, and independently blocked/unprobed component diagnostics.
+Records which pass strict classification may still fail whole-catalog
+staging or identity admission. Counts are per authored record (not
+deduplicated card identities); consult the per-set screen for actual
+selected/unresolved counts. Phase and runtime probes are not official
+card-mechanics verification.
+
+### C57: optional target bindings and fixed named creature pairs
+
+Use a normal schema-9 single-target program with `"target_optional": true`,
+or the equivalent `"target_count":{"min":0,"max":1}` (also
+`"min_targets":0,"max_targets":1`). These declarations are mutually exclusive.
+For example, a synthetic trigger program is:
+
+```json
+{"target":"CREATURE","target_relation":"OWN","target_filter":{"exclude_self":true},"target_optional":true,"commands":[{"op":"PLUS_COUNTER","amount":1},{"op":"GAIN_LIFE","amount":2}]}
+```
+
+The existing target generator exposes a no-target choice, including when
+the query returns no candidates. It runs only independent instructions if
+the player chooses no target. If a target is selected but has become illegal
+when resolution begins, the existing target validity rule rejects the whole
+ability/spell. Trigger stack rows distinguish a chosen skip
+(`skipped_trigger_target`, 258) from an unresolved target choice
+(`no_target`, -1); public actions still use -1 for no target. Snapshot
+layouts and neural feature widths remain unchanged. Clients interpreting
+trigger stack targets must handle the skip sentinel. Optional targeting does
+not mean an optional trigger: choosing zero targets and deciding whether
+to perform an optional effect are distinct decisions.
+
+The first version supports synchronous ordinary target/controller commands
+in spells, triggered abilities and activations. It rejects conditional,
+X-valued, variable range, modal and multi-binding optional programs.
+It does not bypass the ordinary command restrictions on movement,
+targets, recipients, or continuation order.
+
+The decoder also admits exact named own/opposing creature bindings for
+the existing `CREATURE_DEALS_DAMAGE` two-target spell primitive:
+
+```json
+{"targets":[{"id":"a","target":"CREATURE","target_relation":"OWN"},{"id":"b","target":"CREATURE","target_relation":"OPPOSING"}],"commands":[{"op":"DEAL_DAMAGE","source":"a","recipient":"b","amount":{"op":"POWER","object":"a"}}]}
+```
+
+This lowers to the existing two-target runtime command, not a new
+card-specific path. Other named-slot expressions, additional constraints,
+and command sequences must still be rejected. Semantic recipes include
+both target slots and their source/recipient relationship; the legacy
+tactical vocabulary has no other-creature damage source, so this effect
+uses an explicit unknown tactical row. Retraining is recommended for the
+expanded semantic vocabulary. The selected ID order remains append-only.
+The all-card audit retains fail-closed diagnostics for conflicting count
+declarations rather than terminating on the first invalid program.
+
+### C58: resolution-time scalar operands
+
+Schema 9 amount and toughness operands may be literal integers or pure scalar
+expressions on the already supported operation. A scalar is evaluated immediately
+before its command executes; no new action or choice is generated. Both stat
+operands are evaluated before any recipient mutation. Existing literal commands
+retain their original meaning.
+
+```json
+{"op":"GAIN_LIFE","amount":{"multiply":[2,{"count":{"zone":"BATTLEFIELD","controller":"OWN","subtype":"GATE"}}]}}
+{"op":"DRAW","amount":{"count_distinct":{"property":"MANA_VALUE","filter":{"zone":"BATTLEFIELD","controller":"OWN","excluded_kinds":["LAND"]}}}}
+{"op":"PLUS_COUNTER","amount":{"counter_count":{"recipient":"SELF","counter_type":"PLUS_ONE_PLUS_ONE"}}}
+{"op":"PLUS_COUNTER","amount":{"source_stat":"POWER","minimum":0}}
+{"op":"ADJUST_STATS","amount":{"target_stat":"POWER"},"toughness":{"if":{"creature_died_this_turn":true},"then":2,"else":1},"duration":"UNTIL_CLEANUP"}
+```
+
+The count selector shares the existing predicate query implementation. It also
+accepts excluded kinds and `combat_status:["ATTACKING"]` (current attackers,
+not only creatures declared as attackers). The same combat filter is available
+on creature groups. `multiply` accepts a positive integer multiplier up to 16.
+Zero/nonpositive nonstat values are no-ops, including counters and damage.
+Source counters/power read a still-live source in a self-modifying battlefield
+ability; source-removal costs and explicit last-known-information expressions
+remain blocked. Conditional branches are bounded signed literals. Dynamic
+operands on mode, X, optional-target and multi-target programs remain blocked.
+Named result registers (including choices and captured counts across commands)
+are not yet implemented. No permissive fallback silently drops those fields.
+
+The immutable native recipe keeps the expression alongside its operation;
+the frozen semantic encoder marks dynamic operands as unknown, retains available
+query/field/multiplier features, and never reports a placeholder as a fixed
+magnitude. No neural dimensions change. The old identity one-hot limit is
+still 336; use semantic models with this larger catalog.
+
+### C59 — Named scalar captures and exact player bindings
+
+A command sequence can capture a scalar query before subsequent instructions
+change the game state. For example (synthetic program):
+
+```json
+{"commands":[{"op":"COUNT","zone":"BATTLEFIELD","relation":"OWN","filter":{"kind":"CREATURE"},"store_result":"N"},{"op":"DESTROY_ALL_CREATURES"},{"op":"GAIN_LIFE","amount":{"op":"RESULT","result":"N"}}]}
+```
+
+Names are local to one sequence, with at most eight single-assignment slots.
+A named result may be used directly in an amount/stat field or via
+`{"op":"RESULT","result":"N"}`, including within a multiplier. A fresh COUNT
+is evaluated again, unlike the stored result. Internally STORE_SCALAR and
+SCALAR_RESULT use immutable slot indices. Only synchronous ordinary spell,
+trigger and activation programs are accepted, including fixed single targets.
+Choice continuations, modes, optional/multi-target bindings and X combinations
+are not admitted. No persistent state or model-width change is required.
+Semantic trees preserve explicit unknown computation nodes for captures and
+reads; the frozen feature vocabulary does not encode all numerical dependencies.
+
+Two-target damage can also explicitly multiply the first bound creature's
+power by a bounded integer, retaining its damage source. Fixed event-relative
+player aliases normalize only when the event/filter determines the receiver
+in the two-player engine. TARGET_OPPONENT as a sole instruction declares a
+selected opponent; it is not treated as an untargeted effect.
+
+### C60 — Indexed ordinary activations, artifact tokens and source lifetime
+
+Schema 9 accepts up to eight ordinary activated abilities per permanent.
+Each has its own cost, target and program. Existing single-activation
+semantic tables keep index zero unchanged; sparse appended recipes are
+keyed by (native definition ID, activation index) in both pooled and
+entity encoders. The native action and stack keys already carry the index.
+Mixed mana and ordinary abilities are still deliberately rejected.
+
+Colorless artifact tokens can now be linked as real auxiliary identities,
+with no cast recipe and with actual artifact/subtype membership. A token
+may have fixed synchronous, untargeted player abilities, including costs
+that both tap and sacrifice the token. The authored Food token is shared
+between sets. Native token slot updates refresh the same derived indexes as
+copy overrides, and journal rollback restores them when slots are reused.
+Activated stack entries capture the token definition before costs remove it,
+so resolution and semantic encoding survive source removal or slot reuse.
+Explicit colorless token facts use the reserved bit above the five colors;
+existing colored tokens and neural feature widths remain unchanged.
+Suspending token ability programs and mana abilities that consume sources
+are not admitted yet.
+
+The C59 selected identity order is retained, and new definitions are
+appended only. Run `validate_native_catalog.ps1 -BuildSelected` to stage,
+build, run native fixture and selected-menu tests, and produce the current
+audit without changing the live generated catalog.
+
+### C61: Consumable mana sources
+
+The compact schema-9 mana-production entry accepts an optional
+`"sacrifice_self": true` alongside a fixed `color` and `amount` (1–8).
+For a simple noncreature permanent, each mutually exclusive color choice
+is a separate native mana activation, using the existing tap and sacrifice
+cost primitives. For example, an original colorless artifact token may
+declare `"mana_abilities":[{"color":"BLUE","sacrifice_self":true},{"color":"RED","sacrifice_self":true}]`.
+A fixed noncreature production may also produce multiple units of a single
+color. The decoder only normalizes exact tap/optional-self-sacrifice
+forms; ambiguous simultaneous output, additional costs and restrictions
+remain blocked.
+
+Automatic payment plans retain the activation index and consumption flag
+for each source. Renewable sources are preferred before spending
+permanents, alternate colors cannot spend the same permanent twice,
+and an independently bound sacrifice cost is protected. Manual mana
+activation and automatic payment share the existing zone-move / death
+machinery; consumed token slots become absent. Neural recipes preserve
+the actual output and sacrifice cost, including automatic-payment
+source arguments, while using the unchanged semantic feature widths
+and explicit unknown tactical requirement where appropriate.
+
+The selected catalog is still an installation candidate; the validation
+script builds disposable fixture/selected native trees and audits all
+three existing authored sets. No Python gameplay dependency is added.
+Mixed ordinary/mana abilities, conditional consumable output, and
+consumable land projections remain unsupported.
+
+### C62: Bounded private library searches
+
+Standalone schema-9 search programs use one immutable filter and the same
+zone-move, replacement, trigger and undo machinery as other operations.
+For example (an original generic query):
+
+```json
+{"commands":[{"op":"SEARCH_LIBRARY","filter":{"kind":"LAND","supertypes":["BASIC"]},"minimum_count":0,"maximum_count":2,"destination":"BATTLEFIELD","tapped":true,"shuffle":true}]}
+```
+
+The exact adjacent unconditional shuffle (or an optional search followed by
+a shuffle conditional on `search_performed`) is canonicalized into the
+same operation. Zero finds and declining an optional search are distinct.
+Selections are bounded to eight, equivalent copies share one menu entry
+until chosen, and all selected objects move together before shuffling.
+Searches may use printed type, subtype disjunction, the five basic land
+identities, basic-or-Gate, and fixed mana-value limits. Hand, graveyard
+and exile destinations are supported; battlefield entry is limited to
+lands. A declined search does not shuffle.
+
+The search actor receives private candidate entities, typed choice context,
+and action-to-candidate bindings in the semantic entity model. The observed
+library multiset and draft participate in private information keys; library
+order does not. Public revealed hand cards and known library endpoints are
+updated on completion. The static semantic representation retains an
+explicit unknown marker for search rather than silently pretending to draw.
+The feature widths are unchanged; retraining remains recommended.
+Dynamic filters, dependent result-object slots, arbitrary search sequences,
+suspending token sources, and ordinary land activations remain blocked.
+The decoder honors the authored minimum/maximum counts; correcting
+inaccurate source definitions remains a separate review task.
+
+The all-card audit now reports a mutually exclusive `primary_blockers`
+breakdown (one first failure per blocked set record) in addition to
+overlapping fragment reasons. The C62 selected catalog preserves the C61
+identity prefix. Use the same native-only validation script before live
+installation; selected menu smoke tests do not certify every card's
+behavior against external rules.
+
+### C63: Bounded named object results
+
+An immutable library-selection query now distinguishes a full library search
+from a bounded private prefix. The compiler recognizes both explicit named
+result pipelines and the equivalent compact LOOK_TOP / SELECT_AND_MOVE /
+MOVE_REMAINDER spelling, without creating per-card runtime paths. Example:
+
+```json
+{"commands":[{"op":"LOOK_TOP","amount":3,"store_result":"VIEW"},{"op":"SELECT_CARDS","source":"VIEW","min_selected":1,"max_selected":1,"store_result":"CHOSEN"},{"op":"MOVE_TO_HAND","recipient":"CHOSEN"},{"op":"MOVE_TO_GRAVEYARD","recipient":{"op":"DIFFERENCE","values":["VIEW","CHOSEN"]}}]}
+```
+
+Canonical form: `SELECT_LIBRARY_PREFIX`, `look_count`, `minimum_count`,
+`maximum_count`, selected `destination`, `remaining_destination`,
+optionally `filter`, `reveal`, `tapped`, and `remaining_bottom_random`.
+For random bottom use `remaining_destination: "LIBRARY"` and
+`remaining_bottom_random: true`. One retained card can remain on top
+when the remainder is moved out of the library. Prefixes and selections
+are bounded to eight. Fewer available cards can be selected when the
+library or eligible set is exhausted. Distinct card definitions have
+individual options; equivalent copies share an option.
+
+The selected objects and remainder are moved as separate batches through
+the ordinary zone/replacement/trigger pipeline. Random bottom ordering
+only changes the unselected inspected objects and journals the random
+cursor and library links. The observing actor sees the complete private
+prefix (including ineligible cards), position in the prefix, and draft;
+other viewers do not. Determinization preserves the observed prefix and
+randomizes the unknown library segment. Neural dimensions and the
+existing static catalog identity order remain unchanged.
+
+Unsupported pipelines (arbitrary named object lifetimes, public top
+reveals, dynamic X or filter expressions, optional conditional moves,
+player-selected bottom order, nonland battlefield entry or attachment,
+and multi-pile choices) are not approximated. Full-library search semantics
+remain unchanged. A source-record passing the decoder and selected menu
+smoke test is not a guarantee of complete external rule fidelity.
+
+### C64: Terminal controller choice
+
+Use `{"op":"COUNTER_OR_TOKEN","amount":2,"token":"token_id"}` in a
+mandatory untargeted creature trigger. The controller must either put the
+specified number of +1/+1 counters on the original source or create exactly
+one declared token. This is a general choice with explicit operands, not a
+card-name case. The token must be present in the linked batch or verified
+installed. The fixed authored `ENDURE` spelling (recipient SELF, amount 1–3)
+lowers to this same primitive using the corresponding declared Spirit token.
+
+The existing suspended-resolution decision supplies two legal actions:
+`accept_effect` means counters and `decline_effect` means the token, not
+cancellation. A synchronous player-operation prefix resolves exactly once;
+the choice must be terminal. An old source revision automatically takes the
+token branch. No targeted, nested, optional, activated or dynamically sized
+choice is admitted yet. The semantic tree has a deliberately explicit unknown
+choice parent with both operation children; action features distinguish the
+mandatory branch from ordinary optional effects. Retraining is recommended.

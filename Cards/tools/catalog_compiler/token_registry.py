@@ -15,7 +15,7 @@ from .lower import compile_card
 from .neural_tables import classify
 from .vocabulary import native_enums
 
-CREATION_OPS={'CREATE_TOKENS','CREATE_TOKENS_FROM_GRAVEYARD_COUNT','CREATE_ATTACKING_TOKENS'}
+CREATION_OPS={'CREATE_TOKENS','CREATE_TOKENS_FROM_GRAVEYARD_COUNT','CREATE_ATTACKING_TOKENS','COUNTER_OR_TOKEN'}
 LEGACY={f'{kind.name.lower()}_token':kind for kind in ir.TokenKind}
 
 
@@ -31,12 +31,16 @@ def draft_token(raw):
     if is_token_draft(card):card['token']=True
     if card.get('token') is not True:
         raise ValueError('not a token definition')
+    if 'activated' in card:
+        if 'activations' in card:raise ValueError('conflicting token activation declarations')
+        card['activations']=card.pop('activated')
     if 'colors' in card:
         colors=card.pop('colors')
-        if not isinstance(colors,list) or not 1<=len(colors)<=5 or not all(isinstance(c,str) for c in colors):
+        if not isinstance(colors,list) or not (1<=len(colors)<=5 or colors==[] and card.get('kind')=='ARTIFACT') or not all(isinstance(c,str) for c in colors):
             raise ValueError('fixed creature token requires printed colors')
         colors=[COLOR_NAMES.get(c.upper(),c.upper()) for c in colors]
         if len(set(colors))!=len(colors):raise ValueError('duplicate token colors')
+        if not colors:colors=['COLORLESS']
         if len(colors)==1:
             if 'token_colors' in card or 'token_color' in card and card['token_color']!=colors[0]:
                 raise ValueError('conflicting token colors')

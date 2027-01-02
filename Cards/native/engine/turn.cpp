@@ -134,6 +134,14 @@ void PriorityPosition::apply_discard(Word card) {
             write(resolving_controller_override, 0);
             write(resolving_target, 0);
             if (fields[resolving_facts]) write_trigger_facts(resolving_facts, 0, {});
+        } else if (next == -1) {
+            // Terminal discard in an activated or triggered program. Its
+            // synchronous prefix has already resolved, so never replay it.
+            write(resolving_card, 0);
+            write(resolving_controller_override, 0);
+            write(resolving_target, 0);
+            write(program_counter, 0);
+            if (fields[resolving_facts]) write_trigger_facts(resolving_facts, 0, {});
         } else {
             run_spell_program(fields[resolving_card] - 1, next, no_target);
         }
@@ -202,6 +210,8 @@ void PriorityPosition::finish_cleanup() {
     write(lands_played, 0);
     write(lands_played + 1, 0);
     write(life_lost_this_turn, 0);
+    if (layout.stores_trigger_limits()) for (Word card = 0; card < fields[card_count]; ++card)
+        write(layout.triggered_this_turn + card, 0);
     write(phase, code(Phase::upkeep));
     if (has_upkeep_triggers) capture_player_event(actor, cards::Event::upkeep, upkeep_sources);
     if (fields[pending_size]) finish_resolution();

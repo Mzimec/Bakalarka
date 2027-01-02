@@ -22,6 +22,15 @@ Layout layout_for(const PositionImage& image) {
     LayoutFeatures features;
     Word range_capacity = 0;
     features.event_programs = image.event_programs != 0;
+    // Ordinary token activations outlive reusable token slots. Reserve the
+    // existing captured-source storage before the first such token is made.
+    const auto token_activates = [](Word kind) {
+        return cards::valid_definition(kind) && cards::definition(kind).token
+            && !cards::definition(kind).activations.empty();
+    };
+    const auto observe_token_activation = [&](Word kind) {
+        if (token_activates(kind)) features.abilities = features.trigger_facts = true;
+    };
     for (Word i = 0; i < image.card_count; ++i) {
         const auto& row = image.cards[i];
         if (row.zone == code(Zone::absent)
@@ -33,6 +42,9 @@ Layout layout_for(const PositionImage& image) {
         if (cards::valid_definition(row.kind)) {
             const auto& def = cards::definition(row.kind);
             features.tokens |= def.creates_tokens();
+            if (def.any_command([&](cards::Command command) {
+                    return command.creates_tokens() && token_activates(static_cast<Word>(command.token));
+                })) features.abilities = features.trigger_facts = true;
             features.keyword_triggers |= (def.keywords & cards::triggered_keyword_mask)
                 || (def.aura.modifier.granted_keywords & cards::triggered_keyword_mask)
                 || def.any_command([](cards::Command command) {
@@ -58,6 +70,7 @@ Layout layout_for(const PositionImage& image) {
             for (const auto& ability : def.triggers) {
                 features.attack_group |= ability.event == cards::Event::own_attack_group;
                 features.trigger_facts |= ability.reads_source_facts();
+                features.trigger_limits |= ability.once_per_turn;
             }
         }
     }
@@ -67,6 +80,7 @@ Layout layout_for(const PositionImage& image) {
         features.abilities = features.untap = features.attack_group = features.second_targets = true;
         features.activation_payments = features.trigger_facts = features.copies = true;
         features.damage_sources = cards_capacity;
+        features.trigger_limits = true;
         features.keyword_triggers |= std::any_of(cards::catalog.begin(), cards::catalog.end(), [](const auto& def) {
             return (def.keywords & cards::triggered_keyword_mask) || def.any_command(cards::grants_triggered_keyword);
         });
@@ -80,12 +94,16 @@ Layout layout_for(const PositionImage& image) {
     }
     for (Word i = roster; i < std::clamp(image.card_count, 0, cards_capacity); ++i) {
         const auto kind = effective_definition(image.cards[i]);
+        observe_token_activation(kind);
         if (cards::valid_definition(kind)) features.keyword_triggers |=
             (cards::definition(kind).keywords & cards::triggered_keyword_mask) != 0;
     }
-    for (Word i = 0; i < std::clamp(image.stack_size, 0, cards_capacity); ++i)
+    for (Word i = 0; i < std::clamp(image.stack_size, 0, cards_capacity); ++i) {
         if (image.stack[i].kind == code(StackKind::triggered))
             features.keyword_triggers |= cards::keyword_ability(image.stack[i].ability) != nullptr;
+        else if (image.stack[i].kind == code(StackKind::activated))
+            observe_token_activation(image.stack[i].source_facts.kind);
+    }
     for (Word i = 0; i < std::clamp(image.pending_size, 0, cards_capacity); ++i)
         features.keyword_triggers |= cards::keyword_ability(image.pending[i].ability) != nullptr;
     if (features.keyword_triggers)
@@ -265,6 +283,7 @@ bool cards::detail::valid(const PositionImage& image) {
         const bool damage_order = replacement.decision == code(Decision::damage_order);
         const bool entry_copy = replacement.decision == code(Decision::entry_copy);
         const bool entry_attachment = replacement.decision == code(Decision::entry_attachment);
+        const bool legend = replacement.decision == code(Decision::legend_keep);
         const auto event = replacement.player_event;
         const bool zone_event = event == PlayerEvent::none;
         const bool batch_order = damage_order && !replacement.damage_target;
@@ -276,9 +295,9 @@ bool cards::detail::valid(const PositionImage& image) {
                 : (target >= image.card_count || image.cards[target].zone != code(Zone::battlefield))) return false;
         } else if (replacement.damage_target) return false;
         if (replacement.other_damage_source && !batch_order) return false;
-        if ((!rule_count && !entry_attachment) || image.closed || current_phase == Phase::pregame
+        if ((!rule_count && !entry_attachment && !legend) || image.closed || current_phase == Phase::pregame
                 || (!zone_event && event != PlayerEvent::damage && event != PlayerEvent::draw)
-                || (!rule && !acceptance && !zone_order && !damage_order && !entry_copy && !entry_attachment)
+                || (!rule && !acceptance && !zone_order && !damage_order && !entry_copy && !entry_attachment && !legend)
                 || !player(replacement.actor) || replacement.origin < static_cast<Word>(ReplacementOrigin::action)
                 || replacement.origin > static_cast<Word>(ReplacementOrigin::control)
                 || replacement.choice_count < 0 || replacement.choice_count >= replacement_choice_capacity) return false;
@@ -311,6 +330,20 @@ bool cards::detail::valid(const PositionImage& image) {
             } else if (!zone_event) {
                 for (Mask bits = replacement.options[0]; bits; bits &= bits - 1) {
                     if (player_event(image.player_replacements[std::countr_zero(bits)].transform) != event) return false;
+                }
+            }
+        } else if (legend) {
+            if (!zone_event || replacement.requested_zone != code(Zone::graveyard)
+                    || replacement.card != no_target || replacement.event_amount) return false;
+            for (int b = 0; b < block_count; ++b) {
+                for (Mask slots = replacement.options[b]; slots; slots &= slots - 1) {
+                    const Word option = b * block_bits + std::countr_zero(slots);
+                    if (option >= layout.capacity) return false;
+                    // Replay restores the position *before* entry/copy/control.
+                    // An option can still be on the stack, or be a new token slot.
+                    if (option >= image.card_count || image.cards[option].zone == code(Zone::absent)) {
+                        if (option < layout.roster || replacement.origin != static_cast<Word>(ReplacementOrigin::action)) return false;
+                    } else if (!image.copy_entries && !cards::definition(effective_definition(image.cards[option])).legendary) return false;
                 }
             }
         } else if (entry_copy || entry_attachment) {
@@ -385,8 +418,8 @@ bool cards::detail::valid(const PositionImage& image) {
     if (!placing_triggers && image.pending_size) return false;
     if (image.cast_resume_player && (!placing_triggers || image.cast_resume_player < 1
             || image.cast_resume_player > 2
-            || image.cast_resume_player != image.priority + 1 || image.trigger_player != image.priority
-            || !image.stack_size || (image.passes & (1 << image.priority)))) return false;
+            || image.cast_resume_player != image.priority + 1
+            || (image.passes & (1 << image.priority)))) return false;
     if (image.life_lost_this_turn < 0 || image.life_lost_this_turn > cards::detail::history_mask || (pregame && image.life_lost_this_turn)) return false;
     // A second-cast bit is valid only after the first cast of that player.
     if (((image.life_lost_this_turn >> cards::detail::history_second_cast_shift) & 3)
@@ -396,7 +429,8 @@ bool cards::detail::valid(const PositionImage& image) {
     if (image.failed_draw_players < 0 || image.failed_draw_players > 3
             || (image.failed_draw_players && (!choosing_move || choosing_sacrifice))) return false;
     const bool library_choice = choice == Decision::scry || choice == Decision::surveil;
-    const bool suspended = library_choice || choice == Decision::optional_effect || choosing_move;
+    const bool search_choice = choice == Decision::library_search;
+    const bool suspended = library_choice || search_choice || choice == Decision::optional_effect || choosing_move;
     if (!suspended && (image.resolving_card || image.program_counter || image.resolving_target)) return false;
     if (image.resolving_controller_override < 0 || image.resolving_controller_override > 2
             || (!suspended && image.resolving_controller_override)) return false;
@@ -409,11 +443,14 @@ bool cards::detail::valid(const PositionImage& image) {
         if (choice == Decision::trigger_target) {
             if (image.decision_card < 1 || image.decision_card > image.stack_size) return false;
         } else if (choosing_move) {
-            if (image.resolving_card < 1 || image.resolving_card > image.card_count || image.program_counter < 0
+            if (image.resolving_card < 1 || image.resolving_card > image.card_count || image.program_counter < -1
                     || image.resolving_target < first_player_target + 1
                     || image.resolving_target > first_player_target + 2 || image.decision_remaining < 1
                     || image.decision_card < 0 || image.decision_card > image.card_count) return false;
         } else if (image.decision_card) return false;
+        if (search_choice && (isolated || image.resolving_card < 1 || image.resolving_card > image.card_count
+                || !image.program_counter || image.resolving_target || image.decision_remaining < 1
+                || image.decision_remaining > 8)) return false;
         if (library_choice && (isolated || image.resolving_card < 1 || image.resolving_card > image.card_count
                 || image.program_counter < 0 || image.decision_remaining < 1 || image.decision_remaining > max_scry_cards)) return false;
         if (choice == Decision::optional_effect && (image.resolving_card < 1 || image.resolving_card > image.card_count
@@ -564,8 +601,12 @@ bool cards::detail::valid(const PositionImage& image) {
         order_layer_changes(std::span(controls).first(count));
         if (cards::detail::controller_of(image.cards[card]) != controls[count - 1].change.power) return false;
     }
-    const Word choosing_player = choosing_move ? image.resolving_target - first_player_target - 1 : image.active;
-    const Zone choice_zone = choosing_sacrifice ? Zone::battlefield : Zone::hand;
+    const Word choosing_player = search_choice ? override_controller(image.cards[image.resolving_card - 1].owner, image.resolving_controller_override)
+        : choosing_move ? image.resolving_target - first_player_target - 1 : image.active;
+    const Zone choice_zone = search_choice ? Zone::library : choosing_sacrifice ? Zone::battlefield : Zone::hand;
+    const auto* search_query = search_choice ? library_search_spec_for_image(image) : nullptr;
+    if (search_choice && (!player(choosing_player) || !search_query || !search_query->valid())) return false;
+    Word search_drafted = 0;
     std::array<Word, 2> pending_counts{};
     for (Word i = 0; i < cards_capacity; ++i) {
         const CardRow row = image.cards[i];
@@ -574,7 +615,7 @@ bool cards::detail::valid(const PositionImage& image) {
                     || row.next_in_library || row.controlled_since || row.combat_flags
                     || row.blocking_card || row.assigned_damage || row.discard_selected
                     || row.plus_counters || row.temporary_power || row.temporary_keywords || row.early_damage
-                    || row.temporary_toughness || row.skip_untap || row.control_changed) {
+                    || row.temporary_toughness || row.skip_untap || row.control_changed || row.triggered_this_turn) {
                 return false;
             }
             continue;
@@ -584,7 +625,7 @@ bool cards::detail::valid(const PositionImage& image) {
                     || row.tapped || row.damage || row.attached_to || row.next_in_library || row.controlled_since
                     || row.combat_flags || row.blocking_card || row.assigned_damage || row.discard_selected
                     || row.plus_counters || row.temporary_power || row.temporary_keywords || row.early_damage
-                    || row.temporary_toughness || row.skip_untap || row.control_changed) return false;
+                    || row.temporary_toughness || row.skip_untap || row.control_changed || row.triggered_this_turn) return false;
             continue;
         }
         if (!player(row.owner) || !valid_definition(row.kind)
@@ -594,6 +635,11 @@ bool cards::detail::valid(const PositionImage& image) {
         if ((isolated || row.zone != code(Zone::library)) && row.next_in_library != no_target) return false;
         const auto& def = definition(effective_definition(row));
         const bool battlefield = row.zone == code(Zone::battlefield);
+        Word permitted_limits = 0;
+        for (std::size_t t = 0; t < def.triggers.size(); ++t)
+            if (def.triggers[t].once_per_turn) permitted_limits |= 1 << t;
+        if (row.triggered_this_turn && (!battlefield || !layout.stores_trigger_limits()
+                || (row.triggered_this_turn & ~permitted_limits))) return false;
         if (row.control_changed < 0 || row.control_changed > 1 || (row.control_changed && !battlefield)) return false;
         if (i < layout.roster ? definition(row.kind).token : !definition(row.kind).token || !battlefield || row.revision < 1) return false;
         if (row.skip_untap && (row.skip_untap != 1 || !layout.untap_storage || !battlefield)) return false;
@@ -605,9 +651,11 @@ bool cards::detail::valid(const PositionImage& image) {
                 || (row.temporary_keywords && (!layout.modifier_storage || (row.temporary_keywords & def.keywords)))
                 || ((row.plus_counters || row.temporary_power || row.temporary_keywords || row.temporary_toughness)
                     && !battlefield)) return false;
-        if (row.discard_selected && (row.discard_selected != 1 || (choice != Decision::discard && !choosing_move)
-                || controller_of(row) != choosing_player || row.zone != code(choice_zone) || i >= image.decision_card
+        if (row.discard_selected && (row.discard_selected != 1 || (choice != Decision::discard && !choosing_move && !search_choice)
+                || controller_of(row) != choosing_player || row.zone != code(choice_zone) || (!search_choice && i >= image.decision_card)
+                || (search_choice && !matches_library_search(*search_query, row.kind))
                 || (choosing_sacrifice && !(effective_types(i) & creature_type)))) return false;
+        if (search_choice) search_drafted += row.discard_selected;
         if (row.controlled_since < 0 || row.controlled_since > image.turn
                 || (row.controlled_since && !battlefield)) return false;
         if (row.early_damage && (row.early_damage != 1
@@ -702,10 +750,12 @@ bool cards::detail::valid(const PositionImage& image) {
             if (row != TriggerRow{}) return false;
             continue;
         }
-        if (!valid_trigger(row) || (i && row < image.pending[i - 1])) return false;
+        if (!valid_trigger(row) || (i && row < image.pending[i - 1])
+                || (row.deferred != 0 && row.deferred != 1)
+                || (row.deferred && choice != Decision::trigger_order && choice != Decision::trigger_target)) return false;
         const Word controller = granted_ability(row.ability) ? row.ability & 1
             : override_controller(image.cards[row.card].owner, row.controller_override);
-        ++pending_counts[controller];
+        if (!row.deferred) ++pending_counts[controller];
     }
     if (choice == Decision::trigger_order && (pending_counts[image.trigger_player] < 2
             || (image.trigger_player != image.active && pending_counts[image.active]))) return false;
@@ -765,6 +815,14 @@ bool cards::detail::valid(const PositionImage& image) {
             if ((image.cards[i].zone == code(Zone::library)) != in_library[i]) return false;
         }
     }
+    if (search_choice && search_query->look_count) {
+        Word drafted = 0, card = image.library_top[choosing_player];
+        for (Word i = 0; i < search_query->look_count && card != no_target; ++i) {
+            drafted += image.cards[card].discard_selected;
+            card = image.cards[card].next_in_library;
+        }
+        if (drafted != search_drafted) return false;
+    }
 
     // A binding can be stale at a later priority window. Check its shape and
     // revision here, and leave current eligibility to resolution.
@@ -778,6 +836,9 @@ bool cards::detail::valid(const PositionImage& image) {
         const auto& def = definition(row.kind);
         // Effective types may have changed since the target was selected.
         return target != Target::spell || !def.land();
+    };
+    const auto valid_optional_binding = [&](TargetSpec spec, Word id, Word revision) {
+        return (spec.optional && id == no_target && revision == 0) || valid_binding(spec.type,id,revision);
     };
     std::array<bool, cards_capacity> on_stack{};
     if (choosing_move) {
@@ -793,6 +854,18 @@ bool cards::detail::valid(const PositionImage& image) {
             for (const auto& rule : def.triggers) {
                 if (rule.command.op == Op::force_sacrifice) required = rule.command.amount;
             }
+        } else if (image.program_counter == -1) {
+            auto matches = [&](const auto& ability) {
+                const auto& last = ability.continuation.empty() ? ability.command : ability.continuation.back();
+                return ability.target.type == Target::none && last.op == Op::discard_cards
+                    && choosing_player == (last.player == PlayerSelector::controller ? who : 1-who)
+                    && image.decision_remaining == std::min(move_candidates, last.amount) - move_drafted;
+            };
+            for (const auto& ability : def.triggers) if (matches(ability))
+                required = (ability.continuation.empty() ? ability.command : ability.continuation.back()).amount;
+            for (const auto& ability : def.activations) if (matches(ability))
+                required = (ability.continuation.empty() ? ability.command : ability.continuation.back()).amount;
+            if (!required) return false;
         } else {
             if (image.resolving_controller_override || source.zone != code(Zone::stack) || def.effect != Effect::program
                     || image.program_counter > static_cast<Word>(def.spell_commands.size())) return false;
@@ -805,9 +878,17 @@ bool cards::detail::valid(const PositionImage& image) {
         }
         if (image.decision_remaining != std::min(move_candidates, required) - move_drafted) return false;
     }
+    if (search_choice) {
+        const auto& source = image.cards[image.resolving_card - 1];
+        if (!valid_definition(source.kind) || image.decision_remaining != search_query->maximum - search_drafted) return false;
+        if (image.program_counter > 0) {
+            if (image.resolving_controller_override || source.zone != code(Zone::stack)) return false;
+            on_stack[image.resolving_card - 1] = true;
+        }
+    }
     if (choice != Decision::optional_effect && image.resolving_facts != TriggerFacts{}) {
         const auto kind = image.resolving_facts.kind;
-        if (!image.copy_entries || image.program_counter || (!library_choice && !choosing_sacrifice)
+        if (!image.copy_entries || image.program_counter > 0 || (!library_choice && !choosing_move && !search_choice)
                 || !copyable_permanent(kind) || !valid_facts(image.resolving_facts, kind, true)) return false;
     }
     if (choice == Decision::optional_effect) {
@@ -816,11 +897,14 @@ bool cards::detail::valid(const PositionImage& image) {
         if (!valid_definition(kind) || (kind != source.kind && (!image.copy_entries || !copyable_permanent(kind)))) return false;
         const auto triggers = definition(kind).triggers;
         if (static_cast<std::size_t>(image.program_counter) > triggers.size()
-                || !triggers[image.program_counter - 1].optional
+                || (!triggers[image.program_counter - 1].optional && !triggers[image.program_counter - 1].counter_choice())
+                || (triggers[image.program_counter - 1].counter_choice() &&
+                    (source.zone != code(Zone::battlefield) || image.resolving_source_revision != source.revision
+                     || image.resolving_target || image.resolving_target_revision))
                 || !valid_facts(image.resolving_facts, kind, triggers[image.program_counter - 1].reads_source_facts() || kind != source.kind)
                 || (isolated && reads_library(triggers[image.program_counter - 1].command.op))
                 || image.resolving_source_revision < 0 || image.resolving_source_revision > source.revision
-                || !valid_binding(triggers[image.program_counter - 1].target.type,
+                || !valid_optional_binding(triggers[image.program_counter - 1].target,
                                   image.resolving_target - 1, image.resolving_target_revision)) return false;
     }
     if (library_choice) {
@@ -843,8 +927,13 @@ bool cards::detail::valid(const PositionImage& image) {
                     || image.resolving_target < 0 || image.resolving_target > first_player_target + 2
                     || !valid_binding(def.target.type, image.resolving_target - 1, 0)) return false;
             on_stack[image.resolving_card - 1] = true;
-        } else if (image.resolving_target || std::none_of(def.triggers.begin(), def.triggers.end(),
-                                [&](const Trigger& ability) { return matches_scry(ability.command); })) {
+        } else {
+            const auto terminal_matches = [&](const auto& ability) {
+                return ability.target.type == Target::none
+                    && matches_scry(ability.continuation.empty() ? ability.command : ability.continuation.back());
+            };
+            if (image.resolving_target || (std::none_of(def.triggers.begin(), def.triggers.end(), terminal_matches)
+                    && std::none_of(def.activations.begin(), def.activations.end(), terminal_matches)))
             return false;
         }
     }
@@ -875,6 +964,8 @@ bool cards::detail::valid(const PositionImage& image) {
                 const Word who = override_controller(image.cards[row.card].owner, row.controller_override);
                 if (!placing_triggers || row.target_revision || who != image.trigger_player) return false;
                 if (!first_unbound) first_unbound = i + 1;
+            } else if (row.target == skipped_trigger_target) {
+                if (!spec.optional || row.target_revision) return false;
             } else if (!valid_binding(spec.type, row.target, row.target_revision)) return false;
             continue;
         }
@@ -882,18 +973,21 @@ bool cards::detail::valid(const PositionImage& image) {
         if (row.event_subject || row.event_revision) return false;
         if (row.kind == code(StackKind::activated)) {
             const Word index = activation_index(row.ability);
-            const Word copied = row.source_facts.kind;
-            if (row.source_facts != TriggerFacts{copied} || (copied && (!image.copy_entries || !copyable_permanent(copied)))
-                    || (row.source_revision == image.cards[row.card].revision
-                        && (copied ? copied : image.cards[row.card].kind) != effective_definition(image.cards[row.card]))) return false;
-            if (row.card >= layout.roster && (!image.copy_entries || !copied || !row.controller_override)) return false;
-            if (!copied && !source.kind) return false;
-            const auto& origin = definition(copied ? copied : source.kind);
+            const Word captured = row.source_facts.kind;
+            const bool token_source = row.card >= layout.roster;
+            const bool normal_token = token_source && valid_definition(captured) && definition(captured).token;
+            if (row.source_facts != TriggerFacts{captured}
+                    || (captured && !normal_token && (!image.copy_entries || !copyable_permanent(captured)))
+                    || (row.source_revision == source.revision
+                        && (captured ? captured : source.kind) != effective_definition(source))) return false;
+            if (token_source && (!captured || !row.controller_override)) return false;
+            if (!captured && !source.kind) return false;
+            const auto& origin = definition(captured ? captured : source.kind);
             if (row.ability < 0 || static_cast<std::size_t>(index) >= origin.activations.size()) return false;
             const auto& ability = origin.activations[index];
             if (ability.mana || !accepts_payment(ability.payments, activation_payment(row.ability))
                     || row.source_revision < 0 || row.source_revision > image.cards[row.card].revision
-                    || !valid_binding(ability.target.type, row.target, row.target_revision)) return false;
+                    || !valid_optional_binding(ability.target, row.target, row.target_revision)) return false;
             continue;
         }
         if (!source.kind || row.card >= layout.roster) return false;
@@ -904,7 +998,7 @@ bool cards::detail::valid(const PositionImage& image) {
         const auto targets = def.spell_targets(row.ability);
         if (row.target == row.card || row.second_target == row.card + 1
                 || (targets.distinct && (def.has_target_range() ? row.target >= row.second_target - 1 : row.target == row.second_target - 1))
-                || !valid_binding(targets.first.type, row.target, row.target_revision)
+                || !valid_optional_binding(targets.first, row.target, row.target_revision)
                 || !valid_binding(targets.second.type, row.second_target - 1, row.second_revision)) return false;
         const auto count = std::max(0, def.spell_binding_count(row.ability) - 2);
         if (extra_used + count > cards_capacity) return false;
@@ -952,6 +1046,7 @@ bool cards::detail::valid(const PositionImage& image) {
 void PriorityPosition::classify_card(Word card, const cards::Definition& def) noexcept {
     using namespace cards::detail;
     if (def.land()) land_masks[static_cast<int>(def.color)][block(card)] |= bit(card);
+    has_legendary |= def.legendary;
     has_forced_blocks |= (def.keywords & cards::forced_block) != 0;
     if (card < layout.roster && def.effect == cards::Effect::creature) creature_masks[block(card)] |= bit(card);
     if (card >= layout.roster && def.effect != cards::Effect::creature) noncreature_tokens[block(card)] |= bit(card);
@@ -980,18 +1075,23 @@ void PriorityPosition::classify_card(Word card, const cards::Definition& def) no
         if (layout.stores_copies()) damage_rows[card] = static_cast<std::uint16_t>(card + 1);
     }
     auto track_predicate = [&](const cards::RulePredicate* p) { tracks_life_loss |= p && p->reads_life_loss(); tracks_turn_history |= p && p->reads_turn_history(); };
+    auto track_command = [&](const cards::Command& c) {
+        track_predicate(c.condition);
+        if (c.amount_expr) track_predicate(c.amount_expr->condition);
+        if (c.toughness_expr) track_predicate(c.toughness_expr->condition);
+    };
     for (const auto& discount : def.cast_discounts) track_predicate(discount.condition);
     for (const auto& rule : def.entry_rules) track_predicate(rule.condition);
-    track_predicate(def.immediate.condition);
-    for (const auto& command : def.spell_commands) track_predicate(command.condition);
+    track_command(def.immediate);
+    for (const auto& command : def.spell_commands) track_command(command);
     for (const auto& mode : def.modes) {
         track_predicate(mode.condition);
-        for (const auto& command : mode.commands) track_predicate(command.condition);
+        for (const auto& command : mode.commands) track_command(command);
     }
     for (const auto& rule : def.triggers) {
         track_predicate(rule.condition);
-        track_predicate(rule.command.condition);
-        for (const auto& command : rule.continuation) track_predicate(command.condition);
+        track_command(rule.command);
+        for (const auto& command : rule.continuation) track_command(command);
         has_targeted_triggers |= rule.target.type != cards::Target::none;
         has_combat_damage_triggers |= rule.event == cards::Event::combat_damage_player;
         if (rule.event == cards::Event::other_creature_enters) {
@@ -1010,6 +1110,10 @@ void PriorityPosition::classify_card(Word card, const cards::Definition& def) no
         }
         if (rule.event == cards::Event::card_drawn) { draw_observers[block(card)] |= bit(card); has_draw_observers = tracks_turn_history = true; }
         if (rule.event == cards::Event::life_gained) life_trigger_masks[block(card)] |= bit(card);
+        if (rule.event == cards::Event::life_changed) { life_changed_sources[block(card)] |= bit(card); has_life_changed_observers = true; }
+        if (rule.event == cards::Event::graveyard_leaves) { graveyard_leave_sources[block(card)] |= bit(card); has_graveyard_leave_observers = true; }
+        if (rule.event == cards::Event::self_targeted) has_target_observers = true;
+        if (rule.event == cards::Event::self_counters_added) has_counter_observers = true;
         if (rule.event == cards::Event::own_creature_attacks) attack_observers[block(card)] |= bit(card);
         if (rule.event == cards::Event::any_creature_attacks) {
             global_attack_observers[block(card)] |= bit(card);
@@ -1037,8 +1141,8 @@ void PriorityPosition::classify_card(Word card, const cards::Definition& def) no
         tracks_life_loss |= rule.requires_opponent_life_loss;
     }
     for (const auto& ability : def.activations) {
-        track_predicate(ability.command.condition);
-        for (const auto& instruction : ability.continuation) track_predicate(instruction.condition);
+        track_command(ability.command);
+        for (const auto& instruction : ability.continuation) track_command(instruction);
         if (ability.zones & cards::battlefield_zone) activation_masks[block(card)] |= bit(card);
         for (const auto zone : cards::permission_zones) {
             if (!(ability.zones & cards::zone_bit(zone))) continue;
@@ -1049,6 +1153,7 @@ void PriorityPosition::classify_card(Word card, const cards::Definition& def) no
         if (ability.mana) {
             mana_creatures[block(card)] |= bit(card);
             has_mana_creatures = true;
+            has_consumable_mana |= ability.requires_sacrifice();
         }
     }
     if (def.gain_replacement_bonus) gain_modifier_masks[block(card)] |= bit(card);
@@ -1088,7 +1193,7 @@ void PriorityPosition::rebuild_copy_classification(Word card) noexcept {
     const auto keep = ~bit(card);
     // Membership must be exact. Capability flags may stay true after the last copy leaves.
     for (auto* masks : {&creature_masks, &noncreature_tokens, &aura_masks, &artifact_masks, &enchantment_masks, &aura_grant_masks,
-                        &enter_masks, &life_trigger_masks, &attack_observers, &activation_masks, &death_observers, &other_death_observers,
+                        &enter_masks, &life_trigger_masks, &life_changed_sources, &graveyard_leave_sources, &attack_observers, &activation_masks, &death_observers, &other_death_observers,
                         &upkeep_sources, &end_sources, &cast_sources, &attack_group_sources, &global_attack_observers, &draw_observers,
                         &land_enter_sources, &combat_start_sources, &spell_cast_sources,
                         &damage_observers, &mana_creatures, &gain_modifier_masks, &continuous_masks, &shared_modifiers,
@@ -1131,12 +1236,14 @@ PriorityPosition::PriorityPosition(const PositionImage& image)
     std::uint16_t damage_row = 0;
     has_triggers = layout.keyword_trigger_storage;
     if (layout.stores_copies()) {
+        has_legendary = true; // copied characteristics may introduce a legendary permanent
         tracks_life_loss = tracks_turn_history = true;
         has_triggers = has_targeted_triggers = true;
     }
     for (Word card = 0; card < image.card_count; ++card) {
         const auto row = image.cards[card];
         fields[layout.revisions + card] = row.revision;
+        if (layout.stores_trigger_limits()) fields[layout.triggered_this_turn + card] = row.triggered_this_turn;
         if (row.zone == code(Zone::absent)) continue;
         const auto& def = cards::definition(cards::detail::effective_definition(row));
         if (card < layout.roster) {
@@ -1211,7 +1318,8 @@ PriorityPosition::PriorityPosition(const PositionImage& image)
     }
     for (Word i = 0; i < image.pending_size; ++i) {
         const auto& row = image.pending[i];
-        fields[layout.pending + i] = row.card | (row.ability << ability_shift) | (row.controller_override << controller_shift);
+        fields[layout.pending + i] = row.card | (row.ability << ability_shift) | (row.controller_override << controller_shift)
+            | (row.deferred ? pending_deferred_bit : 0);
         fields[layout.pending_revisions + i] = row.source_revision;
         fields[layout.pending_events + i] = pack_event(row.event_subject, row.event_revision);
         if (layout.stores_trigger_facts()) {
@@ -1305,6 +1413,7 @@ void PriorityPosition::export_image(PositionImage& output) const noexcept {
         row.revision = fields[layout.revisions + card];
         row.kind = physical_definition_id(card);
         row.copied_kind = copied_kind(card);
+        if (layout.stores_trigger_limits()) row.triggered_this_turn = fields[layout.triggered_this_turn + card];
         if (!row.kind) continue;
         row.owner = owner_of(card);
         row.zone = code(zone_of(card));

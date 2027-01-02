@@ -47,11 +47,19 @@ void scan(PooledModel* model,int id,Zone zone){
     image->card_count=7;
     for(int c=0;c<color_count;++c)image->mana[c][0]=4;
     image->cards[0]={id,0,static_cast<int>(zone),0,1,0,no_target,no_target};
+    // A printed 0/0 with intrinsic counters cannot be imported as a bare
+    // battlefield object. Seed the unconditional entry counters in the
+    // synthetic menu fixture; real entry is exercised by the behavior probes.
+    if (zone==Zone::battlefield) {
+        for (const auto& entry:cards::definition(id).entry_rules)
+            if (!entry.condition) image->cards[0].plus_counters+=entry.plus_counters;
+    }
     image->cards[1]={static_cast<int>(CardKind::sworn_guardian),0,static_cast<int>(Zone::battlefield),0,1,0,no_target,no_target};
     image->cards[2]={static_cast<int>(CardKind::sworn_guardian),1,static_cast<int>(Zone::battlefield),0,1,0,no_target,no_target};
     for(int i=3;i<7;++i)image->cards[i]={static_cast<int>(CardKind::mountain),i==6?1:0,static_cast<int>(Zone::library),0,1,0,no_target,(i==5||i==6)?no_target:i+1};
     image->library_top[0]=3;image->library_top[1]=6;
     std::unique_ptr<PriorityPosition,decltype(&cards_priority_destroy)> p(cards_priority_create(image.get()),cards_priority_destroy);
+    if (!p) std::cerr<<"Unable to import definition "<<id<<" zone "<<static_cast<int>(zone)<<"\n";
     require(bool(p),"create position");
     std::vector<PriorityAction> acts(cards_priority_actions(p.get(),nullptr,0));
     require(!acts.empty(),"empty menu");

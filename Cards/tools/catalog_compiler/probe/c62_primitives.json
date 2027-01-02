@@ -1,0 +1,5 @@
+{"schema_version":9,"cards":[
+{"id":"c62_probe_search_lands","name":"C62 Search Lands","kind":"SORCERY","mana":"{0}","program":{"commands":[{"op":"SEARCH_LIBRARY","filter":{"kind":"LAND","supertypes":["BASIC"]},"minimum_count":0,"maximum_count":2,"destination":"BATTLEFIELD","tapped":true},{"op":"SHUFFLE_LIBRARY"}]}},
+{"id":"c62_probe_search_creature","name":"C62 Search Creature","kind":"CREATURE","mana":"{0}","power":1,"toughness":2,"triggers":[{"event":"SELF_ENTERS","program":{"commands":[{"op":"SEARCH_LIBRARY","filter":{"kind":"CREATURE","maximum_mana_value":2},"destination":"HAND","reveal":true,"optional":true},{"op":"SHUFFLE_LIBRARY","condition":{"search_performed":true}}]}}]},
+{"id":"c62_probe_search_activation","name":"C62 Search Relic","kind":"ARTIFACT","mana":"{0}","activations":[{"cost":{"tap":true,"sacrifice_self":true},"program":{"commands":[{"op":"SEARCH_LIBRARY","filter":{"kinds":["INSTANT","SORCERY"]},"destination":"HAND","minimum_count":1,"reveal":true,"shuffle":true}]}}]}
+]}

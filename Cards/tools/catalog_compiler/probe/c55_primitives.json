@@ -1,0 +1,8 @@
+{"schema_version":9,"batch":"C55_SYNTHETIC_PROBES_DO_NOT_INSTALL","cards":[
+{"id":"c55_probe_legend","name":"C55 Legendary Sentinel","kind":"CREATURE","mana":"{W}","power":2,"toughness":3,"supertypes":["LEGENDARY"],"keywords":["indestructible"],"triggers":[{"event":"SELF_DIES","program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}]},
+{"id":"c55_probe_other_legend","name":"C55 Other Legendary Sentinel","kind":"CREATURE","mana":"{W}","power":2,"toughness":3,"legendary":true},
+{"id":"c55_probe_legend_artifact","name":"C55 Legendary Relic","kind":"ARTIFACT","mana":"{1}","legendary":true},
+{"id":"c55_probe_phase","name":"C55 Phase Observer","kind":"CREATURE","mana":"{W}","power":2,"toughness":3,"triggers":[{"event":"END_STEP","filter":{"active_player":"ANY"},"program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}},{"event":"END_STEP","filter":{"active_player":"OPPOSING"},"program":{"commands":[{"op":"GAIN_LIFE","amount":1}]}}]},
+{"id":"c55_probe_ephemeral","name":"C55 Ephemeral Sentinel","kind":"CREATURE","mana":"{R}","power":2,"toughness":2,"keywords":["indestructible"],"triggers":[{"event":"END_STEP","filter":{"active_player":"ANY"},"program":{"commands":[{"op":"SACRIFICE","recipient":"SELF"}]}}]},
+{"id":"c55_probe_either","name":"C55 Dual Event Observer","kind":"CREATURE","mana":"{W}","power":2,"toughness":3,"triggers":[{"event":"SELF_ENTERS_OR_ATTACKS","program":{"commands":[{"op":"GAIN_LIFE","amount":1}]}}]}
+]}

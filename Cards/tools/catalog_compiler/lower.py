@@ -107,6 +107,8 @@ def count_selector_literal(q):
     if q.token is not None:
         if q.zone is not ZoneType.BATTLEFIELD:raise ValueError("token selector requires battlefield")
         parts.append(f".token = {1 if q.token else -1}")
+    if q.excluded_kinds:parts.append(".excluded_types = "+" | ".join(types[k] for k in q.excluded_kinds))
+    if q.attacking:parts.append(".attacking = true")
     return braces(parts)
 
 
@@ -208,10 +210,20 @@ def layer_literal(step, name, output):
 
 
 def target_literal(program, name=None, output=None):
+    literal = _target_literal(program,name,output)
+    if program.target_optional:
+        return f"[] {{ TargetSpec spec = {literal}; spec.optional = true; return spec; }}()"
+    return literal
+
+
+def _target_literal(program, name=None, output=None):
     target = program.target
     if target not in TARGETS:
         raise ValueError(f"unsupported target {target!r}")
-    if program.target_kinds or program.target_excluded_kinds:
+    extra = (program.target_exclude_source or program.target_attacking_or_blocking
+             or program.target_minimum_mana_value is not None or program.target_maximum_mana_value is not None
+             or program.target_any_subtypes or program.target_excluded_subtypes)
+    if program.target_kinds or program.target_excluded_kinds or extra:
         if target not in (Target.CREATURE,Target.ARTIFACT,Target.ENCHANTMENT,Target.BATTLEFIELD_PERMANENT,Target.GRAVEYARD_CARD,Target.SPELL) or program.target_range is not None:
             raise ValueError("type mask requires one supported card/spell target")
         kinds={CardType.CREATURE,CardType.ARTIFACT,CardType.LAND,CardType.ENCHANTMENT}
@@ -226,8 +238,29 @@ def target_literal(program, name=None, output=None):
             filter_name=f"{name}_target_filter"
             if output is not None:output.append(f"inline constexpr CreatureFilter {filter_name}{braces(creature_filter_fields(program.target_filter))};")
             pointer="&"+filter_name
+        extra_pointer = "nullptr"
+        if extra:
+            if not name:raise ValueError("card target filter requires a named program")
+            if program.target_attacking_or_blocking and target is not Target.CREATURE:
+                raise ValueError("combat restriction requires creature target")
+            extra_name=name+"_card_target_filter"
+            terms=[]
+            for key in ("exclude_source","attacking_or_blocking"):
+                if getattr(program,"target_"+key):terms.append(f".{key} = true")
+            for key in ("minimum_mana_value","maximum_mana_value"):
+                value=getattr(program,"target_"+key)
+                if value is not None:terms.append(f".{key} = {value}")
+            for key in ("any_subtypes","excluded_subtypes"):
+                values=getattr(program,"target_"+key)
+                if values:
+                    symbol=extra_name+"_"+key
+                    if output is not None:output.append(f"inline constexpr Subtype {symbol}[]{braces('Subtype::'+subtype_identifier(v) for v in values)};")
+                    terms.append(f".{key} = {symbol}")
+            if output is not None:output.append(f"inline constexpr CardTargetFilter {extra_name}{braces(terms)};")
+            extra_pointer="&"+extra_name
         def mask(kinds):return " | ".join("event_"+k.name.lower() for k in kinds) or "0"
-        return f"TargetSpec{{{native}, Relation::{program.target_relation.name.lower()}, -1, {str(program.blocking_or_blocked).lower()}, Zone::{zone}, {pointer}, {mask(program.target_kinds)}, {mask(program.target_excluded_kinds)}}}"
+        suffix="" if not extra else ", "+extra_pointer
+        return f"TargetSpec{{{native}, Relation::{program.target_relation.name.lower()}, -1, {str(program.blocking_or_blocked).lower()}, Zone::{zone}, {pointer}, {mask(program.target_kinds)}, {mask(program.target_excluded_kinds)}{suffix}}}"
     if target is Target.GRAVEYARD_CARD and program.target_relation is not RecipientController.ANY:
         return f"TargetSpec{{Target::card, Relation::{program.target_relation.name.lower()}, -1, false, Zone::graveyard}}"
     if program.blocking_or_blocked:
@@ -282,7 +315,7 @@ def group_literal(group):
         fields.append(".members = " + braces(filters))
     if group.unless_controls is not None:
         fields.append(f".unless_controls = Subtype::{subtype_identifier(group.unless_controls)}")
-    for flag in ("exclude_source","same_definition","skip_next_untap","declared_attackers_only"):
+    for flag in ("exclude_source","same_definition","skip_next_untap","declared_attackers_only","attacking"):
         if getattr(group,flag):
             fields.append(f".{flag} = true")
     return braces(fields)
@@ -352,12 +385,14 @@ def mana_ability_literal(production):
             or type(production.power_threshold) is not int or not 0 <= production.power_threshold <= 255
             or type(production.enhanced_amount) is not int or not 0 <= production.enhanced_amount <= 8
             or bool(production.power_threshold) != bool(production.enhanced_amount)
-            or (production.enhanced_amount and production.enhanced_amount <= production.amount)):
+            or (production.enhanced_amount and production.enhanced_amount <= production.amount)
+            or type(production.sacrifice_self) is not bool
+            or production.sacrifice_self and (production.power_threshold or production.enhanced_amount)):
         raise ValueError("invalid bounded mana production")
     fields = [f"Color::{production.color.name.lower()}", production.amount]
     if production.power_threshold:
         fields.extend((production.power_threshold, production.enhanced_amount))
-    return "{.tap = true, .mana = " + braces(fields) + "}"
+    return "{.tap = true, .mana = " + braces(fields) + (", .sacrifice_kind = SacrificeKind::self" if production.sacrifice_self else "") + "}"
 
 
 def token_literal(token):
@@ -367,6 +402,20 @@ def token_literal(token):
             and token.definition.token and token.definition.id==token.id):
         return f"CardKind::{token.id}"
     raise ValueError(f"unresolved token reference: {getattr(token,'id',token)}")
+
+
+def scalar_literal(expr,name,output,*,allow_target):
+    if not expr:return "nullptr"
+    parts=[".kind = ScalarKind::"+expr.kind]
+    if expr.count:parts.append(".count = "+count_selector_literal(expr.count))
+    if expr.multiplier!=1:parts.append(f".multiplier = {expr.multiplier}")
+    if expr.condition:
+        condition=predicate_literal(expr.condition,name+"_condition",output,allow_target=allow_target)
+        parts.extend([f".condition = {condition}",f".when_true = {expr.when_true}",f".when_false = {expr.when_false}"])
+    if expr.minimum_zero:parts.append(".minimum_zero = true")
+    if expr.kind=="result":parts.append(f".slot = {expr.slot}")
+    output.append(f"inline constexpr ScalarExpr {name}"+braces(parts)+";")
+    return "&"+name
 
 
 def command_literal(step, target):
@@ -427,7 +476,7 @@ def command_literal(step, target):
         raise ValueError("duration and toughness require a stat instruction")
     if not -32768 <= step.amount <= 32767 or not -128 <= step.toughness <= 127:
         raise ValueError(f"instruction amount outside native limits: {step!r}")
-    if step.token is not None and step.op not in (Op.CREATE_TOKENS,Op.CREATE_TOKENS_FROM_GRAVEYARD_COUNT,Op.CREATE_ATTACKING_TOKENS):
+    if step.token is not None and step.op not in (Op.CREATE_TOKENS,Op.CREATE_TOKENS_FROM_GRAVEYARD_COUNT,Op.CREATE_ATTACKING_TOKENS,Op.COUNTER_OR_TOKEN):
         raise ValueError("token identity requires CREATE_TOKENS")
     match step.op:
         case Op.DAMAGE if target in (Target.ANY_DAMAGEABLE, Target.CREATURE, Target.PLAYER) and step.amount >= 0:
@@ -441,6 +490,8 @@ def command_literal(step, target):
             return f"{{Op::plus_counter, {step.amount}}}"
         case Op.PLUS_COUNTER if target is Target.CREATURE and 1 <= step.amount <= 127:
             return f"{{Op::plus_counter_target, {step.amount}}}"
+        case Op.RETURN_CREATURE_TO_BATTLEFIELD if target is Target.GRAVEYARD_CARD:
+            return "{.op = Op::move_target, .destination = Zone::battlefield}"
         case Op.RETURN_TO_HAND if target in (Target.CREATURE, Target.ARTIFACT, Target.ENCHANTMENT, Target.BATTLEFIELD_PERMANENT,Target.GRAVEYARD_CARD) and not step.amount:
             return "{.op = Op::move_target, .destination = Zone::hand}"
         case Op.TAP | Op.UNTAP if target in (None,Target.CREATURE,Target.ARTIFACT,Target.ENCHANTMENT,Target.BATTLEFIELD_PERMANENT) and not step.amount:
@@ -467,14 +518,16 @@ def command_literal(step, target):
             return f"{{Op::{step.op.name.lower()}, {step.amount}}}"
         case Op.COUNTER_AND_UNTAP if target is Target.CREATURE and 1<=step.amount<=127:
             return f"{{Op::counter_and_untap, {step.amount}}}"
-        case Op.RETURN_LANDS | Op.RETURN_DEAD_SOURCE | Op.RETURN_SELF | Op.TAP_ATTACHED if target is None and not step.amount:
+        case Op.RETURN_LANDS | Op.RETURN_DEAD_SOURCE | Op.RETURN_SELF | Op.RETURN_BATTLEFIELD_SOURCE | Op.SACRIFICE_SOURCE | Op.TAP_ATTACHED if target is None and not step.amount:
             return f"{{Op::{step.op.name.lower()}}}"
         case Op.DAMAGE_BY_LAND_COUNT if target is Target.PLAYER and not step.amount:
             return "{Op::damage_by_land_count}"
         case Op.FIGHT_TARGET if target is Target.CREATURE and not step.amount:
             return "{Op::fight_target}"
-        case Op.CREATURE_DEALS_DAMAGE if target is Target.CREATURE and not step.amount:
-            return "{Op::creature_deals_damage}"
+        case Op.CREATURE_DEALS_DAMAGE if target is Target.CREATURE and 0<=step.amount<=16:
+            return "{Op::creature_deals_damage}" if not step.amount else f"{{Op::creature_deals_damage, {step.amount}}}"
+        case Op.COUNTER_OR_TOKEN if target is None and 1<=step.amount<=127 and isinstance(step.token,TokenReference) and step.token.definition is not None:
+            return f"{{Op::counter_or_token, {step.amount}, {token_literal(step.token)}}}"
         case Op.CREATE_TOKENS_FROM_GRAVEYARD_COUNT | Op.CREATE_ATTACKING_TOKENS if target is None and 1<=step.amount<=8 and step.token is not None:
             return f"{{Op::{step.op.name.lower()}, {step.amount}, {token_literal(step.token)}}}"
         case Op.DESTROY_ALL_CREATURES if target is None:
@@ -484,11 +537,11 @@ def command_literal(step, target):
 
 
 NATIVE_ROLE_OPS = {
-    "spell": {Op.MILL,Op.LOSE_LIFE,Op.FORCE_DISCARD,Op.BOTH_LOSE_LIFE,Op.COUNTER_AND_UNTAP,Op.CREATE_TOKENS_FROM_GRAVEYARD_COUNT,
-              Op.TAP_GROUP,Op.UNTAP_GROUP,Op.COUNTER_GROUP,Op.DAMAGE_GROUP,Op.TAP,Op.UNTAP,Op.MODIFY_TARGET_BY_GRAVEYARD_COUNT,Op.CREATURE_DEALS_DAMAGE,Op.SURVEIL,Op.DISCARD,Op.SHUFFLE_LIBRARY},
-    "trigger": {Op.MILL,Op.LOSE_LIFE,Op.RETURN_LANDS,Op.RETURN_DEAD_SOURCE,Op.DAMAGE_BY_LAND_COUNT,Op.FIGHT_TARGET,
-                Op.COUNTER_GROUP,Op.MODIFY_SELF_BY_LAND_COUNT,Op.CREATE_ATTACKING_TOKENS,Op.DAMAGE_EVENT_SUBJECT,Op.MODIFY_EVENT_CREATURE,Op.DAMAGE_GROUP,Op.FORCE_SACRIFICE,Op.TAP_ATTACHED,Op.TAP,Op.UNTAP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.SURVEIL,Op.SHUFFLE_LIBRARY},
-    "activation": {Op.MILL,Op.LOSE_LIFE,Op.DRAIN_LIFE,Op.RETURN_SELF,Op.TAP,Op.UNTAP,Op.COUNTER_GROUP,Op.TAP_GROUP,Op.UNTAP_GROUP},
+    "spell": {Op.RETURN_CREATURE_TO_BATTLEFIELD,Op.MILL,Op.LOSE_LIFE,Op.FORCE_DISCARD,Op.BOTH_LOSE_LIFE,Op.COUNTER_AND_UNTAP,Op.CREATE_TOKENS_FROM_GRAVEYARD_COUNT,
+              Op.TAP_GROUP,Op.UNTAP_GROUP,Op.COUNTER_GROUP,Op.DAMAGE_GROUP,Op.TAP,Op.UNTAP,Op.MODIFY_TARGET_BY_GRAVEYARD_COUNT,Op.CREATURE_DEALS_DAMAGE,Op.SURVEIL,Op.DISCARD,Op.SHUFFLE_LIBRARY,Op.STORE_SCALAR,Op.SEARCH_LIBRARY},
+    "trigger": {Op.RETURN_CREATURE_TO_BATTLEFIELD,Op.MILL,Op.LOSE_LIFE,Op.RETURN_LANDS,Op.RETURN_DEAD_SOURCE,Op.DAMAGE_BY_LAND_COUNT,Op.FIGHT_TARGET,
+                Op.COUNTER_GROUP,Op.MODIFY_SELF_BY_LAND_COUNT,Op.CREATE_ATTACKING_TOKENS,Op.DAMAGE_EVENT_SUBJECT,Op.MODIFY_EVENT_CREATURE,Op.DAMAGE_GROUP,Op.FORCE_SACRIFICE,Op.TAP_ATTACHED,Op.TAP,Op.UNTAP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.SURVEIL,Op.SHUFFLE_LIBRARY,Op.DISCARD,Op.RETURN_BATTLEFIELD_SOURCE,Op.SACRIFICE_SOURCE,Op.STORE_SCALAR,Op.SEARCH_LIBRARY,Op.COUNTER_OR_TOKEN},
+    "activation": {Op.MILL,Op.LOSE_LIFE,Op.DRAIN_LIFE,Op.RETURN_SELF,Op.RETURN_BATTLEFIELD_SOURCE,Op.SACRIFICE_SOURCE,Op.TAP,Op.UNTAP,Op.COUNTER_GROUP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.SURVEIL,Op.DISCARD,Op.STORE_SCALAR,Op.SEARCH_LIBRARY},
     "mode": {Op.MILL,Op.LOSE_LIFE},
 }
 NATIVE_EXTENSION_OPS=set().union(*NATIVE_ROLE_OPS.values())
@@ -496,11 +549,28 @@ NATIVE_EXTENSION_OPS=set().union(*NATIVE_ROLE_OPS.values())
 def program_literals(program, output, name, *, reads_source_facts=False, role="spell"):
     if program is None or not program.commands:
         raise ValueError("missing spell or ability program")
+    from .ir import validate_scalar_frame
+    validate_scalar_frame(program.commands,program.target,role)
+    if any(c.op is Op.SEARCH_LIBRARY for c in program.commands):
+        if (role=="mode" or program.target is not None or len(program.commands)!=1 or program.commands[0].search is None
+                or program.second_target or program.target_range is not None):
+            raise ValueError("library search requires standalone untargeted fixed selection")
+    if any(c.op is Op.STORE_SCALAR for c in program.commands) and (program.target_optional or program.second_target or program.target_range is not None or program.target_maximum_is_x):
+        raise ValueError("stored scalars require a fixed ordinary binding")
+    if program.target_optional:
+        from .program_projection import consumes_target
+        bound={Op.DAMAGE,Op.DESTROY,Op.EXILE,Op.RETURN_TO_HAND,Op.RETURN_CREATURE_TO_BATTLEFIELD,Op.PLUS_COUNTER,Op.ADJUST_STATS,Op.TAP,Op.UNTAP,Op.DRAW,Op.GAIN_LIFE,Op.MILL,Op.LOSE_LIFE}
+        independent={Op.DRAW,Op.GAIN_LIFE,Op.MILL,Op.LOSE_LIFE,Op.DAMAGE,Op.CREATE_TOKENS}
+        if (role not in ("spell","trigger","activation") or program.target is None or program.second_target or program.target_range is not None
+                or not any(consumes_target(c,program.target) for c in program.commands)
+                or any(c.condition or c.adds_x or c.source_amount or c.op not in (bound if consumes_target(c,program.target) else independent) for c in program.commands)):
+            raise ValueError("optional target requires ordinary synchronous single binding")
+
     if program.target is None and role=="spell" and any(c.op in (Op.TAP,Op.UNTAP) for c in program.commands):
         raise ValueError("self tap/untap requires a permanent ability")
     if program.target is not None and not any(
             player_recipient(c,program.target) is PlayerRecipient.BOUND_PLAYER
-            if is_player_command(c) else bool(c.group and c.group.bound_player) if c.op in (Op.COUNTER_GROUP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.DAMAGE_GROUP) else c.op not in (Op.SCRY,Op.SURVEIL,Op.DISCARD,Op.SHUFFLE_LIBRARY,Op.CREATE_TOKENS)
+            if is_player_command(c) else bool(c.group and c.group.bound_player) if c.op in (Op.COUNTER_GROUP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.DAMAGE_GROUP) else c.op not in (Op.SCRY,Op.SURVEIL,Op.DISCARD,Op.SHUFFLE_LIBRARY,Op.CREATE_TOKENS,Op.STORE_SCALAR)
             for c in program.commands):
         raise ValueError("target is not consumed by any operation")
     if any(c.op in NATIVE_EXTENSION_OPS and c.op not in NATIVE_ROLE_OPS[role] for c in program.commands):
@@ -511,6 +581,10 @@ def program_literals(program, output, name, *, reads_source_facts=False, role="s
         raise ValueError("force discard requires spell program continuation")
     if any(c.op is Op.RETURN_TO_HAND for c in program.commands) and len(program.commands) != 1 and not (role=="trigger" and program.target is not None):
         raise ValueError("return to hand requires a standalone instruction")
+    if any(c.op is Op.RETURN_CREATURE_TO_BATTLEFIELD for c in program.commands):
+        if (program.target is not Target.GRAVEYARD_CARD or program.target_relation is not RecipientController.OWN
+                or program.target_kinds!=(CardType.CREATURE,) or len(program.commands)!=1):
+            raise ValueError("creature return requires one creature card in your graveyard")
     target_literal(program, name, output)
     try:
         result = []
@@ -520,7 +594,28 @@ def program_literals(program, output, name, *, reads_source_facts=False, role="s
                 raise ValueError("reading a source amount requires an untargeted death trigger and no constant amount")
             if command.grant_keywords and command.op not in (Op.ADJUST_STATS, Op.MODIFY_GROUP,Op.MODIFY_EVENT_CREATURE):
                 raise ValueError("keyword grant requires a stat modifier")
-            if command.op is Op.APPLY_LAYERS:
+            if command.op is Op.SEARCH_LIBRARY:
+                q=command.search
+                types=" | ".join("event_"+k.name.lower() for k in q.kinds) or "0"
+                subtypes="{}"
+                if q.subtypes:
+                    sn=key+"_search_subtypes"
+                    output.append(f"inline constexpr Subtype {sn}[]"+braces("Subtype::"+subtype_identifier(v) for v in q.subtypes)+";")
+                    subtypes=sn
+                search_name=key+"_search"
+                output.append(f"inline constexpr LibrarySearch {search_name}"+braces([
+                    f".any_types = {types}",f".subtypes = {subtypes}",f".basic = {str(q.basic).lower()}",
+                    f".basic_or_subtype = {str(q.basic_or_subtype).lower()}",
+                    f".minimum_mana_value = {q.minimum_mana_value}",f".maximum_mana_value = {q.maximum_mana_value}",
+                    f".minimum = {q.minimum}",f".maximum = {q.maximum}",f".destination = Zone::{q.destination.lower()}",
+                    f".reveal = {str(q.reveal).lower()}",f".tapped = {str(q.tapped).lower()}",f".optional = {str(q.optional).lower()}"]+
+                    ([f".look_count = {q.look_count}",f".remaining_destination = Zone::{q.remaining_destination.lower()}",
+                      f".remaining_bottom_random = {str(q.remaining_bottom_random).lower()}",f".types_or_subtypes = {str(q.types_or_subtypes).lower()}"] if q.look_count else []))+";")
+                literal=f"{{.op = Op::search_library, .search = &{search_name}}}"
+            elif command.op is Op.STORE_SCALAR:
+                pointer=scalar_literal(command.amount_expr,key+"_store",output,allow_target=False)
+                literal=f"{{.op = Op::store_scalar, .amount_expr = {pointer}, .result_slot = {command.result_slot}}}"
+            elif command.op is Op.APPLY_LAYERS:
                 valid_target = (program.target is None if command.type_selector
                                 else program.target in (Target.CREATURE, Target.BATTLEFIELD_PERMANENT))
                 if not valid_target or command.amount or command.toughness or command.adds_x:
@@ -529,7 +624,17 @@ def program_literals(program, output, name, *, reads_source_facts=False, role="s
             else:
                 if command.layers or command.type_selector:
                     raise ValueError("layer changes require a layer instruction")
-                literal = command_literal(command, program.target)
+                # Validate ordinary operation using a positive placeholder, then
+                # bind the immutable expression; the actual value is evaluated at resolution.
+                literal = command_literal(replace(command,amount=1 if command.amount_expr else command.amount,
+                    toughness=1 if command.toughness_expr else command.toughness), program.target)
+                assignments=[]
+                for field,native_field in (("amount","amount"),("toughness","toughness_delta")):
+                    expr=getattr(command,field+"_expr")
+                    if expr:
+                        pointer=scalar_literal(expr,key+"_"+field,output,allow_target=program.target is not None)
+                        assignments.append(f"step.{native_field} = 0; step.{field}_expr = {pointer};")
+                if assignments:literal=f"[] {{ Command step{literal}; {' '.join(assignments)} return step; }}()"
             if command.condition:
                 condition = predicate_literal(command.condition, f"{key}_condition", output,
                                               allow_target=program.target is not None)
@@ -555,14 +660,19 @@ def needs_choice_template(rule):
 
 
 def trigger_filter_literal(f, event):
-    if not isinstance(f,TriggerFilter) or event not in (Event.SPELL_CAST,Event.LAND_ENTERS,Event.OTHER_CREATURE_ENTERS,Event.CARD_DRAWN):
+    if event in (Event.UPKEEP,Event.END_STEP,Event.BEGIN_COMBAT):
+        if not isinstance(f,TriggerFilter) or f != TriggerFilter(controller=f.controller) or not isinstance(f.controller,RecipientController):
+            raise ValueError("phase event filter supports the active player's relation only")
+        return "{}" if f.controller is RecipientController.OWN else braces([f".controller = Relation::{f.controller.name.lower()}"])
+    if not isinstance(f,TriggerFilter) or event not in (Event.SPELL_CAST,Event.LAND_ENTERS,Event.OTHER_CREATURE_ENTERS,Event.CARD_DRAWN,Event.SELF_TARGETED):
         raise ValueError("object filter requires a captured cast or entry event")
     if not isinstance(f.controller,RecipientController) or not isinstance(f.active_player,RecipientController):
         raise ValueError("invalid event actor filter")
     parts=[]
     if f.controller is not RecipientController.OWN:parts.append(f".controller = Relation::{f.controller.name.lower()}")
     if f.active_player is not RecipientController.ANY:parts.append(f".active_player = Relation::{f.active_player.name.lower()}")
-    if event is Event.CARD_DRAWN:
+    if event in (Event.CARD_DRAWN,Event.SELF_TARGETED):
+        if event is Event.SELF_TARGETED and f.occurrence:raise ValueError("targeting occurrence requires ability frequency")
         if f.kinds or f.excluded_kinds or f.subtype or f.excluded_subtype or f.minimum_power!=-1 or f.nontoken or not 0<=f.occurrence<=1022:
             raise ValueError("invalid draw event filter")
         if f.occurrence:parts.append(f".occurrence = {f.occurrence}")
@@ -595,6 +705,9 @@ def compile_card(rule):
 
 
 def _compile_card(rule):
+    if rule.token and any(c.op is Op.SEARCH_LIBRARY for ability in (*rule.triggers,*rule.activations)
+                          for c in ability.program.commands):
+        raise ValueError("library search requires a persistent source identity")
     if not re.fullmatch(r"[a-z][a-z0-9_]*", rule.id):
         raise ValueError("native ID must be a lower-case C++ identifier")
     if not rule.cast_zones or any(zone not in CAST_ZONES for zone in rule.cast_zones):
@@ -613,6 +726,10 @@ def _compile_card(rule):
         if rule.token or rule.kind not in (CardType.CREATURE,CardType.ENCHANTMENT,CardType.ARTIFACT):
             raise ValueError("flash requires a nontoken permanent")
         fields["instant"] = "true"
+    if rule.legendary:
+        if rule.token or rule.kind not in (CardType.LAND,CardType.CREATURE,CardType.ARTIFACT,CardType.ENCHANTMENT):
+            raise ValueError("legendary requires a nontoken permanent")
+        fields["legendary"]="true"
     if rule.enters_tapped:
         if rule.kind not in (CardType.LAND, CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT):
             raise ValueError("entry replacement requires a permanent")
@@ -685,7 +802,7 @@ def _compile_card(rule):
         if (rule.mana is not None or rule.printed_colors or any(s.name != "GATE" for s in rule.subtypes) or rule.keywords or rule.artifact
                 or rule.power or rule.toughness or rule.program or rule.modes or rule.kicker or rule.choice
                 or rule.activations or rule.continuous or not rule.mana_abilities or rule.cast_zones != (ZoneType.HAND,)
-                or any(p.amount != 1 or p.power_threshold or p.enhanced_amount for p in rule.mana_abilities)):
+                or any(p.amount != 1 or p.power_threshold or p.enhanced_amount or p.sacrifice_self for p in rule.mana_abilities)):
             raise ValueError("only explicit unconditional single-mana lands (optionally Gate) are supported")
         if len(rule.triggers) > 4 or any(t.event is not Event.SELF_ENTERS or t.program.target is not None
                 or any(c.op not in (Op.DRAW, Op.GAIN_LIFE, Op.SCRY) for c in t.program.commands) for t in rule.triggers):
@@ -696,7 +813,7 @@ def _compile_card(rule):
             raise ValueError("unsupported creature cast instructions or stats")
         fields.update(effect="Effect::creature", power=rule.power, toughness=rule.toughness)
     elif rule.kind in (CardType.ARTIFACT, CardType.ENCHANTMENT):
-        if (rule.program or rule.modes or rule.kicker or rule.power or rule.toughness or rule.subtypes
+        if (rule.program or rule.modes or rule.kicker or rule.power or rule.toughness or (rule.subtypes and not (rule.token and rule.kind is CardType.ARTIFACT))
                 or rule.artifact or face.per_x or face.life
                 or any(keyword != "can't be countered" for keyword in rule.keywords)):
             raise ValueError("unsupported standalone artifact/enchantment properties")
@@ -773,12 +890,13 @@ def _compile_card(rule):
             if program and tuple(c.op for c in program.commands) == (Op.COUNTER,):
                 if program.target is not Target.SPELL or program.slot != "target" or program.commands[0].condition:
                     raise ValueError("counter requires one spell target")
+                target_literal(program, rule.id, output)
                 fields["effect"] = "Effect::counter"
             else:
                 commands = program_literals(program, output, rule.id)
                 if any(c.op is Op.ADJUST_STATS and program.target is None for c in program.commands):
                     raise ValueError("self adjustment requires an activated ability")
-                if len(commands) == 1 and program.commands[0].op not in (Op.SCRY,Op.SURVEIL,Op.DISCARD):
+                if len(commands) == 1 and program.commands[0].op not in (Op.SCRY,Op.SURVEIL,Op.DISCARD,Op.SEARCH_LIBRARY):
                     fields.update(effect="Effect::command", immediate=commands[0])
                 else:
                     if rule.kicker or face.life or face.per_x or any(c.adds_x for c in program.commands):
@@ -793,8 +911,17 @@ def _compile_card(rule):
         raise ValueError(f"unsupported card type {rule.kind!r}")
 
     if rule.token:
-        if rule.kind is not CardType.CREATURE or rule.mana!="{0}" or not rule.printed_colors or rule.cast_zones!=(ZoneType.HAND,):
-            raise ValueError("token requires zero-cost creature and no cast permission")
+        if rule.kind not in (CardType.CREATURE,CardType.ARTIFACT) or rule.mana!="{0}" or (rule.kind is CardType.CREATURE and not rule.printed_colors) or rule.cast_zones!=(ZoneType.HAND,):
+            raise ValueError("token requires zero-cost creature or artifact and no cast permission")
+        # Token allocation changes the indexed definition and retains source
+        # identity on the stack. For now restrict the token's own ability to
+        # fixed synchronous player operations, without new layout features.
+        if rule.kind is CardType.ARTIFACT and any(
+                a.program.target is not None or a.payment_options or a.active_zones!=(ZoneType.BATTLEFIELD,)
+                or any(c.op not in (Op.DRAW,Op.GAIN_LIFE,Op.MILL,Op.LOSE_LIFE)
+                       or c.amount_expr or c.condition for c in a.program.commands)
+                for a in rule.activations):
+            raise ValueError("artifact token activation requires a fixed synchronous player program")
         fields["token"]="true"
     if rule.choice and not rule.modes:
         raise ValueError("composite choice requires modes")
@@ -802,6 +929,8 @@ def _compile_card(rule):
         if (rule.kind not in (CardType.LAND, CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT)
                 or rule.activations or not 1 <= len(rule.mana_abilities) <= 5):
             raise ValueError("mana abilities require a permanent and cannot mix with ordinary activations")
+        if any(p.sacrifice_self for p in rule.mana_abilities) and rule.kind is CardType.LAND:
+            raise ValueError("consumable mana land is not yet a supported land definition")
         rows = [mana_ability_literal(production) for production in rule.mana_abilities]
         if len({production.color for production in rule.mana_abilities}) != len(rows):
             raise ValueError("duplicate mana output color")
@@ -820,10 +949,11 @@ def _compile_card(rule):
             elif activation.exile_self or any(c.op is Op.RETURN_SELF for c in program.commands):
                 raise ValueError("RETURN_SELF requires graveyard activation")
             commands = program_literals(program, output, f'{rule.id}_activation_{index}',role='activation')
-            if any(c.op is Op.SCRY for c in program.commands):
-                raise ValueError(f"activation {program.key!r} requires immediate instructions")
+            choices={Op.SCRY,Op.SURVEIL,Op.DISCARD}
+            if any(c.op in choices for c in program.commands) and (program.target is not None or any(c.op in choices for c in program.commands[:-1])):
+                raise ValueError("ability choices must be untargeted and terminal")
             if len(commands)>1:
-                safe={Op.DRAW,Op.GAIN_LIFE,Op.MILL,Op.LOSE_LIFE,Op.DAMAGE,Op.PLUS_COUNTER,Op.TAP,Op.UNTAP,Op.ADJUST_STATS,Op.CREATE_TOKENS,Op.COUNTER_GROUP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.DRAIN_LIFE}
+                safe={Op.DRAW,Op.GAIN_LIFE,Op.MILL,Op.LOSE_LIFE,Op.DAMAGE,Op.PLUS_COUNTER,Op.TAP,Op.UNTAP,Op.ADJUST_STATS,Op.CREATE_TOKENS,Op.COUNTER_GROUP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.DRAIN_LIFE,Op.SCRY,Op.SURVEIL,Op.DISCARD,Op.RETURN_BATTLEFIELD_SOURCE,Op.SACRIFICE_SOURCE,Op.STORE_SCALAR}
                 if any(c.op not in safe or c.adds_x for c in program.commands):raise ValueError("unsupported activation continuation")
             options = mana_forms(activation.mana, color)
             if activation.life_cost:
@@ -871,32 +1001,41 @@ def _compile_card(rule):
         for index, trigger in enumerate(rule.triggers):
             program = trigger.program
             allowed = (Op.DRAW, Op.GAIN_LIFE, Op.MILL, Op.LOSE_LIFE, Op.COUNTER_GROUP,Op.MODIFY_SELF_BY_LAND_COUNT,Op.CREATE_ATTACKING_TOKENS,Op.DAMAGE_EVENT_SUBJECT,Op.MODIFY_EVENT_CREATURE,Op.DAMAGE_GROUP,Op.FORCE_SACRIFICE,Op.TAP_ATTACHED,Op.DESTROY_GROUP,Op.TAP,Op.UNTAP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.SHUFFLE_LIBRARY)
-            if len(program.commands)==1:allowed+=(Op.SCRY,Op.SURVEIL)
-            elif any(c.op is Op.FORCE_SACRIFICE for c in program.commands):
+            if program.target is None:allowed+=(Op.SCRY,Op.SURVEIL,Op.DISCARD,Op.RETURN_BATTLEFIELD_SOURCE,Op.SACRIFICE_SOURCE,Op.STORE_SCALAR,Op.SEARCH_LIBRARY,Op.COUNTER_OR_TOKEN)
+            if any(c.op is Op.COUNTER_OR_TOKEN for c in program.commands):
+                if (rule.kind is not CardType.CREATURE or trigger.optional or trigger.binding.name!="NONE" or program.target is not None
+                    or program.commands[-1].op is not Op.COUNTER_OR_TOKEN
+                    or any(c.op not in (Op.DRAW,Op.GAIN_LIFE,Op.LOSE_LIFE,Op.MILL) for c in program.commands[:-1])
+                    or (trigger.event is Event.OTHER_CREATURE_ENTERS and not (trigger.once_per_turn or trigger.filter and trigger.filter.nontoken))):
+                    raise ValueError("counter-or-token requires a mandatory terminal untargeted creature trigger")
+            choices={Op.SCRY,Op.SURVEIL,Op.DISCARD}
+            if any(c.op in choices for c in program.commands) and (program.target is not None or any(c.op in choices for c in program.commands[:-1])):
+                raise ValueError("ability choices must be untargeted and terminal")
+            if len(program.commands)>1 and any(c.op is Op.FORCE_SACRIFICE for c in program.commands):
                 raise ValueError("sacrifice decision requires a standalone instruction")
             if all(c.op is not Op.DAMAGE or c.player is not None for c in program.commands):
                 allowed+=(Op.DAMAGE,)
             if any(c.op is Op.CREATE_ATTACKING_TOKENS for c in program.commands) and trigger.event not in (Event.ATTACKS,Event.OWN_CREATURE_ATTACKS):
                 raise ValueError("attacking tokens require an attack event")
             if trigger.event is Event.SELF_DIES:allowed+=(Op.RETURN_DEAD_SOURCE,Op.RETURN_LANDS)
-            if trigger.event is not Event.OTHER_CREATURE_ENTERS or (trigger.filter and trigger.filter.nontoken):
+            if trigger.event is not Event.OTHER_CREATURE_ENTERS or (trigger.once_per_turn or trigger.filter and trigger.filter.nontoken):
                 allowed += (Op.CREATE_TOKENS,)
             if trigger.event is not Event.SELF_DIES:
                 allowed += (Op.ADJUST_STATS, Op.PLUS_COUNTER, Op.MODIFY_GROUP)
-            if trigger.event is Event.LIFE_GAINED:
+            if trigger.event in (Event.LIFE_GAINED,Event.LIFE_CHANGED):
                 allowed = tuple(op for op in allowed if op is not Op.GAIN_LIFE)
             if program.target is not None:
                 # Targeted mandatory triggers use the existing native target decision.
-                allowed = (Op.DAMAGE, Op.ADJUST_STATS, Op.DESTROY, Op.EXILE, Op.PLUS_COUNTER, Op.RETURN_TO_HAND,Op.TAP,Op.UNTAP)
+                allowed = (Op.DAMAGE, Op.ADJUST_STATS, Op.DESTROY, Op.EXILE, Op.PLUS_COUNTER, Op.RETURN_TO_HAND,Op.RETURN_CREATURE_TO_BATTLEFIELD,Op.TAP,Op.UNTAP,Op.STORE_SCALAR)
                 if trigger.event is Event.SELF_ENTERS: allowed += (Op.DAMAGE_BY_LAND_COUNT,Op.FIGHT_TARGET)
                 if program.target is Target.PLAYER or len(program.commands)>1: allowed += tuple(PLAYER_OPS)
                 if len(program.commands)>1:
                     from .program_projection import consumes_target
                     bound=[c for c in program.commands if consumes_target(c,program.target)]
-                    if len(bound)!=1 or any(c.op not in (*PLAYER_OPS,Op.DAMAGE,Op.CREATE_TOKENS) for c in program.commands if not consumes_target(c,program.target)) or any(c.op in (Op.FIGHT_TARGET,Op.DAMAGE_BY_LAND_COUNT) for c in program.commands):
+                    if len(bound)!=1 or any(c.op not in (*PLAYER_OPS,Op.DAMAGE,Op.CREATE_TOKENS,Op.STORE_SCALAR) for c in program.commands if not consumes_target(c,program.target)) or any(c.op in (Op.FIGHT_TARGET,Op.DAMAGE_BY_LAND_COUNT) for c in program.commands):
                         raise ValueError("targeted sequence requires one ordinary bound operation")
-                    if trigger.event is not Event.OTHER_CREATURE_ENTERS or (trigger.filter and trigger.filter.nontoken):allowed+=(Op.CREATE_TOKENS,)
-                if trigger.event is Event.LIFE_GAINED:allowed=tuple(op for op in allowed if op is not Op.GAIN_LIFE)
+                    if trigger.event is not Event.OTHER_CREATURE_ENTERS or (trigger.once_per_turn or trigger.filter and trigger.filter.nontoken):allowed+=(Op.CREATE_TOKENS,)
+                if trigger.event in (Event.LIFE_GAINED,Event.LIFE_CHANGED):allowed=tuple(op for op in allowed if op is not Op.GAIN_LIFE)
                 if program.target_range is not None:
                     raise ValueError("targeted trigger requires a single selected target")
             if any(command.op in (Op.FIGHT_TARGET,Op.DAMAGE_BY_LAND_COUNT) and command.condition for command in program.commands):
@@ -946,6 +1085,13 @@ def _compile_card(rule):
             if trigger.filter is not None:parts.append(f".filter = {trigger_filter_literal(trigger.filter,trigger.event)}")
             if trigger.condition is not None:
                 parts.append(".condition = "+predicate_literal(trigger.condition,key+"_if",output,allow_target=False,allow_source=True))
+            if trigger.once_per_turn:parts.append(".once_per_turn = true")
+            if trigger.event is Event.LIFE_CHANGED and not trigger.once_per_turn and any(c.op in (Op.LOSE_LIFE,Op.DAMAGE) for c in program.commands):
+                raise ValueError("unlimited life-change feedback requires a finite limit")
+            if trigger.event is Event.SELF_TARGETED and program.target is not None and not trigger.once_per_turn:
+                raise ValueError("targeting feedback requires a finite ability limit")
+            if trigger.event is Event.SELF_COUNTERS_ADDED and not trigger.once_per_turn and any(c.op in (Op.PLUS_COUNTER,Op.COUNTER_GROUP,Op.COUNTER_OR_TOKEN) for c in program.commands):
+                raise ValueError("unlimited counter feedback requires a finite limit")
             rows.append(braces(parts))
         output.append(f"inline constexpr Trigger {rule.id}_triggers[]{braces(rows)};")
         fields["triggers"] = f"{rule.id}_triggers"
@@ -989,6 +1135,8 @@ def _compile_card(rule):
     if rule.payment_options and (rule.kicker or rule.modes or face.per_x or rule.token or rule.kind is CardType.LAND or len(forms)>1):
         raise ValueError("unsupported explicit payment combination")
     all_forms = payment_options(rule.payment_options,face,color) if rule.payment_options else [(form,0) for form in forms]
+    if rule.program and any(c.amount_expr or c.toughness_expr for c in rule.program.commands) and (rule.kicker or any(bonus for _,bonus in all_forms)):
+        raise ValueError("payment effect bonus cannot combine with a scalar")
     if rule.kicker:
         if len(forms) != 1 or face.per_x or face.life or not rule.program or len(rule.program.commands) != 1:
             raise ValueError("kicker requires one immediate instruction and a fixed base price")
@@ -1011,7 +1159,9 @@ def _compile_card(rule):
         table = f"{rule.id}_payments"
         output.append(payments(table, all_forms, color))
         fields["payments"] = table
-    if len(forms)>1 or (rule.token and len(rule.printed_colors)>1):
+    if rule.token and not rule.printed_colors:
+        fields["printed_color_mask"] = 1 << len(COLORS)  # explicit colorless token
+    elif len(forms)>1 or (rule.token and len(rule.printed_colors)>1):
         fields["printed_color_mask"] = sum(1 << COLORS.index(c) for c in rule.printed_colors if c in COLORS)
     if rule.program and any(command.adds_x for command in rule.program.commands):
         if not face.per_x:
@@ -1024,7 +1174,7 @@ def _compile_card(rule):
         "color", "colored_cost", "generic_cost", "effect", "target", "power", "toughness", "instant",
         "keywords", "triggers", "activations", "continuous", "gain_replacement_bonus","spell_commands", "immediate", "uncounterable", "requires_attacker","token","own_flying_discount", "subtype","aura", "extra_mana","second_target","discard_cost",
         "artifact", "payments", "add_x_to_immediate", "modes", "non_aura_enchantment", "cast_zones", "additional_subtypes", "mode_combinations",
-        "minimum_targets", "maximum_targets", "target_maximum_is_x", "enters_tapped", "printed_color_mask", "cast_discounts", "entry_rules",
+        "minimum_targets", "maximum_targets", "target_maximum_is_x", "enters_tapped", "printed_color_mask", "cast_discounts", "entry_rules", "legendary",
     )
     lines = [f"    .{key} = {fields[key]}," for key in order if key in fields and fields[key] != 0]
     output.extend((f"inline constexpr Definition rule_{rule.id}{{", *lines, "};"))

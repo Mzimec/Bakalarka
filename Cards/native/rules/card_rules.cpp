@@ -54,18 +54,39 @@ constexpr bool valid_catalog() {
         for (const auto& mode : card.modes) {
             if (mode.commands.empty()) return false;
             for (const auto& command : mode.commands) {
-                if (command.op == Op::scry || command.op == Op::surveil || command.op == Op::discard_cards || command.op == Op::force_discard || command.op == Op::force_sacrifice) return false;
+                if (command.op == Op::scry || command.op == Op::surveil || command.op == Op::discard_cards || command.op == Op::force_discard || command.op == Op::force_sacrifice || command.op == Op::search_library) return false;
                 if (command.use_second_target && mode.targets.second.type == Target::none) return false;
             }
         }
         if (card.effect == Effect::program && (card.spell_commands.empty()
                 || (!card.payments.empty() && !card.fixed_payment_recipe(0)))) return false;
         if (!valid_payment_forms(card.payments, card.immediate, card.add_x_to_immediate)) return false;
+        if (card.immediate.search || card.immediate.op == Op::search_library) return false;
+        const auto valid_search = [](const Command& cmd) {
+            return (cmd.op == Op::search_library) == (cmd.search != nullptr)
+                && (!cmd.search || cmd.search->valid());
+        };
+        for (const auto& cmd : card.spell_commands)
+            if (!valid_search(cmd) || (cmd.search && (card.spell_commands.size() != 1
+                    || card.target.type != Target::none || card.effect != Effect::program))) return false;
+        for (const auto& trigger : card.triggers) {
+            if (!valid_search(trigger.command) || (trigger.command.search && (card.token
+                    || trigger.target.type != Target::none || !trigger.continuation.empty()))) return false;
+            for (const auto& cmd : trigger.continuation) if (cmd.search || cmd.op == Op::search_library) return false;
+        }
+        for (const auto& ability : card.activations) {
+            if (!valid_search(ability.command) || (ability.command.search && (card.token
+                    || ability.target.type != Target::none || !ability.continuation.empty() || ability.mana))) return false;
+            for (const auto& cmd : ability.continuation) if (cmd.search || cmd.op == Op::search_library) return false;
+        }
         for (const auto& ability : card.activations) {
             if (!ability.zones || (ability.zones & ~(battlefield_zone | castable))
                     || ((ability.tap || ability.mana || ability.requires_sacrifice())
                         && ability.zones != battlefield_zone)
-                    || (ability.mana && (!ability.payments.empty() || ability.requires_sacrifice()))
+                    || (ability.mana && (!ability.tap || ability.cost.generic || ability.cost.colored
+                        || ability.cost.multicolored() || !ability.payments.empty() || ability.target.type != Target::none
+                        || (ability.requires_sacrifice() && (ability.sacrifice_kind != SacrificeKind::self
+                            || ability.mana.power_threshold || ability.mana.enhanced_amount))))
                     || (ability.sacrifice_kind != SacrificeKind::none && ((ability.tap && ability.sacrifice_kind != SacrificeKind::self) || ability.sacrifice_subtype != Subtype::none))
                     || (ability.exile_self && ability.zones != zone_bit(Zone::graveyard))
                     || (ability.mana && (ability.sorcery || ability.exile_self || !ability.continuation.empty()))

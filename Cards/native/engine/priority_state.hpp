@@ -39,6 +39,7 @@ constexpr Word target_mask = (1 << target_bits) - 1;
 constexpr int action_shift = slot_bits + target_bits;
 constexpr int ability_shift = action_shift + 2;
 constexpr int controller_shift = ability_shift + 5;
+constexpr Word pending_deferred_bit = 1 << slot_bits; // pending rows have no packed target
 static_assert(cards_capacity == (1 << slot_bits) && cards_capacity % block_bits == 0);
 
 static_assert(std::is_trivially_copyable_v<PositionImage>);
@@ -56,7 +57,7 @@ constexpr std::size_t layer_change_words = 15;
 static_assert(sizeof(BoundLayerChange) == layer_change_words * sizeof(Word));
 static_assert(sizeof(PositionImage) == (63 + spell_binding_capacity + trigger_fact_words + layer_change_capacity * layer_change_words
                   + event_code_capacity * event_instruction_words
-                  + (40 + 2 * trigger_fact_words + block_count) * cards_capacity) * sizeof(Word)
+                  + (42 + 2 * trigger_fact_words + block_count) * cards_capacity) * sizeof(Word)
               + zone_replacement_capacity * sizeof(ZoneReplacement)
               + player_replacement_capacity * sizeof(PlayerEventReplacement) + sizeof(ReplacementFrame));
 static_assert(std::is_trivially_copyable_v<GameConfig> && sizeof(GameConfig) == (11 + cards_capacity) * sizeof(Word));
@@ -271,7 +272,7 @@ constexpr bool player_target(Word target) {
 constexpr Mask bit(Word card) { return Mask{1} << (card % block_bits); }
 constexpr int block(Word card) { return card / block_bits; }
 Word bounded_random(std::uint32_t seed, std::uint32_t& cursor, Word bound) noexcept;
-bool sample_hidden_cards(PositionImage& image, Word observer, const SampledSearchConfig& config,
+CARDS_API bool sample_hidden_cards(PositionImage& image, Word observer, const SampledSearchConfig& config,
                          std::uint32_t& cursor, std::span<const Word> observed_draws = {}) noexcept;
 void normalize_priors(std::span<float> scores) noexcept;
 bool sampled_search(const PriorityPosition& position, const SampledSearchConfig& config, SampledSearchResult& output,
@@ -388,6 +389,13 @@ constexpr Word stack_ability(Word packed) { return (packed >> ability_shift) & 3
 constexpr Word controller_override(Word packed) { return packed >> controller_shift; }
 constexpr Word override_controller(Word owner, Word override) { return override ? override - 1 : owner; }
 constexpr Word controller_code(Word owner, Word controller) { return owner == controller ? 0 : controller + 1; }
+inline const cards::LibrarySearch* library_search_spec_for_image(const PositionImage& image) noexcept {
+    if (image.decision != code(Decision::library_search) || image.resolving_card < 1
+            || image.resolving_card > image.card_count) return nullptr;
+    const auto& source = image.cards[image.resolving_card - 1];
+    const auto kind = image.resolving_facts.kind ? image.resolving_facts.kind : source.kind;
+    return cards::valid_definition(kind) ? cards::library_search_spec(cards::definition(kind), image.program_counter) : nullptr;
+}
 constexpr Word controller_of(const CardRow& card) { return card.owner ^ card.control_changed; }
 constexpr Word effective_definition(const CardRow& row) { return row.copied_kind ? row.copied_kind : row.kind; }
 constexpr bool copyable_permanent(Word kind) {
@@ -439,6 +447,7 @@ struct LayoutFeatures {
     Word extra_bindings = 0, draft_capacity = 0;
     bool event_programs = false;
     bool keyword_triggers = false;
+    bool trigger_limits = false;
 };
 
 // Field offsets stay fixed through play. Games with tokens reserve reusable slots after the deck cards.
@@ -483,11 +492,13 @@ struct Layout {
           stack_bindings(pending_facts + (features.trigger_facts ? stack_slots * trigger_fact_words : 0)),
           draft_bindings(stack_bindings + stack_slots * extra_bindings),
           event_code(draft_bindings + draft_capacity),
-          copies(event_code + (features.event_programs ? event_code_capacity * event_instruction_words : 0)),
+          triggered_this_turn(event_code + (features.event_programs ? event_code_capacity * event_instruction_words : 0)),
+          copies(triggered_this_turn + (features.trigger_limits ? capacity : 0)),
           words(copies + (features.copies ? capacity : 0)) {}
 
     constexpr bool stores_copies() const noexcept { return copies != words; }
-    constexpr bool stores_event_programs() const noexcept { return event_code != copies; }
+    constexpr bool stores_event_programs() const noexcept { return event_code != triggered_this_turn; }
+    constexpr bool stores_trigger_limits() const noexcept { return triggered_this_turn != copies; }
 
     constexpr bool stores_trigger_facts() const noexcept { return pending_facts != stack_facts; }
 
@@ -508,7 +519,7 @@ struct Layout {
     std::size_t attackers, blocked, blockers, discarded, early_damage, bottom;
     std::size_t library_tail, token_meta, token_owners, pending, pending_revisions, pending_events;
     std::size_t temporary_keywords, temporary_toughness, skip_untap, declared_attackers, damage_history;
-    std::size_t stack_facts, pending_facts, stack_bindings, draft_bindings, event_code, copies, words;
+    std::size_t stack_facts, pending_facts, stack_bindings, draft_bindings, event_code, triggered_this_turn, copies, words;
     constexpr auto bindings(Word index) const noexcept { return stack_bindings + index * extra_bindings; }
 };
 static_assert(Layout(cards_capacity, cards_capacity / 2, {true, true, true, true, true, true, true, true, true, cards_capacity}).words
@@ -703,7 +714,7 @@ struct PriorityPosition {
      * @brief Restore a journal mark by reversing changes to fields and the Zobrist key.
      */
     void undo(std::size_t mark) noexcept {
-        if (layout.stores_copies()) rollback<true, true>(mark);
+        if (layout.stores_copies() || layout.token_storage) rollback<true, true>(mark);
         else rollback<true, false>(mark);
     }
 
@@ -712,7 +723,7 @@ struct PriorityPosition {
      * Search and transactional replay use this path when both values are available.
      */
     void restore(std::size_t mark, std::uint64_t saved_key) noexcept {
-        if (layout.stores_copies()) rollback<false, true>(mark);
+        if (layout.stores_copies() || layout.token_storage) rollback<false, true>(mark);
         else rollback<false, false>(mark);
         key = saved_key;
     }
@@ -736,6 +747,8 @@ struct PriorityPosition {
             fields[field] = old_value;
             if constexpr (TrackCopies) {
                 if (field >= layout.copies) rebuild_copy_classification(static_cast<Word>(field - layout.copies));
+                else if (field >= layout.token_meta && field < layout.token_owners)
+                    rebuild_copy_classification(static_cast<Word>(layout.roster + field - layout.token_meta));
             }
         }
         changes.resize(mark);
@@ -774,7 +787,7 @@ struct PriorityPosition {
             const Word who = fields[trigger_player];
             for (Word i = 0; i < fields[pending_size]; ++i) {
                 const auto trigger = pending_trigger(i);
-                if (trigger_controller(trigger) == who && (i == 0 || trigger != pending_trigger(i - 1))) {
+                if (!trigger.deferred && trigger_controller(trigger) == who && (i == 0 || trigger != pending_trigger(i - 1))) {
                     consume(PriorityAction{code(ActionKind::order_trigger), trigger.card, i});
                 }
             }
@@ -785,7 +798,12 @@ struct PriorityPosition {
             const Word source = stack_card(index);
             const Word ability = stack_ability(fields[layout.stack + index]);
             for_each_target(trigger_rule(source, ability, stack_source_kind(index)).target, fields[trigger_player],
-                            [&](Word target) { consume(PriorityAction{code(ActionKind::target_trigger), source, target}); });
+                            [&](Word target) { consume(PriorityAction{code(ActionKind::target_trigger), source, target}); },
+                            live_target_source(source,fields[layout.stack_sources+index]));
+            return;
+        }
+        if (fields[decision] == code(Decision::library_search)) {
+            enumerate_library_search(consume);
             return;
         }
         if ((fields[decision] == code(Decision::scry) || fields[decision] == code(Decision::surveil))) {
@@ -918,8 +936,13 @@ struct PriorityPosition {
             if (action.kind != code(ActionKind::order_trigger) || action.target < 0
                     || action.target >= fields[pending_size]) return false;
             const auto trigger = pending_trigger(action.target);
-            return action.card == trigger.card && trigger_controller(trigger) == fields[trigger_player]
+            return !trigger.deferred && action.card == trigger.card && trigger_controller(trigger) == fields[trigger_player]
                 && (action.target == 0 || trigger != pending_trigger(action.target - 1));
+        }
+        if (fields[decision] == code(Decision::library_search)) {
+            bool found = false;
+            enumerate_library_search([&](PriorityAction candidate) { found |= candidate == action; });
+            return found;
         }
         if ((fields[decision] == code(Decision::scry) || fields[decision] == code(Decision::surveil))) {
             if (action.card != fields[library_top + actor()]) return false;
@@ -947,7 +970,7 @@ struct PriorityPosition {
             const Word source = stack_card(index);
             const Word ability = stack_ability(fields[layout.stack + index]);
             return action.kind == code(ActionKind::target_trigger) && action.card == source && !action.ability
-                && valid_target(trigger_rule(source, ability, stack_source_kind(index)).target, action.target, fields[trigger_player]);
+                && valid_target(trigger_rule(source, ability, stack_source_kind(index)).target, action.target, fields[trigger_player], live_target_source(source,fields[layout.stack_sources+index]));
         }
         if (fields[decision] == code(Decision::spell_target)) {
             const Word card = fields[draft_spell] - 1;
@@ -969,12 +992,12 @@ struct PriorityPosition {
             const auto& ability = def.activations[index];
             const bool capacity = ability.mana ? (fields[menu_flags] & MenuFlag::offer_mana) != 0
                                                : fields[stack_size] < layout.stack_slots;
-            return capacity && can_use_activation(action.card, actor, ability) && valid_target(ability.target, action.target, actor)
+            return capacity && can_use_activation(action.card, actor, ability) && valid_target(ability.target, action.target, actor, action.card)
                 && valid_activation_cost(action.card, ability, action.cost_card, actor)
                 && cards::accepts_payment(ability.payments, payment)
                 && (ability.mana || (cards::payment_life(ability.payments, payment) <= fields[life + actor]
                     && mana_available(actor, cards::payment_cost(ability.cost, ability.payments, payment),
-                                      ability.tap ? action.card : no_target)));
+                                      ability.tap ? action.card : no_target, action.cost_card)));
         }
         if (action.kind == code(ActionKind::tap_mana)) {
             const int color = static_cast<int>(def.color);
@@ -1008,7 +1031,7 @@ struct PriorityPosition {
     void apply_legal(PriorityAction action) {
         using namespace cards::detail;
         assert(legal(action));
-        if (has_replacements()) {
+        if (has_rule_choices()) {
             apply_with_replacements(ReplacementOrigin::action, action, {});
         } else {
             apply_action(action);
@@ -1026,7 +1049,7 @@ struct PriorityPosition {
         if (fields[decision] == code(Decision::trigger_order) || fields[decision] == code(Decision::trigger_target)) {
             return fields[trigger_player];
         }
-        if ((fields[decision] == code(Decision::scry) || fields[decision] == code(Decision::surveil)) || fields[decision] == code(Decision::optional_effect)) {
+        if ((fields[decision] == code(Decision::scry) || fields[decision] == code(Decision::surveil)) || fields[decision] == code(Decision::optional_effect) || fields[decision] == code(Decision::library_search)) {
             return resolving_controller();
         }
         if (fields[decision] == code(Decision::choose_move)) return fields[resolving_target] - first_player_target - 1;
@@ -1051,6 +1074,10 @@ private:
         }
         if (fields[decision] == code(Decision::trigger_target)) {
             apply_trigger_target(action.target);
+            return;
+        }
+        if (fields[decision] == code(Decision::library_search)) {
+            apply_library_search(action);
             return;
         }
         if ((fields[decision] == code(Decision::scry) || fields[decision] == code(Decision::surveil))) {
@@ -1109,19 +1136,24 @@ private:
             const auto& ability = definition(action.card).activations[cards::activation_index(action.ability)];
             const Word payment = cards::activation_payment(action.ability);
             pay_selected_cost(actor, cards::payment_cost(ability.cost, ability.payments, payment),
-                cards::payment_life(ability.payments, payment), ability.tap ? action.card : no_target);
+                cards::payment_life(ability.payments, payment), ability.tap ? action.card : no_target, action.cost_card);
             if (ability.tap) set_bit(layout.tapped, action.card);
             if (ability.mana) {
+                // Capture output before removing its source; the compiler allows
+                // only unconditional fixed output for a consumable source.
                 const auto slot = mana + 2 * static_cast<Word>(ability.mana.color) + actor;
-                write(slot, fields[slot] + produced_mana(actor, ability.mana));
+                const Word amount = produced_mana(actor, ability.mana);
+                if (ability.requires_sacrifice()) sacrifice_permanent(action.cost_card);
+                write(slot, fields[slot] + amount);
+                if (fields[pending_size] || ability.requires_sacrifice()) {
+                    write(cast_resume_player, actor + 1); finish_resolution(); return;
+                }
             } else {
                 push_stack(action.card, action.target, StackKind::activated, no_target, action.ability);
-                if (action.cost_card != no_target) {
-                    if (is_creature(action.cost_card)) one_creature_dies(action.cost_card);
-                    else move_card(action.cost_card, Zone::battlefield, Zone::graveyard);
-                }
+                capture_targeted(action.target, actor);
+                if (action.cost_card != no_target) sacrifice_permanent(action.cost_card);
                 if (ability.exile_self) move_card(action.card, Zone::graveyard, Zone::exile);
-                if (action.cost_card != no_target || ability.exile_self || fields[life + actor] <= 0) {
+                if (fields[pending_size] || action.cost_card != no_target || ability.exile_self || fields[life + actor] <= 0) {
                     write(cast_resume_player, actor + 1);
                     finish_resolution();
                     return;
@@ -1153,6 +1185,8 @@ private:
     };
     ReplacementReplay* replacement_replay = nullptr;
     bool has_replacements() const noexcept;
+    // Rule choices share the reversible replay boundary, but are not replacements.
+    bool has_rule_choices() const noexcept { return has_replacements() || has_legendary || fields[cards::detail::replacement_decision]; }
     bool apply_with_replacements(cards::detail::ReplacementOrigin origin, PriorityAction action, BattlefieldEntry entry);
     bool apply_zone_move_body(Word card, Zone destination, BattlefieldEntry entry);
     bool apply_control_change_body(Word card, Word controller);
@@ -1279,6 +1313,7 @@ private:
         using namespace cards::detail;
         if (source == destination) return;
         if (source != Zone::battlefield && destination != Zone::battlefield
+                && !(source == Zone::graveyard && has_graveyard_leave_observers)
                 && (!replace || !fields[zone_replacement_count] || !replaceable_zone(destination))) {
             if (source == Zone::library || destination == Zone::library) {
                 commit_zone_move({card, source, destination, entry, attached_to});
@@ -1307,16 +1342,62 @@ private:
     void apply_trigger_target(Word target);
     void resolve_targeted_trigger(Word source, Word revision, Word target, const cards::Trigger& ability, Word controller, TriggerFacts facts = {});
     void resolve_player_command(cards::Command command, Word target, Word controller, Word source = no_target, Word source_keywords = 0);
-    void resolve_command(Word source, Word revision, cards::Command command, Word subject, Word subject_revision, Word controller, TriggerFacts facts = {});
+    using ScalarFrame = std::array<Word,8>;
+    void resolve_command(Word source, Word revision, cards::Command command, Word subject, Word subject_revision, Word controller, TriggerFacts facts = {}, ScalarFrame* frame = nullptr);
     void resolve_creature_group(Word source, Word subject, const cards::Command& command, Word controller);
     void add_plus_counters(Word card, Word amount);
     void modify_creature(Word card, const cards::Command& command, Word multiplier = 1, bool check_survival = true);
     Mask matching_creatures(Word owner, int block, cards::CreatureFilter filter) const noexcept;
+    const cards::LibrarySearch* current_library_search() const noexcept {
+        using namespace cards::detail;
+        const Word source = fields[resolving_card] - 1;
+        const Word saved = fields[resolving_facts];
+        const Word kind = saved ? saved : physical_definition_id(source);
+        return cards::library_search_spec(cards::definition(kind), fields[program_counter]);
+    }
+    // A prefix choice exposes looked-at objects only; a full search exposes its eligible multiset.
+    bool library_search_visible(Word card, const cards::LibrarySearch& query) const noexcept {
+        if (!query.look_count) return true;
+        Word slot = fields[cards::detail::library_top + actor()];
+        for (Word i = 0; i < query.look_count && slot != no_target; ++i) {
+            if (slot == card) return true;
+            slot = fields[layout.library_next + slot] - 1;
+        }
+        return false;
+    }
+    template<class Consumer> void enumerate_library_search(Consumer&& consume) const {
+        using namespace cards::detail;
+        const auto* query = current_library_search();
+        assert(query);
+        std::array<bool, cards::catalog.size()+1> seen{};
+        bool any = false;
+        for (Word card = 0; card < layout.roster; ++card) {
+            if (!in_zone(card, Zone::library) || owner_of(card) != actor()
+                    || has_bit(layout.discarded, card) || !library_search_visible(card, *query)) continue;
+            const auto id = physical_definition_id(card);
+            if (seen[id] || !cards::matches_library_search(*query, id)) continue;
+            seen[id] = true;
+            any = true;
+            consume(PriorityAction{code(ActionKind::search_select), card, no_target});
+        }
+        const auto selected = query->maximum - fields[decision_remaining];
+        if (selected >= query->minimum || !any)
+            consume(PriorityAction{code(ActionKind::search_finish), no_target, no_target});
+        if (query->optional && !selected)
+            consume(PriorityAction{code(ActionKind::search_decline), no_target, no_target});
+    }
+    void begin_library_search(Word source, Word pc, Word controller, const cards::LibrarySearch& query);
+    void apply_library_search(PriorityAction action);
     bool begin_scry(Word source, Word next, Word amount, Word controller, Word target = no_target, bool surveil = false);
     bool begin_move_choice(Word source, Word player, Word amount, Word next, Word controller);
     void run_spell_program(Word card, Word next, Word target);
     void apply_scry(PriorityAction action);
     void apply_optional_effect(PriorityAction action);
+    const cards::Command* current_counter_choice() const noexcept {
+        if (fields[cards::detail::decision] != cards::detail::code(Decision::optional_effect)) return nullptr;
+        return trigger_rule(fields[cards::detail::resolving_card]-1,
+            fields[cards::detail::program_counter]-1, fields[cards::detail::resolving_facts]).counter_choice();
+    }
     void move_top_to_bottom(Word actor);
     void reorder_library_prefix(Word actor, Word count, Word choice, bool surveil = false);
     Word land_count(Word actor, Color color = Color::count) const noexcept;
@@ -1331,6 +1412,10 @@ private:
     bool has_lethal_damage(Word card, bool deathtouch) const noexcept;
     void settle_lethal_moves(Masks victims, const Masks& deathtouch_victims);
     void one_creature_dies(Word victim, bool lethal = false, bool deathtouch = false);
+    void sacrifice_permanent(Word card) {
+        if (is_creature(card)) one_creature_dies(card);
+        else move_card(card, Zone::battlefield, Zone::graveyard);
+    }
     bool player_controls_power(Word player, Word minimum) const noexcept;
     void capture_deaths(const Masks& deaths);
     void detach_auras(Word card);
@@ -1346,7 +1431,9 @@ private:
     ZoneMove prepare_zone_move(ZoneMove move);
     bool can_enter_battlefield(Word card, Word attached_to) const noexcept;
     ZoneReplacement zone_replacement(Word index) const noexcept;
-    Word count_query(const cards::CountSelector& query, Word who, Word source = no_target, bool sum_power = false) const noexcept;
+    Word count_query(const cards::CountSelector& query, Word who, Word source = no_target, bool sum_power = false, bool distinct_mana = false) const noexcept;
+    Word scalar_value(const cards::ScalarExpr&, Word who, Word source, Word target, const ScalarFrame* frame = nullptr) const noexcept;
+    bool evaluate_scalars(cards::Command&, Word who, Word source, Word target, ScalarFrame* frame = nullptr) const noexcept;
     bool predicate(const cards::RulePredicate* condition, Word who, Word target = no_target, Word source = no_target) const noexcept;
     bool mode_conditions(const cards::Definition& def, Word choice, Word who) const noexcept;
     Word free_spell_binding_slots() const noexcept;
@@ -1356,7 +1443,7 @@ private:
     void finish_cast(PriorityAction action, std::span<const Word> extra = {});
     void resolve_modes(const cards::Definition& def, Word choice, Word card, Word who,
                        Word first, Word second, bool first_valid, bool second_valid, std::span<const Word> extra);
-    void resolve_spell_command(Word source, Word target, cards::Command command, Word controller, Word second_target = no_target);
+    void resolve_spell_command(Word source, Word target, cards::Command command, Word controller, Word second_target = no_target, ScalarFrame* frame = nullptr);
     void create_tokens(Word owner, cards::Command command, Word count, Word defender = no_target);
     Word next_token_slot(Word first) const noexcept;
     void create_tokens_with_replacements(Word owner, cards::Command command, Word count, Word defender);
@@ -1382,7 +1469,8 @@ private:
     void remember_suspended_definition(TriggerFacts facts);
     cards::Command sourced_command(Word source, Word revision, cards::Command command, TriggerFacts facts) const noexcept;
     void capture_triggers(Word source, cards::Event event, Word subject = no_target,
-                          Word subject_revision = 0, Word event_power = 0, Word event_keywords = 0, Word event_actor = no_target);
+                          Word subject_revision = 0, Word event_power = 0, Word event_keywords = 0, Word event_actor = no_target, bool deferred = false);
+    void capture_targeted(Word target, Word actor, bool deferred = false);
     void capture_object_event(Word object, Word actor, cards::Event event, const Masks& subscribers, Word occurrence=0);
     void capture_declared_attacker(Word attacker);
     void capture_player_event(Word actor, cards::Event event, const Masks& definitions);
@@ -1465,6 +1553,12 @@ private:
         changes.push_back({fields[field], static_cast<std::uint16_t>(field)});
         key ^= cards::detail::zobrist(field, fields[field]) ^ cards::detail::zobrist(field, next);
         fields[field] = next;
+    }
+
+    // Token slots, like copy overrides, can change their indexed definition.
+    void write_token_meta(Word card, Word meta) {
+        write(layout.token_meta + card - layout.roster, meta);
+        rebuild_copy_classification(card);
     }
 
     Mask mask(std::size_t field) const noexcept { return std::bit_cast<Mask>(fields[field]); }
@@ -1643,18 +1737,18 @@ private:
         std::array<Word, color_count> pool{};
         std::array<Word, cards_capacity> sources{};
         Word size = 0;
-        std::array<std::uint8_t, cards_capacity> colors{}, amounts{};
+        std::array<std::uint8_t, cards_capacity> colors{}, amounts{}, abilities{}, sacrifices{};
     };
     Word produced_mana(Word actor, cards::ManaProduction production) const noexcept;
-    bool plan_mana(Word actor, cards::ManaCost cost, Word reserved, ManaPayment& result) const noexcept;
+    bool plan_mana(Word actor, cards::ManaCost cost, Word reserved, ManaPayment& result, Word protected_cost = no_target) const noexcept;
 
-    bool mana_available(Word actor, cards::ManaCost cost, Word reserved = no_target) const noexcept {
+    bool mana_available(Word actor, cards::ManaCost cost, Word reserved = no_target, Word protected_cost = no_target) const noexcept {
         // The basic-land shortcut is safe unless it could spend the reserved source.
         const bool reserved_land = reserved != no_target && definition(reserved).intrinsic_land_mana();
         if (!reserved_land && land_mana_available(actor, cost)) return true;
         if (!has_mana_creatures && !reserved_land) return false;
         ManaPayment result;
-        return plan_mana(actor, cost, reserved, result);
+        return plan_mana(actor, cost, reserved, result, protected_cost);
     }
 
     bool can_pay_spell(Word actor, const cards::Definition& def, Word payment) const noexcept {
@@ -1784,17 +1878,23 @@ private:
         return amount - used;
     }
 
-    void pay_selected_cost(Word actor, cards::ManaCost cost, Word life_payment, Word reserved = no_target) {
-        pay_mana(actor, cost, reserved);
+    void pay_selected_cost(Word actor, cards::ManaCost cost, Word life_payment, Word reserved = no_target,
+                           Word protected_cost = no_target) {
+        pay_mana(actor, cost, reserved, protected_cost);
         if (life_payment) change_life(actor, -life_payment);
     }
 
-    void pay_mana(Word actor, cards::ManaCost cost, Word reserved = no_target) {
+    void pay_mana(Word actor, cards::ManaCost cost, Word reserved = no_target, Word protected_cost = no_target) {
         using namespace cards::detail;
-        if (has_mana_creatures) {
+        if (has_mana_creatures || (reserved != no_target && definition(reserved).intrinsic_land_mana())) {
             ManaPayment result;
-            if (plan_mana(actor, cost, reserved, result)) {
+            if (plan_mana(actor, cost, reserved, result, protected_cost)) {
+                // All reusable producers operate before consumable sources leave.
+                // Settle the fixed payment atomically; death/move triggers are
+                // captured here and admitted by the enclosing cast/activation.
                 for (Word index = 0; index < result.size; ++index) set_bit(layout.tapped, result.sources[index]);
+                for (Word index = 0; index < result.size; ++index)
+                    if (result.sacrifices[index]) sacrifice_permanent(result.sources[index]);
                 for (int c = 0; c < color_count; ++c) write(mana + 2 * c + actor, result.pool[c]);
                 return;
             }
@@ -1868,9 +1968,39 @@ private:
         return (!spec.any_types || (types & spec.any_types)) && !(types & spec.excluded_types);
     }
 
-    bool valid_target(cards::TargetSpec spec, Word target, Word actor) const noexcept {
+    Word live_target_source(Word source, Word revision) const noexcept {
+        return valid_card(source) && fields[layout.revisions + source] == revision ? source : no_target;
+    }
+
+    bool card_target_matches(cards::TargetSpec spec, Word target, Word source) const noexcept {
+        if (!spec.card_filter) return true;
+        const auto& filter = *spec.card_filter;
+        if (filter.exclude_source && source == target) return false;
+        if (filter.attacking_or_blocking && !has_bit(layout.attackers,target) && !has_bit(layout.blockers,target)) return false;
+        const auto& def=definition(target);
+        if (!filter.any_subtypes.empty() && std::none_of(filter.any_subtypes.begin(),filter.any_subtypes.end(),
+                [&](cards::Subtype subtype){return def.has_subtype(subtype);})) return false;
+        if (std::any_of(filter.excluded_subtypes.begin(),filter.excluded_subtypes.end(),
+                [&](cards::Subtype subtype){return def.has_subtype(subtype);})) return false;
+        if (filter.minimum_mana_value >= 0 || filter.maximum_mana_value >= 0) {
+            const auto cost=def.cost();
+            Word value=cost.generic;
+            for (int c=0;c<color_count;++c) value+=cost.required(c);
+            if (spec.type==cards::Target::spell) {
+                const Word i=stack_index(target);
+                if (i<0) return false;
+                if (layout.stores_sources()) value+=cards::payment_x(fields[layout.stack_sources+i]);
+            }
+            if (filter.minimum_mana_value>=0 && value<filter.minimum_mana_value) return false;
+            if (filter.maximum_mana_value>=0 && value>filter.maximum_mana_value) return false;
+        }
+        return true;
+    }
+
+    bool valid_target(cards::TargetSpec spec, Word target, Word actor, Word source = no_target) const noexcept {
         using namespace cards;
         if (spec.creature_filter && (spec.type != Target::creature || spec.zone != Zone::battlefield)) return false;
+        if (target == no_target && spec.optional) return spec.type != Target::none;
         switch (spec.type) {
         case Target::none: return target == no_target;
         case Target::player: return eligible_player_target(spec, target, actor);
@@ -1879,16 +2009,16 @@ private:
             [[fallthrough]];
         case Target::creature:
             return valid_card(target) && in_zone(target, spec.zone) && is_creature(target)
-                && creature_target_eligible(spec, target, actor);
-        case Target::spell: return valid_card(target) && in_zone(target, Zone::stack) && target_types_match(spec,target);
+                && creature_target_eligible(spec, target, actor, source);
+        case Target::spell: return valid_card(target) && in_zone(target, Zone::stack) && stack_index(target)>=0 && target_types_match(spec,target) && card_target_matches(spec,target,source);
         case Target::artifact:
             return valid_card(target) && in_zone(target, spec.zone) && (permanent_types(target) & artifact_type)
-                && creature_target_eligible(spec, target, actor);
+                && creature_target_eligible(spec, target, actor, source);
         case Target::enchantment:
             return valid_card(target) && in_zone(target, spec.zone) && (permanent_types(target) & enchantment_type)
-                && creature_target_eligible(spec, target, actor);
+                && creature_target_eligible(spec, target, actor, source);
         case Target::card:
-            return valid_card(target) && in_zone(target, spec.zone) && creature_target_eligible(spec, target, actor);
+            return valid_card(target) && in_zone(target, spec.zone) && creature_target_eligible(spec, target, actor, source);
         }
         return false;
     }
@@ -1899,9 +2029,9 @@ private:
         return (spec.relation != cards::Relation::own || own) && (spec.relation != cards::Relation::opposing || !own);
     }
 
-    bool creature_target_eligible(cards::TargetSpec spec, Word target, Word actor) const noexcept {
+    bool creature_target_eligible(cards::TargetSpec spec, Word target, Word actor, Word source) const noexcept {
         const bool own = (spec.zone == Zone::battlefield ? controller_of(target) : owner_of(target)) == actor;
-        return target_types_match(spec,target) && (spec.relation != cards::Relation::own || own) && (spec.relation != cards::Relation::opposing || !own)
+        return card_target_matches(spec,target,source) && target_types_match(spec,target) && (spec.relation != cards::Relation::own || own) && (spec.relation != cards::Relation::opposing || !own)
             && (spec.zone != Zone::battlefield || own || !(keywords(target) & cards::hexproof))
             && (spec.maximum_power < 0 || power(target) <= spec.maximum_power)
             && (!spec.blocking_or_blocked || has_bit(layout.blocked, target) || has_bit(layout.blockers, target))
@@ -1919,17 +2049,18 @@ private:
      * @brief Visit legal targets for a rule specification from the acting player's perspective.
      */
     template<class Consumer>
-    void for_each_target(cards::TargetSpec spec, Word actor, Consumer consume) const {
+    void for_each_target(cards::TargetSpec spec, Word actor, Consumer consume, Word source = no_target) const {
         using namespace cards::detail;
         using cards::Target;
         if (spec.creature_filter && (spec.type != Target::creature || spec.zone != Zone::battlefield)) return;
+        if (spec.optional && spec.type != Target::none) consume(no_target);
         if (spec.type == Target::none) {
             consume(no_target);
             return;
         }
         if (spec.type == Target::spell) {
             for (Word i = 0; i < fields[stack_size]; ++i) {
-                if (is_spell(i) && target_types_match(spec,stack_card(i))) consume(stack_card(i));
+                if (is_spell(i) && target_types_match(spec,stack_card(i)) && card_target_matches(spec,stack_card(i),source)) consume(stack_card(i));
             }
             return;
         }
@@ -1946,7 +2077,7 @@ private:
             else if (spec.type != Target::card) candidates &= creatures_in_block(b);
             for (; candidates; candidates &= candidates - 1) {
                 const Word target = b * block_bits + std::countr_zero(candidates);
-                if (creature_target_eligible(spec, target, actor)) consume(target);
+                if (creature_target_eligible(spec, target, actor, source)) consume(target);
             }
         }
     }
@@ -1960,13 +2091,18 @@ private:
     template<class Consumer>
     void enumerate_activation_bindings(Word card, Word actor, const cards::Activation& ability, Word choice, Consumer consume) const {
         using namespace cards::detail;
+        const auto cost_available = [&](Word cost) {
+            return ability.mana || !has_consumable_mana
+                || mana_available(actor, cards::payment_cost(ability.cost, ability.payments, cards::activation_payment(choice)),
+                                  ability.tap ? card : no_target, cost);
+        };
         for_each_target(ability.target, actor, [&](Word target) {
             if (!ability.requires_sacrifice()) {
                 consume(PriorityAction{code(ActionKind::activate), card, target, choice});
                 return;
             }
             if (ability.sacrifice_kind == cards::SacrificeKind::self) {
-                consume(PriorityAction{code(ActionKind::activate), card, target, choice, no_target, card});
+                if (cost_available(card)) consume(PriorityAction{code(ActionKind::activate), card, target, choice, no_target, card});
                 return;
             }
             for (int group = 0; group < layout.blocks; ++group) {
@@ -1975,10 +2111,10 @@ private:
                     choices &= ~bit(card);
                 for (; choices; choices &= choices - 1) {
                     const Word cost = group * block_bits + std::countr_zero(choices);
-                    consume(PriorityAction{code(ActionKind::activate), card, target, choice, no_target, cost});
+                    if (cost_available(cost)) consume(PriorityAction{code(ActionKind::activate), card, target, choice, no_target, cost});
                 }
             }
-        });
+        }, card);
     }
 
     /*!
@@ -2078,11 +2214,12 @@ private:
         if (card >= layout.roster) {
             assert(source == Zone::battlefield && destination != Zone::battlefield);
             clear_bit(token_owner_slab(owner_of(card)), card);
-            write(layout.token_meta + card - layout.roster, 0);
+            write_token_meta(card, 0);
         } else {
             set_bit(layout.zone(destination), card);
         }
         write(layout.revisions + card, fields[layout.revisions + card] + 1);
+        if (layout.stores_trigger_limits()) write(layout.triggered_this_turn + card, 0);
         if (source == Zone::battlefield) {
             if (fields[layer_change_count]) retire_layer_changes(card);
             if (layout.damage_sources) forget_damage(card);
@@ -2164,7 +2301,8 @@ private:
     std::array<Masks, 2> owners{};
     std::array<Masks, color_count> land_masks{};
     Masks creature_masks{}, noncreature_tokens{}, aura_masks{}, artifact_masks{}, enchantment_masks{}, aura_grant_masks{};
-    Masks enter_masks{}, life_trigger_masks{}, attack_observers{}, activation_masks{};
+    Masks enter_masks{}, life_trigger_masks{}, life_changed_sources{}, graveyard_leave_sources{}, attack_observers{}, activation_masks{};
+    bool has_target_observers = false, has_life_changed_observers = false, has_graveyard_leave_observers = false, has_counter_observers = false;
     std::array<Masks, cards::detail::code(Zone::exile) + 1> zone_activations{}, zone_casts{};
     bool has_nonbattlefield_activations = false, has_alternative_cast_zones = false;
     Masks death_observers{}, upkeep_sources{}, end_sources{}, cast_sources{}, attack_group_sources{}, land_enter_sources{}, combat_start_sources{}, spell_cast_sources{};
@@ -2176,10 +2314,11 @@ private:
     mutable bool dynamic_type_cached = false;
     mutable std::array<Word, cards_capacity> dynamic_types;
     bool has_activations = false, has_triggers = false, has_continuous = false;
+    bool has_legendary = false;
     bool has_static_keywords = false;
     bool has_auras = false;
     bool has_stat_auras = false, has_combat_auras = false, has_untap_auras = false;
-    bool has_mana_creatures = false;
+    bool has_mana_creatures = false, has_consumable_mana = false;
     bool has_shared_modifiers = false, has_reducers = false;
     bool has_shared_toughness = false, has_cross_controller_modifiers = false;
     bool has_forced_blocks = false;

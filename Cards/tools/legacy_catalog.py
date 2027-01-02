@@ -65,11 +65,13 @@ TYPED = {
      'spell_commands':['Command'],'immediate':'Command','subtype':'Subtype','aura':'AuraRule',
      'second_target':'TargetSpec','payments':['PaymentForm'],'modes':['SpellMode'],
      'additional_subtypes':'subtype_mask','cast_zones':'zones','cast_discounts':['CastDiscount'],'entry_rules':['EntryRule']},
- 'TargetSpec': {'type':'Target','relation':'Relation','zone':'Zone','creature_filter':'CreatureFilter'},
+ 'TargetSpec': {'type':'Target','relation':'Relation','zone':'Zone','creature_filter':'CreatureFilter','card_filter':'CardTargetFilter'},
+ 'CardTargetFilter': {'any_subtypes':['Subtype'],'excluded_subtypes':['Subtype']},
  'CreatureFilter': {'subtype':'Subtype','excluded_keywords':'keywords','required_keywords':'keywords'},
  'CreatureGroup': {'player':'PlayerSelector','members':'CreatureFilter','unless_controls':'Subtype'},
  'Command': {'op':'Op','token':'identity','group':'CreatureGroup','granted_keywords':'keywords',
-             'destination':'Zone','source_amount':'SourceCharacteristic','layers':'LayerProgram','condition':'RulePredicate','player':'PlayerSelector'},
+             'destination':'Zone','source_amount':'SourceCharacteristic','layers':'LayerProgram','condition':'RulePredicate','player':'PlayerSelector','amount_expr':'ScalarExpr','toughness_expr':'ScalarExpr'},
+ 'ScalarExpr': {'kind':'ScalarKind','count':'CountSelector','condition':'RulePredicate'},
  'AuraRule': {'modifier':'Command','grant':'GrantedTrigger'},
  'TriggerFilter': {'controller':'Relation','active_player':'Relation','subtype':'Subtype','excluded_subtype':'Subtype'},
  'Trigger': {'event':'Event','command':'Command','binding':'EventBinding','required_event_keywords':'keywords',
@@ -161,6 +163,7 @@ def command_program(target,commands,*,adds_x=False):
             program['target']=types[target['type']]
         if target['relation']!='ANY':
             program['target_relation']=target['relation']
+    if target.get("optional"):program["target_optional"]=True
     if target["blocking_or_blocked"]:program["blocking_or_blocked"]=True
     filters=creature_filter(target['creature_filter']) if target['creature_filter'] else {}
     if target['maximum_power']>=0:
@@ -168,6 +171,14 @@ def command_program(target,commands,*,adds_x=False):
     for field,key in (("any_types","kinds"),("excluded_types","excluded_kinds")):
         if target[field]:
             filters[key]=[n for i,n in enumerate(('CREATURE','LAND','ARTIFACT','ENCHANTMENT','INSTANT','SORCERY')) if target[field]&(1<<i)]
+    extra=target.get("card_filter")
+    if extra:
+        for key in ("exclude_source","attacking_or_blocking"):
+            if extra[key]:filters[key]=True
+        for key in ("minimum_mana_value","maximum_mana_value"):
+            if extra[key]>=0:filters[key]=extra[key]
+        for key in ("any_subtypes","excluded_subtypes"):
+            if extra[key]:filters[key]=extra[key]
     if filters:program['target_filter']=filters
     program['commands']=[command_definition(c,adds_x=adds_x) for c in commands]
     return program
@@ -187,12 +198,13 @@ def group_definition(g):
     result={'controller':player[g['player']],**creature_filter(g['members'])}
     if g['player']=='BOUND_PLAYER':result['bound_player']=True
     if g['unless_controls']!='NONE':result['unless_controls']=g['unless_controls']
-    for flag in ('exclude_source','same_definition','skip_next_untap','declared_attackers_only'):
+    for flag in ('exclude_source','same_definition','skip_next_untap','declared_attackers_only','attacking'):
         if g[flag]:result[flag]=True
     return result
 
 
 def command_definition(c,*,adds_x=False):
+    require(not c.get('amount_expr') and not c.get('toughness_expr'),'dynamic scalar needs authored definition')
     op=c['op']
     require(not c['use_second_target'],'second target operand')
     if op in ('GAIN_LIFE','DRAW','DAMAGE','SCRY','PLUS_COUNTER','PLUS_COUNTER_TARGET','MILL','LOSE_LIFE','DRAIN_LIFE',
@@ -221,7 +233,7 @@ def command_definition(c,*,adds_x=False):
     elif op in ('CREATE_TOKENS','CREATE_TOKENS_FROM_GRAVEYARD_COUNT','CREATE_ATTACKING_TOKENS'):
         require(c['token'].endswith('_token'),'unrecognized token reference')
         result={'op':op,'token':c['token'][:-6].upper(),'amount':c['amount']}
-    elif op in ('RETURN_LANDS','RETURN_DEAD_SOURCE','RETURN_SELF','FIGHT_TARGET','DAMAGE_BY_LAND_COUNT','CREATURE_DEALS_DAMAGE','TAP_ATTACHED','TAP','UNTAP'):
+    elif op in ('RETURN_LANDS','RETURN_DEAD_SOURCE','RETURN_SELF','RETURN_BATTLEFIELD_SOURCE','SACRIFICE_SOURCE','FIGHT_TARGET','DAMAGE_BY_LAND_COUNT','CREATURE_DEALS_DAMAGE','TAP_ATTACHED','TAP','UNTAP'):
         result={'op':op}
     elif op=='APPLY_LAYERS':
         layer=c['layers']
@@ -277,6 +289,8 @@ def predicate_definition(p):
         if q['exclude_source']:f['exclude_source']=True
         if q.get('any_colors'):f['colors']=[c for i,c in enumerate(('WHITE','BLUE','BLACK','RED','GREEN')) if q['any_colors']&(1<<i)]
         if q.get('token'):f['token']=q['token']>0
+        if q.get('excluded_types'):f['excluded_kinds']=[name for i,name in enumerate(('CREATURE','LAND','ARTIFACT','ENCHANTMENT','INSTANT','SORCERY')) if q['excluded_types']&(1<<i)]
+        if q.get('attacking'):f['attacking']=True
         return {'op':'COUNT','zone':q['zone'],'relation':q['relation'],'comparison':p['comparison'],'value':p['value'],'filter':f}
     if p['op']=='COMPARE':
         return {key:p[key] for key in ('op','field','comparison','value')}
@@ -299,6 +313,7 @@ def authored(row):
     d=row['rule']
     result={key:row[key] for key in ('id','name')}
     require(not d.get('cast_discounts') and not d.get('entry_rules'),'intrinsic cost/entry rules require authored definition')
+    if d.get("legendary"):result["legendary"]=True
     require(not d.get('printed_color_mask',0),'hybrid cost needs authored definition')
     if d['token']:
         result.update(kind='CREATURE',mana='{0}',token=True,token_color=d['color'])
@@ -369,6 +384,7 @@ def authored(row):
             for key,default in (('maximum_event_power',-1),('required_event_keywords',[]),('allow_own_entry',False),
                                 ('own_creature_minimum_power',0),('requires_opponent_life_loss',False),('optional',False)):
                 if t[key]!=default:trigger[key]=t[key]
+            if t.get('once_per_turn'):trigger['frequency']='ONCE_PER_TURN'
             f=t.get('filter')
             if f:
                 out={}
@@ -380,6 +396,10 @@ def authored(row):
                         require(f[native] <64,'unknown event type filter bits')
                         out[json_key]=[n for i,n in enumerate(('CREATURE','LAND','ARTIFACT','ENCHANTMENT','INSTANT','SORCERY')) if f[native]&(1<<i)]
                 if f['nontoken']:out['token']=False
+                if f.get('occurrence'):out['occurrence_this_turn']=f['occurrence']
+                if out and t['event'] in ('UPKEEP','END_STEP','BEGIN_COMBAT'):
+                    require(set(out)=={'controller'},'unsupported phase event filter')
+                    out={'active_player':out['controller']}
                 if out:trigger['filter']=out
             if t['condition']:trigger['condition']=predicate_definition(t['condition'])
             triggers.append(trigger)
@@ -391,6 +411,8 @@ def authored(row):
                 prod={'color':a['mana']['color']}
                 for key,default in (('amount',1),('power_threshold',0),('enhanced_amount',0)):
                     if a['mana'][key]!=default:prod[key]=a['mana'][key]
+                if a['sacrifice_kind']=='SELF':prod['sacrifice_self']=True
+                else:require(a['sacrifice_kind']=='NONE' and a['sacrifice_subtype']=='NONE','unsupported mana sacrifice cost')
                 productions.append(prod)
                 continue
             require(not a['add_x_to_command'],'X activation')

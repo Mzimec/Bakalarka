@@ -24,6 +24,9 @@
 // Flat binary interface. The wire image is separate from the compact runtime.
 constexpr std::int32_t cards_capacity = 256;
 constexpr std::int32_t first_player_target = cards_capacity;
+// A trigger whose player explicitly chose no target is distinct from an
+// unbound trigger awaiting its choice. This value occurs only in StackRow.
+constexpr std::int32_t skipped_trigger_target = first_player_target + 2;
 constexpr std::int32_t no_target = -1;
 enum class Color : std::int32_t { white, blue, black, red, green, count };
 constexpr auto color_count = static_cast<std::int32_t>(Color::count);
@@ -59,7 +62,7 @@ enum class ActionKind : std::int32_t {
     pass, cast, play_land, skip_combat_card, attack, block, assign_damage, discard,
     choose_starter, keep, mulligan, put_on_bottom, tap_mana, concede, activate, order_trigger, scry_keep, scry_bottom,
     scry_order, accept_effect, decline_effect, target_trigger, sacrifice, choose_replacement, order_zone_move,
-    accept_replacement, decline_replacement, order_player_damage, order_damage_packet, bind_spell_target, choose_entry_copy, choose_entry_attachment, surveil_keep, surveil_graveyard, surveil_order
+    accept_replacement, decline_replacement, order_player_damage, order_damage_packet, bind_spell_target, choose_entry_copy, choose_entry_attachment, surveil_keep, surveil_graveyard, surveil_order, choose_legend, search_select, search_finish, search_decline
 };
 enum class Phase : std::int32_t {
     isolated = 0, upkeep = 2, draw = 3, precombat_main = 4, begin_combat = 5, declare_attackers = 6,
@@ -74,7 +77,7 @@ enum class StackKind : std::int32_t { spell, triggered, activated };
  */
 enum class Decision : std::int32_t {
     priority, attackers, blockers, combat_damage, discard, starter, mulligan, bottom, trigger_order, scry, optional_effect,
-    trigger_target, choose_move, replacement, replacement_order, replacement_acceptance, damage_order, spell_target, entry_copy, entry_attachment, surveil
+    trigger_target, choose_move, replacement, replacement_order, replacement_acceptance, damage_order, spell_target, entry_copy, entry_attachment, surveil, legend_keep, library_search
 };
 enum CombatFlag : std::int32_t { attacking = 1, blocked = 2, declared_attacker = 4 };
 enum MenuFlag : std::int32_t { offer_mana = 1, offer_concede = 2, open_decklists = 4 };
@@ -95,6 +98,7 @@ struct CardRow {
     std::int32_t plus_counters, temporary_power, temporary_keywords, early_damage, temporary_toughness, skip_untap;
     std::int32_t control_changed; // With two players, one bit switches control to the non-owner.
     std::int32_t copied_kind; // Zero uses the physical card's definition.
+    std::int32_t triggered_this_turn; // Bit per printed once-per-turn trigger of this incarnation.
 };
 
 // Definition ID plus the evaluated and incarnation-local characteristics of the old source.
@@ -129,6 +133,7 @@ struct TriggerRow {
     std::int32_t card, ability, event_subject, source_revision, event_revision;
     std::int32_t controller_override;
     TriggerFacts source_facts{};
+    std::int32_t deferred = 0; // Trigger captured while placing the preceding trigger batch.
     auto operator<=>(const TriggerRow&) const = default;
 };
 
