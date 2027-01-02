@@ -234,7 +234,7 @@ enum class Op : std::uint8_t {
     destroy_group, damage_group, damage_event_subject, modify_event_creature, modify_target, modify_target_by_graveyard_count,
     tap_attached, tap_group, counter_group, modify_self_by_land_count, return_dead_source, creature_deals_damage,
     mill, return_lands, damage_by_land_count, fight_target, force_discard, force_sacrifice, both_lose_life, destroy_permanent,
-    change_control, apply_layers, plus_counter_target, lose_life, tap, untap, untap_group, surveil, discard_cards, shuffle_library, return_battlefield_source, sacrifice_source, store_scalar, search_library, counter_or_token, semantic_program
+    change_control, apply_layers, plus_counter_target, lose_life, tap, untap, untap_group, surveil, discard_cards, shuffle_library, return_battlefield_source, sacrifice_source, store_scalar, search_library, counter_or_token, semantic_program, fight_between_targets
 };
 
 constexpr bool reads_library(Op op) { return op == Op::draw || op == Op::scry || op == Op::mill || op == Op::surveil || op == Op::shuffle_library || op == Op::search_library; }
@@ -368,7 +368,7 @@ struct LayerProgram {
  * The operation chooses how to interpret the operands. A command may bind a group,
  * a selected target or a characteristic of the source as its amount.
  */
-enum class ScalarKind : std::uint8_t { count, distinct_mana_values, source_power, target_power, source_counters, conditional, result };
+enum class ScalarKind : std::uint8_t { count, distinct_mana_values, source_power, target_power, source_counters, conditional, result, target_toughness, payment_x };
 struct ScalarExpr {
     ScalarKind kind = ScalarKind::count;
     CountSelector count{};
@@ -795,6 +795,7 @@ struct Definition {
     std::span<const EntryRule> entry_rules{};
     bool legendary = false;
     bool no_intrinsic_land_mana = false;
+    bool distinct_fixed_targets = false;
     constexpr bool has_intrinsic_entry() const noexcept { return enters_tapped || !entry_rules.empty(); }
 
     constexpr unsigned colors() const noexcept {
@@ -869,7 +870,7 @@ struct Definition {
             const auto count = selected_target_count(key);
             return {count > 0 ? target : TargetSpec{}, count > 1 ? target : TargetSpec{}, count > 1};
         }
-        if (modes.empty()) return {target, second_target};
+        if (modes.empty()) return {target, second_target, distinct_fixed_targets};
         if (mode_combinations.empty()) return modes[cast_mode(key) - 1].targets;
         SpellTargets targets;
         for_each_selected_mode(key, [&](const SpellMode& mode, int binding) {

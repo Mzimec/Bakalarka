@@ -177,7 +177,7 @@ inline const cards::r1::Program* semantic_spec(Word kind, Word role, Word abilit
     const auto first=binding(target.type);
     if (target.optional && first!=B::object) return nullptr;
     if (program->target!=(target.optional?B::optional_object:first)
-            || program->second_target!=binding(second.type)) return nullptr;
+            || program->second_target!=(second.optional?B::optional_object:binding(second.type))) return nullptr;
     return program;
 }
 inline const cards::LibrarySearch* semantic_search_spec(const SemanticContinuation& frame) noexcept {
@@ -1490,7 +1490,7 @@ private:
     void apply_library_search(PriorityAction action);
     bool begin_scry(Word source, Word next, Word amount, Word controller, Word target = no_target, bool surveil = false);
     bool begin_move_choice(Word source, Word player, Word amount, Word next, Word controller);
-    void run_spell_program(Word card, Word next, Word target);
+    void run_spell_program(Word card, Word next, Word target, Word paid_x = 0);
     void apply_scry(PriorityAction action);
     void apply_optional_effect(PriorityAction action);
     const cards::Command* current_counter_choice() const noexcept {
@@ -1532,8 +1532,8 @@ private:
     bool can_enter_battlefield(Word card, Word attached_to) const noexcept;
     ZoneReplacement zone_replacement(Word index) const noexcept;
     Word count_query(const cards::CountSelector& query, Word who, Word source = no_target, bool sum_power = false, bool distinct_mana = false) const noexcept;
-    Word scalar_value(const cards::ScalarExpr&, Word who, Word source, Word target, const ScalarFrame* frame = nullptr) const noexcept;
-    bool evaluate_scalars(cards::Command&, Word who, Word source, Word target, ScalarFrame* frame = nullptr) const noexcept;
+    Word scalar_value(const cards::ScalarExpr&, Word who, Word source, Word target, const ScalarFrame* frame = nullptr, Word paid_x = 0) const noexcept;
+    bool evaluate_scalars(cards::Command&, Word who, Word source, Word target, ScalarFrame* frame = nullptr, Word paid_x = 0) const noexcept;
     bool predicate(const cards::RulePredicate* condition, Word who, Word target = no_target, Word source = no_target, const ScalarFrame* frame = nullptr) const noexcept;
     bool mode_conditions(const cards::Definition& def, Word choice, Word who) const noexcept;
     Word free_spell_binding_slots() const noexcept;
@@ -1543,7 +1543,7 @@ private:
     void finish_cast(PriorityAction action, std::span<const Word> extra = {});
     void resolve_modes(const cards::Definition& def, Word choice, Word card, Word who,
                        Word first, Word second, bool first_valid, bool second_valid, std::span<const Word> extra);
-    void resolve_spell_command(Word source, Word target, cards::Command command, Word controller, Word second_target = no_target, ScalarFrame* frame = nullptr);
+    void resolve_spell_command(Word source, Word target, cards::Command command, Word controller, Word second_target = no_target, ScalarFrame* frame = nullptr, Word paid_x = 0);
     struct DelayOrigin { Word source, revision, kind; };
     void create_tokens(Word owner, cards::Command command, Word count, Word defender = no_target,
                        DelayOrigin origin = {no_target,0,0});

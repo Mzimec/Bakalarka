@@ -63,6 +63,7 @@ class Op(Enum):
     DAMAGE_GROUP = auto()
     FORCE_SACRIFICE = auto()
     CREATURE_DEALS_DAMAGE = auto()
+    FIGHT_BETWEEN_TARGETS = auto()
     TAP_ATTACHED = auto()
     LOSE_LIFE = auto()
     TAP = auto()
@@ -439,6 +440,7 @@ class Command:
     result_slot: int = -1
     search: LibrarySearch | None = None
     delay: str | None = None
+    use_second_target: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -481,6 +483,8 @@ class Program:
     target_optional: bool = False
     target_alternatives: tuple[TargetAlternative, ...] = ()
     target_any_colors: tuple[ManaType, ...] = ()
+    second_target_optional: bool = False
+    distinct_targets: bool = False
 
     def __post_init__(self):
         if self.target_alternatives and (self.target is not Target.BATTLEFIELD_PERMANENT
@@ -665,8 +669,8 @@ SCALAR_FRAME_OPS = frozenset({
 # Shape rules are independent of the runtime's local storage. Both backends
 # must reject irrelevant operands rather than silently dropping their metadata.
 SCALAR_KINDS = frozenset({
-    "count", "distinct_mana_values", "source_power", "target_power",
-    "source_counters", "conditional", "result",
+    "count", "distinct_mana_values", "source_power", "target_power", "target_toughness",
+    "source_counters", "conditional", "result", "payment_x",
 })
 SCALAR_OPERAND_OPS = frozenset({
     Op.STORE_SCALAR, Op.DRAW, Op.GAIN_LIFE, Op.MILL, Op.LOSE_LIFE, Op.DAMAGE,
@@ -776,11 +780,15 @@ def validate_scalar_frame(commands, target, role):
                 raise ValueError(f"{at}.{operand}: dynamic scalar unsupported for operation")
             if constant != 0 or c.adds_x or c.source_amount is not None:
                 raise ValueError(f"{at}.{operand}: conflicting constant or other amount source")
-            if expr.kind == "target_power" and getattr(target, "name", target) != "CREATURE":
+            if expr.kind in ("target_power","target_toughness") and getattr(target, "name", target) != "CREATURE":
                 raise ValueError(f"{at}.{operand}: target stat requires creature binding")
             if (expr.kind == "conditional" and c.op not in SCALAR_STAT_OPS
                     and min(expr.when_true, expr.when_false) < 0):
                 raise ValueError(f"{at}.{operand}: negative nonstat scalar")
+    if any(e and e.kind=="payment_x" for c in commands for e in (c.amount_expr,c.toughness_expr)):
+        safe=SCALAR_OPERAND_OPS | {Op.FIGHT_BETWEEN_TARGETS,Op.CREATURE_DEALS_DAMAGE,Op.TAP,Op.UNTAP,Op.DESTROY,Op.EXILE}
+        if role!="spell" or any(c.op not in safe or c.adds_x or (c.group and c.group.bound_player) for c in commands):
+            raise ValueError("payment scalar requires synchronous spell execution")
     if not has_frame:
         return ()
     if role not in ("spell", "trigger", "activation"):
@@ -825,7 +833,17 @@ def validate_scalar_program(program, role):
     """Match the decoder's fixed-binding contract for directly supplied IR."""
     bindings = validate_scalar_frame(program.commands, program.target, role)
     if bindings or any(c.amount_expr is not None or c.toughness_expr is not None for c in program.commands):
-        if (role == "mode" or program.target_optional or program.second_target is not None
+        if (role == "mode" or program.target_optional or (program.second_target is not None and (bindings or any(e.kind not in ("target_power","target_toughness","payment_x") for c in program.commands for e in (c.amount_expr,c.toughness_expr) if e)))
                 or program.target_range is not None or program.target_maximum_is_x):
             raise ValueError("scalar program requires ordinary fixed bindings")
+    if program.second_target is not None:
+        dual={Op.FIGHT_BETWEEN_TARGETS,Op.CREATURE_DEALS_DAMAGE}
+        bound={Op.ADJUST_STATS,Op.PLUS_COUNTER,Op.TAP,Op.UNTAP,Op.DESTROY,Op.EXILE}
+        if (role!="spell" or program.target is not Target.CREATURE or program.second_target is not Target.CREATURE or program.target_optional or program.target_range is not None
+                or any(c.op not in dual|bound or c.condition or c.adds_x or c.source_amount or c.result_slot!=-1 or c.player or (c.op in dual and c.use_second_target) for c in program.commands)
+                or not any(c.op in dual or not c.use_second_target for c in program.commands)
+                or not any(c.op in dual or c.use_second_target for c in program.commands)):
+            raise ValueError("fixed pair requires synchronous operations with explicit binding usage")
+    elif program.second_target_optional or program.distinct_targets or any(c.use_second_target or c.op in (Op.FIGHT_BETWEEN_TARGETS,Op.CREATURE_DEALS_DAMAGE) for c in program.commands):
+        raise ValueError("two creature bindings required")
     return bindings

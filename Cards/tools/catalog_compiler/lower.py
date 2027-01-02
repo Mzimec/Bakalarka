@@ -548,6 +548,8 @@ def command_literal(step, target):
             return "{Op::damage_by_land_count}"
         case Op.FIGHT_TARGET if target is Target.CREATURE and not step.amount:
             return "{Op::fight_target}"
+        case Op.FIGHT_BETWEEN_TARGETS if target is Target.CREATURE and not step.amount:
+            return "{Op::fight_between_targets}"
         case Op.CREATURE_DEALS_DAMAGE if target is Target.CREATURE and 0<=step.amount<=16:
             return "{Op::creature_deals_damage}" if not step.amount else f"{{Op::creature_deals_damage, {step.amount}}}"
         case Op.COUNTER_OR_TOKEN if target is None and 1<=step.amount<=127 and isinstance(step.token,TokenReference) and step.token.definition is not None:
@@ -562,7 +564,7 @@ def command_literal(step, target):
 
 NATIVE_ROLE_OPS = {
     "spell": {Op.RETURN_CREATURE_TO_BATTLEFIELD,Op.MILL,Op.LOSE_LIFE,Op.FORCE_DISCARD,Op.BOTH_LOSE_LIFE,Op.COUNTER_AND_UNTAP,Op.CREATE_TOKENS_FROM_GRAVEYARD_COUNT,
-              Op.TAP_GROUP,Op.UNTAP_GROUP,Op.COUNTER_GROUP,Op.DAMAGE_GROUP,Op.TAP,Op.UNTAP,Op.MODIFY_TARGET_BY_GRAVEYARD_COUNT,Op.CREATURE_DEALS_DAMAGE,Op.SURVEIL,Op.DISCARD,Op.SHUFFLE_LIBRARY,Op.STORE_SCALAR,Op.SEARCH_LIBRARY},
+              Op.TAP_GROUP,Op.UNTAP_GROUP,Op.COUNTER_GROUP,Op.DAMAGE_GROUP,Op.TAP,Op.UNTAP,Op.MODIFY_TARGET_BY_GRAVEYARD_COUNT,Op.CREATURE_DEALS_DAMAGE,Op.FIGHT_BETWEEN_TARGETS,Op.SURVEIL,Op.DISCARD,Op.SHUFFLE_LIBRARY,Op.STORE_SCALAR,Op.SEARCH_LIBRARY},
     "trigger": {Op.RETURN_CREATURE_TO_BATTLEFIELD,Op.MILL,Op.LOSE_LIFE,Op.RETURN_LANDS,Op.RETURN_DEAD_SOURCE,Op.DAMAGE_BY_LAND_COUNT,Op.FIGHT_TARGET,
                 Op.COUNTER_GROUP,Op.MODIFY_SELF_BY_LAND_COUNT,Op.CREATE_ATTACKING_TOKENS,Op.DAMAGE_EVENT_SUBJECT,Op.MODIFY_EVENT_CREATURE,Op.DAMAGE_GROUP,Op.FORCE_SACRIFICE,Op.TAP_ATTACHED,Op.TAP,Op.UNTAP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.SURVEIL,Op.SHUFFLE_LIBRARY,Op.DISCARD,Op.RETURN_BATTLEFIELD_SOURCE,Op.SACRIFICE_SOURCE,Op.STORE_SCALAR,Op.SEARCH_LIBRARY,Op.COUNTER_OR_TOKEN},
     "activation": {Op.MILL,Op.LOSE_LIFE,Op.DRAIN_LIFE,Op.RETURN_SELF,Op.RETURN_BATTLEFIELD_SOURCE,Op.SACRIFICE_SOURCE,Op.TAP,Op.UNTAP,Op.COUNTER_GROUP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.SURVEIL,Op.DISCARD,Op.STORE_SCALAR,Op.SEARCH_LIBRARY},
@@ -575,6 +577,8 @@ def program_literals(program, output, name, *, reads_source_facts=False, role="s
         raise ValueError("missing spell or ability program")
     from .ir import validate_scalar_program
     validate_scalar_program(program, role)
+    if role!="spell" and (program.second_target is not None or program.second_target_optional or program.distinct_targets or any(c.use_second_target for c in program.commands)):
+        raise ValueError("fixed target pairs require spell execution")
     if any(c.op is Op.SEARCH_LIBRARY for c in program.commands):
         if (role=="mode" or program.target is not None or len(program.commands)!=1 or program.commands[0].search is None
                 or program.second_target or program.target_range is not None):
@@ -666,6 +670,9 @@ def program_literals(program, output, name, *, reads_source_facts=False, role="s
                         or command.amount_expr or command.condition or command.adds_x or not command.token):
                     raise ValueError("invalid bounded delayed token batch")
                 assignments.append(f"step.delay = DelayedAction::{command.delay.lower()};")
+            if command.use_second_target:
+                if program.second_target is None:raise ValueError("unbound second target")
+                assignments.append("step.use_second_target = true;")
             if command.result_slot!=-1 and command.op is not Op.STORE_SCALAR:
                 assignments.append(f"step.result_slot = {command.result_slot};")
             if command.condition:
@@ -920,14 +927,27 @@ def _compile_card(rule):
                 fields["mode_combinations"] = name
         else:
             program = rule.program
+            scalar_x=any(e and e.kind=="payment_x" for c in program.commands for e in (c.amount_expr,c.toughness_expr))
+            if scalar_x and (not face.per_x or program.target_range is not None or program.target_optional or rule.kicker or face.life or program.target_maximum_is_x):
+                raise ValueError("payment scalar requires a fixed synchronous X-cost spell")
             if program.second_target is not None:
-                if (program.target is not Target.CREATURE or program.target_relation is not RecipientController.OWN
-                        or program.second_target is not Target.CREATURE or program.second_target_relation is not RecipientController.OPPOSING
-                        or tuple(c.op for c in program.commands)!=(Op.CREATURE_DEALS_DAMAGE,)):
-                    raise ValueError("unsupported second target")
-                fields["second_target"]="TargetSpec{Target::creature, Relation::opposing}"
-            elif any(c.op is Op.CREATURE_DEALS_DAMAGE for c in program.commands):
-                raise ValueError("two creature damage bindings required")
+                dual={Op.CREATURE_DEALS_DAMAGE,Op.FIGHT_BETWEEN_TARGETS}
+                bound={Op.ADJUST_STATS,Op.PLUS_COUNTER,Op.TAP,Op.UNTAP,Op.DESTROY,Op.EXILE}
+                if (program.target is not Target.CREATURE or program.second_target is not Target.CREATURE
+                        or program.target_optional or program.target_range is not None
+                        or not all(c.op in dual|bound and not (c.condition or c.adds_x or c.source_amount or c.result_slot!=-1 or c.player
+                            or (c.op in dual and c.use_second_target)
+                            or any(e.kind not in ("target_power","target_toughness","payment_x") for e in (c.amount_expr,c.toughness_expr) if e)) for c in program.commands)
+                        or not any(c.op in dual or not c.use_second_target for c in program.commands)
+                        or not any(c.op in dual or c.use_second_target for c in program.commands)):
+                    raise ValueError("unsupported fixed target pair")
+                literal=f"TargetSpec{{Target::creature, Relation::{program.second_target_relation.name.lower()}}}"
+                if program.second_target_optional:
+                    literal=f"[] {{ TargetSpec spec = {literal}; spec.optional = true; return spec; }}()"
+                fields["second_target"]=literal
+                if program.distinct_targets:fields["distinct_fixed_targets"]="true"
+            elif any(c.op in (Op.CREATURE_DEALS_DAMAGE,Op.FIGHT_BETWEEN_TARGETS) or c.use_second_target for c in program.commands) or program.distinct_targets or program.second_target_optional:
+                raise ValueError("two creature bindings required")
             if program.target_maximum_is_x and (program.target_range is None or not face.per_x):
                 raise ValueError("an X target maximum requires a target range and an X cost")
             if program.target_range is not None:
@@ -951,7 +971,7 @@ def _compile_card(rule):
                 if len(commands) == 1 and program.commands[0].op not in (Op.SCRY,Op.SURVEIL,Op.DISCARD,Op.SEARCH_LIBRARY):
                     fields.update(effect="Effect::command", immediate=commands[0])
                 else:
-                    if rule.kicker or face.life or face.per_x or any(c.adds_x for c in program.commands):
+                    if rule.kicker or face.life or (face.per_x and not scalar_x) or any(c.adds_x for c in program.commands):
                         raise ValueError("spell programs with continuations require a fixed cost")
                     name = f"{rule.id}_commands"
                     output.append(f"inline constexpr Command {name}[]{braces(commands)};")
@@ -1228,7 +1248,7 @@ def _compile_card(rule):
         "color", "colored_cost", "generic_cost", "effect", "target", "power", "toughness", "instant",
         "keywords", "triggers", "activations", "continuous", "gain_replacement_bonus","spell_commands", "immediate", "uncounterable", "requires_attacker","token","own_flying_discount", "subtype","aura", "extra_mana","second_target","discard_cost",
         "artifact", "payments", "add_x_to_immediate", "modes", "non_aura_enchantment", "cast_zones", "additional_subtypes", "mode_combinations",
-        "minimum_targets", "maximum_targets", "target_maximum_is_x", "enters_tapped", "printed_color_mask", "cast_discounts", "entry_rules", "legendary", "no_intrinsic_land_mana",
+        "minimum_targets", "maximum_targets", "target_maximum_is_x", "enters_tapped", "printed_color_mask", "cast_discounts", "entry_rules", "legendary", "no_intrinsic_land_mana", "distinct_fixed_targets",
     )
     lines = [f"    .{key} = {fields[key]}," for key in order if key in fields and fields[key] != 0]
     output.extend((f"inline constexpr Definition rule_{rule.id}{{", *lines, "};"))

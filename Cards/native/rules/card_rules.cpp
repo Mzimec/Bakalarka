@@ -25,6 +25,29 @@ constexpr bool valid_payment_forms(std::span<const PaymentForm> forms, Command c
     return true;
 }
 
+// A variable payment may feed scalar expressions in a synchronous program.
+// No continuation can lose the original payment or scalar frame.
+constexpr bool valid_variable_program(const Definition& card) {
+    if (card.payments.empty() || !std::all_of(card.payments.begin(),card.payments.end(),[](auto f){
+        return !f.life && f.generic_per_x && !f.effect_bonus;
+    })) return false;
+    bool reads_x=false;
+    for (const auto& cmd:card.spell_commands) {
+        reads_x |= (cmd.amount_expr && cmd.amount_expr->kind==ScalarKind::payment_x)
+            || (cmd.toughness_expr && cmd.toughness_expr->kind==ScalarKind::payment_x);
+        switch (cmd.op) {
+        case Op::store_scalar: case Op::draw: case Op::gain_life: case Op::mill:
+        case Op::lose_life: case Op::damage: case Op::plus_counter_target:
+        case Op::create_tokens: case Op::counter_group: case Op::damage_group:
+        case Op::modify_target: case Op::modify_group: case Op::fight_between_targets:
+        case Op::creature_deals_damage: case Op::tap: case Op::untap:
+        case Op::destroy: case Op::move_target: break;
+        default: return false;
+        }
+    }
+    return reads_x;
+}
+
 /*!
  * @brief Check that catalog definitions fit the supported rule encodings.
  * Validates casting, target and mode combinations, activation data and table references.
@@ -63,7 +86,7 @@ constexpr bool valid_catalog() {
             }
         }
         if (card.effect == Effect::program && (card.spell_commands.empty()
-                || (!card.payments.empty() && !card.fixed_payment_recipe(0)))) return false;
+                || (!card.payments.empty() && !card.fixed_payment_recipe(0) && !valid_variable_program(card)))) return false;
         if (!valid_payment_forms(card.payments, card.immediate, card.add_x_to_immediate)) return false;
         if (card.immediate.search || card.immediate.op == Op::search_library) return false;
         const auto valid_search = [](const Command& cmd) {

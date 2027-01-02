@@ -739,3 +739,23 @@ Use `validate_r1_linked.ps1 -RuntimeOnly -EventProbes -BuildPlayable
 unit tests run as part of this script; the event probe checks legal menus,
 resolving modes, color-filtered counterspells, additional-cost timing, Aura
 detachment and hash/undo on both the reference and linked native builds.
+
+### R1-V: independent spell target bindings and paid scalar operands
+
+A two-slot creature program may declare each slot with a name, relation and
+fixed cardinality. The first is required; the second may be optional and may
+declare `distinct_from` the first. Each synchronous instruction chooses the
+binding it consumes. Two-object damage and fight consume both bindings, while
+a counter or stat adjustment can operate on just one. If every selected
+binding has become illegal, the spell does not resolve; otherwise only
+instructions with the required live bindings execute. The semantic compiler
+and native reference share these contracts, including object revisions.
+
+`{"mana_variable":"X"}` is a paid scalar operand for synchronous X-cost
+spell programs. It composes with the existing named observed-result binding
+(`store_result` / `RESULT`) and with both power and toughness adjustments.
+The compiler rejects it in programs that can lose the payment during a
+suspension, and in fixed-cost spells. The old neural projection rejects the
+new shapes; the runtime-only semantic catalog can execute them. The
+semantic graph retains the independent binding and payment expression for
+future neural training.

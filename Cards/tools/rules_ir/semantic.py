@@ -121,7 +121,7 @@ class Decoder:
         self.target=target
         if target not in ("none","object_range"):
             self.context["target"] = {"player":Type.PLAYER,"object":Type.OBJECT_REF,"optional_object":Type.OBJECT_REF,"damageable":Type.DAMAGEABLE,"spell":Type.SPELL}[target]
-        if second_target=="object":
+        if second_target in ("object","optional_object"):
             self.context["second_target"]=Type.OBJECT_REF
         if event != "none":
             self.context["event_subject"] = Type.PLAYER if event == "player" else Type.OBJECT_REF
@@ -524,7 +524,7 @@ def decode_module(raw, *, subtypes=(), tokens=()):
         if event not in ("none", "object", "player"):
             error(at, "unsupported event-subject binding")
         second=row.get("second_target","none")
-        if second not in ("none","object") or (second=="object" and target!="object"):
+        if second not in ("none","object","optional_object") or (second!="none" and target!="object"):
             error(at,"unsupported second target binding")
         decoder = Decoder(subtypes, tokens, target, event, second)
         body = decoder.sequence(row["program"], {}, at+".program")

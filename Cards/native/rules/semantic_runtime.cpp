@@ -366,7 +366,7 @@ void PriorityPosition::resolve_semantic_program(const r1::Program& program, Word
     frame.definition=kind; frame.role=role; frame.ability=ability; frame.actor=who;
     frame.source_revision=revision; frame.target=target;
     frame.target_revision=valid_card(target) ? fields[layout.revisions+target] : 0;
-    frame.second_target=program.second_target==r1::Binding::object?second:no_target;
+    frame.second_target=program.second_target!=r1::Binding::none?second:no_target;
     frame.second_revision=valid_card(frame.second_target)?fields[layout.revisions+frame.second_target]:0;
     frame.payment=payment;
     frame.subject=program.event==r1::Binding::none?no_target:event; frame.subject_revision=program.event==r1::Binding::none?0:event_revision;

@@ -935,8 +935,8 @@ bool cards::detail::valid(const PositionImage& image) {
             return target==no_target ? missing && revision==0 : valid_card(target)&&revision>=0&&revision<=image.cards[target].revision;
         };
         if ((program->target==Binding::object || program->target==Binding::optional_object)
-                && !valid_object(frame.target,frame.target_revision,program->target==Binding::optional_object||program->second_target==Binding::object)) return false;
-        if (program->second_target==Binding::object) {
+                && !valid_object(frame.target,frame.target_revision,program->target==Binding::optional_object||program->second_target!=Binding::none)) return false;
+        if (program->second_target!=Binding::none) {
             if (!valid_object(frame.second_target,frame.second_revision,true)
                     || (frame.target==no_target && frame.second_target==no_target)) return false;
         } else if (frame.second_target!=no_target || frame.second_revision) return false;
@@ -1143,7 +1143,7 @@ bool cards::detail::valid(const PositionImage& image) {
         if (row.target == row.card || row.second_target == row.card + 1
                 || (targets.distinct && (def.has_target_range() ? row.target >= row.second_target - 1 : row.target == row.second_target - 1))
                 || !valid_optional_binding(targets.first, row.target, row.target_revision)
-                || !valid_binding(targets.second.type, row.second_target - 1, row.second_revision)) return false;
+                || !valid_optional_binding(targets.second, row.second_target - 1, row.second_revision)) return false;
         const auto count = std::max(0, def.spell_binding_count(row.ability) - 2);
         if (extra_used + count > cards_capacity) return false;
         Word previous = row.second_target - 1;

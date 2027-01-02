@@ -14,7 +14,7 @@ import re
 from collections import defaultdict
 
 from build_catalogs import NEURAL_SUBTYPE_COLUMNS, array_body, names, feature_width_contract
-from .ir import Event, Op, Command, PredicateField, Predicate, CountSelector, LibrarySearch, Program, SCALAR_RESULT_OPS
+from .ir import Event, Op, Command, PredicateField, Predicate, CountSelector, LibrarySearch, Program, ScalarExpr, SCALAR_RESULT_OPS
 from dataclasses import fields, is_dataclass
 from .keywords import projected_card, TRIGGERED_KEYWORDS
 from .lower import mana_forms, COLORS, needs_choice_template
@@ -172,7 +172,11 @@ def tail_for(pool, bundle, head):
 
 def classify(card):
     def has_unprojected_result(value):
-        if isinstance(value, Program) and (value.target_alternatives or value.target_any_colors):
+        if isinstance(value, Program) and (value.target_alternatives or value.target_any_colors
+            or (value.second_target is not None and (len(value.commands)!=1 or value.commands[0].op is not Op.CREATURE_DEALS_DAMAGE
+                or value.second_target_optional or value.distinct_targets or value.target_relation.name!="OWN" or value.second_target_relation.name!="OPPOSING"))):
+            return True
+        if isinstance(value, ScalarExpr) and value.kind=="payment_x":
             return True
         if isinstance(value, Command) and value.op in SCALAR_RESULT_OPS and value.result_slot != -1:
             return True

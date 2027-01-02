@@ -236,6 +236,65 @@ void composable_target_filters() {
     }
     std::cout<<"R1U composable targets, modal filters, colored spell targets, discard cost, aura activation and undo passed\n";
 }
+void bound_pair_programs() {
+    auto pick=[](PriorityPosition* p, int left,int right,int paid_x=0) {
+        auto actions=menu(p);
+        auto it=std::find_if(actions.begin(),actions.end(),[&](auto a) {
+            return a.kind==static_cast<int>(ActionKind::cast)&&a.card==0&&a.target==left
+                &&a.second_target==right&&cards::payment_x(a.ability)==paid_x;
+        });
+        require(it!=actions.end(),"fixed pair cast exists");
+        require(cards_priority_apply(p,*it)&&snapshot_ok(p),"fixed pair cast applies");
+    };
+    for(int variant=0;variant<3;++variant) {
+        auto x=board(static_cast<int>(CardKind::felling_blow),Zone::hand);
+        auto p=load(*x);require(bool(p),"pair import");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        pick(p.get(),2,4);
+        if(variant==1) {
+            require(cards_priority_move_card(p.get(),4,Zone::graveyard),"remove right");
+            require(cards_priority_move_card(p.get(),4,Zone::battlefield),"new right incarnation");
+        }
+        if(variant==2)require(cards_priority_move_card(p.get(),2,Zone::graveyard),"remove left");
+        settle(p.get());auto a=image(p.get());
+        require(a->cards[2].plus_counters==(variant==2?0:1),"counter depends only on left");
+        require(a->cards[4].zone==static_cast<int>(variant==0?Zone::graveyard:Zone::battlefield),
+                "damage uses current power and both live bindings");
+        require(a->cards[4].damage==0,"no damage to invalid or new object");
+        restore(p.get(),mark,hash);
+    }
+    for(int variant=0;variant<3;++variant) {
+        auto x=board(static_cast<int>(CardKind::mabels_mettle),Zone::hand);
+        auto p=load(*x);require(bool(p),"optional pair import");
+        auto actions=menu(p.get());
+        require(std::none_of(actions.begin(),actions.end(),[](auto a) {
+            return a.card==0&&a.kind==static_cast<int>(ActionKind::cast)&&a.target==a.second_target;
+        }),"distinct targets enforced");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        pick(p.get(),1,variant==0?no_target:2);
+        if(variant==2)require(cards_priority_move_card(p.get(),1,Zone::graveyard),"remove primary");
+        settle(p.get());auto a=image(p.get());
+        require(a->cards[1].temporary_power==(variant==2?0:2),"first target adjustment");
+        require(a->cards[2].temporary_power==(variant==0?0:1),"optional second target adjustment");
+        restore(p.get(),mark,hash);
+    }
+    for(int amount:{0,3}) {
+        auto x=board(static_cast<int>(CardKind::primal_might),Zone::hand);
+        auto p=load(*x);require(bool(p),"X pair import");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        pick(p.get(),2,no_target,amount);settle(p.get());
+        require(image(p.get())->cards[2].temporary_power==amount&&image(p.get())->cards[2].temporary_toughness==amount,
+                "same paid X available to both scalar operands");
+        restore(p.get(),mark,hash);
+        x=board(static_cast<int>(CardKind::exsanguinate),Zone::hand);
+        p=load(*x);require(bool(p),"X result import");
+        mark=cards_priority_mark(p.get());hash=cards_priority_hash(p.get());
+        pick(p.get(),no_target,no_target,amount);settle(p.get());
+        require(image(p.get())->life[0]==20+amount&&image(p.get())->life[1]==20-amount,"paid X and observed life-loss binding");
+        restore(p.get(),mark,hash);
+    }
+    std::cout<<"R1V independent and optional target bindings, stale targets, paid X, observed results and undo passed\n";
+}
 void bound_results() {
     for (int skipped : {0,1,2}) {
         auto x=board(static_cast<int>(CardKind::r1t_draw_result),Zone::hand);
@@ -412,6 +471,7 @@ int main() {
     runtime_only_predicates();
     bound_results();
     composable_target_filters();
+    bound_pair_programs();
 #endif
     std::cout<<"R1R ordinary/mana activation dispatch, source tap, no intrinsic phantom mana and undo passed\n";
     std::cout<<"R1J event regression passed: death, attack count/color, tap transitions, undo and snapshots\n";

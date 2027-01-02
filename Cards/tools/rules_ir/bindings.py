@@ -70,15 +70,15 @@ def context_types(program):
     if (type(program.target) is not str or type(program.event) is not str
             or program.target not in targets or program.event not in events):
         fail((), "invalid target or event binding")
-    if program.second_target not in ("none", "object") or (
-            program.second_target == "object" and program.target != "object"):
+    if program.second_target not in ("none", "object", "optional_object") or (
+            program.second_target != "none" and program.target != "object"):
         fail((), "invalid second target binding")
     context = dict(CONTEXT)
     if targets[program.target] is not None:
         context["target"] = targets[program.target]
     if events[program.event] is not None:
         context["event_subject"] = events[program.event]
-    if program.second_target == "object":
+    if program.second_target != "none":
         context["second_target"] = Type.OBJECT_REF
     return context
 

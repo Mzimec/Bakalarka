@@ -40,6 +40,7 @@ class Translator:
         self.binding = "none"
         self.event = "none"
         self.second_binding="none"
+        self.bound_slot="target"
         self.payment_bonus=False
 
     def name(self, prefix):
@@ -136,14 +137,16 @@ class Translator:
             if e.kind=="distinct_mana_values":
                 value["op"]="distinct_count"
                 value["value"]=op("mana_value",ref(value["select"]["bind"]))
-        elif e.kind in ("source_power","source_counters","target_power"):
-            name="target" if e.kind=="target_power" else "source"
-            prop="counters" if e.kind=="source_counters" else "power"
-            if name=="target" and self.binding not in ("object","optional_object"):
+        elif e.kind in ("source_power","source_counters","target_power","target_toughness"):
+            name=self.bound_slot if e.kind.startswith("target_") else "source"
+            prop="counters" if e.kind=="source_counters" else "toughness" if e.kind=="target_toughness" else "power"
+            if name!="source" and self.binding not in ("object","optional_object"):
                 raise Unsupported("object target required")
             value={"op":"if_live","object":ref(name),"zone":"BATTLEFIELD","bind":self.name("live"),
                    "then":None,"else":0}
             value["then"]=op(prop,ref(value["bind"]))
+        elif e.kind == "payment_x":
+            value = op("payment_x")
         elif e.kind == "result":
             value = ref(f"result_{e.slot}")
         elif e.kind == "conditional":
@@ -196,7 +199,7 @@ class Translator:
         return {"zone":"BATTLEFIELD", "bind":bind, "where":merge("and",cond,True)}
 
     def command(self, c):
-        allowed = {"op", "amount", "player", "condition", "amount_expr", "result_slot"}
+        allowed = {"op", "amount", "player", "condition", "amount_expr", "result_slot", "use_second_target"}
         grouped = {ir.Op.TAP_GROUP:"tap", ir.Op.UNTAP_GROUP:"untap", ir.Op.COUNTER_GROUP:"add_counters",
                    ir.Op.DESTROY_GROUP:"destroy", ir.Op.DESTROY_ALL_CREATURES:"destroy", ir.Op.MODIFY_GROUP:"modify_until_cleanup"}
         objects = {ir.Op.TAP:"tap", ir.Op.UNTAP:"untap", ir.Op.PLUS_COUNTER:"add_counters", ir.Op.DESTROY:"destroy",
@@ -281,8 +284,12 @@ class Translator:
             if self.binding!="player" or c.player is not None or c.amount or c.amount_expr:
                 raise Unsupported("land-dependent damage operands")
             rows=[{"do":"damage","recipient":ref("target"),"amount":op("land_count_by_source_color",CONTROLLER)}]
+        elif c.op is ir.Op.FIGHT_BETWEEN_TARGETS:
+            if self.binding!="object" or self.second_binding not in ("object","optional_object") or c.player is not None or c.amount or c.amount_expr:
+                raise Unsupported("two object fight bindings")
+            rows=[{"do":"fight","first":ref("target"),"second":ref("second_target")}]
         elif c.op is ir.Op.CREATURE_DEALS_DAMAGE:
-            if self.binding!="object" or self.second_binding!="object" or c.player is not None or c.amount_expr:
+            if self.binding!="object" or self.second_binding not in ("object","optional_object") or c.player is not None or c.amount_expr:
                 raise Unsupported("two object damage bindings")
             name=self.name("live")
             scaled={"op":"if_live","object":ref("target"),"zone":"BATTLEFIELD","bind":name,
@@ -353,12 +360,12 @@ class Translator:
                 row = {"do":operation, "select":self.group_selector(c.group)}
             else:
                 source_ops = (ir.Op.RETURN_BATTLEFIELD_SOURCE,ir.Op.RETURN_SELF,ir.Op.SACRIFICE_SOURCE)
-                bind = "source" if self.target is None or c.op in source_ops else "target"
-                if bind == "target" and self.binding not in ("object","optional_object","object_range"):
+                bind = "source" if self.target is None or c.op in source_ops else self.bound_slot
+                if bind != "source" and self.binding not in ("object","optional_object","object_range"):
                     raise Unsupported("object target required")
                 if bind == "source" and c.op in (ir.Op.DESTROY, ir.Op.EXILE, ir.Op.RETURN_TO_HAND, ir.Op.COUNTER_AND_UNTAP):
                     raise Unsupported("object target required")
-                zone = "GRAVEYARD" if c.op is ir.Op.RETURN_SELF or (bind == "target" and self.target is ir.Target.GRAVEYARD_CARD) else "BATTLEFIELD"
+                zone = "GRAVEYARD" if c.op is ir.Op.RETURN_SELF or (bind != "source" and self.target is ir.Target.GRAVEYARD_CARD) else "BATTLEFIELD"
                 row = {"do":"add_counters" if c.op is ir.Op.COUNTER_AND_UNTAP else objects[c.op], "object":ref(bind), "zone":zone}
             if row["do"] == "add_counters":
                 row["amount"] = amount
@@ -455,7 +462,7 @@ class Translator:
         if program.second_target is not None:
             if program.target is not ir.Target.CREATURE or program.second_target is not ir.Target.CREATURE or program.target_optional or program.target_range is not None:
                 raise Unsupported("target cardinality or optional binding")
-            self.second_binding="object"
+            self.second_binding="optional_object" if program.second_target_optional else "object"
         if program.target_range is not None and (program.target is not ir.Target.CREATURE or len(program.commands)!=1
                 or program.commands[0].op is not ir.Op.ADJUST_STATS):
             raise Unsupported("target range operation")
@@ -474,7 +481,13 @@ class Translator:
             if self.binding!="object": raise Unsupported("optional nonobject binding")
             self.binding="optional_object"
         if program.target_range is not None: self.binding="object_range"
-        return [row for c in program.commands for row in self.command(c)]
+        rows=[]
+        for c in program.commands:
+            self.bound_slot="second_target" if c.use_second_target else "target"
+            if c.use_second_target and self.second_binding not in ("object","optional_object"):raise Unsupported("unbound second target")
+            rows.extend(self.command(c))
+        self.bound_slot="target"
+        return rows
 
 
 def bodies(card):

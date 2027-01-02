@@ -2100,12 +2100,14 @@ PriorityPosition::Word PriorityPosition::count_query(const CountSelector& query,
     return value;
 }
 
-PriorityPosition::Word PriorityPosition::scalar_value(const ScalarExpr& expr, Word who, Word source, Word target, const ScalarFrame* frame) const noexcept {
+PriorityPosition::Word PriorityPosition::scalar_value(const ScalarExpr& expr, Word who, Word source, Word target, const ScalarFrame* frame, Word paid_x) const noexcept {
     Word value = 0;
     switch (expr.kind) {
+    case ScalarKind::payment_x: value=paid_x; break;
     case ScalarKind::count: value=count_query(expr.count,who,source); break;
     case ScalarKind::distinct_mana_values: value=count_query(expr.count,who,source,false,true); break;
     case ScalarKind::source_power: if (valid_card(source) && in_zone(source,Zone::battlefield) && is_creature(source)) value=power(source); break;
+    case ScalarKind::target_toughness: if (valid_card(target) && in_zone(target,Zone::battlefield) && is_creature(target)) value=toughness(target); break;
     case ScalarKind::target_power: if (valid_card(target) && in_zone(target,Zone::battlefield) && is_creature(target)) value=power(target); break;
     case ScalarKind::source_counters: if (valid_card(source) && in_zone(source,Zone::battlefield)) value=fields[layout.counters+source]; break;
     case ScalarKind::result: if (frame && expr.slot>=0 && expr.slot<static_cast<Word>(frame->size())) value=(*frame)[expr.slot]; break;
@@ -2114,15 +2116,15 @@ PriorityPosition::Word PriorityPosition::scalar_value(const ScalarExpr& expr, Wo
     return (expr.minimum_zero ? std::max(0,value) : value)*expr.multiplier;
 }
 
-bool PriorityPosition::evaluate_scalars(Command& command, Word who, Word source, Word target, ScalarFrame* frame) const noexcept {
+bool PriorityPosition::evaluate_scalars(Command& command, Word who, Word source, Word target, ScalarFrame* frame, Word paid_x) const noexcept {
     if (command.op==Op::store_scalar) {
         if (frame && command.amount_expr && command.result_slot>=0 && command.result_slot<static_cast<Word>(frame->size()))
-            (*frame)[command.result_slot]=scalar_value(*command.amount_expr,who,source,target,frame);
+            (*frame)[command.result_slot]=scalar_value(*command.amount_expr,who,source,target,frame,paid_x);
         return false;
     }
     if (!command.amount_expr && !command.toughness_expr) return true;
-    if (command.amount_expr) command.amount=scalar_value(*command.amount_expr,who,source,target,frame);
-    if (command.toughness_expr) command.toughness_delta=scalar_value(*command.toughness_expr,who,source,target,frame);
+    if (command.amount_expr) command.amount=scalar_value(*command.amount_expr,who,source,target,frame,paid_x);
+    if (command.toughness_expr) command.toughness_delta=scalar_value(*command.toughness_expr,who,source,target,frame,paid_x);
     command.amount_expr=nullptr;command.toughness_expr=nullptr;
     switch (command.op) {
     case Op::modify_self: case Op::modify_target: case Op::modify_group:
@@ -2349,11 +2351,11 @@ void PriorityPosition::resolve_modes(const Definition& def, Word choice, Word ca
 /*!
  * @brief Dispatch one spell instruction using its resolved target bindings.
  */
-void PriorityPosition::resolve_spell_command(Word source, Word target, Command command, Word who, Word second_target, ScalarFrame* frame) {
+void PriorityPosition::resolve_spell_command(Word source, Word target, Command command, Word who, Word second_target, ScalarFrame* frame, Word paid_x) {
     if (frame && command.result_slot>=0 && command.result_slot<static_cast<Word>(frame->size()))
         (*frame)[command.result_slot]=0;
     if (command.condition && !predicate(command.condition, who, target, source, frame)) return;
-    if (!evaluate_scalars(command,who,source,target,frame)) return;
+    if (!evaluate_scalars(command,who,source,target,frame,paid_x)) return;
     switch (command.op) {
     case Op::semantic_program:
         if (!command.semantic) throw std::logic_error("Missing semantic program");
@@ -2404,6 +2406,7 @@ void PriorityPosition::resolve_spell_command(Word source, Word target, Command c
     case Op::change_control: change_control(target, who); break;
     case Op::modify_target: modify_creature(target, command); break;
     case Op::apply_layers: apply_layers(target, command, who); break;
+    case Op::fight_between_targets: fight_creatures(target, second_target); break;
     case Op::creature_deals_damage: {
         const Word amount = creature_damage_amount(target, second_target, std::max(0, power(target)) * std::max(1,command.amount), controller_of(target));
         if (!amount) break;
@@ -2714,7 +2717,7 @@ void PriorityPosition::resolve_top() {
             // targets being invalid is different: that spell does not resolve.
             if (!count || size) resolve_semantic_program(*program,who,card,fields[layout.revisions+card],no_target,
                 definition_id(card),static_cast<Word>(SemanticRole::spell),0,{},no_target,0,no_target,payment,std::span(legal).first(size));
-        } else if (def.second_target.type!=Target::none ? (first_valid||second_valid) : first_valid) {
+        } else if (def.second_target.type!=Target::none ? ((first_valid && target!=no_target)||(second_valid && second_target!=no_target)) : first_valid) {
             resolve_semantic_program(*program,who,card,fields[layout.revisions+card],first_valid?target:no_target,
                 definition_id(card),static_cast<Word>(SemanticRole::spell),0,{},no_target,0,second_valid?second_target:no_target,payment);
             if (fields[semantic_frame]) return;
@@ -2737,11 +2740,28 @@ void PriorityPosition::resolve_top() {
                 resolve_spell_command(card, candidate, command, who);
             }
         }
+    } else if (def.second_target.type!=Target::none && def.effect==Effect::program) {
+        if ((first_valid && target!=no_target)||(second_valid && second_target!=no_target)) {
+            auto live=[&](Word slot,Word rev,bool legal) {
+                return legal && valid_card(slot) && in_zone(slot,Zone::battlefield)
+                    && fields[layout.revisions+slot]==rev;
+            };
+            for (const auto& instruction : def.spell_commands) {
+                const bool left=live(target,revision,first_valid);
+                const bool right=live(second_target,event_revision(second),second_valid);
+                if (instruction.op==Op::creature_deals_damage || instruction.op==Op::fight_between_targets) {
+                    if (left && right) resolve_spell_command(card,target,instruction,who,second_target,nullptr,cards::payment_x(payment));
+                } else if (instruction.use_second_target ? right : left) {
+                    resolve_spell_command(card,instruction.use_second_target ? second_target : target,instruction,who,second_target,nullptr,cards::payment_x(payment));
+                }
+            }
+        }
     } else if (first_valid && second_valid) {
         switch (def.effect) {
         case Effect::command:
-            if (!def.target.optional || target != no_target || def.immediate.independent_of_target(def.target.type))
-                resolve_spell_command(card, target, def.paid_command(payment), who, second_target);
+            if ((!def.target.optional || target != no_target || def.immediate.independent_of_target(def.target.type))
+                    && (def.second_target.type==Target::none || second_target!=no_target))
+                resolve_spell_command(card, target, def.paid_command(payment), who, second_target,nullptr,cards::payment_x(payment));
             break;
         case Effect::modal: break;
         case Effect::counter:
@@ -2755,7 +2775,7 @@ void PriorityPosition::resolve_top() {
             destination = Zone::battlefield;
             break;
         case Effect::program:
-            run_spell_program(card, 0, target);
+            run_spell_program(card, 0, target,cards::payment_x(payment));
             return;
         case Effect::none: break;
         }
@@ -2789,7 +2809,7 @@ void PriorityPosition::draw_cards(Word who, Word count, Word* drawn) {
  * Runs commands starting at the supplied index. A choice can save a continuation
  * index so later commands execute when that choice has been resolved.
  */
-void PriorityPosition::run_spell_program(Word card, Word next, Word target) {
+void PriorityPosition::run_spell_program(Word card, Word next, Word target, Word paid_x) {
     const auto& commands = definition(card).spell_commands;
     const Word who = owner_of(card);
     ScalarFrame frame{};
@@ -2806,7 +2826,7 @@ void PriorityPosition::run_spell_program(Word card, Word next, Word target) {
             if (predicate(command.condition, who, target)
                     && begin_move_choice(card, first_player_target + discarder, command.amount, i + 1, who)) return;
         } else {
-            resolve_spell_command(card, target, command, who, no_target, &frame);
+            resolve_spell_command(card, target, command, who, no_target, &frame,paid_x);
         }
     }
     move_card(card, Zone::stack, Zone::graveyard);

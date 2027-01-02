@@ -78,7 +78,7 @@ NATIVE_EXTENSION_OPS = {
     "MODIFY_SELF_BY_LAND_COUNT": {None},
     "CREATE_ATTACKING_TOKENS": {None}, "DAMAGE_EVENT_SUBJECT": {None},
     "MODIFY_EVENT_CREATURE": {None}, "DAMAGE_GROUP": {None},
-    "FORCE_SACRIFICE": {None}, "CREATURE_DEALS_DAMAGE": {"CREATURE"},
+    "FORCE_SACRIFICE": {None}, "CREATURE_DEALS_DAMAGE": {"CREATURE"}, "FIGHT_BETWEEN_TARGETS":{"CREATURE"},
     "TAP_ATTACHED": {None},
     "TAP": {None,"CREATURE","ARTIFACT","ENCHANTMENT","BATTLEFIELD_PERMANENT"},
     "UNTAP": {None,"CREATURE","ARTIFACT","ENCHANTMENT","BATTLEFIELD_PERMANENT"},
@@ -724,6 +724,8 @@ def decode_layer_command(raw,where,target,rules,enums):
 def decode_scalar(raw,where,rules,enums,depth=0):
     """Pure resolution-time scalar operands: no choices or implicit bindings."""
     if depth>4 or not isinstance(raw,dict):fail(where,"invalid scalar expression")
+    if raw=={"mana_variable":"X"}:
+        return rules.ScalarExpr("payment_x")
     if raw.get("op")=="SCALAR_RESULT":
         f=obj(raw,where,required=("op","slot"))
         return rules.ScalarExpr("result",slot=int_range(f["slot"],where,0,7))
@@ -747,8 +749,8 @@ def decode_scalar(raw,where,rules,enums,depth=0):
     if set(raw)=={"source_stat"} or set(raw)=={"source_stat","minimum"}:
         if raw["source_stat"]!="POWER" or ("minimum" in raw and (type(raw["minimum"]) is not int or raw["minimum"]!=0)):fail(where,"unsupported source stat")
         return rules.ScalarExpr("source_power",minimum_zero=raw.get("minimum")==0)
-    if raw=={"target_stat":"POWER"}:
-        return rules.ScalarExpr("target_power")
+    if raw in ({"target_stat":"POWER"},{"target_stat":"TOUGHNESS"}):
+        return rules.ScalarExpr("target_"+raw["target_stat"].lower())
     if raw=={"counter_count":{"recipient":"SELF","counter_type":"PLUS_ONE_PLUS_ONE"}}:
         return rules.ScalarExpr("source_counters")
     distinct=False
@@ -948,7 +950,7 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, enums=Non
                 expr=decode_scalar(raw[field],where+"."+field,rules,enums)
                 if expr.kind=="conditional" and opname not in ("ADJUST_STATS","MODIFY_GROUP") and min(expr.when_true,expr.when_false)<0:
                     fail(where,"negative nonstat scalar")
-                if expr.kind=="target_power" and target!="CREATURE":fail(where,"target stat requires creature binding")
+                if expr.kind in ("target_power","target_toughness") and target!="CREATURE":fail(where,"target stat requires creature binding")
                 scalars[field+"_expr"]=expr
                 raw={**raw,field:1}
     if version>=9 and isinstance(raw,dict) and raw.get("op")=="APPLY_LAYERS":
@@ -978,6 +980,9 @@ def _decode_command(raw: Any, where: str, target: str | None, rules, *, enums=No
     if version >= 9 and op in NATIVE_EXTENSION_OPS:
         if target not in NATIVE_EXTENSION_OPS[op]:
             fail(where,"unsupported operation/target combination "+op)
+        if op=="FIGHT_BETWEEN_TARGETS":
+            obj(fields,where,required=("op",))
+            return rules.Command(rules.Op.FIGHT_BETWEEN_TARGETS)
         if op=="CREATURE_DEALS_DAMAGE":
             obj(fields,where,required=("op",),optional=("amount",))
             return rules.Command(rules.Op.CREATURE_DEALS_DAMAGE,amount=int_range(fields["amount"],where,1,16) if "amount" in fields else 0)
@@ -1216,6 +1221,72 @@ def normalize_scalar_results(rows, where):
     return result
 
 
+def normalize_fixed_pair(raw):
+    slots=[]
+    for i, original in enumerate(raw["targets"]):
+        if not isinstance(original,dict):return None
+        row=dict(original)
+        name=row.pop("id",None)
+        if not isinstance(name,str) or not name:return None
+        kinds=[row.pop(k) for k in ("kind","target") if k in row]
+        if kinds!=["CREATURE"]:return None
+        relations=[row.pop(k) for k in ("relation","target_relation") if k in row]
+        if len(relations)>1:return None
+        relation={"FRIENDLY":"OWN","OPPONENT":"OPPOSING"}.get(relations[0],relations[0]) if relations else "ANY"
+        if relation not in ("ANY","OWN","OPPOSING"):return None
+        forms=[(a,b) for a,b in (("minimum_count","maximum_count"),("min_targets","max_targets")) if a in row or b in row]
+        if len(forms)>1 or (forms and "optional" in row):return None
+        optional=row.pop("optional",False)
+        if type(optional) is not bool:return None
+        if forms:
+            a,b=forms[0];lo=row.pop(a,None);hi=row.pop(b,None)
+            if type(lo) is not int or type(hi) is not int or lo not in (0,1) or hi!=1:return None
+            optional=lo==0
+        distinct=row.pop("distinct_from",None)
+        if row or (i==0 and (optional or distinct is not None)) or (i==1 and distinct is not None and distinct!=[slots[0][0]]):return None
+        slots.append((name,relation,optional,distinct is not None))
+    left,right=slots
+    if left[0]==right[0]:return None
+    out=[]
+    for authored in raw["commands"]:
+        if not isinstance(authored,dict):return None
+        c=dict(authored);op=c.get("op")
+        if op in ("DAMAGE","DEAL_DAMAGE","FIGHT") and c.get("source")==left[0]:
+            recipient_keys=[k for k in ("recipient","target") if k in c]
+            if len(recipient_keys)!=1 or c.pop(recipient_keys[0])!=right[0]:return None
+            c.pop("source")
+            condition=c.pop("condition",None)
+            if condition not in (None,{"op":"ALL_TARGETS_LEGAL"},{"all_targets_legal":[left[0],right[0]]},
+                                  {"op":"BOTH_OBJECTS_LEGAL","objects":[left[0],right[0]]}):return None
+            if op=="FIGHT":
+                if set(c)!={"op"}:return None
+                out.append({"op":"FIGHT_BETWEEN_TARGETS"});continue
+            if set(c)!={"op","amount"}:return None
+            amount=c["amount"];multiplier=1
+            if isinstance(amount,dict) and set(amount)=={"op","values"} and amount["op"]=="MULTIPLY":
+                values=amount["values"]
+                if not isinstance(values,list) or len(values)!=2 or type(values[0]) is not int or not 1<=values[0]<=16:return None
+                multiplier,amount=values
+            if amount not in ({"op":"POWER","object":left[0]},{"target_stat":"POWER","target":left[0]}):return None
+            out.append({"op":"CREATURE_DEALS_DAMAGE",**({"amount":multiplier} if multiplier!=1 else {})});continue
+        if op not in ("PLUS_COUNTER","ADD_COUNTERS","MODIFY_STATS","ADJUST_STATS","GRANT_KEYWORD","GRANT_KEYWORDS","TAP","UNTAP","DESTROY","EXILE"):return None
+        refs=[k for k in ("recipient","target") if k in c]
+        if len(refs)!=1:return None
+        target=c.pop(refs[0])
+        if target not in (left[0],right[0]):return None
+        for key in ("amount","power","toughness"):
+            operand=c.get(key)
+            if isinstance(operand,dict) and operand in ({"op":"POWER","object":target},{"op":"TOUGHNESS","object":target}):
+                c[key]={"target_stat":operand["op"]}
+        if target==right[0]:c["use_second_target"]=True
+        out.append(c)
+    result={k:v for k,v in raw.items() if k=="description"}
+    result.update(target="CREATURE",target_relation=left[1],second_target={"target":"CREATURE","target_relation":right[1]},commands=out)
+    if right[2]:result["second_target"]["optional"]=True
+    if right[3]:result["distinct_targets"]=True
+    return result
+
+
 def normalize_program(raw, version):
     """Canonicalize target syntax without changing the declared predicate."""
     if version >= 9 and isinstance(raw,dict):
@@ -1243,32 +1314,12 @@ def normalize_program(raw, version):
                 if raw["min_targets"]==0:raw["target_optional"]=True
                 raw.pop("min_targets");raw.pop("max_targets")
 
-        # Named own/opposing creature bindings can express the existing
-        # two-target power-damage primitive without any new gameplay operation.
-        # This is intentionally exact: no constraints, extra commands, or
-        # arbitrary expressions are silently discarded.
-        if set(raw)<={"targets","commands","description"} and isinstance(raw.get("targets"),list) and len(raw["targets"])==2 and isinstance(raw.get("commands"),list) and len(raw["commands"])==1:
-            slots=raw["targets"]
-            if all(isinstance(t,dict) and set(t)=={"id","target","target_relation"} and
-                   isinstance(t["id"],str) and t["id"] and t["target"]=="CREATURE" for t in slots):
-                left,right=slots
-                if left["id"]!=right["id"] and left["target_relation"] in ("OWN","FRIENDLY") and right["target_relation"]=="OPPOSING":
-                    wanted={"op":"DEAL_DAMAGE","source":left["id"],"recipient":right["id"],
-                            "amount":{"op":"POWER","object":left["id"]}}
-                    command=raw["commands"][0]
-                    multiplier=0
-                    if command==wanted:multiplier=1
-                    elif isinstance(command,dict) and set(command)==set(wanted) and all(command[k]==wanted[k] for k in ("op","source","recipient")):
-                        amount=command["amount"]
-                        if isinstance(amount,dict) and set(amount)=={"op","values"} and amount["op"]=="MULTIPLY":
-                            values=amount["values"]
-                            if isinstance(values,list) and len(values)==2 and type(values[0]) is int and 1<=values[0]<=16 and values[1]==wanted["amount"]:
-                                multiplier=values[0]
-                    if multiplier:
-                        raw={k:v for k,v in raw.items() if k=="description"}
-                        raw.update(target="CREATURE",target_relation="OWN",
-                                   second_target={"target":"CREATURE","target_relation":"OPPOSING"},
-                                   commands=[{"op":"CREATURE_DEALS_DAMAGE",**({"amount":multiplier} if multiplier!=1 else {})}])
+        # Decode a bounded pair of named creature bindings. This is purely a
+        # syntax projection; each instruction declares which binding it reads.
+        # Leave every unsupported reference/constraint visible to strict decoding.
+        if set(raw)<={"targets","commands","description"} and isinstance(raw.get("targets"),list) and len(raw["targets"])==2 and isinstance(raw.get("commands"),list):
+            translated=normalize_fixed_pair(raw)
+            if translated is not None:raw=translated
 
         if set(raw)<={"commands","description"} and isinstance(raw.get("commands"),list) and len(raw["commands"])==1:
             command=raw["commands"][0]
@@ -1306,7 +1357,7 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
     raw = normalize_program(raw, version)
     fields = obj(raw, where, required=("commands",), optional=("target", "description")
                  + (("target_relation",) if version >= 7 else ())
-                 + (("target_filter","blocking_or_blocked","second_target","target_range","target_maximum_is_x","target_optional") if version >= 9 else ()))
+                 + (("target_filter","blocking_or_blocked","second_target","target_range","target_maximum_is_x","target_optional","distinct_targets") if version >= 9 else ()))
     target = fields.get("target")
     if target is not None:
         target = string(target, where + ".target").upper()
@@ -1413,11 +1464,16 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
             fail(where + ".target_filter","characteristic filter requires a supported battlefield creature target")
     rows=sequence(fields["commands"],where+".commands")
     if version>=9:rows=normalize_scalar_results(normalize_search_result(normalize_library_prefix(rows,where),where),where)
-    commands = tuple(
-        decode_command(row, f"{where}.commands[{index}]", target, rules, allow_x=allow_x,
-                       allow_source_amount=allow_source_amount, version=version, enums=enums)
-        for index, row in enumerate(rows)
-    )
+    def decode_bound(row,index):
+        at=f"{where}.commands[{index}]"
+        second=False
+        if isinstance(row,dict) and "use_second_target" in row:
+            if "second_target" not in fields or not hasattr(rules.Command,"use_second_target"):
+                fail(at,"second binding requires fixed target pair")
+            row=dict(row);second=boolean(row.pop("use_second_target"),at)
+        command=decode_command(row,at,target,rules,allow_x=allow_x,allow_source_amount=allow_source_amount,version=version,enums=enums)
+        return replace(command,use_second_target=True) if second else command
+    commands=tuple(decode_bound(row,index) for index,row in enumerate(rows))
     if not commands:
         fail(where + ".commands", "at least one command is required")
     def reads_target_life(p):
@@ -1429,7 +1485,7 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
         if target!="PLAYER" and any(reads_target_life(getattr(e,"condition",None)) for e in expressions):
             fail(where,"TARGET_LIFE requires a player target")
         if expressions:
-            if role=="mode" or c.adds_x or fields.get("target_maximum_is_x") or fields.get("target_optional") or "target_range" in fields or "second_target" in fields:
+            if role=="mode" or c.adds_x or fields.get("target_maximum_is_x") or fields.get("target_optional") or "target_range" in fields:
                 fail(where,"scalar program requires ordinary fixed bindings")
             for e in expressions:
                 if e.kind.startswith("source_") and (role not in ("trigger","activation") or target is not None or trigger_event=="SELF_DIES" or c.op.name not in ("PLUS_COUNTER","ADJUST_STATS")):
@@ -1466,7 +1522,7 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
         fail(where,"native primitive requires schema 9")
     allowed_native = {
         "spell": {"RETURN_CREATURE_TO_BATTLEFIELD","MILL","LOSE_LIFE","FORCE_DISCARD","BOTH_LOSE_LIFE","COUNTER_AND_UNTAP","CREATE_TOKENS_FROM_GRAVEYARD_COUNT",
-                  "TAP_GROUP","UNTAP_GROUP","COUNTER_GROUP","DAMAGE_GROUP","TAP","UNTAP","MODIFY_TARGET_BY_GRAVEYARD_COUNT","CREATURE_DEALS_DAMAGE","SURVEIL","DISCARD","SHUFFLE_LIBRARY","STORE_SCALAR","SEARCH_LIBRARY"},
+                  "TAP_GROUP","UNTAP_GROUP","COUNTER_GROUP","DAMAGE_GROUP","TAP","UNTAP","MODIFY_TARGET_BY_GRAVEYARD_COUNT","CREATURE_DEALS_DAMAGE","FIGHT_BETWEEN_TARGETS","SURVEIL","DISCARD","SHUFFLE_LIBRARY","STORE_SCALAR","SEARCH_LIBRARY"},
         "trigger": {"RETURN_CREATURE_TO_BATTLEFIELD","MILL","LOSE_LIFE","RETURN_LANDS","RETURN_DEAD_SOURCE","DAMAGE_BY_LAND_COUNT","FIGHT_TARGET",
                     "COUNTER_GROUP","MODIFY_SELF_BY_LAND_COUNT","CREATE_ATTACKING_TOKENS","DAMAGE_EVENT_SUBJECT","MODIFY_EVENT_CREATURE","DAMAGE_GROUP","FORCE_SACRIFICE","TAP_ATTACHED","TAP","UNTAP","TAP_GROUP","UNTAP_GROUP","SURVEIL","SHUFFLE_LIBRARY","DISCARD","RETURN_BATTLEFIELD_SOURCE","SACRIFICE_SOURCE","STORE_SCALAR","SEARCH_LIBRARY","COUNTER_OR_TOKEN"},
         "activation": {"MILL","LOSE_LIFE","DRAIN_LIFE","RETURN_SELF","RETURN_BATTLEFIELD_SOURCE","SACRIFICE_SOURCE","TAP","UNTAP","COUNTER_GROUP","TAP_GROUP","UNTAP_GROUP","SURVEIL","DISCARD","STORE_SCALAR","SEARCH_LIBRARY"},
@@ -1568,12 +1624,25 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
     if relation != "ANY":
         options["target_relation"] = enum_value(rules.RecipientController, relation, where + ".target_relation")
     if "second_target" in fields:
-        second=obj(fields["second_target"],where,required=("target","target_relation"))
-        if role!="spell" or op_names!=("CREATURE_DEALS_DAMAGE",) or target!="CREATURE" or relation!="OWN" or second!={"target":"CREATURE","target_relation":"OPPOSING"}:
-            fail(where,"two creature bindings require CREATURE_DEALS_DAMAGE (own, opposing)")
-        options.update(second_target=rules.Target.CREATURE,second_target_relation=rules.RecipientController.OPPOSING)
-    elif "CREATURE_DEALS_DAMAGE" in op_names:
-        fail(where,"CREATURE_DEALS_DAMAGE requires two targets")
+        second=obj(fields["second_target"],where,required=("target","target_relation"),optional=("optional",))
+        if (role!="spell" or target!="CREATURE" or second["target"]!="CREATURE"
+                or second["target_relation"] not in ("ANY","OWN","OPPOSING")
+                or "target_range" in fields or fields.get("target_optional")):
+            fail(where,"fixed pair requires two creature bindings on a spell")
+        optional=boolean(second.get("optional",False),where)
+        distinct=boolean(fields.get("distinct_targets",False),where)
+        dual={"CREATURE_DEALS_DAMAGE","FIGHT_BETWEEN_TARGETS"}
+        bound={"ADJUST_STATS","PLUS_COUNTER","TAP","UNTAP","DESTROY","EXILE"}
+        if (not all(c.op.name in dual|bound and not (c.condition or c.adds_x or c.source_amount or c.result_slot!=-1 or c.player
+                or (c.op.name in dual and c.use_second_target)
+                or any(e.kind not in ("target_power","target_toughness","payment_x") for e in (c.amount_expr,c.toughness_expr) if e)) for c in commands)
+                or not any(c.op.name in dual or not c.use_second_target for c in commands)
+                or not any(c.op.name in dual or c.use_second_target for c in commands)):
+            fail(where,"fixed pair requires synchronous operations with explicit binding usage")
+        options.update(second_target=rules.Target.CREATURE,second_target_relation=enum_value(rules.RecipientController,second["target_relation"],where),
+                       second_target_optional=optional,distinct_targets=distinct)
+    elif any(op in ("CREATURE_DEALS_DAMAGE","FIGHT_BETWEEN_TARGETS") for op in op_names) or "distinct_targets" in fields:
+        fail(where,"two creature operations require two targets")
     if "target_range" in fields:
         raw_range=sequence(fields["target_range"],where)
         if role!="spell" or target!="CREATURE" or len(raw_range)!=2 or op_names!=("ADJUST_STATS",):
@@ -2532,7 +2601,8 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
             program = decode_program(fields["program"], where + ".program",
                                      key + "_spell", rules, role="spell", allow_x=version >= 2, version=version, enums=enums)
             uses_x = any(getattr(command, "adds_x", False) for command in program.commands)
-            if variable != (uses_x or getattr(program,"target_maximum_is_x",False)) or (variable and len(program.commands) != 1):
+            scalar_x=any(e and e.kind=="payment_x" for c in program.commands for e in (getattr(c,"amount_expr",None),getattr(c,"toughness_expr",None)))
+            if variable != (uses_x or scalar_x or getattr(program,"target_maximum_is_x",False)) or (variable and not scalar_x and len(program.commands) != 1) or (scalar_x and (uses_x or program.target_maximum_is_x)):
                 fail(where, "X requires exactly one DAMAGE operation with adds_x=true and an X cost")
             kwargs["program"] = program
     if "mode_combinations" in fields and "modes" not in fields:fail(where,"mode combinations require modes")

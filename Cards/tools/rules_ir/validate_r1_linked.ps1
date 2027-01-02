@@ -28,6 +28,7 @@ Step 'event-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools',
 Step 'semantic-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_rules_ir.py','-v')
 Step 'result-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_r1t_results.py','-v')
 Step 'selector-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_r1u_targets.py','-v')
+Step 'binding-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_r1v_bindings.py','-v')
 Step 'runtime-admission-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_r1s_runtime_admission.py','-v')
 $RuntimeArgs = @()
 if ($RuntimeOnly) { $RuntimeArgs = @('--runtime-only') }
