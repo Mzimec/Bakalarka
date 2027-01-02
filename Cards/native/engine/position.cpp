@@ -1288,6 +1288,12 @@ void PriorityPosition::classify_card(Word card, const cards::Definition& def) no
         if (rule.event == cards::Event::own_attack_group) attack_group_sources[block(card)] |= bit(card);
         tracks_life_loss |= rule.requires_opponent_life_loss;
     }
+    // Nonproducing lands still contribute to land counts, but must be
+    // excluded from the intrinsic colored-land fast path.
+    if (def.land() && def.no_intrinsic_land_mana) {
+        mana_creatures[block(card)] |= bit(card);
+        has_mana_creatures = true;
+    }
     for (const auto& ability : def.activations) {
         track_command(ability.command);
         for (const auto& instruction : ability.continuation) track_command(instruction);

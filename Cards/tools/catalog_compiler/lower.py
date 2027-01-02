@@ -821,9 +821,12 @@ def _compile_card(rule):
     elif rule.kind is CardType.LAND:
         if (rule.mana is not None or rule.printed_colors or any(s.name != "GATE" for s in rule.subtypes) or rule.keywords or rule.artifact
                 or rule.power or rule.toughness or rule.program or rule.modes or rule.kicker or rule.choice
-                or rule.activations or rule.continuous or not rule.mana_abilities or rule.cast_zones != (ZoneType.HAND,)
+                or rule.continuous or not (rule.mana_abilities or rule.activations) or rule.cast_zones != (ZoneType.HAND,)
                 or any(p.amount != 1 or p.power_threshold or p.enhanced_amount or p.sacrifice_self for p in rule.mana_abilities)):
-            raise ValueError("only explicit unconditional single-mana lands (optionally Gate) are supported")
+            raise ValueError("land requires supported explicit abilities and literal subtypes")
+        if any(a.active_zones!=(ZoneType.BATTLEFIELD,) or (a.program.target is None and any(c.op in (Op.ADJUST_STATS,Op.PLUS_COUNTER,Op.MODIFY_SELF_BY_LAND_COUNT) for c in a.program.commands)) for a in rule.activations):
+            raise ValueError("land activation requires battlefield and no creature-only source effects")
+        if not rule.mana_abilities:fields["no_intrinsic_land_mana"]="true"
         if len(rule.triggers) > 4 or any(t.event is not Event.SELF_ENTERS or t.program.target is not None
                 or any(c.op not in (Op.DRAW, Op.GAIN_LIFE, Op.SCRY) for c in t.program.commands) for t in rule.triggers):
             raise ValueError("land triggers must be untargeted SELF_ENTERS draw/life/scry effects")
@@ -945,18 +948,20 @@ def _compile_card(rule):
         fields["token"]="true"
     if rule.choice and not rule.modes:
         raise ValueError("composite choice requires modes")
+    mana_rows=[]
     if rule.mana_abilities:
         if (rule.kind not in (CardType.LAND, CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT)
-                or rule.activations or not 1 <= len(rule.mana_abilities) <= 5):
-            raise ValueError("mana abilities require a permanent and cannot mix with ordinary activations")
+                or not 1 <= len(rule.mana_abilities) <= 5):
+            raise ValueError("mana abilities require a permanent")
         if any(p.sacrifice_self for p in rule.mana_abilities) and rule.kind is CardType.LAND:
             raise ValueError("consumable mana land is not yet a supported land definition")
-        rows = [mana_ability_literal(production) for production in rule.mana_abilities]
-        if len({production.color for production in rule.mana_abilities}) != len(rows):
+        mana_rows = [mana_ability_literal(production) for production in rule.mana_abilities]
+        if len({production.color for production in rule.mana_abilities}) != len(mana_rows):
             raise ValueError("duplicate mana output color")
-        output.append(f"inline constexpr Activation {rule.id}_mana[]{braces(rows)};")
-        fields["activations"] = f"{rule.id}_mana"
-    if len(rule.activations) > 32:
+        if not rule.activations:
+            output.append(f"inline constexpr Activation {rule.id}_mana[]{braces(mana_rows)};")
+            fields["activations"] = f"{rule.id}_mana"
+    if len(rule.activations)+len(mana_rows)>32:
         raise ValueError("more than 32 native activated abilities")
     if rule.activations:
         rows = []
@@ -1013,7 +1018,7 @@ def _compile_card(rule):
             if activation.sorcery:row.append(".sorcery = true")
             if activation.exile_self:row.append(".exile_self = true")
             rows.append(braces(row))
-        output.append(f"inline constexpr Activation {rule.id}_abilities[]{braces(rows)};")
+        output.append(f"inline constexpr Activation {rule.id}_abilities[]{braces(rows+mana_rows)};")
         fields["activations"] = f"{rule.id}_abilities"
 
     if rule.triggers:
@@ -1194,7 +1199,7 @@ def _compile_card(rule):
         "color", "colored_cost", "generic_cost", "effect", "target", "power", "toughness", "instant",
         "keywords", "triggers", "activations", "continuous", "gain_replacement_bonus","spell_commands", "immediate", "uncounterable", "requires_attacker","token","own_flying_discount", "subtype","aura", "extra_mana","second_target","discard_cost",
         "artifact", "payments", "add_x_to_immediate", "modes", "non_aura_enchantment", "cast_zones", "additional_subtypes", "mode_combinations",
-        "minimum_targets", "maximum_targets", "target_maximum_is_x", "enters_tapped", "printed_color_mask", "cast_discounts", "entry_rules", "legendary",
+        "minimum_targets", "maximum_targets", "target_maximum_is_x", "enters_tapped", "printed_color_mask", "cast_discounts", "entry_rules", "legendary", "no_intrinsic_land_mana",
     )
     lines = [f"    .{key} = {fields[key]}," for key in order if key in fields and fields[key] != 0]
     output.extend((f"inline constexpr Definition rule_{rule.id}{{", *lines, "};"))

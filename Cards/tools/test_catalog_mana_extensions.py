@@ -38,9 +38,10 @@ class ManaExtensionsTest(unittest.TestCase):
                      [dict(color="BLUE", power_threshold=0, enhanced_amount=2)]):
             with self.subTest(rows=rows), self.assertRaises(loader.InputError):
                 decode(creature(mana_abilities=rows))
-        with self.assertRaises(loader.InputError):
-            decode(creature(mana_abilities=[dict(color="BLUE")],
-                activations=[dict(mana="{0}", program=dict(commands=[dict(op="DRAW",amount=1)]))]))
+        mixed = decode(creature(mana_abilities=[dict(color="BLUE")],
+            activations=[dict(mana="{0}", program=dict(commands=[dict(op="DRAW",amount=1)]))]))
+        self.assertEqual(len(mixed.activations), 1)
+        self.assertEqual(len(mixed.mana_abilities), 1)
         with self.assertRaises(loader.InputError):
             decode(dict(id="probe",name="Probe",kind="SORCERY",mana="{U}",
                 program=dict(commands=[dict(op="DRAW",amount=1)]),mana_abilities=[dict(color="BLUE")]))

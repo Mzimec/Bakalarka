@@ -1165,3 +1165,34 @@ relations. Retraining is expected.
 Unconditional friendly-creature death syntax also lowers to the disjoint
 SELF_DIES and OTHER_OWN_CREATURE_DIES triggers; shared frequency constraints
 and event-bound programs are not split by this normalization.
+
+### R1-R — Composed activated abilities on permanents
+
+Ordinary activated abilities and unconditional tap-to-produce mana may share
+one definition. The input separates mana recipes from stack programs; the
+native compiler emits one ordered activation array, ordinary abilities first.
+For example (an original synthetic utility land):
+
+```json
+{"id":"probe_utility","name":"Probe Utility","kind":"LAND","activations":[{"tap":true,"program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}],"mana_abilities":[{"color":"BLUE"},{"color":"RED"}]}
+```
+
+Omit `mana_abilities` for a land with ordinary activations that produces no
+mana. Such a land remains a land for zone and type queries but is excluded from
+the intrinsic mana fast path. Marked simple `ADD_MANA` activations are normalized
+into the same mana alternatives; restricted, paid, dynamic, and colorless
+productions still require further support. A basic land with its matching
+intrinsic single-color production normalizes to the existing basic-land
+definition; mismatched production and additional mechanics are not erased.
+
+The native activation index identifies the original ability at dispatch;
+the neural mana recipe index is its ordinal among just the mana abilities.
+Ordinary stack programs retain their original indices and share the existing
+semantic linker. The compatibility tactical projection uses explicit unknown
+requirements for ordinary land/creature activations, not a fictional mana
+producer. Printed semantic and action recipes include both ability families.
+This does not constitute a schema-10 neural training integration.
+
+The linked validator's `-EventProbes` option now verifies ordinary-only
+lands and mixed lands, creatures and artifacts in both runtime variants,
+including independent activation costs, mana outputs, snapshots and undo.

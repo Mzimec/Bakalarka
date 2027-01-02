@@ -2201,7 +2201,7 @@ struct EntityEncoder {
         const auto& def = p.definition(source);
         if (ability < 0 || static_cast<std::size_t>(ability) >= def.activations.size()) return nullptr;
         if (!def.activations[ability].mana || !def.activations[ability].requires_sacrifice()) return nullptr;
-        return &mana_entities[model.schema-2][p.definition_id(source)][ability];
+        return &mana_entities[model.schema-2][p.definition_id(source)][def.mana_recipe_index(ability)];
     }
 
     void action_tactics(int owner, PriorityAction move, const EntityActionTemplate* recipe,
@@ -2487,7 +2487,9 @@ struct EntityEncoder {
         const int card_kind = p.definition_id(move.card);
         const bool mana_move = kind == ActionKind::tap_mana || (kind == ActionKind::activate
             && p.definition(move.card).activations[cards::activation_index(move.ability)].mana);
-        const auto* selected = mana_move ? &mana_entities[schema_index][card_kind][cards::activation_index(move.ability)]
+        const int mana_index = kind == ActionKind::tap_mana ? 0 : mana_move ? p.definition(move.card).mana_recipe_index(cards::activation_index(move.ability)) : -1;
+        if (mana_move && (mana_index < 0 || mana_index >= color_count)) return false;
+        const auto* selected = mana_move ? &mana_entities[schema_index][card_kind][mana_index]
             : kind==ActionKind::cast ? &spell_entities[schema_index][card_kind]
             : activation_recipe(model.schema,card_kind,cards::activation_index(move.ability));
         if (!selected) return false;

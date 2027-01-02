@@ -776,6 +776,7 @@ struct Definition {
     std::span<const CastDiscount> cast_discounts{};
     std::span<const EntryRule> entry_rules{};
     bool legendary = false;
+    bool no_intrinsic_land_mana = false;
     constexpr bool has_intrinsic_entry() const noexcept { return enters_tapped || !entry_rules.empty(); }
 
     constexpr unsigned colors() const noexcept {
@@ -944,9 +945,17 @@ struct Definition {
 
     constexpr bool land() const { return effect == Effect::none; }
     constexpr bool intrinsic_land_mana() const {
-        if (!land()) return false;
+        if (!land() || no_intrinsic_land_mana) return false;
         for (const auto& ability : activations) if (ability.mana) return false;
         return true;
+    }
+    // Native action keys index all activated abilities; model mana recipes
+    // are indexed only among mana abilities, not ordinary stack abilities.
+    constexpr int mana_recipe_index(int index) const noexcept {
+        if (index < 0 || static_cast<std::size_t>(index) >= activations.size() || !activations[index].mana) return -1;
+        int ordinal=0;
+        for (int i=0;i<index;++i) if (activations[i].mana) ++ordinal;
+        return ordinal;
     }
     constexpr ManaCost cost() const { return {color, colored_cost, generic_cost, extra_mana}; }
     constexpr bool requires_library() const {

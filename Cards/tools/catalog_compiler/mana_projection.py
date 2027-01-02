@@ -24,18 +24,19 @@ def classify_mana(card):
     if not land and not card.mana_abilities:
         return None
     if card.kind in (CardType.ARTIFACT,CardType.ENCHANTMENT):
-        if (card.program or card.modes or card.choice or card.kicker or card.activations or card.continuous
+        if (card.program or card.modes or card.choice or card.kicker or card.continuous
                 or card.triggers or card.aura or card.flash or card.enters_tapped or card.entry_rules
                 or card.cast_discounts or card.payment_options or card.keywords
                 or card.cast_zones != (ZoneType.HAND,) or needs_choice_template(card)
                 or not card.mana_abilities or any(m.color not in LAND_WITNESSES or not 1<=m.amount<=8
                     or m.power_threshold or m.enhanced_amount for m in card.mana_abilities)):
             raise ValueError('fixed noncreature mana sources require simple unconditional tap production')
-        from .program_projection import fixed_form
+        from .program_projection import fixed_form,activation_trees
+        for ability in card.activations:activation_trees(card,ability)
         return 'composed_permanent',fixed_form(card)
     if (card.kind not in (CardType.LAND,CardType.CREATURE) or card.artifact
-            or card.program or card.modes or card.choice or card.kicker or card.activations or card.continuous
-            or card.cast_zones != (ZoneType.HAND,) or not card.mana_abilities
+            or card.program or card.modes or card.choice or card.kicker or card.continuous
+            or card.cast_zones != (ZoneType.HAND,) or not (card.mana_abilities or land and card.activations)
             or any(m.color not in LAND_WITNESSES or m.amount != 1 or m.power_threshold or m.enhanced_amount or m.sacrifice_self
                    for m in card.mana_abilities)):
         raise ValueError('C37 requires unconditional single colored mana per tap')
@@ -54,11 +55,16 @@ def classify_mana(card):
             if (cmd.op not in (ir.Op.GAIN_LIFE,ir.Op.DRAW,ir.Op.SCRY) or not 1<=cmd.amount<=(4 if cmd.op is ir.Op.SCRY else 127)
                     or cmd!=ir.Command(cmd.op,amount=cmd.amount)):
                 raise ValueError('requires a plain positive draw, gain-life or scry amount')
+        from .program_projection import activation_trees
+        if len(card.activations)>8:raise ValueError('ordinary land activation count exceeds semantic capacity')
+        for ability in card.activations:activation_trees(card,ability)
         return 'explicit_land',None
     # The first mana creature family has no additional printed mechanics.
     if (card.triggers or card.enters_tapped or needs_choice_template(card)
             or any(k not in KEYWORDS or k in ("can't attack","lifelink") for k in card.keywords)):
         raise ValueError('C37 mana creature requires fixed cast and no additional mechanics')
+    from .program_projection import activation_trees
+    for ability in card.activations:activation_trees(card,ability)
     form=mana_forms(card.mana,ManaType.WHITE if card.color is ManaType.COLORLESS else card.color)[0]
     if max(card.power,card.toughness,sum(form.colored)+form.generic)>127:
         raise ValueError('printed fields exceed pooled int8 contract')
@@ -169,9 +175,17 @@ def append_profile(compiler,schema,base_index,card,land):
         if prototype[3]!=(0 if land else 2):
             raise ValueError('native mana profile witness changed')
         added=[]
+        ordinary=len(card.activations)
+        if ordinary:
+            from .program_projection import append_range
+            empty=append_range(compiler,"mechanic_signals",[])
+            unknown=next(i for i,r in enumerate(compiler.base["req_templates"]) if r[0]==16 and r[5][0]==r[5][1])
+            for i,a in enumerate(card.activations):
+                added.append([empty,empty,8,first_bit<<i,0,unknown,[0,0],a.tap,[0,-1,-1,-1,-1,-1]])
+            profile[2]+=ordinary
         for i in range(n):
             row=deepcopy(prototype)
-            row[3]=first_bit<<i
+            row[3]=first_bit<<(i+ordinary)
             added.append(row)
         tail=abilities[mana_index+1:]
         trigger=card.triggers[0].program.commands[0] if card.triggers else None
@@ -182,18 +196,18 @@ def append_profile(compiler,schema,base_index,card,land):
                 from .program_projection import append_range
                 empty=append_range(compiler,'mechanic_signals',[])
                 unknown=next(i for i,r in enumerate(compiler.base['req_templates']) if r[0]==16 and r[5][0]==r[5][1])
-                t=[empty,empty,8,first_bit<<n,0,unknown,[0,0],False,[0,-1,-1,-1,-1,-1]]
+                t=[empty,empty,8,first_bit<<(n+ordinary),0,unknown,[0,0],False,[0,-1,-1,-1,-1,-1]]
                 added.append(t)
             else:
                 name=GAIN_FOUR if trigger.op is ir.Op.GAIN_LIFE else DRAW_ONE
                 trigger_profile,trigger_rows=profile_rows(compiler,schema,compiler.ids[name],granted)
                 t,=[r for r in trigger_rows if r[3]==2 and r[8][0]==1]
-                t[3]=first_bit<<n
+                t[3]=first_bit<<(n+ordinary)
                 added.append(t)
                 profile[1]=[a+b for a,b in zip(profile[1],trigger_profile[1])]
         for row in tail:
             if row[3]:
-                row[3] <<= n+(1 if trigger else 0) if land else n-1
+                row[3] <<= n+ordinary+(1 if trigger else 0) if land else n-1+ordinary
         data=abilities[:mana_index]+added+tail
         profile[1][0]=n
         start=len(compiler.base['live_abilities'])+len(compiler.rows['live_abilities'])
@@ -203,7 +217,7 @@ def append_profile(compiler,schema,base_index,card,land):
     return profiles
 
 
-def append_groups(compiler,base_index,card,land,trigger_data):
+def append_groups(compiler,base_index,card,land,trigger_data,ordinary_trees=()):
     groups=[]
     for slot,(a,b) in enumerate(compiler.base['ability_groups'][base_index]):
         members=compiler.members[a:b]
@@ -226,7 +240,7 @@ def append_groups(compiler,base_index,card,land,trigger_data):
                 match,=[m for m in compiler.members[start:end] if any(kind(r)==op and r[DEPTH]>0 for r in compiler.ability_pool.decode(m))]
                 added.append(compiler.ability_pool.add(change_amount(compiler.ability_pool.decode(match),op,card.triggers[0].program.commands[0].amount)))
         # Retain deterministic bundle order comparable to reference grouping.
-        values=sorted(retained+added)
+        values=sorted(retained+added+[compiler.ability_pool.add(rows(tree[0])) for tree in ordinary_trees])
         start=len(compiler.members)
         compiler.members.extend(values)
         groups.append([start,start+len(values)])
@@ -238,10 +252,10 @@ def append_mana_card(compiler,card,family,form):
     base_index=compiler.ids['Forest' if land else MANA_CREATURE]
     count=len(card.mana_abilities)
     fields,effects,continuous,replacements=deepcopy(compiler.base['card_templates'][base_index])
-    fields[16]+=count-1
+    fields[16]+=count-1+len(card.activations)
     fields[17]=len(card.triggers)
     effects[8]=count
-    effects[10]=count+sum(t.program.commands[0].op is ir.Op.SCRY for t in card.triggers)
+    effects[10]=count+sum(t.program.commands[0].op is ir.Op.SCRY for t in card.triggers)+sum(len(a.program.commands) for a in card.activations)
     if land:
         if fields[28]!=1 or any(fields[32:38]):
             raise ValueError('baseline land field contract changed')
@@ -252,18 +266,25 @@ def append_mana_card(compiler,card,family,form):
     mask=sum(1<<NEURAL_SUBTYPE_COLUMNS.index(s.name) for s in card.subtypes if s.name in NEURAL_SUBTYPE_COLUMNS)
     compiler.rows['template_names'].append(card.name)
     compiler.rows['card_templates'].append([fields,effects,continuous,replacements])
-    for key in ('spell_templates','activation_templates'):
-        compiler.rows[key].append(compiler.base[key][base_index])
+    compiler.rows['spell_templates'].append(compiler.base['spell_templates'][base_index])
+    if card.activations:
+        from .program_projection import append_activations
+        ordinary_trees,ordinary_recipe=append_activations(compiler,card)
+    else:
+        compiler.rows['activation_templates'].append(compiler.base['activation_templates'][base_index])
+        ordinary_trees,ordinary_recipe=[],None
+    ordinary_parts=[rows(tree[0]) for tree in ordinary_trees]
     for schema in SCHEMAS:
         entry=deepcopy(compiler.base[f'cards_v{schema}'][base_index])
-        mana_parts,recipes=zip(*(mana_part(compiler,m.color,schema) for m in card.mana_abilities))
+        parts=[mana_part(compiler,m.color,schema) for m in card.mana_abilities]
+        mana_parts,recipes=zip(*parts) if parts else ((),())
         primary=compiler.pool.decode(entry[1][0])
         retained=[part for part in roots(primary) if not any(kind(r)=='add_mana' for r in part)]
         trigger_data=trigger_part(compiler,card.triggers[0],schema) if card.triggers else None
-        printed_abilities=([*mana_parts] if land else [*retained,*mana_parts])
+        printed_abilities=([*ordinary_parts,*mana_parts] if land else [*retained,*ordinary_parts,*mana_parts])
         trigger_parts=[trigger_data[2]] if trigger_data else []
         # The land play action is a separate special action, not a spell.
-        context=[*mana_parts,*retained] if land else printed_abilities
+        context=[*ordinary_parts,*mana_parts,*retained] if land else printed_abilities
         context=[r for part in (*context,*trigger_parts) for r in part]
         entity_context=compiler.pool.add(context)
         entry[0]=mask
@@ -275,8 +296,10 @@ def append_mana_card(compiler,card,family,form):
         entry[3]=[trigger_data[3]] if trigger_data else []
         compiler.rows[f'cards_v{schema}'].append(entry)
         compiler.rows[f'mana_v{schema}'].append(list(recipes))
-        for key in ('spell','activation'):
-            compiler.rows[f'{key}_v{schema}'].append(compiler.base[f'{key}_v{schema}'][base_index])
+        compiler.rows[f'spell_v{schema}'].append(compiler.base[f'spell_v{schema}'][base_index])
+        a=deepcopy(ordinary_recipe) if ordinary_recipe else compiler.base[f'activation_v{schema}'][base_index]
+        if ordinary_recipe and schema<4:a[6]=[0,0];a[7]=False
+        compiler.rows[f'activation_v{schema}'].append(a)
         if schema>=3:
             compiler.rows[f'profiles_{schema}'].append(append_profile(compiler,schema,base_index,card,land))
             head=list(rows(printed_facts(card,form)))
@@ -288,11 +311,12 @@ def append_mana_card(compiler,card,family,form):
             for i,part in enumerate(trigger_parts):
                 head.extend(embed(part,'triggers',i,2))
             compiler.printed[schema-3].append(compiler.pool.add(head))
-    compiler.rows['ability_groups'].append(append_groups(compiler,base_index,card,land,trigger_data))
+    compiler.rows['ability_groups'].append(append_groups(compiler,base_index,card,land,trigger_data,ordinary_trees))
     return {'recipe_family':family,'lifelink':False,
             'mana_colors':[m.color.name for m in card.mana_abilities],
             **({'tactical_projection':'explicit_unknown_scry'} if any(t.program.commands[0].op is ir.Op.SCRY for t in card.triggers) else {}),
-            'projected_subtypes':[s.name for s in card.subtypes if s.name not in NEURAL_SUBTYPE_COLUMNS]}
+            'projected_subtypes':[s.name for s in card.subtypes if s.name not in NEURAL_SUBTYPE_COLUMNS],
+            **({'tactical_projection':'explicit_unknown_activation_requirements'} if card.activations else {})}
 
 def composed_mana_ability(compiler,card,production):
     """Fixed tap production, with an explicit optional source-consuming cost."""

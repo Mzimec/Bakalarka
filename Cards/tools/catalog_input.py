@@ -1828,6 +1828,23 @@ def normalize_card_syntax(raw, version=9):
             result.pop("activations")
             result["mana_abilities"]=outputs
             changes.append("unconditional tap-mana alternatives")
+    if result.get("kind") in ("LAND","CREATURE","ARTIFACT","ENCHANTMENT") and "mana_abilities" not in result and isinstance(result.get("activations"),list):
+        marked=[a for a in result["activations"] if isinstance(a,dict) and a.get("mana_ability") is True]
+        ordinary=[a for a in result["activations"] if not (isinstance(a,dict) and a.get("mana_ability") is True)]
+        outputs=_tap_mana_alternatives(marked)
+        if outputs and ordinary:
+            result["mana_abilities"]=outputs
+            result["activations"]=ordinary
+            changes.append("split ordinary and unconditional tap-mana abilities")
+    if result.get("kind")=="LAND" and result.get("supertypes")==["BASIC"] and set(result)<={"id","name","kind","mana","supertypes","subtypes","mana_abilities"} and result.get("mana","")=="":
+        basic={"PLAINS":"WHITE","ISLAND":"BLUE","SWAMP":"BLACK","MOUNTAIN":"RED","FOREST":"GREEN"}
+        subs=result.get("subtypes")
+        if isinstance(subs,list) and len(subs)==1 and isinstance(subs[0],str) and subs[0] in basic:
+            color=basic[subs[0]]
+            outputs=result.get("mana_abilities")
+            if "mana_abilities" not in result or (isinstance(outputs,list) and len(outputs)==1 and isinstance(outputs[0],dict) and set(outputs[0])<={"color","amount"} and outputs[0].get("color")==color and type(outputs[0].get("amount",1)) is int and outputs[0].get("amount",1)==1):
+                result={**{k:result[k] for k in ("id","name","kind") if k in result},"basic_land":color}
+                changes.append("implicit basic land with matching mana output")
     if result.get("kind") in ("LAND","CREATURE","ARTIFACT","ENCHANTMENT") and result.get("replacement_effects")==[{"event":"SELF_ENTERS","commands":[{"op":"ENTER_TAPPED"}]}] and not ({"entry_modifiers","enters_tapped"} & result.keys()):
         result.pop("replacement_effects")
         result["enters_tapped"]=True
@@ -1969,13 +1986,87 @@ def normalize_trigger_event(event, version):
     return event
 
 
+def decode_activations(activations, where, key, rules, enums, version):
+    decoded_activations=[]
+    for activation_index, authored_activation in enumerate(activations):
+        location=f"{where}.activations[{activation_index}]"
+        if version >= 9 and isinstance(authored_activation,dict):
+            a=dict(authored_activation)
+            if isinstance(a.get("cost"),dict) and set(a["cost"]) <= {"mana","tap","sacrifice","sacrifice_self","life","exile_self"} and not (set(a["cost"]) & set(a)):
+                a.update(a.pop("cost"))
+            if a.get("sacrifice") is True: a["sacrifice"]="SELF"
+            if a.get("sacrifice_self") is True and "sacrifice" not in a:
+                a.pop("sacrifice_self"); a["sacrifice"]="SELF"
+            if "life" in a and "life_cost" not in a: a["life_cost"]=a.pop("life")
+            if a.get("timing")=="SORCERY" and "sorcery" not in a: a.pop("timing");a["sorcery"]=True
+            if a.get("active_zones") == ["BATTLEFIELD"]: a.pop("active_zones")
+            if a.get("timing") in ("INSTANT","ANY_TIME"): a.pop("timing")
+            authored_activation=a
+        row = obj(authored_activation, location, required=("program",) if version >= 9 else ("mana", "program"),
+                  optional=(("mana","active_zones","payment_options","sorcery","exile_self","life_cost") if version >= 9 else ()) + (("tap", "sacrifice_subtype", "sacrifice") if version >= 7 else
+                            ("tap", "sacrifice_subtype") if version >= 6 else ("tap",) if version >= 5 else ()))
+        tap = row.get("tap", False)
+        if type(tap) is not bool:
+            fail(location + ".tap", "expected boolean")
+        sacrifice = None
+        if "sacrifice_subtype" in row:
+            if tap:
+                fail(location, "combined tap and sacrifice costs are not supported")
+            sacrifice = enum_value(enums.CardSubtype, string(row["sacrifice_subtype"], location + ".sacrifice_subtype").upper(),
+                                   location + ".sacrifice_subtype")
+        sacrifice_kind = None
+        if "sacrifice" in row:
+            if sacrifice is not None or (tap and (version < 9 or row["sacrifice"]!="SELF")):
+                fail(location, "combined tap or subtype sacrifice costs are not supported")
+            name = string(row["sacrifice"], location + ".sacrifice").upper()
+            if name not in SACRIFICE_KINDS:
+                fail(where, "unsupported sacrifice kind")
+            sacrifice_kind = enum_value(rules.SacrificeKind, name, location + ".sacrifice")
+        sorcery=boolean(row.get("sorcery",False),where+".sorcery")
+        exile_self=boolean(row.get("exile_self",False),where+".exile_self")
+        life_cost=int_range(row.get("life_cost",0),where+".life_cost",0,255)
+        if life_cost and "payment_options" in row:fail(where,"choose explicit payment options or life cost")
+        if "mana" not in row and not (tap or "sacrifice" in row or "sacrifice_subtype" in row or exile_self or life_cost):
+            fail(location + ".mana", "missing mana cost; use {0} for a free activation")
+        activation_cost, _ = mana("{0}" if version >= 9 and row.get("mana") == "" and (tap or sacrifice is not None or sacrifice_kind is not None) else row.get("mana", "{0}"), location + ".mana")
+        program=decode_program(row["program"], location + ".program",
+                           key + "_activation"+(f"_{activation_index}" if len(activations)>1 else ""), rules, role="activation", version=version, enums=enums)
+        if (exile_self or sacrifice is not None or sacrifice_kind is not None or "active_zones" in row) and any(
+            e and e.kind.startswith("source_") for c in program.commands
+            for e in (getattr(c,"amount_expr",None),getattr(c,"toughness_expr",None))):
+            fail(where,"source scalar with source-removal cost or nonbattlefield activation requires last-known information")
+        zone_options={}
+        if "active_zones" in row:
+            zones=unique_strings(row["active_zones"],where+".active_zones",normalize=str.upper)
+            if zones!=("GRAVEYARD",) or tap or sacrifice or sacrifice_kind or (tuple(c.op.name for c in program.commands)!=("RETURN_SELF",) and not exile_self) or (exile_self and any(c.op.name=="RETURN_SELF" for c in program.commands)):
+                fail(where,"graveyard activation currently requires RETURN_SELF without tap/sacrifice")
+            zone_options["active_zones"]=(enums.ZoneType.GRAVEYARD,)
+        elif exile_self or any(c.op.name=="RETURN_SELF" for c in program.commands):
+            fail(where,"RETURN_SELF requires active_zones GRAVEYARD")
+        # Historical Python schemas allowed these programs. Native
+        # lowering still requires LKI, irrespective of authored schema.
+        if (version >= 9 or getattr(rules, "REQUIRE_DAMAGE_SOURCE_LKI", False)) and (
+                sacrifice is not None or sacrifice_kind is not None or exile_self) and any(
+                c.op.name == "DAMAGE" for c in program.commands):
+            fail(where,"damage with a source-removal cost requires source last-known information")
+        if (exile_self or getattr(sacrifice_kind,"name",None)=="SELF") and program.target is None and any(c.op.name in ("ADJUST_STATS","PLUS_COUNTER","TAP","UNTAP") for c in program.commands):
+            fail(where,"self modification after source-removal cost requires a live source")
+        if "payment_options" in row:
+            zone_options["payment_options"]=decode_payment_options(row["payment_options"],where+".activation.payment_options",rules)
+        decoded_activations.append(rules.Activation(
+            activation_cost, program, **zone_options,
+            **({"sorcery":True} if sorcery else {}),
+            **({"exile_self":True} if exile_self else {}),
+            **({"life_cost":life_cost} if life_cost else {}),
+            **({"tap": tap} if tap else {}),
+            **({"sacrifice_subtype": sacrifice} if sacrifice is not None else {}),
+            **({"sacrifice_kind": sacrifice_kind} if sacrifice_kind is not None else {}),
+        ))
+    return tuple(decoded_activations)
+
+
 def decode_card(raw: Any, where: str, rules, enums, *, version=1):
     raw,_ = normalize_card_syntax(raw,version)
-    # Explicit lands use independent tap-for-mana abilities; Gate is a literal subtype.
-    if version>=9 and isinstance(raw,dict) and raw.get("kind")=="LAND" and raw.get("supertypes")==["BASIC"] and set(raw)<={"id","name","kind","mana","supertypes","subtypes"} and raw.get("mana","")=="":
-        basic={"PLAINS":"WHITE","ISLAND":"BLUE","SWAMP":"BLACK","MOUNTAIN":"RED","FOREST":"GREEN"}
-        if isinstance(raw.get("subtypes"),list) and len(raw["subtypes"])==1 and raw["subtypes"][0] in basic:
-            raw={k:raw[k] for k in ("id","name","kind")}|{"basic_land":basic[raw["subtypes"][0]]}
     if version >= 9 and isinstance(raw,dict) and raw.get("kind")=="LAND" and "basic_land" in raw:
         fields=obj(raw,where,required=("id","name","kind","basic_land"))
         key=string(fields["id"],where+".id")
@@ -1988,8 +2079,8 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         return rules.RuleCard(id=key,name=name,kind=enums.CardType.LAND,mana=None,color=color,colors=(),
                               oracle="",subtypes=(enum_value(enums.CardSubtype,basic[color.name],where),),basic_land=True)
     if version >= 9 and isinstance(raw, dict) and raw.get("kind") == "LAND":
-        fields = obj(raw, where, required=("id", "name", "kind", "mana_abilities"),
-                     optional=("description", "enters_tapped", "entry_modifiers", "replacement_effects", "triggers", "subtypes", "legendary"))
+        fields = obj(raw, where, required=("id", "name", "kind"),
+                     optional=("description", "enters_tapped", "entry_modifiers", "replacement_effects", "triggers", "subtypes", "legendary", "mana_abilities", "activations"))
         key = string(fields["id"], where + ".id")
         name = string(fields["name"], where + ".name")
         if not CARD_ID.fullmatch(key) or key == "count":
@@ -1997,7 +2088,12 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         if name != name.strip() or not name.isascii() or any(not 32 <= ord(ch) < 127 for ch in name) or any(m in name for m in ('"', chr(92), "//")):
             fail(where, "invalid land name")
         if "legendary" in fields and not hasattr(rules.RuleCard,"legendary"):fail(where,"legendary requires native compiler")
-        productions = decode_mana_abilities(fields["mana_abilities"], where + ".mana_abilities", rules, enums)
+        productions = decode_mana_abilities(fields["mana_abilities"], where + ".mana_abilities", rules, enums) if "mana_abilities" in fields else ()
+        rows = sequence(fields.get("activations", []), where + ".activations")
+        if len(rows)>8 or not (rows or productions):fail(where,"land requires mana or ordinary activations")
+        activations = decode_activations(rows,where,key,rules,enums,version)
+        if any(a.active_zones != (enums.ZoneType.BATTLEFIELD,) or (a.program.target is None and any(c.op.name in ("ADJUST_STATS","PLUS_COUNTER","MODIFY_SELF_BY_LAND_COUNT") for c in a.program.commands)) for a in activations):
+            fail(where,"land activation requires battlefield and no creature-only source effects")
         if any(p.amount != 1 or p.power_threshold or p.enhanced_amount or getattr(p,"sacrifice_self",False) for p in productions):
             fail(where, "land requires unconditional single-mana alternatives")
         subtypes = sequence(fields.get("subtypes", []), where + ".subtypes")
@@ -2022,7 +2118,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         return rules.RuleCard(id=key, name=name, kind=enums.CardType.LAND,
                               mana=None, color=enums.ManaType.COLORLESS, colors=(),
                               oracle=string(fields.get("description", ""), where + ".description", allow_empty=True),
-                              mana_abilities=productions, enters_tapped=tapped, triggers=tuple(triggers), subtypes=land_subtypes, **({"entry_rules":entry_rules} if entry_rules else {}), **({"legendary":boolean(fields["legendary"],where+".legendary")} if "legendary" in fields and hasattr(rules.RuleCard,"legendary") else {}))
+                              mana_abilities=productions, enters_tapped=tapped, triggers=tuple(triggers), subtypes=land_subtypes, **({"activations":activations} if activations else {}), **({"entry_rules":entry_rules} if entry_rules else {}), **({"legendary":boolean(fields["legendary"],where+".legendary")} if "legendary" in fields and hasattr(rules.RuleCard,"legendary") else {}))
     fields = obj(raw, where, required=("id", "name", "kind", "mana"), optional=(
         "description", "primary_color", "power", "toughness", "subtypes",
         "keywords", "artifact", "program", "activations", "triggers",
@@ -2162,84 +2258,8 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
         if len(activations) > (8 if version>=9 else 1) or len(triggers) > (4 if version >= 6 else 1):
             fail(where, "activation or trigger count exceeds schema capacity")
         if "mana_abilities" in fields:
-            if activations:
-                fail(where, "mixed mana and ordinary activation indices are not yet supported")
             kwargs["mana_abilities"] = decode_mana_abilities(fields["mana_abilities"], where + ".mana_abilities", rules, enums)
-        decoded_activations=[]
-        for activation_index, authored_activation in enumerate(activations):
-            location=f"{where}.activations[{activation_index}]"
-            if version >= 9 and isinstance(authored_activation,dict):
-                a=dict(authored_activation)
-                if isinstance(a.get("cost"),dict) and set(a["cost"]) <= {"mana","tap","sacrifice","sacrifice_self","life","exile_self"} and not (set(a["cost"]) & set(a)):
-                    a.update(a.pop("cost"))
-                if a.get("sacrifice") is True: a["sacrifice"]="SELF"
-                if a.get("sacrifice_self") is True and "sacrifice" not in a:
-                    a.pop("sacrifice_self"); a["sacrifice"]="SELF"
-                if "life" in a and "life_cost" not in a: a["life_cost"]=a.pop("life")
-                if a.get("timing")=="SORCERY" and "sorcery" not in a: a.pop("timing");a["sorcery"]=True
-                if a.get("active_zones") == ["BATTLEFIELD"]: a.pop("active_zones")
-                if a.get("timing") in ("INSTANT","ANY_TIME"): a.pop("timing")
-                authored_activation=a
-            row = obj(authored_activation, location, required=("program",) if version >= 9 else ("mana", "program"),
-                      optional=(("mana","active_zones","payment_options","sorcery","exile_self","life_cost") if version >= 9 else ()) + (("tap", "sacrifice_subtype", "sacrifice") if version >= 7 else
-                                ("tap", "sacrifice_subtype") if version >= 6 else ("tap",) if version >= 5 else ()))
-            tap = row.get("tap", False)
-            if type(tap) is not bool:
-                fail(location + ".tap", "expected boolean")
-            sacrifice = None
-            if "sacrifice_subtype" in row:
-                if tap:
-                    fail(location, "combined tap and sacrifice costs are not supported")
-                sacrifice = enum_value(enums.CardSubtype, string(row["sacrifice_subtype"], location + ".sacrifice_subtype").upper(),
-                                       location + ".sacrifice_subtype")
-            sacrifice_kind = None
-            if "sacrifice" in row:
-                if sacrifice is not None or (tap and (version < 9 or row["sacrifice"]!="SELF")):
-                    fail(location, "combined tap or subtype sacrifice costs are not supported")
-                name = string(row["sacrifice"], location + ".sacrifice").upper()
-                if name not in SACRIFICE_KINDS:
-                    fail(where, "unsupported sacrifice kind")
-                sacrifice_kind = enum_value(rules.SacrificeKind, name, location + ".sacrifice")
-            sorcery=boolean(row.get("sorcery",False),where+".sorcery")
-            exile_self=boolean(row.get("exile_self",False),where+".exile_self")
-            life_cost=int_range(row.get("life_cost",0),where+".life_cost",0,255)
-            if life_cost and "payment_options" in row:fail(where,"choose explicit payment options or life cost")
-            if "mana" not in row and not (tap or "sacrifice" in row or "sacrifice_subtype" in row or exile_self or life_cost):
-                fail(location + ".mana", "missing mana cost; use {0} for a free activation")
-            activation_cost, _ = mana("{0}" if version >= 9 and row.get("mana") == "" and (tap or sacrifice is not None or sacrifice_kind is not None) else row.get("mana", "{0}"), location + ".mana")
-            program=decode_program(row["program"], location + ".program",
-                               key + "_activation"+(f"_{activation_index}" if len(activations)>1 else ""), rules, role="activation", version=version, enums=enums)
-            if (exile_self or sacrifice is not None or sacrifice_kind is not None or "active_zones" in row) and any(
-                e and e.kind.startswith("source_") for c in program.commands
-                for e in (getattr(c,"amount_expr",None),getattr(c,"toughness_expr",None))):
-                fail(where,"source scalar with source-removal cost or nonbattlefield activation requires last-known information")
-            zone_options={}
-            if "active_zones" in row:
-                zones=unique_strings(row["active_zones"],where+".active_zones",normalize=str.upper)
-                if zones!=("GRAVEYARD",) or tap or sacrifice or sacrifice_kind or (tuple(c.op.name for c in program.commands)!=("RETURN_SELF",) and not exile_self) or (exile_self and any(c.op.name=="RETURN_SELF" for c in program.commands)):
-                    fail(where,"graveyard activation currently requires RETURN_SELF without tap/sacrifice")
-                zone_options["active_zones"]=(enums.ZoneType.GRAVEYARD,)
-            elif exile_self or any(c.op.name=="RETURN_SELF" for c in program.commands):
-                fail(where,"RETURN_SELF requires active_zones GRAVEYARD")
-            # Historical Python schemas allowed these programs. Native
-            # lowering still requires LKI, irrespective of authored schema.
-            if (version >= 9 or getattr(rules, "REQUIRE_DAMAGE_SOURCE_LKI", False)) and (
-                    sacrifice is not None or sacrifice_kind is not None or exile_self) and any(
-                    c.op.name == "DAMAGE" for c in program.commands):
-                fail(where,"damage with a source-removal cost requires source last-known information")
-            if (exile_self or getattr(sacrifice_kind,"name",None)=="SELF") and program.target is None and any(c.op.name in ("ADJUST_STATS","PLUS_COUNTER","TAP","UNTAP") for c in program.commands):
-                fail(where,"self modification after source-removal cost requires a live source")
-            if "payment_options" in row:
-                zone_options["payment_options"]=decode_payment_options(row["payment_options"],where+".activation.payment_options",rules)
-            decoded_activations.append(rules.Activation(
-                activation_cost, program, **zone_options,
-                **({"sorcery":True} if sorcery else {}),
-                **({"exile_self":True} if exile_self else {}),
-                **({"life_cost":life_cost} if life_cost else {}),
-                **({"tap": tap} if tap else {}),
-                **({"sacrifice_subtype": sacrifice} if sacrifice is not None else {}),
-                **({"sacrifice_kind": sacrifice_kind} if sacrifice_kind is not None else {}),
-            ))
+        decoded_activations=decode_activations(activations,where,key,rules,enums,version)
         if decoded_activations:kwargs["activations"]=tuple(decoded_activations)
         if triggers:
             accepted = accepted_trigger_events(version)

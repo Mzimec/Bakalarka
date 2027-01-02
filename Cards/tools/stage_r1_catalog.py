@@ -69,7 +69,8 @@ def generate_overlay(cards, module, migration, subtypes):
                 for i in range(len(seq)):
                     lines.append(f"inline constexpr Command {name}_{i}_commands[]{{body(r1_program_{mapping[f'{role}_{i}']})}};")
             lines.append(f"inline constexpr auto {name} = [] {{")
-            lines.append(f"    auto rows=copy<{typ},{len(seq)}>({ref}.{field});")
+            count=len(seq)+(len(card.mana_abilities) if role=="activation" else 0)
+            lines.append(f"    auto rows=copy<{typ},{count}>({ref}.{field});")
             for i in range(len(seq)):
                 program=f"r1_program_{mapping[f'{role}_{i}']}"
                 extra=f"{name}_{i}_commands, " if role=="mode" else ""

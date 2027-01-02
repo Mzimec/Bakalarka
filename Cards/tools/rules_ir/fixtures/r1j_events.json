@@ -2,6 +2,10 @@
   "schema_version": 9,
   "cards": [
     {"id":"r1j_tap_witness","name":"R1J Tap Witness","kind":"CREATURE","mana":"{G}","power":2,"toughness":2,"entry_modifiers":[{"enters_tapped":true}],"triggers":[{"event":"SELF_TAPPED","program":{"commands":[{"op":"GAIN_LIFE","amount":1}]}}],"activations":[{"tap":true,"program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}},{"cost":{"mana":"{1}"},"program":{"commands":[{"op":"UNTAP"}]}}]},
-    {"id":"r1j_tap_spell","name":"R1J Tap Spell","kind":"INSTANT","mana":"{U}","program":{"target":"CREATURE","commands":[{"op":"TAP"}]}}
+    {"id":"r1j_tap_spell","name":"R1J Tap Spell","kind":"INSTANT","mana":"{U}","program":{"target":"CREATURE","commands":[{"op":"TAP"}]}},
+    {"id":"r1r_utility_land","name":"R1R Utility Land","kind":"LAND","activations":[{"tap":true,"program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}]},
+    {"id":"r1r_mixed_land","name":"R1R Mixed Land","kind":"LAND","activations":[{"tap":true,"program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}],"mana_abilities":[{"color":"BLUE"},{"color":"RED"}]},
+    {"id":"r1r_mixed_creature","name":"R1R Mixed Creature","kind":"CREATURE","mana":"{G}","power":2,"toughness":2,"activations":[{"tap":true,"program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}],"mana_abilities":[{"color":"GREEN"}]},
+    {"id":"r1r_mixed_artifact","name":"R1R Mixed Artifact","kind":"ARTIFACT","mana":"{2}","activations":[{"tap":true,"program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}],"mana_abilities":[{"color":"BLACK"}]}
   ]
 }

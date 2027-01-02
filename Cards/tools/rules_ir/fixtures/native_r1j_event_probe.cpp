@@ -121,8 +121,40 @@ void tap() {
     require(image(p.get())->cards[0].tapped&&image(p.get())->life[0]==23,"tap cost and activated effect");
     restore(p.get(),mark,hash);
 }
+void mixed_abilities(CardKind kind, std::initializer_list<Color> colors) {
+    auto x=board(static_cast<int>(kind),Zone::battlefield);
+    const auto& d=cards::definition(static_cast<int>(kind));
+    require(d.activations.size()==1+colors.size()&&!d.intrinsic_land_mana(),"mixed definition shape");
+    require(d.mana_recipe_index(0)==-1,"ordinary ability is not mana recipe");
+    auto p=load(*x);require(bool(p),"mixed ability setup");
+    const auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+    for(const auto& a:menu(p.get())) {
+        require(a.card!=0||a.kind!=static_cast<int>(ActionKind::tap_mana),"no implicit colored land mana");
+    }
+    apply(p.get(),ActionKind::activate,0,0);settle(p.get());
+    auto after=image(p.get());
+    require(after->life[0]==22&&after->cards[0].tapped,"ordinary tap activation");
+    for(int c=0;c<color_count;++c)require(after->mana[c][0]==x->mana[c][0],"ordinary cost did not create mana");
+    restore(p.get(),mark,hash);
+    int index=1;
+    for(Color color:colors) {
+        require(d.mana_recipe_index(index)==index-1,"compact mana recipe ordinal");
+        apply(p.get(),ActionKind::activate,0,index);
+        after=image(p.get());
+        require(after->life[0]==20&&after->cards[0].tapped,"mana ability did not use ordinary command");
+        for(int c=0;c<color_count;++c)
+            require(after->mana[c][0]==x->mana[c][0]+(c==static_cast<int>(color)?1:0),"mana color and amount");
+        restore(p.get(),mark,hash);
+        ++index;
+    }
+}
 }
 int main() {
     death();damaged_death();attack_group(2);attack_group(3);tap();
+    mixed_abilities(CardKind::r1r_utility_land,{});
+    mixed_abilities(CardKind::r1r_mixed_land,{Color::blue,Color::red});
+    mixed_abilities(CardKind::r1r_mixed_creature,{Color::green});
+    mixed_abilities(CardKind::r1r_mixed_artifact,{Color::black});
+    std::cout<<"R1R ordinary/mana activation dispatch, source tap, no intrinsic phantom mana and undo passed\n";
     std::cout<<"R1J event regression passed: death, attack count/color, tap transitions, undo and snapshots\n";
 }
