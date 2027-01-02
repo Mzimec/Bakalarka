@@ -231,7 +231,8 @@ def _target_literal(program, name=None, output=None):
         raise ValueError(f"unsupported target {target!r}")
     extra = (program.target_exclude_source or program.target_attacking_or_blocking
              or program.target_minimum_mana_value is not None or program.target_maximum_mana_value is not None
-             or program.target_any_subtypes or program.target_excluded_subtypes)
+             or program.target_any_subtypes or program.target_excluded_subtypes
+             or program.target_alternatives or program.target_any_colors)
     if program.target_kinds or program.target_excluded_kinds or extra:
         if target not in (Target.CREATURE,Target.ARTIFACT,Target.ENCHANTMENT,Target.BATTLEFIELD_PERMANENT,Target.GRAVEYARD_CARD,Target.SPELL) or program.target_range is not None:
             raise ValueError("type mask requires one supported card/spell target")
@@ -239,6 +240,7 @@ def _target_literal(program, name=None, output=None):
         if target in (Target.SPELL,Target.GRAVEYARD_CARD):kinds|={CardType.INSTANT,CardType.SORCERY}
         if not set((*program.target_kinds,*program.target_excluded_kinds))<=kinds or set(program.target_kinds)&set(program.target_excluded_kinds):
             raise ValueError("invalid or contradictory target type mask")
+        def mask(kinds):return " | ".join("event_"+k.name.lower() for k in kinds) or "0"
         native="Target::card" if target is Target.GRAVEYARD_CARD else TARGETS[target]
         zone="graveyard" if target is Target.GRAVEYARD_CARD else "battlefield"
         pointer="nullptr"
@@ -265,9 +267,22 @@ def _target_literal(program, name=None, output=None):
                     symbol=extra_name+"_"+key
                     if output is not None:output.append(f"inline constexpr Subtype {symbol}[]{braces('Subtype::'+subtype_identifier(v) for v in values)};")
                     terms.append(f".{key} = {symbol}")
+            if program.target_any_colors:
+                terms.append(f".any_colors = {sum(1<<COLORS.index(c) for c in program.target_any_colors)}")
+            if program.target_alternatives:
+                symbol=extra_name+"_alternatives"
+                alternatives=[]
+                for i,clause in enumerate(program.target_alternatives):
+                    child_pointer="nullptr"
+                    if clause.creature_filter:
+                        child=f"{symbol}_{i}"
+                        if output is not None:output.append(f"inline constexpr CreatureFilter {child}{braces(creature_filter_fields(clause.creature_filter))};")
+                        child_pointer="&"+child
+                    alternatives.append(braces((mask(clause.kinds),child_pointer)))
+                if output is not None:output.append(f"inline constexpr TargetAlternative {symbol}[]{braces(alternatives)};")
+                terms.append(f".alternatives = {symbol}")
             if output is not None:output.append(f"inline constexpr CardTargetFilter {extra_name}{braces(terms)};")
             extra_pointer="&"+extra_name
-        def mask(kinds):return " | ".join("event_"+k.name.lower() for k in kinds) or "0"
         suffix="" if not extra else ", "+extra_pointer
         return f"TargetSpec{{{native}, Relation::{program.target_relation.name.lower()}, -1, {str(program.blocking_or_blocked).lower()}, Zone::{zone}, {pointer}, {mask(program.target_kinds)}, {mask(program.target_excluded_kinds)}{suffix}}}"
     if target is Target.GRAVEYARD_CARD and program.target_relation is not RecipientController.ANY:
@@ -803,9 +818,11 @@ def _compile_card(rule):
         output.append(f"inline constexpr EntryRule {name}[]"+braces(literals)+";")
         fields["entry_rules"]=name
     if rule.aura:
-        if (rule.kind is not CardType.ENCHANTMENT or rule.program or rule.modes or rule.activations
+        if (rule.kind is not CardType.ENCHANTMENT or rule.program or rule.modes
                 or rule.continuous or rule.mana_abilities or rule.power or rule.toughness or rule.token
-                or len(rule.subtypes)!=1 or rule.subtypes[0].name!="AURA"):
+                or len(rule.subtypes)!=1 or rule.subtypes[0].name!="AURA"
+                or any(a.program.target is not None or tuple(c.op for c in a.program.commands)!=(Op.RETURN_BATTLEFIELD_SOURCE,)
+                       for a in rule.activations)):
             raise ValueError("aura requires a creature attachment enchantment")
         fields.update(effect="Effect::aura",target="Target::creature")
         aura=rule.aura
@@ -881,7 +898,7 @@ def _compile_card(rule):
             rows = []
             for index, mode in enumerate(rule.modes):
                 program = mode.program
-                if program.target_filter is not None or program.target_kinds or program.target_excluded_kinds or program.target_range is not None or any(c.op in (Op.SCRY, Op.MODIFY_GROUP, Op.DESTROY_GROUP) or c.adds_x or (c.op is Op.ADJUST_STATS and program.target is None)
+                if program.target_range is not None or any(c.op in (Op.SCRY, Op.MODIFY_GROUP, Op.DESTROY_GROUP) or c.adds_x or (c.op is Op.ADJUST_STATS and program.target is None)
                        for c in program.commands):
                     raise ValueError(f"unsupported continuation or parameter in {program.key!r}")
                 name = f"{rule.id}_mode_{index}"

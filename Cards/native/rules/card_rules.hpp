@@ -32,11 +32,17 @@ inline constexpr unsigned battlefield_zone = zone_bit(Zone::battlefield);
 inline constexpr std::array permission_zones{Zone::hand, Zone::graveyard, Zone::exile};
 struct CreatureFilter;
 enum class Subtype : std::uint16_t;
+struct TargetAlternative {
+    std::uint8_t any_types;
+    const CreatureFilter* creature_filter;
+};
 struct CardTargetFilter {
     bool exclude_source = false;
     bool attacking_or_blocking = false;
     std::int16_t minimum_mana_value = -1, maximum_mana_value = -1;
     std::span<const Subtype> any_subtypes{}, excluded_subtypes{};
+    std::uint8_t any_colors = 0;
+    std::span<const TargetAlternative> alternatives{};
 };
 /*!
  * @brief Definition-level match for one legal target.

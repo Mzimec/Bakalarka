@@ -700,3 +700,42 @@ probes, whole-corpus audit, fixture-free executable and expanded-card smoke
 match all pass. The active manifest records the executable hash and validation
 paths. It does not replace the ordinary legacy CMake build or claim neural
 training readiness. Retain the referenced run directory while it is active.
+
+### R1-U: composable card target predicates
+
+Schema 9 authoring supports an `any_of` selector on the existing battlefield
+permanent binding. This is a bounded disjunction of independently validated
+type/creature characteristic clauses, combined with any common predicates
+using AND. Each clause specifies one or several permanent kinds; power,
+toughness and keyword restrictions require a creature-only clause. For example:
+
+```json
+{"target":"PERMANENT","target_filter":{"any_of":[{"kind":"ARTIFACT"},{"kind":"CREATURE","minimum_toughness":5}]},"commands":[{"op":"DESTROY"}]}
+```
+
+This lowers to immutable target metadata (not a new operation or per-card
+recipe). The same native matcher handles menu generation and target
+revalidation. Stack spell targets can combine `any_colors` with existing
+kind, subtype and mana-value predicates. The filter uses the current
+definition's color mask and matches any listed color. Colorless mana itself
+is not implemented by this change.
+
+Ordinary modal programs reuse the same target lowering, including relation
+and creature characteristic filters; mode/target bindings remain distinct.
+Suspending or X-dependent modal continuations still require their own
+execution support. Native-only runtime admission does not require the
+legacy neural recipes; the old neural classifier fails closed rather than
+dropping the new constraints.
+
+Explicit one-card discard additional cast costs, fixed increased damage
+from an optional mana payment, and unconditional additive controller
+life-gain replacements are normalized only when the complete authored
+form matches an existing primitive. Auras can reuse ordinary battlefield
+activations for returning themselves to their owner's hand. Other
+activation shapes are not automatically admitted on Auras.
+
+Use `validate_r1_linked.ps1 -RuntimeOnly -EventProbes -BuildPlayable
+-ActivateRuntime` for the whole-corpus integration gate. The selector
+unit tests run as part of this script; the event probe checks legal menus,
+resolving modes, color-filtered counterspells, additional-cost timing, Aura
+detachment and hash/undo on both the reference and linked native builds.

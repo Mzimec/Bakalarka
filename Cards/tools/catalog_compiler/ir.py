@@ -442,6 +442,21 @@ class Command:
 
 
 @dataclass(frozen=True, slots=True)
+class TargetAlternative:
+    """One conjunction of type and live creature characteristics."""
+    kinds: tuple[CardType, ...]
+    creature_filter: CreatureTargetFilter | None = None
+
+    def __post_init__(self):
+        if not self.kinds or len(set(self.kinds)) != len(self.kinds) or not set(self.kinds) <= {
+                CardType.CREATURE, CardType.ARTIFACT, CardType.ENCHANTMENT, CardType.LAND}:
+            raise ValueError("invalid battlefield target alternative")
+        if self.creature_filter is not None and (self.kinds != (CardType.CREATURE,)
+                or not isinstance(self.creature_filter, CreatureTargetFilter)):
+            raise ValueError("alternative creature characteristics require creature kind")
+
+
+@dataclass(frozen=True, slots=True)
 class Program:
     key: str
     commands: tuple[Command, ...]
@@ -464,8 +479,17 @@ class Program:
     target_excluded_subtypes: tuple[CardSubtype, ...] = ()
     target_attacking_or_blocking: bool = False
     target_optional: bool = False
+    target_alternatives: tuple[TargetAlternative, ...] = ()
+    target_any_colors: tuple[ManaType, ...] = ()
 
     def __post_init__(self):
+        if self.target_alternatives and (self.target is not Target.BATTLEFIELD_PERMANENT
+                or self.target_range is not None or not all(isinstance(a, TargetAlternative) for a in self.target_alternatives)):
+            raise ValueError("target alternatives require a single battlefield permanent binding")
+        if self.target_any_colors and (self.target is not Target.SPELL
+                or len(set(self.target_any_colors)) != len(self.target_any_colors)
+                or not set(self.target_any_colors) <= {ManaType.WHITE, ManaType.BLUE, ManaType.BLACK, ManaType.RED, ManaType.GREEN}):
+            raise ValueError("color predicate requires a spell and explicit colored values")
         if self.target_filter is not None and (
                 not isinstance(self.target_filter, CreatureTargetFilter)
                 or self.target is not Target.CREATURE or self.target_range is not None

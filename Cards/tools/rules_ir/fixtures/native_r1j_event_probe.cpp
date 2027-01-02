@@ -150,6 +150,92 @@ void mixed_abilities(CardKind kind, std::initializer_list<Color> colors) {
     }
 }
 #ifdef CARDS_RUNTIME_ONLY_CATALOG
+void composable_target_filters() {
+    auto has_cast=[](PriorityPosition* p,int target,int mode=0) {
+        const auto actions=menu(p);
+        return std::any_of(actions.begin(),actions.end(),[&](auto a) {
+            return a.kind==static_cast<int>(ActionKind::cast) && a.card==0
+                && a.target==target && cards::cast_mode(a.ability)==mode;
+        });
+    };
+    for(auto kind : {CardKind::make_your_move,CardKind::broken_wings}) {
+        auto x=board(static_cast<int>(kind),Zone::hand);
+        x->cards[14].kind=static_cast<int>(CardKind::expedition_map); // noncreature artifact
+        auto p=load(*x);require(bool(p),"alternative filter import");
+        require(!has_cast(p.get(),1) && !has_cast(p.get(),5),"small nonflying creature and land excluded");
+        require(has_cast(p.get(),2) && has_cast(p.get(),14) && has_cast(p.get(),15),"creature characteristic or artifact or enchantment");
+        require(has_cast(p.get(),4)==(kind==CardKind::make_your_move),"high-power nonflying alternate");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,0,-2,15);
+        settle(p.get());
+        require(image(p.get())->cards[15].zone==static_cast<int>(Zone::graveyard),"enchantment branch resolves");
+        restore(p.get(),mark,hash);
+        apply(p.get(),ActionKind::cast,0,-2,2);
+        // Original target incarnation is no longer legal at resolution.
+        require(cards_priority_move_card(p.get(),2,Zone::graveyard),"remove target");
+        require(cards_priority_move_card(p.get(),2,Zone::battlefield),"new target incarnation");
+        settle(p.get());
+        require(image(p.get())->cards[2].zone==static_cast<int>(Zone::battlefield),"do not destroy new incarnation");
+        restore(p.get(),mark,hash);
+    }
+    {
+        auto x=board(static_cast<int>(CardKind::valorous_stance),Zone::hand);
+        auto p=load(*x);require(bool(p),"modal filter import");
+        require(has_cast(p.get(),1,1)&&!has_cast(p.get(),1,2),"mode one and two have independent filters");
+        require(has_cast(p.get(),2,1)&&has_cast(p.get(),2,2),"toughness permits both modes");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,0,cards::cast_key(2,0),2);
+        settle(p.get());
+        require(image(p.get())->cards[2].zone==static_cast<int>(Zone::graveyard),"filtered mode resolves");
+        restore(p.get(),mark,hash);
+    }
+    for (auto opponent_spell : {CardKind::shock,CardKind::sentinel_spider,CardKind::sworn_guardian}) {
+        auto x=board(static_cast<int>(CardKind::flashfreeze),Zone::hand);
+        x->active=x->priority=1;
+        for(int c=0;c<color_count;++c)x->mana[c][1]=6;
+        x->cards[12].kind=static_cast<int>(opponent_spell);
+        auto p=load(*x);require(bool(p),"spell color filter import");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,12);
+        if(cards_priority_actor(p.get())==1)apply(p.get(),ActionKind::pass);
+        const bool eligible=opponent_spell!=CardKind::sworn_guardian;
+        require(has_cast(p.get(),12)==eligible,"spell color union is checked");
+        if(eligible) {
+            apply(p.get(),ActionKind::cast,0,-2,12);
+            settle(p.get());
+            require(image(p.get())->cards[12].zone==static_cast<int>(Zone::graveyard),"eligible spell countered");
+        }
+        restore(p.get(),mark,hash);
+    }
+    {
+        auto x=board(static_cast<int>(CardKind::thrill_of_possibility),Zone::hand);
+        auto p=load(*x);require(bool(p),"additional discard cost import");
+        auto actions=menu(p.get());
+        auto it=std::find_if(actions.begin(),actions.end(),[](auto a){
+            return a.card==0&&a.kind==static_cast<int>(ActionKind::cast)&&a.cost_card==10;
+        });
+        require(it!=actions.end(),"additional discard choice exists");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        require(cards_priority_apply(p.get(),*it),"cast with additional discard");
+        require(image(p.get())->cards[10].zone==static_cast<int>(Zone::graveyard),"discard happens before resolution");
+        settle(p.get());
+        require(image(p.get())->library_top[0]==x->library_top[0]+2,"draw two on resolution");
+        restore(p.get(),mark,hash);
+    }
+    {
+        auto x=board(static_cast<int>(CardKind::wingspan_stride),Zone::hand);
+        auto p=load(*x);require(bool(p),"aura activation import");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,0,-2,1);settle(p.get());
+        require(image(p.get())->cards[0].zone==static_cast<int>(Zone::battlefield)
+                && image(p.get())->cards[0].attached_to==1,"aura attached before ordinary ability");
+        apply(p.get(),ActionKind::activate,0);settle(p.get());
+        require(image(p.get())->cards[0].zone==static_cast<int>(Zone::hand)
+                && image(p.get())->cards[0].attached_to==no_target,"aura return and detachment");
+        restore(p.get(),mark,hash);
+    }
+    std::cout<<"R1U composable targets, modal filters, colored spell targets, discard cost, aura activation and undo passed\n";
+}
 void bound_results() {
     for (int skipped : {0,1,2}) {
         auto x=board(static_cast<int>(CardKind::r1t_draw_result),Zone::hand);
@@ -325,6 +411,7 @@ int main() {
 #ifdef CARDS_RUNTIME_ONLY_CATALOG
     runtime_only_predicates();
     bound_results();
+    composable_target_filters();
 #endif
     std::cout<<"R1R ordinary/mana activation dispatch, source tap, no intrinsic phantom mana and undo passed\n";
     std::cout<<"R1J event regression passed: death, attack count/color, tap transitions, undo and snapshots\n";

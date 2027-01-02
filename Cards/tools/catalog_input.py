@@ -1316,13 +1316,40 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
         fail(where, "unsupported target relation")
     if "target_relation" in fields and target not in SCOPED_TARGETS:
         fail(where, "target_relation requires a creature/artifact/enchantment or player target")
-    if role == "mode" and (relation != "ANY" or target == "PLAYER"):
+    modal_filters = version >= 9 and hasattr(rules, "TargetAlternative")
+    if role == "mode" and not modal_filters and (relation != "ANY" or target == "PLAYER"):
         fail(where, "scoped/player-only targets are not supported in modal programs")
     type_filters={}
     creature_filter=fields.get("target_filter")
     if "target_filter" in fields:
         if version>=9 and isinstance(creature_filter,dict):
             creature_filter=dict(creature_filter)
+            if "any_of" in creature_filter:
+                if target != "BATTLEFIELD_PERMANENT" or not hasattr(rules,"TargetAlternative"):
+                    fail(where,"target alternatives require a battlefield permanent")
+                rows=sequence(creature_filter.pop("any_of"),where+".any_of")
+                if not 1<=len(rows)<=16:fail(where,"expected one to sixteen target alternatives")
+                alternatives=[]
+                for index,row in enumerate(rows):
+                    at=f"{where}.any_of[{index}]"
+                    if not isinstance(row,dict):fail(at,"expected alternative object")
+                    clause=dict(row)
+                    includes=[k for k in ("kind","kinds","any_kinds") if k in clause]
+                    if len(includes)!=1:fail(at,"alternative requires one kind predicate")
+                    spelling=includes[0]
+                    raw_kinds=clause.pop(spelling)
+                    kinds=unique_strings([raw_kinds] if spelling=="kind" else raw_kinds,at,normalize=str.upper)
+                    if not kinds or not set(kinds)<={"CREATURE","ARTIFACT","ENCHANTMENT","LAND"}:
+                        fail(at,"unsupported alternative kind")
+                    if clause and kinds!=("CREATURE",):fail(at,"live characteristics require creature kind")
+                    alternatives.append(rules.TargetAlternative(tuple(enum_value(enums.CardType,k,at) for k in kinds),
+                        decode_target_filter(clause,at,rules,enums) if clause else None))
+                type_filters["target_alternatives"]=tuple(alternatives)
+            if "any_colors" in creature_filter:
+                if target!="SPELL" or not hasattr(rules,"TargetAlternative"):fail(where,"color predicate requires a spell target")
+                colors=unique_strings(creature_filter.pop("any_colors"),where,normalize=str.upper)
+                if not colors or not set(colors)<=set(COLOR_NAMES.values()):fail(where,"expected explicit colored values")
+                type_filters["target_any_colors"]=tuple(enum_value(enums.ManaType,c,where) for c in colors)
             # Shared card-characteristic predicates are separate from live
             # creature-only power/toughness and keyword filters.
             for canonical, aliases in (
@@ -1376,14 +1403,14 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
                 values=creature_filter.pop(source)
                 values=[values] if source=="kind" else values
                 kinds=unique_strings(values,where,normalize=str.upper)
-                if (target not in ("CREATURE","ARTIFACT","ENCHANTMENT","BATTLEFIELD_PERMANENT","GRAVEYARD_CARD","SPELL") or role=="mode"
+                if (target not in ("CREATURE","ARTIFACT","ENCHANTMENT","BATTLEFIELD_PERMANENT","GRAVEYARD_CARD","SPELL") or (role=="mode" and not modal_filters)
                     or not kinds or not set(kinds)<=allowed):fail(where,"unsupported target type filter")
                 type_filters[key]=tuple(enum_value(enums.CardType,k,where) for k in kinds)
             if set(type_filters.get("target_kinds",())) & set(type_filters.get("target_excluded_kinds",())):
                 fail(where,"contradictory target type filters")
-        if role=="mode" and type_filters:fail(where,"modal target filters require modal neural recipes")
-        if (creature_filter or not type_filters) and (target!="CREATURE" or role=="mode"):
-            fail(where + ".target_filter","characteristic filter requires a nonmodal battlefield creature target")
+        if role=="mode" and type_filters and not modal_filters:fail(where,"modal target filters require modal neural recipes")
+        if (creature_filter or not type_filters) and (target!="CREATURE" or (role=="mode" and not modal_filters)):
+            fail(where + ".target_filter","characteristic filter requires a supported battlefield creature target")
     rows=sequence(fields["commands"],where+".commands")
     if version>=9:rows=normalize_scalar_results(normalize_search_result(normalize_library_prefix(rows,where),where),where)
     commands = tuple(
@@ -1558,7 +1585,7 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
         if "target_range" not in fields:fail(where,"X maximum requires target range")
         options["target_maximum_is_x"]=boolean(fields["target_maximum_is_x"],where)
     if "blocking_or_blocked" in fields:
-        if target!="CREATURE" or role=="mode":fail(where,"combat filter requires a battlefield creature")
+        if target!="CREATURE" or (role=="mode" and not modal_filters):fail(where,"combat filter requires a battlefield creature")
         options["blocking_or_blocked"]=boolean(fields["blocking_or_blocked"],where+".blocking_or_blocked")
     if "target_filter" in fields and (creature_filter or not type_filters):
         options["target_filter"] = decode_target_filter(creature_filter, where + ".target_filter", rules, enums)
@@ -1907,6 +1934,12 @@ def normalize_card_syntax(raw, version=9):
         return raw,[]
     result=dict(raw)
     changes=[]
+    if (result.get("kind") in ("INSTANT","SORCERY","CREATURE","ARTIFACT","ENCHANTMENT")
+            and result.get("additional_costs")==[{"op":"DISCARD","amount":1}]
+            and type(result["additional_costs"][0]["amount"]) is int and "discard_cost" not in result):
+        result.pop("additional_costs")
+        result["discard_cost"]=True
+        changes.append("discard one card additional cast cost")
     if result.get("kind")=="ARTIFACT_CREATURE" and ("artifact" not in result or result["artifact"] is True):
         result.update(kind="CREATURE",artifact=True)
         changes.append("artifact creature kind")
@@ -1941,6 +1974,38 @@ def normalize_card_syntax(raw, version=9):
         result.pop("supertypes")
         result["legendary"]=True
         changes.append("legendary permanent supertype")
+    # A fixed additive replacement is represented by the existing gain rule.
+    replacements=result.get("replacement_effects")
+    if (result.get("kind") in ("CREATURE","ARTIFACT","ENCHANTMENT")
+            and isinstance(replacements,list) and len(replacements)==1
+            and isinstance(replacements[0],dict) and set(replacements[0])=={"event","filter","modify"}
+            and replacements[0]["event"]=="LIFE_GAIN"
+            and replacements[0]["filter"]=={"recipient":"CONTROLLER"}
+            and isinstance(replacements[0]["modify"],dict) and set(replacements[0]["modify"])=={"amount_add"}
+            and type(replacements[0]["modify"]["amount_add"]) is int
+            and 1<=replacements[0]["modify"]["amount_add"]<=255 and "gain_replacement_bonus" not in result):
+        result["gain_replacement_bonus"]=result.pop("replacement_effects")[0]["modify"]["amount_add"]
+        changes.append("fixed additive controller life gain replacement")
+    # Optional extra payment changes a single scalar operand; do not lower
+    # multi-operation/ETB/target-count kickers to a mere numeric bonus.
+    kicker=result.get("kicker")
+    program=result.get("program")
+    if (result.get("kind") in ("INSTANT","SORCERY") and isinstance(kicker,dict)
+            and set(kicker)=={"mana"} and isinstance(kicker["mana"],str)
+            and isinstance(result.get("mana"),str) and isinstance(program,dict)
+            and isinstance(program.get("commands"),list) and len(program["commands"])==1
+            and isinstance(program["commands"][0],dict) and program["commands"][0].get("op")=="DAMAGE"
+            and "payment_options" not in result and "kicked_program" not in result):
+        command=program["commands"][0];amount=command.get("amount")
+        if (isinstance(amount,dict) and set(amount)=={"if","then","else"} and amount["if"]=={"kicked":True}
+                and type(amount["then"]) is int and type(amount["else"]) is int
+                and 0<=amount["else"]<amount["then"]<=32767
+                and "condition" not in command and "store_result" not in command):
+            result.pop("kicker")
+            result["program"]={**program,"commands":[{**command,"amount":amount["else"]}]}
+            result["payment_options"]=[{"mana":result["mana"]},
+                {"mana":result["mana"]+kicker["mana"],"effect_bonus":amount["then"]-amount["else"]}]
+            changes.append("fixed kicker damage scalar")
     normalized_aura=normalize_creature_aura(result)
     if normalized_aura is not None:
         result=normalized_aura

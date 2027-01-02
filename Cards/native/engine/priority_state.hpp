@@ -2101,6 +2101,14 @@ private:
         if (filter.exclude_source && source == target) return false;
         if (filter.attacking_or_blocking && !has_bit(layout.attackers,target) && !has_bit(layout.blockers,target)) return false;
         const auto& def=definition(target);
+        if (filter.any_colors && !(def.colors() & filter.any_colors)) return false;
+        if (!filter.alternatives.empty()) {
+            const Word types=object_types(target, spec.zone);
+            if (std::none_of(filter.alternatives.begin(),filter.alternatives.end(),[&](const cards::TargetAlternative& a) {
+                return (types & a.any_types) && (!a.creature_filter || (is_creature(target)
+                    && matches_target_creature_filter(*a.creature_filter,target)));
+            })) return false;
+        }
         if (!filter.any_subtypes.empty() && std::none_of(filter.any_subtypes.begin(),filter.any_subtypes.end(),
                 [&](cards::Subtype subtype){return def.has_subtype(subtype);})) return false;
         if (std::any_of(filter.excluded_subtypes.begin(),filter.excluded_subtypes.end(),

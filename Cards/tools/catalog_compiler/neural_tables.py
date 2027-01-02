@@ -14,7 +14,7 @@ import re
 from collections import defaultdict
 
 from build_catalogs import NEURAL_SUBTYPE_COLUMNS, array_body, names, feature_width_contract
-from .ir import Event, Op, Command, PredicateField, Predicate, CountSelector, LibrarySearch, SCALAR_RESULT_OPS
+from .ir import Event, Op, Command, PredicateField, Predicate, CountSelector, LibrarySearch, Program, SCALAR_RESULT_OPS
 from dataclasses import fields, is_dataclass
 from .keywords import projected_card, TRIGGERED_KEYWORDS
 from .lower import mana_forms, COLORS, needs_choice_template
@@ -172,6 +172,8 @@ def tail_for(pool, bundle, head):
 
 def classify(card):
     def has_unprojected_result(value):
+        if isinstance(value, Program) and (value.target_alternatives or value.target_any_colors):
+            return True
         if isinstance(value, Command) and value.op in SCALAR_RESULT_OPS and value.result_slot != -1:
             return True
         if isinstance(value, Predicate) and value.field is PredicateField.SCALAR_RESULT:
@@ -186,6 +188,16 @@ def classify(card):
             return any(has_unprojected_result(v) for v in value)
         return False
 
+    if card.aura and card.activations:
+        raise ValueError("native rule supported; legacy neural projection for mixed aura abilities not implemented")
+    if any(m.program.target_filter or m.program.target_kinds or m.program.target_excluded_kinds
+            or m.program.target_alternatives or m.program.target_any_colors
+            or m.program.target_relation.name != "ANY" or getattr(m.program.target, "name", "") == "PLAYER"
+            or m.program.blocking_or_blocked or m.program.target_attacking_or_blocking
+            or m.program.target_minimum_mana_value is not None or m.program.target_maximum_mana_value is not None
+            or m.program.target_any_subtypes or m.program.target_excluded_subtypes or m.program.target_exclude_source
+            for m in card.modes):
+        raise ValueError("native rule supported; legacy neural projection for filtered modal bindings not implemented")
     if has_unprojected_result(card):
         raise ValueError("native rule supported; legacy neural projection for bound results not implemented")
     if card.token and card.kind is CardType.ARTIFACT:

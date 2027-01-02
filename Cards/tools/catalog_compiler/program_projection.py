@@ -51,6 +51,13 @@ def selector(program):
     if target is None:
         return None
     type_nodes=[]
+    if program.target_alternatives:
+        type_nodes.append(node('or_query',[
+            node('and_query',[node('or_query',[node('types',value=k.name) for k in a.kinds]),
+                              *(filter_nodes(a.creature_filter) if a.creature_filter else [])])
+            for a in program.target_alternatives]))
+    if program.target_any_colors:
+        type_nodes.append(node('unknown', [node('color',value=c.name) for c in program.target_any_colors],value='ANY_COLORS'))
     if program.target_kinds:
         type_nodes.append(node('or_query',[node('types',value=k.name) for k in program.target_kinds]))
     for k in program.target_excluded_kinds:
