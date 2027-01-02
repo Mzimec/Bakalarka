@@ -74,17 +74,18 @@ def token_shape(card):
                                     keywords=tuple(sorted(card.keywords)))))
 
 
-def decode_token(raw,enums):
+def decode_token(raw,enums, *, require_neural=True):
     card=decode_card(draft_token(raw),'token registry',ir,enums,version=9)
     if not card.token:
         raise ValueError('reference must name a token, not a deck card')
     compile_card(card)
-    classify(card)
+    if require_neural: classify(card)
     return card
 
 
 class TokenRegistry:
-    def __init__(self):
+    def __init__(self, *, require_neural=True):
+        self.require_neural=require_neural
         self.by_id={}
         self.raw={}
         self.aliases={}
@@ -93,7 +94,7 @@ class TokenRegistry:
 
     def add(self,raw,enums):
         canonical=draft_token(raw)
-        card=decode_token(canonical,enums)
+        card=decode_token(canonical,enums,require_neural=self.require_neural)
         if card.id in self.by_id:
             if token_shape(self.by_id[card.id])!=token_shape(card) or self.by_id[card.id].name!=card.name:
                 raise ValueError('conflicting token definition: '+card.id)
@@ -164,8 +165,8 @@ def dependencies(card):
                     yield cmd.token.id
 
 
-def library(native):
-    registry=TokenRegistry()
+def library(native, *, require_neural=True):
+    registry=TokenRegistry(require_neural=require_neural)
     path=Path(native).parent/'tools/catalog_batches/tokens.json'
     if not path.exists():
         return registry
@@ -188,7 +189,7 @@ def installed_tokens(native,registry,installed_ids):
         path=legacy_definitions_path(Path(native).parent/'tools')
         data=json.loads(path.read_text(encoding='utf-8-sig'),object_pairs_hook=reject_duplicate_keys)
         enums=native_enums(native)
-        original={row['id']:decode_token(row,enums) for row in data['cards']
+        original={row['id']:decode_token(row,enums,require_neural=registry.require_neural) for row in data['cards']
                   if row.get('id') in LEGACY}
     for identity,card in registry.by_id.items():
         if identity not in installed_ids:
@@ -203,9 +204,9 @@ def installed_tokens(native,registry,installed_ids):
     return result
 
 
-def link_batch(native,cards,installed_ids):
+def link_batch(native,cards,installed_ids, *, require_neural=True):
     """Stage accepts only dependencies included in this batch or verified installed."""
-    registry=library(native)
+    registry=library(native,require_neural=require_neural)
     installed=installed_tokens(native,registry,set(installed_ids))
     admitted=set(installed)
     for card in cards:
@@ -218,9 +219,9 @@ def link_batch(native,cards,installed_ids):
     return tuple(registry.bind(card,admitted=admitted) for card in cards)
 
 
-def screen_registry(native,rows,version,installed_ids):
+def screen_registry(native,rows,version,installed_ids, *, require_neural=True):
     """A bad draft token must not silently resolve to a different token."""
-    registry=library(native)
+    registry=library(native,require_neural=require_neural)
     installed=installed_tokens(native,registry,set(installed_ids))
     status={}
     enums=native_enums(native)
@@ -228,7 +229,7 @@ def screen_registry(native,rows,version,installed_ids):
         if version<9 or not is_token_draft(raw):
             continue
         try:
-            card=decode_token(raw,enums)
+            card=decode_token(raw,enums,require_neural=require_neural)
             identity=registry.identity(card.id)
             # A source declaration may shadow a legacy shorthand (e.g. the
             # plain CAT and a lifelink CAT are distinct). Require an exact

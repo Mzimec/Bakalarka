@@ -1,7 +1,9 @@
 # Stage and compare complete reference/semantic catalogs, without installing.
 param([string]$RunName = ("r1j-" + (Get-Date -Format "yyyyMMdd-HHmmss")),
-      [string]$Definitions = '', [switch]$EventProbes)
+      [string]$Definitions = '', [switch]$EventProbes, [switch]$RuntimeOnly,
+      [switch]$BuildPlayable)
 $ErrorActionPreference = 'Stop'
+if ($BuildPlayable -and -not $RuntimeOnly) { throw 'BuildPlayable requires RuntimeOnly.' }
 if (-not (Test-Path "Cards/tools/stage_r1_catalog.py")) { throw "Run from the native repository root." }
 if ($RunName -notmatch '^[A-Za-z0-9_-]+$') { throw "Invalid run name." }
 $Run = Join-Path (Get-Location) "Cards/artifacts/$RunName"
@@ -21,19 +23,38 @@ function Step([string]$Name,[string]$File,[string[]]$Arguments) {
 Step 'linker-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_r1_catalog.py','-v')
 Step 'event-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_r1j_events.py','-v')
 Step 'semantic-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_rules_ir.py','-v')
+Step 'runtime-admission-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_r1s_runtime_admission.py','-v')
+$RuntimeArgs = @()
+if ($RuntimeOnly) { $RuntimeArgs = @('--runtime-only') }
 if (-not $Definitions) {
-    Step 'c65-regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',
-        'Cards/tools/catalog_compiler/validate_native_catalog.ps1','-RunName',"$RunName-c65",'-BuildSelected')
-    $Definitions = "Cards/artifacts/$RunName-c65/merged/selected_definitions.json"
+    if ($RuntimeOnly) {
+        $MergeArgs = @()
+        foreach ($Set in @('fdn','blb','tdm')) {
+            $Source = "Cards/tools/catalog_batches/set_catalogs/$Set.json"
+            $Selected = "$Run/$Set"
+            Step "$Set-runtime-screen" 'python' @('-B','Cards/tools/stage_native_catalog.py',
+                '--runtime-only','--screen-set',$Source,'--output',$Selected)
+            $MergeArgs += @('--merge-screened',"$Selected/selected_definitions.json")
+        }
+        Step 'runtime-merge' 'python' (@('-B','Cards/tools/stage_native_catalog.py','--runtime-only',
+            '--prior-order','Cards/tools/catalog_batches/selected_id_order.json','--output',"$Run/merged") + $MergeArgs)
+        $Definitions = "$Run/merged/selected_definitions.json"
+    } else {
+        Step 'c65-regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',
+            'Cards/tools/catalog_compiler/validate_native_catalog.ps1','-RunName',"$RunName-c65",'-BuildSelected')
+        $Definitions = "Cards/artifacts/$RunName-c65/merged/selected_definitions.json"
+    }
 }
 if (-not (Test-Path $Definitions -PathType Leaf)) { throw "Missing selected definitions: $Definitions" }
-Step 'stage' 'python' @('-B','Cards/tools/stage_r1_catalog.py','--definitions',$Definitions,'--output',"$Run/staged")
+Step 'stage' 'python' (@('-B','Cards/tools/stage_r1_catalog.py','--definitions',$Definitions,'--output',"$Run/staged") + $RuntimeArgs)
 $ProbeStage = "$Run/staged"
 if ($EventProbes) {
     $ProbeStage = "$Run/staged-test"
-    Step 'stage-event-fixtures' 'python' @('-B','Cards/tools/stage_r1_catalog.py',
+    $FixtureArgs = @()
+    if ($RuntimeOnly) { $FixtureArgs = @('--definitions','Cards/tools/rules_ir/fixtures/r1s_runtime.json') }
+    Step 'stage-event-fixtures' 'python' (@('-B','Cards/tools/stage_r1_catalog.py',
         '--definitions',$Definitions,'--definitions','Cards/tools/rules_ir/fixtures/r1j_events.json',
-        '--output',$ProbeStage)
+        '--output',$ProbeStage) + $RuntimeArgs + $FixtureArgs)
 }
 $Scratch = Join-Path $Run 'native'
 Copy-Item Cards/native -Destination $Scratch -Recurse
@@ -62,17 +83,33 @@ Step 'differential' 'python' @('-B','Cards/tools/compare_r1_catalog.py',
     '--reference',"$Run/reference.csv",'--linked',"$Run/linked.csv",
     '--reference-log',"$Run/reference-probe.log",'--linked-log',"$Run/linked-probe.log",
     '--stage',"$ProbeStage/summary.json",'--output',"$Run/differential.json")
-Step 'corpus-audit' 'python' @('-B','Cards/tools/audit_native_catalog.py','--output',"$Run/corpus-audit")
+Step 'corpus-audit' 'python' (@('-B','Cards/tools/audit_native_catalog.py','--output',"$Run/corpus-audit") + $RuntimeArgs)
+$PlayableExe = $null
+if ($BuildPlayable) {
+    # Never use the fixture-extended catalog for an actual game.
+    $PlayableSource = Join-Path $Run 'playable-native'
+    $PlayableBuild = Join-Path $Run 'playable-build'
+    Copy-Item Cards/native -Destination $PlayableSource -Recurse
+    Copy-Item (Join-Path $Run 'staged/generated/*.inc') (Join-Path $PlayableSource 'generated') -Force
+    Step 'playable-configure' 'cmake' @('-S',$PlayableSource,'-B',$PlayableBuild,
+        '-DBUILD_TESTING=OFF','-DCARDS_R1_LINKED_CATALOG=ON')
+    Step 'playable-build' 'cmake' @('--build',$PlayableBuild,'--config','Release','--target','cards_native')
+    $PlayableExe = Join-Path $PlayableBuild 'Release/cards_native.exe'
+    if (-not (Test-Path $PlayableExe)) { $PlayableExe = Join-Path $PlayableBuild 'cards_native.exe' }
+    if (-not (Test-Path $PlayableExe)) { throw "Playable native executable not found: $PlayableExe" }
+    Write-Host "Runtime-only console executable: $PlayableExe"
+}
 $Stage = Get-Content "$Run/staged/summary.json" -Raw | ConvertFrom-Json
 $Diff = Get-Content "$Run/differential.json" -Raw | ConvertFrom-Json
 $Corpus = Get-Content "$Run/corpus-audit/summary.json" -Raw | ConvertFrom-Json
-$Blocked = $Corpus.strict_outcomes.decode_blocked + $Corpus.strict_outcomes.rules_blocked + $Corpus.strict_outcomes.neural_classification_blocked
-@{status='passed'; schema_version=10; staged_count=$Stage.staged_count;
+$Blocked = $Corpus.strict_outcomes.decode_blocked + $Corpus.strict_outcomes.rules_blocked + $Corpus.strict_outcomes.neural_classification_blocked + $Corpus.strict_outcomes.semantic_translation_blocked
+@{status='passed'; schema_version=10; runtime_only=$RuntimeOnly.IsPresent; staged_count=$Stage.staged_count;
   deck_eligible_count=$Stage.deck_eligible_count; token_count=$Stage.token_count;
   linked_bodies=$Stage.linked_bodies; blocked_bodies=$Stage.blocked_bodies;
   differential=$Diff; event_probes=$EventProbes.IsPresent; corpus_blocked=$Blocked; corpus_blocker_types=$Corpus.primary_blockers.Count;
-  installable=$false; neural_ready=$false} | ConvertTo-Json -Depth 20 | Set-Content -Encoding UTF8 (Join-Path $Run 'summary.json')
+  installable=$false; neural_ready=$false; playable_executable=$PlayableExe} | ConvertTo-Json -Depth 20 | Set-Content -Encoding UTF8 (Join-Path $Run 'summary.json')
 Write-Host "Staged $($Stage.staged_count) definitions, $($Stage.linked_bodies) bodies; $($Diff.matching_success) matching scenarios."
 Write-Host "Draft records blocked: $Blocked; primary blocker types: $($Corpus.primary_blockers.Count)"
 $Corpus.primary_blockers | Select-Object -First 20 | Format-Table -AutoSize | Out-Host
 Write-Host "R1 linked catalog passed: $Run. Nothing installed."
+if ($RuntimeOnly) { Write-Host 'Runtime-only catalog: neural model loading and feature extraction disabled.' }

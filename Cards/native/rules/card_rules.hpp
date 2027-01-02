@@ -281,7 +281,8 @@ enum class PredicateOp : std::uint8_t { compare, all, any, negate };
 enum class PredicateField : std::uint8_t {
     controller_life, opponent_life, turn, phase, target_power, target_toughness, target_damage,
     target_counters, target_controller, target_tapped,
-    controller_turn, opponent_lost_life, card_count, source_counters, source_attacking, controller_attacked, creature_died, controller_life_changed, controller_cast_spell
+    controller_turn, opponent_lost_life, card_count, source_counters, source_attacking, controller_attacked, creature_died, controller_life_changed, controller_cast_spell, target_life,
+    controller_life_gained_amount, controller_life_lost_amount, opponent_life_gained_amount, opponent_life_lost_amount, card_power_sum
 };
 enum class SourceCharacteristic : std::uint8_t { none, power, toughness, counters };
 enum class Comparison : std::uint8_t { equal, at_least, at_most };
@@ -315,7 +316,9 @@ struct RulePredicate {
     constexpr bool reads_turn_history() const noexcept {
         if (op == PredicateOp::compare && (field == PredicateField::controller_attacked
             || field == PredicateField::creature_died || field == PredicateField::controller_life_changed
-            || field == PredicateField::controller_cast_spell)) return true;
+            || field == PredicateField::controller_cast_spell
+            || field == PredicateField::controller_life_gained_amount || field == PredicateField::controller_life_lost_amount
+            || field == PredicateField::opponent_life_gained_amount || field == PredicateField::opponent_life_lost_amount)) return true;
         for (const auto& child : children) if (child.reads_turn_history()) return true;
         return false;
     }

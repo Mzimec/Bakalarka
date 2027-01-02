@@ -1,0 +1,10 @@
+{
+  "schema_version": 9,
+  "cards": [
+    {"id":"r1s_player_predicate","name":"R1S Player Predicate","kind":"INSTANT","mana":"{R}","program":{"target":"PLAYER","commands":[{"op":"DAMAGE","amount":2,"condition":{"target_stat":"LIFE","equals":10}}]}},
+    {"id":"r1s_gain_history","name":"R1S Gain History","kind":"SORCERY","mana":"{G}","program":{"commands":[{"op":"GAIN_LIFE","amount":3},{"op":"DRAW","amount":1,"condition":{"turn_stat":"LIFE_GAINED","controller":"OWN","minimum":3}}]}},
+    {"id":"r1s_conditional_discard","name":"R1S Conditional Discard","kind":"SORCERY","mana":"{U}","program":{"commands":[{"op":"DRAW","amount":1},{"op":"DISCARD","amount":1,"condition":{"attacked_this_turn":false}}]}},
+    {"id":"r1s_power_sum","name":"R1S Power Sum","kind":"SORCERY","mana":"{G}","program":{"commands":[{"op":"GAIN_LIFE","amount":2,"condition":{"op":"SUM_POWER","zone":"BATTLEFIELD","relation":"OWN","filter":{"kind":"CREATURE"},"comparison":"AT_LEAST","value":7}}]}},
+    {"id":"r1s_mana_trigger","name":"R1S Mana Trigger","kind":"CREATURE","mana":"{G}","power":1,"toughness":1,"mana_abilities":[{"color":"GREEN"}],"triggers":[{"event":"SELF_ENTERS","program":{"commands":[{"op":"GAIN_LIFE","amount":2}]}}]}
+  ]
+}

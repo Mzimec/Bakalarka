@@ -175,6 +175,8 @@ struct PooledModel {
 };
 
 extern "C" {
+// False for experimental linked or runtime-only catalogs.
+CARDS_API int cards_catalog_legacy_projection_available() noexcept;
 // Use -1 for known_locations to count the native actor's evidence.
 /*!
  * @brief Write schema-1 state and action features into caller-owned buffers.

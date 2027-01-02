@@ -87,7 +87,7 @@ def generate_overlay(cards, module, migration, subtypes):
     return "\n".join(lines),graph
 
 
-def stage(native, legacy, definitions, output):
+def stage(native, legacy, definitions, output, *, runtime_only=False):
     native,output=fresh(native,output)
     enums=native_enums(native)
     baseline=read_catalogs(native/"generated")
@@ -99,7 +99,13 @@ def stage(native, legacy, definitions, output):
     # order; no name or ID may silently remap a body.
     if [(c.id,c.name) for c in cards[:len(installed)]] != [(x["id"],x["name"]) for x in installed]:
         raise ValueError("legacy identities/order disagree with installed catalog")
-    tables,reference=compile_catalog(native,definitions)
+    if runtime_only:
+        from stage_native_rules import compile_rules
+        from catalog_compiler.runtime_admission import pad_disabled_tables
+        rules, reference = compile_rules(native,definitions,require_neural=False)
+        tables = pad_disabled_tables(baseline,rules,reference['appended'])
+    else:
+        tables,reference=compile_catalog(native,definitions)
     appended=reference["appended"]
     if [(c.id,c.name) for c in cards[len(installed):]] != [(x["id"],x["name"]) for x in appended]:
         raise ValueError("appended identities/order disagree with staged catalog")
@@ -109,7 +115,7 @@ def stage(native, legacy, definitions, output):
     for index,entry in enumerate(graph["cards"],1):
         entry["native_id"]=index
     tables["r1_linked_catalog.inc"]=overlay
-    report={"status":"staged","mode":"whole_card_semantic_link","schema_version":10,
+    report={"status":"staged","mode":"runtime_only_semantic_link" if runtime_only else "whole_card_semantic_link","schema_version":10,
             "existing_count":len(installed),"staged_count":len(cards),
             "deck_eligible_count":sum(not c.token for c in cards),
             "token_count":sum(c.token for c in cards),
@@ -118,7 +124,8 @@ def stage(native, legacy, definitions, output):
             "role_counts":dict(Counter(r["role"].split("_")[0] for r in migration["rows"])),
             "identity_order":"passed","native_build":"not_run","runtime_parity":"not_run",
             "source_changed":False,"installable":False,"neural_ready":False,
-            "neural_tables":"legacy_reference_only; graph compilation is separate",
+            "neural_tables":"disabled_alignment_only" if runtime_only else "legacy_reference_only; graph compilation is separate",
+            "runtime_only":runtime_only,
             "graph_version":3,"files":{k:hashlib.sha256(v.encode()).hexdigest() for k,v in tables.items()},
             "cards":graph["cards"]}
     publish(output,{**{"generated/"+k:v for k,v in tables.items()},
@@ -133,9 +140,10 @@ def main():
     parser.add_argument("--legacy",type=Path)
     parser.add_argument("--definitions",type=Path,action="append",required=True)
     parser.add_argument("--output",type=Path,required=True)
+    parser.add_argument("--runtime-only",action="store_true",help="stage executable rules without legacy neural features")
     args=parser.parse_args()
     try:
-        stage(args.native,args.legacy or legacy_definitions_path(Path(__file__).resolve().parent),args.definitions,args.output)
+        stage(args.native,args.legacy or legacy_definitions_path(Path(__file__).resolve().parent),args.definitions,args.output,runtime_only=args.runtime_only)
     except (OSError,ValueError,TypeError,KeyError) as exc:
         parser.exit(1,f"R1 full-card staging error: {exc}\n")
     print(args.output/"summary.json")

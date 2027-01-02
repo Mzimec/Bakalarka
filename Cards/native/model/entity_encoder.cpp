@@ -690,6 +690,11 @@ std::shared_ptr<const DeckFeatureEmbeddings> cached_deck(const PooledModel& mode
 } // namespace cards::detail
 
 std::shared_ptr<const GameDeckProfiles> build_game_deck_profiles(const GameConfig& game) {
+#ifdef CARDS_RUNTIME_ONLY_CATALOG
+    // Do not interpret disabled compatibility rows as a real deck profile.
+    (void)game;
+    return {};
+#endif
     using namespace cards::detail;
     using Roster = std::array<int, static_cast<int>(CardKind::count)>;
     static std::mutex mutex;
@@ -3567,7 +3572,7 @@ int cards_visit_entity_features(const PooledModel* model, const PriorityPosition
 int cards_visit_entity_features_with_history(const PooledModel* model, const PriorityPosition* position,
     const SearchKnowledge* knowledge, const PublicHistorySummary* history, const PriorityAction* actions,
     std::size_t count, EntityFeatureVisitor visit, void* context) noexcept {
-    if (!model || model->schema < 2 || !position || (!actions && count) || !visit) return 0;
+    if (!cards_catalog_legacy_projection_available() || !model || model->schema < 2 || !position || (!actions && count) || !visit) return 0;
     try {
         using namespace cards::detail;
         EntityWorkspace workspace;
@@ -3595,7 +3600,7 @@ int cards_visit_entity_features_with_history(const PooledModel* model, const Pri
 
 int cards_entity_semantic_bundle(std::size_t bundle, double* output, std::size_t rows, std::size_t* count) noexcept {
     using namespace cards::detail;
-    if (!count || bundle >= legacy_bundle_count + std::size(ability_semantic_bundles)) return 0;
+    if (!cards_catalog_legacy_projection_available() || !count || bundle >= legacy_bundle_count + std::size(ability_semantic_bundles)) return 0;
     const bool ability = bundle >= legacy_bundle_count;
     const auto range = ability ? ability_semantic_bundles[bundle - legacy_bundle_count] : semantic_bundles[bundle];
     const auto* members = ability ? ability_semantic_members : semantic_members;
@@ -3617,7 +3622,7 @@ int cards_entity_semantic_bundle(std::size_t bundle, double* output, std::size_t
 }
 
 std::size_t cards_entity_identity_count() noexcept { return cards::detail::identity_count; }
-int cards_entity_identity_supported() noexcept { return cards::detail::identity_supported ? 1 : 0; }
+int cards_entity_identity_supported() noexcept { return cards_catalog_legacy_projection_available() && cards::detail::identity_supported ? 1 : 0; }
 
 #ifdef _WIN32
 #define P65E_EXPORT __declspec(dllexport)

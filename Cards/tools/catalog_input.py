@@ -371,7 +371,7 @@ def decode_static(raw, where, kind, rules, enums, version=8):
         if "condition" in fields:
             condition=decode_predicate(fields["condition"],where+".condition",rules,enums=enums,allow_source=True)
             def stable(p):
-                return all(stable(ch) for ch in p.children) and not p.field.needs_target and not (p.count and p.count.minimum_power is not None)
+                return all(stable(ch) for ch in p.children) and not p.field.needs_target and p.field.name!="CARD_POWER_SUM" and not (p.count and p.count.minimum_power is not None)
             if not stable(condition):fail(where,"static condition cannot read derived stats or an unbound target")
             extra["condition"]=condition
     if "per_basic_land" in fields or "characteristic_defining" in fields:
@@ -597,7 +597,9 @@ def decode_predicate(raw,where,rules,depth=0,*,enums=None,allow_source=False):
             raw={"op":"COUNT","zone":"GRAVEYARD","relation":f["controller"],"comparison":"AT_LEAST","value":f["minimum_count"]}
         elif raw=={"turn":"OWN"} or raw=={"op":"IS_CONTROLLERS_TURN"}:
             raw={"op":"COMPARE","field":"CONTROLLER_TURN","comparison":"EQUAL","value":1}
-        elif raw in ({"attacked_this_turn":True},{"op":"CONTROLLER_ATTACKED_THIS_TURN"}):
+        elif set(raw)=={"attacked_this_turn"} and type(raw["attacked_this_turn"]) is bool:
+            raw={"op":"COMPARE","field":"CONTROLLER_ATTACKED","comparison":"EQUAL","value":int(raw["attacked_this_turn"])}
+        elif raw=={"op":"CONTROLLER_ATTACKED_THIS_TURN"}:
             raw={"op":"COMPARE","field":"CONTROLLER_ATTACKED","comparison":"EQUAL","value":1}
         elif raw in ({"creature_died_this_turn":True},{"op":"CREATURE_DIED_THIS_TURN"}):
             raw={"op":"COMPARE","field":"CREATURE_DIED","comparison":"EQUAL","value":1}
@@ -607,6 +609,11 @@ def decode_predicate(raw,where,rules,depth=0,*,enums=None,allow_source=False):
             raw={"op":"COMPARE","field":"CONTROLLER_CAST_SPELL","comparison":"EQUAL","value":1}
         elif raw=={"turn_stat":"LIFE_LOST","controller":"OPPOSING","minimum":1}:
             raw={"op":"COMPARE","field":"OPPONENT_LOST_LIFE","comparison":"EQUAL","value":1}
+        elif set(raw)=={"target_stat","equals"} and raw["target_stat"]=="LIFE":
+            raw={"op":"COMPARE","field":"TARGET_LIFE","comparison":"EQUAL","value":raw["equals"]}
+        elif set(raw)=={"turn_stat","controller","minimum"} and raw["turn_stat"] in ("LIFE_GAINED","LIFE_LOST") and raw["controller"] in ("OWN","OPPOSING"):
+            prefix="CONTROLLER" if raw["controller"]=="OWN" else "OPPONENT"
+            raw={"op":"COMPARE","field":prefix+"_"+raw["turn_stat"]+"_AMOUNT","comparison":"AT_LEAST","value":raw["minimum"]}
         elif raw=={"op":"NOT_CONTROLLERS_TURN"}:
             raw={"op":"COMPARE","field":"CONTROLLER_TURN","comparison":"EQUAL","value":0}
         elif raw=={"op":"ANY_OPPONENT_LOST_LIFE_THIS_TURN"}:
@@ -633,18 +640,27 @@ def decode_predicate(raw,where,rules,depth=0,*,enums=None,allow_source=False):
         elif raw.get("op")=="EXISTS":
             obj(raw,where,required=("op","zone","relation"),optional=("filter",))
             raw={**raw,"op":"COUNT","comparison":"AT_LEAST","value":1}
-        if raw.get("op")=="COUNT":
+        if set(raw)=={"aggregate","minimum"}:
+            a=obj(raw["aggregate"],where,required=("zone","controller","kind","stat","operation"))
+            if a["zone"]!="BATTLEFIELD" or a["kind"]!="CREATURE" or a["stat"]!="POWER" or a["operation"]!="SUM":
+                fail(where,"only battlefield creature power sum supported")
+            raw={"op":"SUM_POWER","zone":a["zone"],"relation":a["controller"],"filter":{"kind":a["kind"]},"comparison":"AT_LEAST","value":raw["minimum"]}
+        if raw.get("op") in ("COUNT","SUM_POWER"):
             if enums is None:fail(where,"count query requires native vocabulary")
             f=obj(raw,where,required=("op","zone","relation","comparison","value"),optional=("filter",))
             selector=decode_count_selector(f,where,rules,enums,allow_source)
-            return rules.Predicate.compare(rules.PredicateField.CARD_COUNT,enum_value(rules.Comparison,f["comparison"],where),
-                int_range(f["value"],where,0,32767),count=selector)
+            power_sum=f["op"]=="SUM_POWER"
+            if power_sum and (selector.zone.name!="BATTLEFIELD" or tuple(k.name for k in selector.kinds)!=("CREATURE",)):
+                fail(where,"power sum requires battlefield creature selector")
+            field=rules.PredicateField.CARD_POWER_SUM if power_sum else rules.PredicateField.CARD_COUNT
+            return rules.Predicate.compare(field,enum_value(rules.Comparison,f["comparison"],where),
+                int_range(f["value"],where,-2**31 if power_sum else 0,2**31-1 if power_sum else 32767),count=selector)
     fields=obj(raw,where,required=("op",),optional=("field","comparison","value","children"))
     op=enum_value(rules.PredicateOp,string(fields["op"],where).upper(),where)
     if op.name=="COMPARE":
         obj(fields,where,required=("op","field","comparison","value"))
         field=enum_value(rules.PredicateField,fields["field"],where)
-        if field.name=="CARD_COUNT":fail(where,"use COUNT with a query")
+        if field.name in ("CARD_COUNT","CARD_POWER_SUM"):fail(where,"use COUNT or SUM_POWER with a query")
         if field.name.startswith("SOURCE_") and not allow_source:fail(where,"field requires a bound source")
         return rules.Predicate.compare(field,enum_value(rules.Comparison,fields["comparison"],where),int_range(fields["value"],where,-2**31,2**31-1))
     obj(fields,where,required=("op","children"))
@@ -1313,8 +1329,14 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
     )
     if not commands:
         fail(where + ".commands", "at least one command is required")
+    def reads_target_life(p):
+        return p is not None and (p.field.name=="TARGET_LIFE" or any(reads_target_life(ch) for ch in p.children))
     for c in commands:
+        if reads_target_life(getattr(c,"condition",None)) and target!="PLAYER":
+            fail(where,"TARGET_LIFE requires a player target")
         expressions=[e for e in (getattr(c,"amount_expr",None),getattr(c,"toughness_expr",None)) if e]
+        if target!="PLAYER" and any(reads_target_life(getattr(e,"condition",None)) for e in expressions):
+            fail(where,"TARGET_LIFE requires a player target")
         if expressions:
             if role=="mode" or c.adds_x or fields.get("target_maximum_is_x") or fields.get("target_optional") or "target_range" in fields or "second_target" in fields:
                 fail(where,"scalar program requires ordinary fixed bindings")

@@ -110,7 +110,7 @@ def event_check(event, *, version, kind):
         raise ValueError('creature-only event on a noncreature permanent')
 
 
-def inspect_row(original, index, set_name, version, enums, registry=None, token_status=None):
+def inspect_row(original, index, set_name, version, enums, registry=None, token_status=None, *, runtime_only=False):
     where = f'{set_name}:cards[{index}]'
     result = {'set': set_name, 'index': index, 'checks': [], 'features': {}}
     checks = result['checks']
@@ -147,9 +147,13 @@ def inspect_row(original, index, set_name, version, enums, registry=None, token_
                           strict_diagnostic=str(error))
         else:
             try:
-                classify(decoded)
+                if runtime_only:
+                    from catalog_compiler.runtime_admission import verify_semantic
+                    verify_semantic(decoded,enums,known_tokens=registry.by_id if registry else ())
+                else:
+                    classify(decoded)
             except EXPECTED_ERRORS as error:
-                result.update(strict_stage='neural_classification_blocked',
+                result.update(strict_stage='semantic_translation_blocked' if runtime_only else 'neural_classification_blocked',
                               first_error=reason(error, where), strict_diagnostic=str(error))
             else:
                 result['strict_stage'] = 'classification_passed'
@@ -333,7 +337,7 @@ def candidate_readiness(records):
     }
 
 
-def audit(native, sets, output):
+def audit(native, sets, output, *, runtime_only=False):
     native, output = fresh(native, output)
     enums = native_enums(native)
     records, sources = [], {}
@@ -348,8 +352,8 @@ def audit(native, sets, output):
             or type(batch.get('schema_version')) is not int
             or not 1<=batch['schema_version']<=SCHEMA_VERSION or not isinstance(batch.get('cards'),list)):
             raise ValueError(f'{filename}: invalid authored set batch')
-        registry,_,token_status = screen_registry(native,batch['cards'],batch['schema_version'],installed_ids)
-        rows = [inspect_row(row,i,set_name,batch['schema_version'],enums,registry,token_status.get(i)) for i,row in enumerate(batch['cards'])]
+        registry,_,token_status = screen_registry(native,batch['cards'],batch['schema_version'],installed_ids,require_neural=not runtime_only)
+        rows = [inspect_row(row,i,set_name,batch['schema_version'],enums,registry,token_status.get(i),runtime_only=runtime_only) for i,row in enumerate(batch['cards'])]
         repeated_ids = Counter(r['id'] for r in rows if isinstance(r.get('id'),str))
         repeated_names = Counter(r['name'].casefold() for r in rows if isinstance(r.get('name'),str))
         for row in rows:
@@ -370,11 +374,11 @@ def audit(native, sets, output):
                              'records':len(rows), 'strict_outcomes':dict(Counter(r['strict_stage'] for r in rows))}
         if filename.read_bytes()!=content:
             raise ValueError(f'{filename}: source changed during audit')
-    report = {'status':'passed', 'mode':'all_card_diagnostics', 'record_count':len(records),
+    report = {'status':'passed', 'mode':'all_card_diagnostics', 'runtime_only':runtime_only, 'record_count':len(records),
               'source_sets':sources, 'identity_outcomes':dict(Counter(r['identity_status'] for r in records)),
               **summarize(records),
               'candidate_readiness':candidate_readiness(records),
-              'meaning':'Fragment checks are independent diagnostics, not acceptance. Strict classification is not full neural generation, identity admission, runtime behavior or official mechanics validation.',
+              'meaning':('Runtime-only strict classification means native lowering and semantic translation, without a neural classifier. ' if runtime_only else '')+'Fragment checks are independent diagnostics, not acceptance. Strict classification is not full neural generation, identity admission, runtime behavior or official mechanics validation.',
               'source_changed':False, 'runtime_semantics':'not_validated', 'installable':False}
     missing = missing_report(report, records)
     publish(output, {'summary.json':encode_json(report), 'records.json':encode_json(records),
@@ -398,7 +402,7 @@ def missing_report(report, records):
         blocked.append(reduced)
     return {
         'status':'passed', 'mode':'missing_decodings', 'record_count':len(records),
-        'blocked_record_count':len(blocked), 'source_sets':report['source_sets'],
+        'blocked_record_count':len(blocked), 'runtime_only':report.get('runtime_only',False), 'source_sets':report['source_sets'],
         'strict_outcomes':report['strict_outcomes'],
         'primary_blockers':report['primary_blockers'],
         'backlog_families':report['backlog_families'],
@@ -426,6 +430,7 @@ def main():
     parser.add_argument('--set', action='append', metavar='SET=PATH',
                         help='Repeat for explicit set inputs; default: fdn, blb, tdm')
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--runtime-only',action='store_true',help='audit native and semantic admission without legacy neural classification')
     args = parser.parse_args()
     sets = {}
     try:
@@ -434,7 +439,7 @@ def main():
             if not sep or not label or not path or label in sets:
                 raise ValueError('each --set must be a unique SET=PATH')
             sets[label] = Path(path)
-        result = audit(args.native, sets or DEFAULT_SETS, args.output)
+        result = audit(args.native, sets or DEFAULT_SETS, args.output,runtime_only=args.runtime_only)
     except (OSError,ValueError,TypeError,KeyError) as error:
         parser.exit(1,f'Catalog audit error: {error}\n')
     print(f"{result['record_count']} records inspected; {args.output/'summary.json'}")

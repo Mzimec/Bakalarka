@@ -26,16 +26,18 @@ RULE_FILES = ("rule_definitions.inc", "rule_card_order.inc")
 DECLARATION = re.compile(r"(?m)^inline constexpr [\w:]+ (\w+)\s*(?:\[|\{|=)")
 
 
-def compile_rules(native, paths):
+def compile_rules(native, paths, *, require_neural=True):
     native = Path(native).resolve()
     paths = tuple(paths)
     baseline = read_catalogs(native / "generated")
+    if "#define CARDS_RUNTIME_ONLY_CATALOG 1" in baseline["rule_definitions.inc"]:
+        raise ValueError("runtime-only artifacts cannot become authoritative catalog baselines")
     installed = identity_rows(native, baseline)
     cards = load_cards(paths, ir, native_enums(native),
                        reserved_ids=[row["id"] for row in installed] + ["count"],
                        reserved_names=[row["name"] for row in installed])
     check_definition_capacity(len(installed) + len(cards))
-    cards=link_batch(native,cards,[row["id"] for row in installed])
+    cards=link_batch(native,cards,[row["id"] for row in installed],require_neural=require_neural)
     for card in cards:
         if card.id in CPP_SUBTYPE_KEYWORDS:
             raise ValueError(f"{card.id}: reserved C++ identifier")

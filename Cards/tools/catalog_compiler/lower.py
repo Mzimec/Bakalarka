@@ -124,10 +124,12 @@ def predicate_literal(rule, name, output, *, allow_target, allow_source=False):
             raise ValueError("comparison outside native integer range")
         value = (f".op = PredicateOp::compare, .field = PredicateField::{rule.field.name.lower()}, "
                  f".comparison = Comparison::{rule.comparison.name.lower()}, .value = {rule.value}")
-        if rule.field is PredicateField.CARD_COUNT:
+        if rule.field in (PredicateField.CARD_COUNT,PredicateField.CARD_POWER_SUM):
             q = rule.count
             if q is None or q.zone not in (ZoneType.BATTLEFIELD, ZoneType.GRAVEYARD, ZoneType.EXILE):
                 raise ValueError("count query requires a supported zone")
+            if rule.field is PredicateField.CARD_POWER_SUM and (q.zone is not ZoneType.BATTLEFIELD or q.kinds!=(CardType.CREATURE,)):
+                raise ValueError("power sum requires battlefield creatures")
             if q.exclude_source and not allow_source:raise ValueError("count query requires a source")
             if q.zone is not ZoneType.BATTLEFIELD and (q.minimum_power is not None or q.has_counter or q.exclude_source):
                 raise ValueError("live characteristic requires battlefield")
@@ -370,7 +372,7 @@ def static_literal(rule, modifier, name=None, output=None):
         fields.append(".granted_keywords = "+" | ".join(KEYWORDS[k] for k in modifier.grant_keywords))
     if modifier.condition:
         def stable(p):
-            return all(stable(ch) for ch in p.children) and not p.field.needs_target and not (p.count and p.count.minimum_power is not None)
+            return all(stable(ch) for ch in p.children) and not p.field.needs_target and p.field is not PredicateField.CARD_POWER_SUM and not (p.count and p.count.minimum_power is not None)
         if not stable(modifier.condition) or modifier.characteristic_defining or modifier.per_basic_land:
             raise ValueError("static condition cannot read derived stats or an unbound target")
         fields.append(".condition = "+predicate_literal(modifier.condition,name+"_if",output,allow_target=False,allow_source=True))

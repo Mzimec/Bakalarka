@@ -2139,11 +2139,20 @@ bool PriorityPosition::predicate(const RulePredicate* condition, Word who, Word 
     case PredicateField::creature_died: value = fields[history_creatures_died] != 0; break;
     case PredicateField::controller_life_changed: value = fields[history_life_lost + who] || fields[history_life_gained + who]; break;
     case PredicateField::controller_cast_spell: value = fields[history_spells_cast + who] != 0; break;
+    case PredicateField::controller_life_gained_amount: value = fields[history_life_gained + who]; break;
+    case PredicateField::controller_life_lost_amount: value = fields[history_life_lost + who]; break;
+    case PredicateField::opponent_life_gained_amount: value = fields[history_life_gained + 1-who]; break;
+    case PredicateField::opponent_life_lost_amount: value = fields[history_life_lost + 1-who]; break;
+    case PredicateField::target_life:
+        if (!player_target(target)) return false;
+        value = fields[life + target-first_player_target];
+        break;
     case PredicateField::source_counters: case PredicateField::source_attacking:
         if (!valid_card(source) || !in_zone(source,Zone::battlefield)) return false;
         value = rule.field==PredicateField::source_counters ? fields[layout.counters+source] : has_bit(layout.attackers,source);
         break;
     case PredicateField::card_count: value = count_query(rule.count, who, source); break;
+    case PredicateField::card_power_sum: value = count_query(rule.count, who, source, true); break;
     case PredicateField::target_power:
     case PredicateField::target_toughness:
         if (!valid_card(target) || !in_zone(target, Zone::battlefield) || !is_creature(target)) return false;

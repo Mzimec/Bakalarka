@@ -2,6 +2,7 @@
 #define main r1_differential_main
 #include "native_linked_probe.cpp"
 #undef main
+#include "model/encoder.hpp"
 
 namespace {
 void require(bool ok,const char* msg) {
@@ -148,6 +149,92 @@ void mixed_abilities(CardKind kind, std::initializer_list<Color> colors) {
         ++index;
     }
 }
+#ifdef CARDS_RUNTIME_ONLY_CATALOG
+void runtime_only_predicates() {
+    require(cards_catalog_legacy_projection_available()==0,"runtime-only catalog advertises no model projection");
+    std::size_t rows=0;
+    require(!cards_entity_semantic_bundle(0,nullptr,0,&rows) && !cards_entity_identity_supported(),"disabled legacy semantic export");
+    for (int life:{10,11}) {
+        auto x=board(static_cast<int>(CardKind::r1s_player_predicate),Zone::hand);
+        x->life[1]=life;
+        auto p=load(*x);require(bool(p),"player predicate import");
+        // Even a legal state and adequate output cannot yield placeholder features.
+        std::vector<double> state(pooled_state_width);
+        require(!cards_encode_pooled_v1(p.get(),nullptr,-1,nullptr,0,state.data(),nullptr),"disabled model feature export");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,0,-2,first_player_target+1);
+        settle(p.get());require(image(p.get())->life[1]==life-(life==10?2:0),"live target player life predicate");
+        restore(p.get(),mark,hash);
+    }
+    {
+        auto x=board(static_cast<int>(CardKind::r1s_player_predicate),Zone::hand);
+        x->life[1]=12;
+        auto p=load(*x);require(bool(p),"response predicate import");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,0,-2,first_player_target+1);
+        // Respond with Shock after the conditional spell is on the stack.
+        apply(p.get(),ActionKind::cast,10,-2,first_player_target+1);
+        settle(p.get());
+        require(image(p.get())->life[1]==8,"target player life re-evaluated after response");
+        restore(p.get(),mark,hash);
+    }
+    {
+        auto x=board(static_cast<int>(CardKind::r1s_gain_history),Zone::hand);
+        auto p=load(*x);require(bool(p),"history predicate import");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,0);settle(p.get());
+        auto after=image(p.get());
+        require(after->life[0]==23&&after->history.life_gained[0]==3
+                &&after->library_top[0]==x->library_top[0]+1,"numeric current-turn gain history");
+        restore(p.get(),mark,hash);
+    }
+    for (int attacked:{0,1}) {
+        auto x=board(static_cast<int>(CardKind::r1s_conditional_discard),Zone::hand);
+        x->history.attack_groups[0]=attacked;
+        auto hand=[](const PositionImage& x) {
+            int n=0;for(int i=0;i<x.card_count;++i)if(x.cards[i].owner==0&&x.cards[i].zone==static_cast<int>(Zone::hand))++n;
+            return n;
+        };
+        auto p=load(*x);require(bool(p),"discard predicate import");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,0);settle(p.get());
+        auto after=image(p.get());
+        require(after->library_top[0]==x->library_top[0]+1
+                &&hand(*after)==hand(*x)-(attacked?0:1),"conditional discard continuation");
+        restore(p.get(),mark,hash);
+    }
+    for(bool high:{false,true}) {
+        auto x=board(static_cast<int>(CardKind::r1s_power_sum),Zone::hand);
+        if(!high)for(int i=1;i<x->card_count;++i) {
+            if(x->cards[i].owner==0&&x->cards[i].zone==static_cast<int>(Zone::battlefield)
+                    &&cards::definition(x->cards[i].kind).effect==cards::Effect::creature) {
+                x->cards[i].zone=static_cast<int>(Zone::graveyard);
+                x->cards[i].controlled_since=0;
+            }
+        }
+        auto p=load(*x);require(bool(p),"power sum import");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,0);settle(p.get());
+        require(image(p.get())->life[0]==20+(high?2:0),"aggregate sum of own creature powers");
+        restore(p.get(),mark,hash);
+    }
+    {
+        auto x=board(static_cast<int>(CardKind::r1s_mana_trigger),Zone::hand);
+        auto p=load(*x);require(bool(p),"runtime-only creature import");
+        auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::cast,0);settle(p.get());
+        require(image(p.get())->life[0]==22,"runtime-only creature entry trigger");
+        restore(p.get(),mark,hash);
+        x=board(static_cast<int>(CardKind::r1s_mana_trigger),Zone::battlefield);
+        p=load(*x);require(bool(p),"runtime-only mature creature import");
+        mark=cards_priority_mark(p.get());hash=cards_priority_hash(p.get());
+        apply(p.get(),ActionKind::activate,0,0);
+        require(image(p.get())->mana[static_cast<int>(Color::green)][0]==x->mana[static_cast<int>(Color::green)][0]+1,"runtime-only mana ability");
+        restore(p.get(),mark,hash);
+    }
+    std::cout<<"R1S runtime-only rules, target life, numeric history, conditional discard, aggregate and undo passed\n";
+}
+#endif
 }
 int main() {
     death();damaged_death();attack_group(2);attack_group(3);tap();
@@ -155,6 +242,9 @@ int main() {
     mixed_abilities(CardKind::r1r_mixed_land,{Color::blue,Color::red});
     mixed_abilities(CardKind::r1r_mixed_creature,{Color::green});
     mixed_abilities(CardKind::r1r_mixed_artifact,{Color::black});
+#ifdef CARDS_RUNTIME_ONLY_CATALOG
+    runtime_only_predicates();
+#endif
     std::cout<<"R1R ordinary/mana activation dispatch, source tap, no intrinsic phantom mana and undo passed\n";
     std::cout<<"R1J event regression passed: death, attack count/color, tap transitions, undo and snapshots\n";
 }

@@ -627,3 +627,46 @@ from the native checkout. The real selected catalog is staged separately from
 the two synthetic event fixtures; the latter are enabled only in the probe
 build. This assumes the complete selected corpus (not a custom subset).
 No generated production catalog is installed by validation.
+
+## Runtime-first catalog admission (R1-S)
+
+A new JSON definition no longer needs a legacy neural witness in the
+runtime-only pipeline. Screening verifies native lowering, independently
+translatable semantic bodies, and token dependencies; merging checks the same
+mechanical identity agreement and prior order as the legacy path.
+
+From the native repository root:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+    -File Cards/tools/rules_ir/validate_r1_linked.ps1 `
+    -RuntimeOnly -EventProbes
+```
+
+This stages all three authored sets, compiles the reference and linked native
+variants, compares public action and hash/undo outcomes, runs the event and
+runtime-only behavior probes, and writes a runtime-specific blocker audit.
+Add `-BuildPlayable` to also build the native console executable from the
+real staged catalog (without synthetic probe cards), in the run artifact directory.
+This leaves the checked-in generated catalog unchanged.
+Individual steps can use the `--runtime-only` switch on
+`stage_native_catalog.py --screen-set`, `--merge-screened`,
+`stage_r1_catalog.py --definitions`, and `audit_native_catalog.py`.
+
+Runtime artifacts include an explicit `CARDS_RUNTIME_ONLY_CATALOG` marker.
+The old feature tables contain alignment sentinels for newly staged identities,
+not usable neural features. Model loading and pooled feature extraction are
+disabled; setup does not construct a fictitious deck-profile projection.
+`cards_catalog_legacy_projection_available()` returns zero. This marker is
+detected even outside the CMake workflow. Do not copy these tables into the
+authoritative catalog or create training data/checkpoints from them. The
+ordinary compiler and the production baseline are unchanged by staging.
+
+General predicates in this revision include player-target life, numeric
+controller/opponent life gained and lost, false as well as true attack history,
+and a shared creature power sum over battlefield selectors. These are native
+typed rules as well as semantic graph expressions, not per-card callbacks.
+The power-sum comparison is prohibited for static derived-stat conditions to
+avoid recursive characteristic calculations. Bound player life requires a
+player target. Arbitrary operation-result and choice bindings remain a
+separate problem; unsupported programs still fail closed.

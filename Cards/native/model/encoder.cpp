@@ -421,8 +421,17 @@ bool PooledInference::predict(const PooledModel& model, const PriorityPosition& 
 
 }
 
+int cards_catalog_legacy_projection_available() noexcept {
+#if defined(CARDS_RUNTIME_ONLY_CATALOG) || defined(CARDS_R1_LINKED_CATALOG)
+    return 0;
+#else
+    return 1;
+#endif
+}
+
 int cards_encode_pooled_v1(const PriorityPosition* position, const SearchKnowledge* knowledge, int known_locations,
                            const PriorityAction* actions, std::size_t count, double* state, double* action_rows) noexcept {
+    if (!cards_catalog_legacy_projection_available()) return 0;
     if (!position || (!actions && count) || (!action_rows && count) || !state || known_locations < -1) return 0;
     const cards::detail::PooledEncoder encoder(*position, position->actor(), knowledge ? *knowledge : SearchKnowledge{}, known_locations);
     if (!encoder.supported) return 0;
@@ -440,9 +449,8 @@ int cards_encode_pooled_v1(const PriorityPosition* position, const SearchKnowled
  * Reads the model file, validates the schema and constructs layer views into owned weight storage.
  */
 PooledModel* cards_pooled_model_load(const char* path) noexcept {
-#ifdef CARDS_R1_LINKED_CATALOG
-    // Linked bodies use a separate semantic graph, not the legacy tensor
-    // recipes. Never silently load an old model into this experimental build.
+#if defined(CARDS_R1_LINKED_CATALOG) || defined(CARDS_RUNTIME_ONLY_CATALOG)
+    // An experimental semantic or runtime-only catalog must not load legacy models.
     (void)path;
     return nullptr;
 #endif

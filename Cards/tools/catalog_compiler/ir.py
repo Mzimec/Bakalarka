@@ -195,6 +195,12 @@ class PredicateField(Enum):
     CREATURE_DIED = auto()
     CONTROLLER_LIFE_CHANGED = auto()
     CONTROLLER_CAST_SPELL = auto()
+    TARGET_LIFE = auto()
+    CONTROLLER_LIFE_GAINED_AMOUNT = auto()
+    CONTROLLER_LIFE_LOST_AMOUNT = auto()
+    OPPONENT_LIFE_GAINED_AMOUNT = auto()
+    OPPONENT_LIFE_LOST_AMOUNT = auto()
+    CARD_POWER_SUM = auto()
 
     @property
     def needs_target(self):

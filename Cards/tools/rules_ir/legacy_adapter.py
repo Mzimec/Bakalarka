@@ -90,16 +90,27 @@ class Translator:
             return merge("and" if p.op is ir.PredicateOp.ALL else "or",
                          [self.predicate(child) for child in p.children], p.op is ir.PredicateOp.ALL)
         field = p.field.name
+        if field == "TARGET_LIFE":
+            if self.binding != "player": raise Unsupported("player target required")
+            value = op("life", ref("target"))
+            return op({"EQUAL":"eq","AT_LEAST":"ge","AT_MOST":"le"}[p.comparison.name],value,p.value)
         if field == "TARGET_POWER":
             if self.binding not in ("object","optional_object"): raise Unsupported("object target required")
             name=self.name("live")
             return {"op":"if_live","object":ref("target"),"zone":"BATTLEFIELD","bind":name,
                     "then":op({"EQUAL":"eq","AT_LEAST":"ge","AT_MOST":"le"}[p.comparison.name],op("power",ref(name)),p.value),
                     "else":False}
-        if field == "CARD_COUNT":
+        if field in ("CARD_COUNT","CARD_POWER_SUM"):
             value = self.count(p.count)
+            if field=="CARD_POWER_SUM":
+                value["op"]="sum"
+                value["value"]=op("power",ref(value["select"]["bind"]))
         elif field in ("CONTROLLER_LIFE", "OPPONENT_LIFE"):
             value = op("life", CONTROLLER if field == "CONTROLLER_LIFE" else OPPONENT)
+        elif field in ("CONTROLLER_LIFE_GAINED_AMOUNT","CONTROLLER_LIFE_LOST_AMOUNT",
+                       "OPPONENT_LIFE_GAINED_AMOUNT","OPPONENT_LIFE_LOST_AMOUNT"):
+            value=op("life_gained" if "GAINED" in field else "life_lost",
+                     CONTROLLER if field.startswith("CONTROLLER_") else OPPONENT)
         else:
             flag = {
                 "CONTROLLER_TURN": op("eq", CONTROLLER, ref("active_player")),
@@ -471,10 +482,10 @@ def bodies(card):
         yield f"activation_{i}", ability.program, "payment-dependent program" if any(p.effect_bonus for p in ability.payment_options) and len(ability.program.commands)!=1 else None
 
 
-def audit(cards, subtypes):
+def audit(cards, subtypes, *, known_tokens=()):
     from collections import Counter
     rows, translated, reason_counts = [], [], Counter()
-    tokens = {c.id for c in cards if c.token}
+    tokens = {c.id for c in cards if c.token} | set(known_tokens)
     for card in cards:
         for role, body, restriction in bodies(card):
             key = f"{card.id}_{role}"
