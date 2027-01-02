@@ -15,6 +15,7 @@ add_library(cards_priority SHARED
     rules/card_rules.hpp
     rules/combat.cpp
     rules/effects.cpp
+    rules/semantic_runtime.cpp
     rules/mana.cpp
     rules/replacement.cpp
     ai/information_search.cpp
@@ -32,6 +33,15 @@ add_library(cards_priority SHARED
 target_include_directories(cards_priority PUBLIC api PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(cards_priority PUBLIC cxx_std_20)
 target_compile_definitions(cards_priority PRIVATE CARDS_BUILD_DLL)
+option(CARDS_R1_LINKED_CATALOG "Build the staged, experimentally linked semantic catalog (not neural-ready)" OFF)
+if(CARDS_R1_LINKED_CATALOG)
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/r1_linked_catalog.inc")
+        message(FATAL_ERROR "Stage an R1 linked catalog before enabling CARDS_R1_LINKED_CATALOG")
+    endif()
+    # Export to every consumer of the constexpr card catalog to avoid ODR mismatches.
+    target_compile_definitions(cards_priority PUBLIC CARDS_R1_LINKED_CATALOG)
+endif()
+
 option(CARDS_P58B_ALLOCATION_DIAGNOSTICS "Attribute board allocations in a separate diagnostic pass" OFF)
 if(CARDS_P58B_ALLOCATION_DIAGNOSTICS)
     target_compile_definitions(cards_priority PRIVATE CARDS_P58B_ALLOCATION_DIAGNOSTICS)
@@ -92,6 +102,10 @@ target_link_libraries(cards_native PRIVATE cards_console)
 
 include(CTest)
 if(BUILD_TESTING)
+    # Isolated typed continuation storage tests; no catalog or DLL linkage.
+    add_executable(cards_typed_result_frame_test checks/typed_result_frame_test.cpp)
+    target_compile_features(cards_typed_result_frame_test PRIVATE cxx_std_20)
+    add_test(NAME cards_typed_result_frame_test COMMAND cards_typed_result_frame_test)
     add_executable(cards_exact_inference_input_test checks/exact_inference_input_test.cpp)
     target_compile_features(cards_exact_inference_input_test PRIVATE cxx_std_20)
     add_test(NAME cards_exact_inference_input_test COMMAND cards_exact_inference_input_test)
@@ -149,5 +163,29 @@ if(BUILD_TESTING)
         cards_add_python_check(cards_native_entity_encoder checks/entity_encoder_test.py "$<TARGET_FILE:cards_priority>")
         set_tests_properties(cards_native_policy_value cards_native_encoder cards_native_entity_encoder
             PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+endif()
+
+# Test-only: stage schema-10 fixture tables and copy native_r1_probe.cpp into
+# checks before enabling. Never turn on for installed or training catalogs.
+option(CARDS_R1_FIXTURE "Build the experimental semantic VM runtime fixture" OFF)
+if(BUILD_TESTING AND CARDS_R1_FIXTURE)
+    add_executable(cards_r1_probe checks/native_r1_probe.cpp)
+    target_include_directories(cards_r1_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(cards_r1_probe PRIVATE cards_priority)
+    add_test(NAME cards_r1_probe COMMAND cards_r1_probe)
+endif()
+
+# Same public-action probe built against reference and linked staged catalogs.
+option(CARDS_R1_LINKED_PROBE "Build the staged whole-catalog differential probe" OFF)
+if(BUILD_TESTING AND CARDS_R1_LINKED_PROBE)
+    add_executable(cards_r1_linked_probe checks/native_linked_probe.cpp)
+    target_include_directories(cards_r1_linked_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(cards_r1_linked_probe PRIVATE cards_priority)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/checks/native_r1j_event_probe.cpp")
+        add_executable(cards_r1j_event_probe checks/native_r1j_event_probe.cpp)
+        target_include_directories(cards_r1j_event_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(cards_r1j_event_probe PRIVATE cards_priority)
+        add_test(NAME cards_r1j_event_probe COMMAND cards_r1j_event_probe)
     endif()
 endif()

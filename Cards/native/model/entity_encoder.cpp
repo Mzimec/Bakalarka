@@ -1267,6 +1267,23 @@ struct EntityEncoder {
             if (model.schema >= 3 && model.live_features) insert_live(slot, zone + code(Zone::hand), granted);
             ability_entities(entity(slot), group, definition, granted ? 5 : zone);
         }
+        if (p.layout.stores_delayed_batches()) {
+            for (Word i=0;i<delayed_batch_capacity;++i) {
+                const auto d=p.delayed_batch(i);
+                if(!d.state) continue;
+                for(Word n=0;n<d.count;++n) {
+                    const Word slot=event_subject(d.members[n]);
+                    if (!p.in_zone(slot,Zone::battlefield) || f[p.layout.revisions+slot]!=event_revision(d.members[n])
+                            || entity(slot)<0) continue;
+                    const auto row=static_cast<std::size_t>(entity(slot));
+                    // Reserved physical-card columns encode delayed operation,
+                    // its controller and whether the trigger is already captured.
+                    entities.set_feature(row,d.action==DelayedAction::sacrifice ? 60 : 61,one);
+                    entities.set_feature(row,d.controller==viewer ? 62 : 63,one);
+                    if(d.state==2) entities.set_feature(row,64,one);
+                }
+            }
+        }
         if (compound_move && viewer == move_actor) {
             // The simulator's exact staged menu captures both the cursor and the
             // requirement to leave enough later cards. Never encode a raw slot ID.
@@ -1402,7 +1419,16 @@ struct EntityEncoder {
             // do not attach its stack entity to the replacement permanent.
             const bool stale_token = kind != StackKind::spell && source >= p.layout.roster
                 && p.layout.stores_sources() && f[p.layout.stack_sources + i] != f[p.layout.revisions + source];
-            if (!stale_token) relation(stack_source_column, from, entity(source), i);
+            if (kind==StackKind::triggered && stack_ability(packed)==cards::delayed_batch_ability) {
+                const auto d=p.delayed_batch(event_subject(f[p.layout.stack_events+i]));
+                entities.set_feature(from,d.action==DelayedAction::sacrifice ? 60 : 61,one);
+                entities.set_feature(from,64,one);
+                for(Word n=0;n<d.count;++n) {
+                    const Word member=event_subject(d.members[n]);
+                    if(p.in_zone(member,Zone::battlefield) && f[p.layout.revisions+member]==event_revision(d.members[n])
+                            && entity(member)>=0) relation(stack_target_column,from,entity(member),n);
+                }
+            } else if (!stale_token) relation(stack_source_column, from, entity(source), i);
             if (model.stack_context == StackContext::arguments && kind == StackKind::spell && entity(source) >= 0) {
                 stack_spell_indices[source] = i;
             }
@@ -2354,7 +2380,15 @@ struct EntityEncoder {
             auto row = actions.append(0, entity(trigger.card));
             row[11] = one;
             row[32] = norm_integer(trigger.ability + 1);
-            argument(owner, 0, 2, 0, 0, entity(trigger.event_subject));
+            if (trigger.ability==cards::delayed_batch_ability) {
+                const auto d=p.delayed_batch(trigger.event_subject);
+                row[31]=one;row[34]=norm_integer(d.count);
+                for(Word n=0;n<d.count;++n) {
+                    const Word member=event_subject(d.members[n]);
+                    if(p.in_zone(member,Zone::battlefield) && p.fields[p.layout.revisions+member]==event_revision(d.members[n]))
+                        argument(owner,0,2,0,n,entity(member));
+                }
+            } else argument(owner, 0, 2, 0, 0, entity(trigger.event_subject));
             return true;
         }
         if (model.extended_entities && kind == ActionKind::target_trigger) {

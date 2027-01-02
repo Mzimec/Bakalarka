@@ -1127,3 +1127,41 @@ token branch. No targeted, nested, optional, activated or dynamically sized
 choice is admitted yet. The semantic tree has a deliberately explicit unknown
 choice parent with both operation children; action features distinguish the
 mandatory branch from ordinary optional effects. Retraining is recommended.
+
+### C65: Delayed object-batch triggers
+
+An ordinary fixed creation command can declare an independent next-end-step
+operation over exactly the resulting object incarnations:
+
+```json
+{"op":"CREATE_TOKENS","amount":2,"token":"token_id","delay":{"event":"NEXT_END_STEP","op":"EXILE"}}
+```
+
+`CREATE_ATTACKING_TOKENS` uses the same operand (with the existing capture of
+the defending player). A fixed authored `mobilize` integer 1–8 normalizes to
+an ATTACKS trigger of this form, using the declared Warrior token and SACRIFICE.
+No source card or token receives a card-specific callback.
+
+A bounded delay record belongs to the controller of the resolving ability.
+At the next beginning of an end step it is captured in the normal trigger
+queue (including APNAP/order decisions); the resulting stack item can resolve
+after its original source has left. The batch resolves through ordinary
+simultaneous zone moves/replacements. Reused slots are not members, and
+sacrifice skips objects no longer controlled by the scheduled controller.
+Creation during an end step waits for the following end step. Delay rows are
+journaled, serialized and included in the public information-set digest.
+The live slab is only allocated when the deck or imported snapshot requires it.
+
+Limits: 64 outstanding batches, 1–8 fixed creation operands, untargeted
+trigger programs, SACRIFICE or EXILE, next end step only. Dynamic Mobilize,
+general delayed programs and arbitrary conditional sacrifice prohibitions
+remain unsupported. Public PositionImage has an appended delayed-batch array;
+recompile native consumers (old binary snapshot layout is not compatible).
+Rule IDs and neural dimensions are unchanged. Semantic command trees express
+the delayed timing as an explicit unknown operand; entity features include
+scheduled action, controller and captured state, with affected-object stack
+relations. Retraining is expected.
+
+Unconditional friendly-creature death syntax also lowers to the disjoint
+SELF_DIES and OTHER_OWN_CREATURE_DIES triggers; shared frequency constraints
+and event-bound programs are not split by this normalization.

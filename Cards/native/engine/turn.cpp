@@ -73,6 +73,7 @@ void PriorityPosition::advance_window() {
         break;
     case Phase::end_step:
         if (has_end_triggers) capture_player_event(actor, cards::Event::end_step, end_sources);
+        capture_delayed_batches();
         if (fields[pending_size]) finish_resolution();
         else open_priority();
         break;
@@ -114,7 +115,7 @@ void PriorityPosition::apply_discard(Word card) {
     const bool in_effect = fields[decision] == code(Decision::choose_move);
     const Word next = fields[program_counter];
     const bool sacrifice = in_effect && !next;
-    const bool batch_discard = !sacrifice && fields[zone_replacement_count];
+    const bool batch_discard = !sacrifice && (fields[zone_replacement_count] || fields[semantic_frame]);
     Masks chosen{};
     for (Word selected = next_in_mask(layout.discarded, no_target);
          selected != no_target; selected = next_in_mask(layout.discarded, selected)) {
@@ -128,7 +129,10 @@ void PriorityPosition::apply_discard(Word card) {
     if (!in_effect) {
         finish_cleanup();
     } else {
-        if (sacrifice) {
+        if (fields[semantic_frame]) {
+            if (sacrifice) creatures_die(chosen);
+            resume_semantic_program();
+        } else if (sacrifice) {
             creatures_die(chosen);
             write(resolving_card, 0);
             write(resolving_controller_override, 0);
@@ -209,7 +213,7 @@ void PriorityPosition::finish_cleanup() {
     write(turn, fields[turn] + 1);
     write(lands_played, 0);
     write(lands_played + 1, 0);
-    write(life_lost_this_turn, 0);
+    for (std::size_t i = 0; i < history_words; ++i) write(turn_history + i, 0);
     if (layout.stores_trigger_limits()) for (Word card = 0; card < fields[card_count]; ++card)
         write(layout.triggered_this_turn + card, 0);
     write(phase, code(Phase::upkeep));

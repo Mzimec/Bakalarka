@@ -221,16 +221,22 @@ def command_node(command, target):
             node('put_counter',[node('counter_type',value='PLUS_ONE')],amount=command.amount,recipient='source'),
             node('create_token',[printed_facts(command.token.definition,fixed_form(command.token.definition))],amount=1,recipient='controller')],
             value='CONTROLLER_CHOICE_COUNTER_OR_TOKEN')
-    if op is ir.Op.CREATE_TOKENS:
+    if op in (ir.Op.CREATE_TOKENS,ir.Op.CREATE_ATTACKING_TOKENS):
         # Token identity is not a categorical feature in this schema; retain
         # its known subtype as a child (unknown category if absent).
         if isinstance(command.token,ir.TokenReference):
             token=command.token.definition
             if token is None:
                 raise ValueError("unresolved token reference in semantic projection")
-            return node('create_token',[printed_facts(token,fixed_form(token))],
-                        amount=command.amount,recipient='controller',attacking=False)
-        return node('create_token',[node('subtypes',value=command.token.name)],amount=command.amount,attacking=False)
+            children=[printed_facts(token,fixed_form(token))]
+        else:
+            children=[node('subtypes',value=command.token.name)]
+        if command.delay:
+            # Unknown timing operand is intentionally retained alongside
+            # the ordinary creation, not projected as immediate sacrifice.
+            children.append(node('unknown',value='NEXT_END_STEP_'+command.delay))
+        return node('create_token',children,amount=command.amount,recipient='controller',
+                    attacking=op is ir.Op.CREATE_ATTACKING_TOKENS)
     if op in (ir.Op.DESTROY_ALL_CREATURES,ir.Op.DESTROY_GROUP):
         return node('destroy',group_nodes(command.group),simultaneous=True,scope='all_creatures' if not command.group else 'query_at_resolution')
     if op in (ir.Op.ADJUST_STATS,ir.Op.MODIFY_GROUP):
@@ -455,6 +461,7 @@ EVENTS = {
     ir.Event.OTHER_CREATURE_ENTERS: dict(event='card_moved',destination='BATTLEFIELD',another=True,controlled_only=True,card_type='CREATURE'),
     ir.Event.OTHER_OWN_CREATURE_DIES: dict(event='card_moved',origin='BATTLEFIELD',destination='GRAVEYARD',another=True,controlled_only=True,card_type='CREATURE'),
     ir.Event.OTHER_CREATURE_DIES: dict(event='card_moved',origin='BATTLEFIELD',destination='GRAVEYARD',another=True,card_type='CREATURE'),
+    ir.Event.DAMAGED_CREATURE_DIES: dict(event='card_moved',origin='BATTLEFIELD',destination='GRAVEYARD',card_type='CREATURE'),
 }
 
 
@@ -464,6 +471,10 @@ def trigger_trees(trigger):
     commands=[command_node(c,p.target) for c in p.commands]
     event=EVENTS.get(trigger.event)
     children=[]
+    if trigger.event is ir.Event.DAMAGED_CREATURE_DIES:
+        children.append(node('unknown',value='DAMAGED_BY_SOURCE_THIS_TURN'))
+    if trigger.event is ir.Event.SELF_TAPPED:
+        children.append(node('unknown',value='BECOMES_TAPPED'))
     if trigger.event is ir.Event.NONCREATURE_CAST:
         children.append(node('unknown',value='NONCREATURE_SPELL'))
     if trigger.event is ir.Event.COMBAT_DAMAGE_PLAYER:
@@ -479,7 +490,7 @@ def trigger_trees(trigger):
     if trigger.condition:children.append(predicate_node(trigger.condition))
     if trigger.filter:
         f=trigger.filter
-        if event:event={**event,'controlled_only':f.controller is ir.RecipientController.OWN}
+        if event and trigger.event not in (ir.Event.SELF_DIES,ir.Event.OTHER_OWN_CREATURE_DIES,ir.Event.OTHER_CREATURE_DIES,ir.Event.OPPOSING_CREATURE_DIES,ir.Event.DAMAGED_CREATURE_DIES,ir.Event.ATTACKS,ir.Event.OWN_CREATURE_ATTACKS,ir.Event.ANY_CREATURE_ATTACKS,ir.Event.OWN_ATTACK_GROUP):event={**event,'controlled_only':f.controller is ir.RecipientController.OWN}
         if f.controller is not ir.RecipientController.OWN:
             children.append(node('unknown',value=f.controller.name))
         if f.active_player is not ir.RecipientController.ANY:
@@ -490,6 +501,8 @@ def trigger_trees(trigger):
         if f.excluded_subtype:children.append(node('unknown',[node('subtypes',value=f.excluded_subtype.name)],value='EXCLUDED_SUBTYPE'))
         if f.minimum_power!=-1:children.append(node('unknown',field='power',minimum=f.minimum_power))
         if f.nontoken:children.append(node('unknown',value='NONTOKEN'))
+        if f.any_colors:children.append(node('or_query',[node('colors',value=c.name) for c in f.any_colors]))
+        if f.minimum_count:children.append(node('unknown',value='DECLARED_ATTACKERS_MINIMUM',minimum=f.minimum_count))
     if trigger.maximum_event_power!=-1:
         children.append(node('unknown',field='power',maximum=trigger.maximum_event_power))
     for keyword in trigger.required_event_keywords:

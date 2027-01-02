@@ -140,13 +140,15 @@ void PriorityPosition::finish_declaration(Decision type) {
         Word attacker = next_in_mask(layout.attackers, no_target);
         write(had_attackers, attacker != no_target);
         if (attacker != no_target && tracks_turn_history)
-            write(life_lost_this_turn,fields[life_lost_this_turn] | (1 << (history_attack_shift+fields[active])));
+            add_history(history_attack_groups + fields[active], 1);
         if (attacker != no_target && layout.attack_group_storage) {
             for (int b = 0; b < layout.blocks; ++b) write(layout.declared_attackers + b, fields[layout.attackers + b]);
-            capture_player_event(fields[active], cards::Event::own_attack_group, attack_group_sources);
+            Word count=0;
+            for (int b=0;b<layout.blocks;++b) count+=std::popcount(mask(layout.declared_attackers+b));
+            capture_player_event(fields[active], cards::Event::own_attack_group, attack_group_sources,count);
         }
         for (; attacker != no_target; attacker = next_in_mask(layout.attackers, attacker)) {
-            if (!(keywords(attacker) & cards::vigilance)) set_bit(layout.tapped, attacker);
+            if (!(keywords(attacker) & cards::vigilance)) tap_permanent(attacker);
             capture_declared_attacker(attacker);
         }
     } else {

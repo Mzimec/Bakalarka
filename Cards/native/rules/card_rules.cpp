@@ -38,7 +38,11 @@ constexpr bool valid_catalog() {
         if (card.has_target_range() && (card.target.type != Target::creature || !card.modes.empty()
                 || card.second_target.type != Target::none || card.discard_cost
                 || card.minimum_targets > card.maximum_targets || card.maximum_targets > spell_binding_capacity
-                || card.effect != Effect::command || card.immediate.op != Op::modify_target)) return false;
+                || card.effect != Effect::command || (card.immediate.op != Op::modify_target &&
+                    !(card.immediate.op == Op::semantic_program && card.immediate.semantic
+                      && card.immediate.semantic->target == r1::Binding::object_range
+                      && !card.immediate.semantic->can_suspend
+                      && card.immediate.semantic->second_target == r1::Binding::none)))) return false;
         if (card.discard_cost && card.mode_count() > 31) return false;
         for (const auto members : card.mode_combinations) {
             if (members.empty()) return false;

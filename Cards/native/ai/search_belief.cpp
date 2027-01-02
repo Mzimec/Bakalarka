@@ -50,7 +50,8 @@ bool sample_player(PositionImage& image, Word owner, Word observer,
         top = config.knowledge.library_top[owner];
         bottom = config.knowledge.library_bottom[owner];
         if (top < 0 || bottom < 0 || top > original.size || bottom > original.size - top) return false;
-        if (!image.replacement.decision && image.decision == code(Decision::scry)) {
+        if (!image.replacement.decision && (image.decision == code(Decision::scry) || image.decision == code(Decision::surveil))
+                && owner == override_controller(image.cards[image.resolving_card-1].owner,image.resolving_controller_override)) {
             top = std::max(top, image.decision_remaining);
         }
         bottom = std::min(bottom, original.size - top);
@@ -233,12 +234,30 @@ void cards_priority_update_knowledge(SearchKnowledge* knowledge, const PositionI
         const auto original = library_order(*before, owner);
         top = std::clamp(top, Word{0}, original.size);
         bottom = std::clamp(bottom, Word{0}, original.size - top);
-        if (before->decision == code(Decision::scry)
+        if ((before->decision == code(Decision::scry) || before->decision == code(Decision::surveil))
                 && override_controller(before->cards[before->resolving_card - 1].owner,
                                        before->resolving_controller_override) == owner) {
             const Word viewed = before->decision_remaining;
-            const Word kept = action.kind == code(ActionKind::scry_order) ? action.target % (viewed + 1)
-                : static_cast<Word>(action.kind == code(ActionKind::scry_keep));
+            const bool surveil=before->decision==code(Decision::surveil);
+            const Word kept = (action.kind == code(ActionKind::scry_order) || action.kind==code(ActionKind::surveil_order)) ? action.target % (viewed + 1)
+                : static_cast<Word>(action.kind == code(ActionKind::scry_keep) || action.kind==code(ActionKind::surveil_keep));
+            if (surveil) {
+                // A zone replacement can retain or redirect a rejected card.
+                // Compute actual surviving knowledge, not the intended count.
+                const auto updated=library_order(*after,owner);
+                std::array<bool,cards_capacity> known{};
+                for (Word i=0;i<std::min(original.size,std::max(top,viewed));++i) known[original.slots[i]]=true;
+                top=0;
+                while (top<updated.size && known[updated.slots[top]]) ++top;
+                Word retained=0;
+                for (Word i=original.size-1,j=updated.size-1;i>=original.size-bottom && j>=top;--i) {
+                    if (!still_in_library(*after,original.slots[i])) continue;
+                    if (updated.slots[j]!=original.slots[i]) break;
+                    ++retained; --j;
+                }
+                bottom=retained;
+                continue;
+            }
             top = std::max(0, top - viewed) + kept;
             bottom = std::min(bottom, original.size - viewed) + viewed - kept;
             // Scry can immediately resume a spell that draws from the rearranged deck.

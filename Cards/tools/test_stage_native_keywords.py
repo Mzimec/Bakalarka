@@ -67,6 +67,11 @@ class KeywordCompilerTests(unittest.TestCase):
     def test_mobilize_not_silently_ignored(self):
         row=creature("kw_delayed",[])
         row["mobilize"]=2
+        real=self.decode(row)
+        self.assertEqual(len(real.triggers),1)
+        self.assertEqual(real.triggers[0].program.commands[0].delay,"SACRIFICE")
+        self.assertEqual(real.triggers[0].program.commands[0].amount,2)
+        row["mobilize"]={"op":"COUNT","zone":"GRAVEYARD"}
         with self.assertRaises(ValueError):self.decode(row)
 
     def test_stage_semantic_and_abi(self):

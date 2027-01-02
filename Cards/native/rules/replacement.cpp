@@ -237,7 +237,8 @@ bool PriorityPosition::event_predicate(const EventProgram& program, const Replac
                 value = event.incoming_token_kind != 0 || (valid_card(event.subject) && event.subject >= layout.roster);
                 break;
             case EventField::source_definition:
-                value = event.incoming_token_kind ? event.incoming_token_kind
+                value = event.damage.source_definition ? event.damage.source_definition
+                    : event.incoming_token_kind ? event.incoming_token_kind
                     : valid_card(event.subject) ? definition_id(event.subject) : 0;
                 break;
             case EventField::target_damage: case EventField::target_counters:

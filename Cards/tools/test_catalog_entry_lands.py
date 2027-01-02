@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import catalog_input as loader
 
 ENUMS = SimpleNamespace(CardType=Enum("CardType", "LAND CREATURE INSTANT SORCERY ARTIFACT ENCHANTMENT"),
-                        ManaType=Enum("ManaType", "WHITE BLUE BLACK RED GREEN COLORLESS"))
+                        ManaType=Enum("ManaType", "WHITE BLUE BLACK RED GREEN COLORLESS"),
+                        CardSubtype=Enum("CardSubtype", "GATE FOREST"))
 RULES = SimpleNamespace(RuleCard=lambda **kw: SimpleNamespace(**kw),
                        ManaProduction=lambda color, **kw: SimpleNamespace(color=color, **kw))
 
@@ -35,8 +36,10 @@ class LandEntryTests(unittest.TestCase):
                        {"entry_modifiers":[{"counters":[{"type":"PLUS_ONE_PLUS_ONE","amount":2}]}]}):
             with self.subTest(fields=fields), self.assertRaises(loader.InputError):
                 self.decode({**LAND, **fields})
+    def test_gate_subtype(self):
+        self.assertEqual(self.decode({**LAND, "subtypes": ["GATE"]}).subtypes, (ENUMS.CardSubtype.GATE,))
     def test_reject_unsupported_land(self):
-        for fields in ({"mana":"{0}"}, {"subtypes":["GATE"]}, {"mana_abilities":[{"color":"COLORLESS"}]},
+        for fields in ({"mana":"{0}"}, {"subtypes":["FOREST"]}, {"mana_abilities":[{"color":"COLORLESS"}]},
                        {"mana_abilities":[{"color":"BLUE","amount":2}]}):
             with self.subTest(fields=fields), self.assertRaises(loader.InputError):
                 self.decode({**LAND, **fields})

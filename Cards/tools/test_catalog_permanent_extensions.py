@@ -56,6 +56,18 @@ class PermanentInputTests(unittest.TestCase):
                 raw["activations"][0].pop(field, None)
             raw["activations"][0]["sacrifice"] = "SELF"
 
+    def test_legacy_damage_schema_does_not_bypass_native_lki_gate(self):
+        from catalog_compiler import ir
+        from catalog_compiler.vocabulary import native_enums
+
+        raw = creature(activations=[{"mana": "{1}", "sacrifice": "SELF",
+            "program": {"target": "CREATURE", "commands": [{"op": "DAMAGE", "amount": 2}]}}])
+        self.assertEqual(decode(raw, 7).activations[0].program.commands[0].op.name, "DAMAGE")
+        enums = native_enums(Path(__file__).resolve().parents[1] / "native")
+        for version in (7, 9):
+            with self.subTest(version=version), self.assertRaisesRegex(loader.InputError, "source last-known information"):
+                loader.decode_card(raw, "test", ir, enums, version=version)
+
     def test_controller_scope_and_player(self):
         raw = permanent(activations=[{"mana": "{1}", "program": {
             "target": "PLAYER", "target_relation": "OPPOSING", "commands": [{"op": "DAMAGE", "amount": 2}]}}])

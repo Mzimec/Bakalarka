@@ -440,6 +440,13 @@ int cards_encode_pooled_v1(const PriorityPosition* position, const SearchKnowled
  * Reads the model file, validates the schema and constructs layer views into owned weight storage.
  */
 PooledModel* cards_pooled_model_load(const char* path) noexcept {
+#ifdef CARDS_R1_LINKED_CATALOG
+    // Linked bodies use a separate semantic graph, not the legacy tensor
+    // recipes. Never silently load an old model into this experimental build.
+    (void)path;
+    return nullptr;
+#endif
+
     if (!path) return nullptr;
     try {
         static_assert(std::endian::native == std::endian::little && sizeof(double) == 8

@@ -205,10 +205,10 @@ def classify(card):
         or card.requires_attacker or card.own_flying_discount or card.discard_cost
         or any(m.characteristic_defining or m.per_basic_land for m in card.continuous)
         or any(a.payment_options or (a.active_zones!=(ZoneType.BATTLEFIELD,) and not a.exile_self) for a in card.activations)
-        or any(t.own_creature_minimum_power or t.requires_opponent_life_loss or t.binding.name!="NONE"
-               or t.event is Event.DAMAGED_CREATURE_DIES
+        or any(t.own_creature_minimum_power or t.requires_opponent_life_loss or (t.binding.name!="NONE" and not (t.binding.name=="PLAYER"
+                   and all(c.op is Op.CREATE_ATTACKING_TOKENS for c in t.program.commands)))
                or any(c.op is Op.DESTROY_GROUP for c in t.program.commands) for t in card.triggers)
-        or any(p.blocking_or_blocked or (p.second_target and tuple(c.op for c in p.commands)!=(Op.CREATURE_DEALS_DAMAGE,)) or any((c.op in NATIVE_EXTENSION_OPS and c.op not in (Op.RETURN_CREATURE_TO_BATTLEFIELD,Op.MILL,Op.LOSE_LIFE,Op.TAP,Op.UNTAP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.COUNTER_GROUP,Op.DAMAGE_GROUP,Op.SURVEIL,Op.DISCARD,Op.SHUFFLE_LIBRARY,Op.TAP_ATTACHED,Op.RETURN_BATTLEFIELD_SOURCE,Op.SACRIFICE_SOURCE,Op.CREATURE_DEALS_DAMAGE,Op.STORE_SCALAR,Op.SEARCH_LIBRARY,Op.COUNTER_OR_TOKEN))
+        or any(p.blocking_or_blocked or (p.second_target and tuple(c.op for c in p.commands)!=(Op.CREATURE_DEALS_DAMAGE,)) or any((c.op in NATIVE_EXTENSION_OPS and c.op not in (Op.RETURN_CREATURE_TO_BATTLEFIELD,Op.MILL,Op.LOSE_LIFE,Op.TAP,Op.UNTAP,Op.TAP_GROUP,Op.UNTAP_GROUP,Op.COUNTER_GROUP,Op.DAMAGE_GROUP,Op.SURVEIL,Op.DISCARD,Op.SHUFFLE_LIBRARY,Op.TAP_ATTACHED,Op.RETURN_BATTLEFIELD_SOURCE,Op.SACRIFICE_SOURCE,Op.CREATURE_DEALS_DAMAGE,Op.STORE_SCALAR,Op.SEARCH_LIBRARY,Op.COUNTER_OR_TOKEN,Op.CREATE_ATTACKING_TOKENS))
                   or (c.group and (c.group.same_definition or c.group.declared_attackers_only
                                   or c.group.skip_next_untap or c.group.bound_player or c.group.unless_controls))
                   for c in p.commands) for p in programs)):

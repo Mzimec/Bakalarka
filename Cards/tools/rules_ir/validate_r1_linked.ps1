@@ -1,0 +1,78 @@
+# Stage and compare complete reference/semantic catalogs, without installing.
+param([string]$RunName = ("r1j-" + (Get-Date -Format "yyyyMMdd-HHmmss")),
+      [string]$Definitions = '', [switch]$EventProbes)
+$ErrorActionPreference = 'Stop'
+if (-not (Test-Path "Cards/tools/stage_r1_catalog.py")) { throw "Run from the native repository root." }
+if ($RunName -notmatch '^[A-Za-z0-9_-]+$') { throw "Invalid run name." }
+$Run = Join-Path (Get-Location) "Cards/artifacts/$RunName"
+if (Test-Path $Run) { throw "Choose a fresh run name." }
+New-Item -ItemType Directory -Path $Run | Out-Null
+function Step([string]$Name,[string]$File,[string[]]$Arguments) {
+    $Log = Join-Path $Run "$Name.log"
+    Write-Host "Running $Name (log: $Log)"
+    $Previous = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & $File @Arguments *> $Log
+        $Code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $Previous }
+    if ($Code -ne 0) { Get-Content $Log -Tail 40 | Out-Host; throw "$Name failed: $Code" }
+}
+Step 'linker-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_r1_catalog.py','-v')
+Step 'event-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_r1j_events.py','-v')
+Step 'semantic-unit' 'python' @('-B','-m','unittest','discover','-s','Cards/tools','-p','test_rules_ir.py','-v')
+if (-not $Definitions) {
+    Step 'c65-regression' 'powershell.exe' @('-NoProfile','-ExecutionPolicy','Bypass','-File',
+        'Cards/tools/catalog_compiler/validate_native_catalog.ps1','-RunName',"$RunName-c65",'-BuildSelected')
+    $Definitions = "Cards/artifacts/$RunName-c65/merged/selected_definitions.json"
+}
+if (-not (Test-Path $Definitions -PathType Leaf)) { throw "Missing selected definitions: $Definitions" }
+Step 'stage' 'python' @('-B','Cards/tools/stage_r1_catalog.py','--definitions',$Definitions,'--output',"$Run/staged")
+$ProbeStage = "$Run/staged"
+if ($EventProbes) {
+    $ProbeStage = "$Run/staged-test"
+    Step 'stage-event-fixtures' 'python' @('-B','Cards/tools/stage_r1_catalog.py',
+        '--definitions',$Definitions,'--definitions','Cards/tools/rules_ir/fixtures/r1j_events.json',
+        '--output',$ProbeStage)
+}
+$Scratch = Join-Path $Run 'native'
+Copy-Item Cards/native -Destination $Scratch -Recurse
+Copy-Item (Join-Path $ProbeStage 'generated/*.inc') (Join-Path $Scratch 'generated') -Force
+Copy-Item Cards/tools/rules_ir/fixtures/native_linked_probe.cpp (Join-Path $Scratch 'checks/native_linked_probe.cpp')
+if ($EventProbes) {
+    Copy-Item Cards/tools/rules_ir/fixtures/native_r1j_event_probe.cpp (Join-Path $Scratch 'checks/native_r1j_event_probe.cpp')
+}
+foreach ($Variant in @('reference','linked')) {
+    $Build = Join-Path $Run "$Variant-build"
+    $Flag = if ($Variant -eq 'linked') { 'ON' } else { 'OFF' }
+    Step "$Variant-configure" 'cmake' @('-S',$Scratch,'-B',$Build,'-DBUILD_TESTING=ON',
+        '-DCARDS_R1_LINKED_PROBE=ON',"-DCARDS_R1_LINKED_CATALOG=$Flag")
+    Step "$Variant-build" 'cmake' @('--build',$Build,'--config','Release','--target','cards_r1_linked_probe')
+    if ($EventProbes) {
+        Step "$Variant-event-build" 'cmake' @('--build',$Build,'--config','Release','--target','cards_r1j_event_probe')
+        Step "$Variant-event-test" 'ctest' @('--test-dir',$Build,'-C','Release','-R','^cards_r1j_event_probe$','--output-on-failure')
+    }
+    $Exe = Join-Path $Build 'Release/cards_r1_linked_probe.exe'
+    if (-not (Test-Path $Exe)) { $Exe = Join-Path $Build 'cards_r1_linked_probe.exe' }
+    if (-not (Test-Path $Exe)) { throw "Probe executable not found: $Exe" }
+    $Process = Start-Process -FilePath $Exe -NoNewWindow -Wait -PassThru -RedirectStandardOutput (Join-Path $Run "$Variant.csv") -RedirectStandardError (Join-Path $Run "$Variant-probe.log")
+    if ($Process.ExitCode -ne 0) { throw "$Variant probe failed with exit code $($Process.ExitCode)" }
+}
+Step 'differential' 'python' @('-B','Cards/tools/compare_r1_catalog.py',
+    '--reference',"$Run/reference.csv",'--linked',"$Run/linked.csv",
+    '--reference-log',"$Run/reference-probe.log",'--linked-log',"$Run/linked-probe.log",
+    '--stage',"$ProbeStage/summary.json",'--output',"$Run/differential.json")
+Step 'corpus-audit' 'python' @('-B','Cards/tools/audit_native_catalog.py','--output',"$Run/corpus-audit")
+$Stage = Get-Content "$Run/staged/summary.json" -Raw | ConvertFrom-Json
+$Diff = Get-Content "$Run/differential.json" -Raw | ConvertFrom-Json
+$Corpus = Get-Content "$Run/corpus-audit/summary.json" -Raw | ConvertFrom-Json
+$Blocked = $Corpus.strict_outcomes.decode_blocked + $Corpus.strict_outcomes.rules_blocked + $Corpus.strict_outcomes.neural_classification_blocked
+@{status='passed'; schema_version=10; staged_count=$Stage.staged_count;
+  deck_eligible_count=$Stage.deck_eligible_count; token_count=$Stage.token_count;
+  linked_bodies=$Stage.linked_bodies; blocked_bodies=$Stage.blocked_bodies;
+  differential=$Diff; event_probes=$EventProbes.IsPresent; corpus_blocked=$Blocked; corpus_blocker_types=$Corpus.primary_blockers.Count;
+  installable=$false; neural_ready=$false} | ConvertTo-Json -Depth 20 | Set-Content -Encoding UTF8 (Join-Path $Run 'summary.json')
+Write-Host "Staged $($Stage.staged_count) definitions, $($Stage.linked_bodies) bodies; $($Diff.matching_success) matching scenarios."
+Write-Host "Draft records blocked: $Blocked; primary blocker types: $($Corpus.primary_blockers.Count)"
+$Corpus.primary_blockers | Select-Object -First 20 | Format-Table -AutoSize | Out-Host
+Write-Host "R1 linked catalog passed: $Run. Nothing installed."

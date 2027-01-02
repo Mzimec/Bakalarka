@@ -30,6 +30,11 @@ Layout layout_for(const PositionImage& image) {
     };
     const auto observe_token_activation = [&](Word kind) {
         if (token_activates(kind)) features.abilities = features.trigger_facts = true;
+        if (cards::valid_definition(kind) && cards::definition(kind).token) {
+            const auto& def=cards::definition(kind);
+            if (def.any_command([](cards::Command c){return c.semantic && c.semantic->reads_source_facts;}))
+                features.semantic_source_facts=features.trigger_facts=true;
+        }
     };
     for (Word i = 0; i < image.card_count; ++i) {
         const auto& row = image.cards[i];
@@ -42,15 +47,25 @@ Layout layout_for(const PositionImage& image) {
         if (cards::valid_definition(row.kind)) {
             const auto& def = cards::definition(row.kind);
             features.tokens |= def.creates_tokens();
-            if (def.any_command([&](cards::Command command) {
-                    return command.creates_tokens() && token_activates(static_cast<Word>(command.token));
-                })) features.abilities = features.trigger_facts = true;
+            features.semantic_source_facts |= def.any_command([](cards::Command c){return c.semantic && c.semantic->reads_source_facts;});
+            features.attack_group |= def.any_command([](cards::Command c){
+                return c.semantic && std::any_of(c.semantic->code.begin(),c.semantic->code.end(),[](auto i){return i.op==cards::r1::Opcode::declared_attacker;});
+            });
+            features.delayed_batches |= def.any_command([](cards::Command command) {
+                return command.delay != DelayedAction::none || (command.semantic && command.semantic->schedules_delays);
+            });
+            def.any_command([&](cards::Command command) {
+                command.for_each_created_token([&](Word kind) {
+                    observe_token_activation(kind);
+                    if (cards::valid_definition(kind)) features.keyword_triggers |=
+                        (cards::definition(kind).keywords & cards::triggered_keyword_mask) != 0;
+                });
+                return false;
+            });
             features.keyword_triggers |= (def.keywords & cards::triggered_keyword_mask)
                 || (def.aura.modifier.granted_keywords & cards::triggered_keyword_mask)
                 || def.any_command([](cards::Command command) {
-                    return cards::grants_triggered_keyword(command)
-                        || (command.creates_tokens() && cards::valid_definition(static_cast<int>(command.token))
-                            && (cards::definition(static_cast<int>(command.token)).keywords & cards::triggered_keyword_mask));
+                    return cards::grants_triggered_keyword(command);
                 });
             const bool grants_trigger = def.aura.grant != cards::GrantedTrigger::none;
             features.triggers |= !def.triggers.empty() || grants_trigger;
@@ -58,7 +73,7 @@ Layout layout_for(const PositionImage& image) {
             features.toughness |= def.can_modify_toughness();
             features.abilities |= !def.activations.empty() || !def.triggers.empty() || grants_trigger
                 || !def.payments.empty() || !def.modes.empty() || def.has_target_range();
-            features.untap |= def.any_command([](cards::Command command) { return command.group.skip_next_untap; });
+            features.untap |= def.any_command([](cards::Command command) { return command.group.skip_next_untap || (command.semantic && command.semantic->skips_untap); });
             features.second_targets |= def.has_second_target();
             if (def.has_target_range()) {
                 range_capacity = std::max<Word>(range_capacity, def.maximum_targets);
@@ -66,7 +81,12 @@ Layout layout_for(const PositionImage& image) {
                 features.extra_bindings = std::max(features.extra_bindings, def.maximum_extra_bindings());
             }
             features.damage_sources += cards::observes_damage(def);
-            for (const auto& ability : def.activations) features.activation_payments |= !ability.payments.empty();
+            for (const auto& ability : def.activations) {
+                features.activation_payments |= !ability.payments.empty();
+                features.trigger_facts |= ability.command.semantic && ability.command.semantic->reads_source_facts;
+                for (const auto& step : ability.continuation)
+                    features.trigger_facts |= step.semantic && step.semantic->reads_source_facts;
+            }
             for (const auto& ability : def.triggers) {
                 features.attack_group |= ability.event == cards::Event::own_attack_group;
                 features.trigger_facts |= ability.reads_source_facts();
@@ -79,8 +99,12 @@ Layout layout_for(const PositionImage& image) {
         features.tokens = features.triggers = features.keywords = features.toughness = true;
         features.abilities = features.untap = features.attack_group = features.second_targets = true;
         features.activation_payments = features.trigger_facts = features.copies = true;
+        features.semantic_source_facts = true;
         features.damage_sources = cards_capacity;
         features.trigger_limits = true;
+        features.delayed_batches = std::any_of(cards::catalog.begin(), cards::catalog.end(), [](const auto& def) {
+            return def.any_command([](cards::Command command) { return command.delay != DelayedAction::none || (command.semantic && command.semantic->schedules_delays); });
+        });
         features.keyword_triggers |= std::any_of(cards::catalog.begin(), cards::catalog.end(), [](const auto& def) {
             return (def.keywords & cards::triggered_keyword_mask) || def.any_command(cards::grants_triggered_keyword);
         });
@@ -108,6 +132,10 @@ Layout layout_for(const PositionImage& image) {
         features.keyword_triggers |= cards::keyword_ability(image.pending[i].ability) != nullptr;
     if (features.keyword_triggers)
         features.triggers = features.abilities = features.toughness = features.trigger_facts = true;
+    // A delay can outlive every creator or token (including a copied source).
+    features.delayed_batches |= std::any_of(std::begin(image.delayed_batches), std::end(image.delayed_batches),
+                                           [](const auto& row) { return row.state != 0; });
+    if (features.delayed_batches) features.triggers = features.abilities = features.trigger_facts = true;
     // A range uses distinct creatures, while separate modal bindings may
     // reuse the same card. Only the range is limited by the board capacity.
     const auto slots = features.tokens ? cards_capacity : roster;
@@ -213,6 +241,7 @@ bool cards::detail::valid(const PositionImage& image) {
     if (std::any_of(image.event_code + image.event_code_count, image.event_code + event_code_capacity,
                     [](EventInstruction step) { return step != EventInstruction{}; })) return false;
     const auto layout = layout_for(image);
+    if (layout.words > UINT32_MAX) return false;
     for (Word card = 0; card < cards_capacity; ++card) {
         const auto& row = image.cards[card];
         if (row.copied_kind && (!image.copy_entries || card >= image.card_count
@@ -410,24 +439,25 @@ bool cards::detail::valid(const PositionImage& image) {
             || !valid_setup_fields(image, pregame)) {
         return false;
     }
+    const bool semantic = image.semantic.definition != 0;
+    if (!semantic && std::bit_cast<std::array<Word,semantic_words>>(image.semantic) != std::array<Word,semantic_words>{}) return false;
     const Word lethal = (image.life[0] <= 0 ? 1 : 0) | (image.life[1] <= 0 ? 2 : 0);
-    if ((lethal & image.lost_players) != lethal || (stop == Stop::loss) != (image.lost_players != 0)) return false;
+    if ((!semantic && (lethal & image.lost_players) != lethal) || (stop == Stop::loss) != (image.lost_players != 0)) return false;
     if (stop == Stop::window_closed && (!isolated || image.passes != 3 || image.stack_size)) return false;
     const bool placing_triggers = choice == Decision::trigger_order || choice == Decision::trigger_target;
     if (!placing_triggers && image.trigger_player) return false;
-    if (!placing_triggers && image.pending_size) return false;
+    if (!placing_triggers && !semantic && image.pending_size) return false;
     if (image.cast_resume_player && (!placing_triggers || image.cast_resume_player < 1
             || image.cast_resume_player > 2
             || image.cast_resume_player != image.priority + 1
             || (image.passes & (1 << image.priority)))) return false;
-    if (image.life_lost_this_turn < 0 || image.life_lost_this_turn > cards::detail::history_mask || (pregame && image.life_lost_this_turn)) return false;
-    // A second-cast bit is valid only after the first cast of that player.
-    if (((image.life_lost_this_turn >> cards::detail::history_second_cast_shift) & 3)
-            & ~((image.life_lost_this_turn >> cards::detail::history_cast_shift) & 3)) return false;
+    for (const auto value : std::bit_cast<std::array<Word, cards::detail::history_words>>(image.history)) {
+        if (value < 0 || (pregame && value)) return false;
+    }
     const bool choosing_move = choice == Decision::choose_move;
     const bool choosing_sacrifice = choosing_move && !image.program_counter;
     if (image.failed_draw_players < 0 || image.failed_draw_players > 3
-            || (image.failed_draw_players && (!choosing_move || choosing_sacrifice))) return false;
+            || (image.failed_draw_players && !semantic && (!choosing_move || choosing_sacrifice))) return false;
     const bool library_choice = choice == Decision::scry || choice == Decision::surveil;
     const bool search_choice = choice == Decision::library_search;
     const bool suspended = library_choice || search_choice || choice == Decision::optional_effect || choosing_move;
@@ -694,9 +724,44 @@ bool cards::detail::valid(const PositionImage& image) {
             && facts.toughness >= -stat_limit && facts.toughness <= stat_limit
             && facts.keywords >= 0 && !(facts.keywords & ~all_keywords)
             && facts.counters >= 0 && facts.counters <= stat_limit && facts.damage >= 0 && facts.damage <= stat_limit
-            && (facts.tapped == 0 || facts.tapped == 1) && !(facts.types & ~permanent_type_mask);
+            && (facts.tapped == 0 || facts.tapped == 1) && !(facts.types & ~permanent_type_mask)
+            && facts.controller >= 0 && facts.controller <= 2;
     };
+    // Delayed batch references are not target bindings. Validate exact
+    // incarnations, state and one queue/stack occurrence for each captured batch.
+    std::array<Word, delayed_batch_capacity> delayed_refs{};
+    for (Word i=0; i<delayed_batch_capacity; ++i) {
+        const auto& d=image.delayed_batches[i];
+        if (!d.state) {
+            if (std::bit_cast<std::array<Word, delayed_batch_words>>(d) != std::array<Word, delayed_batch_words>{}) return false;
+            continue;
+        }
+        if (!layout.stores_delayed_batches() || (d.state!=1 && d.state!=2)
+                || !player(d.controller) || !valid_card(d.source)
+                || d.source_revision<0 || d.source_revision>image.cards[d.source].revision
+                || !valid_definition(d.source_kind)
+                || (d.source_revision==image.cards[d.source].revision && d.source_kind!=effective_definition(image.cards[d.source]))
+                || (d.action!=DelayedAction::sacrifice && d.action!=DelayedAction::exile)
+                || d.count<0 || d.count>delayed_member_capacity) return false;
+        Word previous=no_target;
+        for (Word n=0;n<delayed_member_capacity;++n) {
+            const Word ref=d.members[n];
+            if (n>=d.count) { if (ref) return false; continue; }
+            const Word slot=event_subject(ref), revision=event_revision(ref);
+            if (slot<=previous || !valid_card(slot) || slot<layout.roster || revision<=0
+                    || revision>image.cards[slot].revision
+                    || (revision==image.cards[slot].revision && image.cards[slot].zone!=code(Zone::battlefield))) return false;
+            previous=slot;
+        }
+    }
     const auto valid_trigger = [&](const TriggerRow& row) {
+        if (row.ability==delayed_batch_ability) {
+            if (row.event_subject<0 || row.event_subject>=delayed_batch_capacity || row.event_revision) return false;
+            const auto& d=image.delayed_batches[row.event_subject];
+            return d.state==2 && row.card==d.source && row.source_revision==d.source_revision
+                && row.source_facts==TriggerFacts{d.source_kind} && row.controller_override==d.controller+1
+                && ++delayed_refs[row.event_subject]==1;
+        }
         if (!valid_card(row.card) || row.source_revision < 0 || row.controller_override < 0 || row.controller_override > 2) return false;
         const auto& card = image.cards[row.card];
         if (row.source_revision > card.revision
@@ -727,7 +792,8 @@ bool cards::detail::valid(const PositionImage& image) {
         const auto& def = definition(kind);
         if (def.token || row.ability < 0 || static_cast<std::size_t>(row.ability) >= def.triggers.size()) return false;
         const auto& ability = def.triggers[row.ability];
-        if (!valid_facts(row.source_facts, kind, ability.reads_source_facts() || kind != card.kind)) return false;
+        if (!valid_facts(row.source_facts, kind, ability.reads_source_facts() || kind != card.kind)
+                || (row.source_facts.controller!=0)!=ability.reads_semantic_source()) return false;
         if (isolated && (reads_library(ability.command.op)
                 || std::any_of(ability.continuation.begin(), ability.continuation.end(),
                                [](const Command& command) { return reads_library(command.op); }))) return false;
@@ -841,7 +907,80 @@ bool cards::detail::valid(const PositionImage& image) {
         return (spec.optional && id == no_target && revision == 0) || valid_binding(spec.type,id,revision);
     };
     std::array<bool, cards_capacity> on_stack{};
-    if (choosing_move) {
+    if (semantic) {
+        using namespace cards::r1;
+        const auto& frame=image.semantic;
+        if ((!library_choice && !choosing_move && !search_choice && choice!=Decision::optional_effect)
+                || !valid_card(image.resolving_card-1) || !player(frame.actor) || !player(frame.chooser)
+                || frame.amount<1 || frame.amount>limit || image.resolving_facts!=TriggerFacts{}) return false;
+        const auto* program=semantic_spec(frame.definition,frame.role,frame.ability);
+        if (!program || !program->can_suspend || frame.pc<1
+                || static_cast<std::size_t>(frame.pc)>=program->code.size()
+                || program->code[frame.pc-1].op!=Opcode::choice) return false;
+        const auto operation=static_cast<Choice>(program->code[frame.pc-1].a);
+        if (image.program_counter!=(operation==Choice::force_sacrifice?0:1)
+                || image.resolving_source_revision || image.resolving_target_revision) return false;
+        if (!valid_facts(frame.source_facts,frame.definition,program->reads_source_facts)
+                || (program->reads_source_facts && !frame.source_facts.controller)) return false;
+        if (program->event==Binding::none && (frame.subject!=no_target || frame.subject_revision)) return false;
+        if (program->event==Binding::player && (!player_target(frame.subject) || frame.subject_revision)) return false;
+        if (program->event==Binding::object && (!valid_card(frame.subject) || frame.subject_revision<0
+                || frame.subject_revision>image.cards[frame.subject].revision)) return false;
+        const auto& source=image.cards[image.resolving_card-1];
+        if (frame.source_revision<0 || frame.source_revision>source.revision) return false;
+        if (frame.source_revision==source.revision && effective_definition(source)!=frame.definition) return false;
+        if (program->target==Binding::none && (frame.target!=no_target || frame.target_revision)) return false;
+        if (program->target==Binding::player && (!player_target(frame.target) || frame.target_revision)) return false;
+        const auto valid_object = [&](Word target,Word revision,bool missing) {
+            return target==no_target ? missing && revision==0 : valid_card(target)&&revision>=0&&revision<=image.cards[target].revision;
+        };
+        if ((program->target==Binding::object || program->target==Binding::optional_object)
+                && !valid_object(frame.target,frame.target_revision,program->target==Binding::optional_object||program->second_target==Binding::object)) return false;
+        if (program->second_target==Binding::object) {
+            if (!valid_object(frame.second_target,frame.second_revision,true)
+                    || (frame.target==no_target && frame.second_target==no_target)) return false;
+        } else if (frame.second_target!=no_target || frame.second_revision) return false;
+        if (program->target==Binding::object_range) return false;
+        const auto& owner_def=definition(frame.definition);
+        if (frame.role==static_cast<Word>(SemanticRole::spell)) {
+            if (!owner_def.accepts_cast(frame.payment)) return false;
+        } else if (frame.role==static_cast<Word>(SemanticRole::activation)) {
+            if (!accepts_payment(owner_def.activations[frame.ability].payments,frame.payment)) return false;
+        } else if (frame.payment) return false;
+        if (program->target==Binding::spell && !valid_binding(Target::spell,frame.target,frame.target_revision)) return false;
+        if (program->target==Binding::damageable && !valid_binding(Target::player_or_creature,frame.target,frame.target_revision)) return false;
+        for (int i=0;i<semantic_local_capacity;++i) {
+            const Word v=frame.locals[i];
+            if (!(program->persistent_locals & (1u<<i))) { if (v) return false; }
+            else if (v < -limit || v > limit || ((program->binary_locals & (1u<<i)) && (v<0 || v>1))) return false;
+        }
+        if (frame.role==static_cast<Word>(SemanticRole::spell)) {
+            if (source.zone!=code(Zone::stack) || source.owner!=frame.actor || source.revision!=frame.source_revision) return false;
+            on_stack[image.resolving_card-1]=true;
+        }
+        if (operation==Choice::library_search) {
+            if (!search_choice || !search_query || choosing_player!=frame.chooser || frame.amount!=search_query->maximum
+                    || image.decision_remaining!=search_query->maximum-search_drafted) return false;
+        } else if (operation==Choice::binary) {
+            const auto slot=program->code[frame.pc-1].b;
+            if (choice!=Decision::optional_effect || frame.amount!=1 || image.resolving_target
+                    || image.resolving_controller_override!=frame.chooser+1
+                    || slot<0 || slot>=semantic_local_capacity || !(program->binary_locals&(1u<<slot))
+                    || frame.locals[slot]) return false;
+        } else if (operation==Choice::discard || operation==Choice::force_sacrifice) {
+            if (!choosing_move || choosing_player!=frame.chooser
+                    || image.decision_remaining!=std::min(move_candidates,frame.amount)-move_drafted) return false;
+        } else {
+            if (frame.amount>max_scry_cards || image.resolving_target
+                    || (operation==Choice::scry ? choice!=Decision::scry : operation==Choice::surveil ? choice!=Decision::surveil : true)
+                    || override_controller(source.owner,image.resolving_controller_override)!=frame.chooser) return false;
+            Word count=0;
+            for (Word card=image.library_top[frame.chooser]; card!=no_target && count<frame.amount;
+                 card=image.cards[card].next_in_library) ++count;
+            if (count!=image.decision_remaining) return false;
+        }
+    }
+    if (choosing_move && !semantic) {
         const auto& source = image.cards[image.resolving_card - 1];
         const Word who = override_controller(source.owner, image.resolving_controller_override);
         const Word kind = image.resolving_facts.kind ? image.resolving_facts.kind : source.kind;
@@ -878,7 +1017,7 @@ bool cards::detail::valid(const PositionImage& image) {
         }
         if (image.decision_remaining != std::min(move_candidates, required) - move_drafted) return false;
     }
-    if (search_choice) {
+    if (search_choice && !semantic) {
         const auto& source = image.cards[image.resolving_card - 1];
         if (!valid_definition(source.kind) || image.decision_remaining != search_query->maximum - search_drafted) return false;
         if (image.program_counter > 0) {
@@ -891,7 +1030,7 @@ bool cards::detail::valid(const PositionImage& image) {
         if (!image.copy_entries || image.program_counter > 0 || (!library_choice && !choosing_move && !search_choice)
                 || !copyable_permanent(kind) || !valid_facts(image.resolving_facts, kind, true)) return false;
     }
-    if (choice == Decision::optional_effect) {
+    if (choice == Decision::optional_effect && !semantic) {
         const auto& source = image.cards[image.resolving_card - 1];
         const Word kind = image.resolving_facts.kind ? image.resolving_facts.kind : source.kind;
         if (!valid_definition(kind) || (kind != source.kind && (!image.copy_entries || !copyable_permanent(kind)))) return false;
@@ -907,7 +1046,7 @@ bool cards::detail::valid(const PositionImage& image) {
                 || !valid_optional_binding(triggers[image.program_counter - 1].target,
                                   image.resolving_target - 1, image.resolving_target_revision)) return false;
     }
-    if (library_choice) {
+    if (library_choice && !semantic) {
         const auto& spell = image.cards[image.resolving_card - 1];
         const Word who = override_controller(spell.owner, image.resolving_controller_override);
         const Word kind = image.resolving_facts.kind ? image.resolving_facts.kind : spell.kind;
@@ -958,7 +1097,8 @@ bool cards::detail::valid(const PositionImage& image) {
             const auto* grant = granted_ability(row.ability);
             const Word kind = row.source_facts.kind ? row.source_facts.kind : image.cards[row.card].kind;
             const auto* keyword = keyword_ability(row.ability);
-            const auto spec = grant ? grant->target : keyword ? keyword->trigger.target
+            const auto spec = row.ability==delayed_batch_ability ? TargetSpec{}
+                : grant ? grant->target : keyword ? keyword->trigger.target
                 : definition(kind).triggers[row.ability].target;
             if (spec.type != Target::none && row.target == no_target) {
                 const Word who = override_controller(image.cards[row.card].owner, row.controller_override);
@@ -976,8 +1116,9 @@ bool cards::detail::valid(const PositionImage& image) {
             const Word captured = row.source_facts.kind;
             const bool token_source = row.card >= layout.roster;
             const bool normal_token = token_source && valid_definition(captured) && definition(captured).token;
-            if (row.source_facts != TriggerFacts{captured}
-                    || (captured && !normal_token && (!image.copy_entries || !copyable_permanent(captured)))
+            if ((!row.source_facts.controller && row.source_facts != TriggerFacts{captured})
+                    || (row.source_facts.controller && !valid_facts(row.source_facts,captured,true))
+                    || (captured && !normal_token && !row.source_facts.controller && (!image.copy_entries || !copyable_permanent(captured)))
                     || (row.source_revision == source.revision
                         && (captured ? captured : source.kind) != effective_definition(source))) return false;
             if (token_source && (!captured || !row.controller_override)) return false;
@@ -985,6 +1126,9 @@ bool cards::detail::valid(const PositionImage& image) {
             const auto& origin = definition(captured ? captured : source.kind);
             if (row.ability < 0 || static_cast<std::size_t>(index) >= origin.activations.size()) return false;
             const auto& ability = origin.activations[index];
+            const bool semantic_facts=(ability.command.semantic && ability.command.semantic->reads_source_facts)
+                || std::any_of(ability.continuation.begin(),ability.continuation.end(),[](const auto& c){return c.semantic && c.semantic->reads_source_facts;});
+            if (semantic_facts != (row.source_facts.controller!=0)) return false;
             if (ability.mana || !accepts_payment(ability.payments, activation_payment(row.ability))
                     || row.source_revision < 0 || row.source_revision > image.cards[row.card].revision
                     || !valid_optional_binding(ability.target, row.target, row.target_revision)) return false;
@@ -1014,6 +1158,8 @@ bool cards::detail::valid(const PositionImage& image) {
         }
         on_stack[row.card] = true;
     }
+    for (Word i=0;i<delayed_batch_capacity;++i)
+        if (delayed_refs[i] != (image.delayed_batches[i].state==2 ? 1 : 0)) return false;
     if (std::any_of(image.extra_bindings + extra_used, image.extra_bindings + cards_capacity, [](Word x) { return x != 0; })) return false;
     if (choice == Decision::trigger_target && first_unbound != image.decision_card) return false;
     for (Word i = 0; i < image.card_count; ++i) {
@@ -1077,6 +1223,7 @@ void PriorityPosition::classify_card(Word card, const cards::Definition& def) no
     auto track_predicate = [&](const cards::RulePredicate* p) { tracks_life_loss |= p && p->reads_life_loss(); tracks_turn_history |= p && p->reads_turn_history(); };
     auto track_command = [&](const cards::Command& c) {
         track_predicate(c.condition);
+        tracks_turn_history |= c.semantic && c.semantic->reads_history;
         if (c.amount_expr) track_predicate(c.amount_expr->condition);
         if (c.toughness_expr) track_predicate(c.toughness_expr->condition);
     };
@@ -1114,6 +1261,7 @@ void PriorityPosition::classify_card(Word card, const cards::Definition& def) no
         if (rule.event == cards::Event::graveyard_leaves) { graveyard_leave_sources[block(card)] |= bit(card); has_graveyard_leave_observers = true; }
         if (rule.event == cards::Event::self_targeted) has_target_observers = true;
         if (rule.event == cards::Event::self_counters_added) has_counter_observers = true;
+        if (rule.event == cards::Event::self_tapped) has_tap_observers = true;
         if (rule.event == cards::Event::own_creature_attacks) attack_observers[block(card)] |= bit(card);
         if (rule.event == cards::Event::any_creature_attacks) {
             global_attack_observers[block(card)] |= bit(card);
@@ -1234,7 +1382,9 @@ PriorityPosition::PriorityPosition(const PositionImage& image)
         std::memcpy(fields.data() + layout.event_code, image.event_code, image.event_code_count * sizeof(EventInstruction));
     }
     std::uint16_t damage_row = 0;
-    has_triggers = layout.keyword_trigger_storage;
+    if (layout.stores_delayed_batches())
+        std::memcpy(fields.data()+layout.delayed_batches,image.delayed_batches,sizeof(image.delayed_batches));
+    has_triggers = layout.keyword_trigger_storage || layout.stores_delayed_batches();
     if (layout.stores_copies()) {
         has_legendary = true; // copied characteristics may introduce a legendary permanent
         tracks_life_loss = tracks_turn_history = true;
@@ -1344,7 +1494,7 @@ PriorityPosition::PriorityPosition(const PositionImage& image)
 bool PriorityPosition::valid_board_snapshot() const noexcept {
     using namespace cards::detail;
     // Older imported discard snapshots may have expired modifiers early.
-    const bool cleanup_discard = fields[decision] == code(Decision::discard);
+    const bool cleanup_discard = fields[decision] == code(Decision::discard) || fields[semantic_frame];
     for (int b = 0; b < layout.blocks; ++b) {
         for (Mask creatures = creatures_in_block(b) & mask(layout.zone(Zone::battlefield) + b);
              creatures; creatures &= creatures - 1) {
@@ -1464,5 +1614,7 @@ void PriorityPosition::export_image(PositionImage& output) const noexcept {
         }
     }
     for (Word i = 0; i < fields[pending_size]; ++i) output.pending[i] = pending_trigger(i);
+    if (layout.stores_delayed_batches())
+        std::memcpy(output.delayed_batches,fields.data()+layout.delayed_batches,sizeof(output.delayed_batches));
     std::copy_n(fields.begin() + layout.bottom, 2 * fields[opening_hand_size], output.bottom_draft);
 }

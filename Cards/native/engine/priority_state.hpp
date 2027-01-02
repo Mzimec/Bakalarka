@@ -51,12 +51,16 @@ static_assert(sizeof(ZoneReplacement) == 12 * sizeof(Word) + sizeof(EntryConditi
 static_assert(sizeof(DamageCondition) == 4 * sizeof(Word));
 static_assert(sizeof(PlayerEventReplacement) == 18 * sizeof(Word) + sizeof(EventProgram));
 static_assert(sizeof(ReplacementFrame) == (22 + block_count + replacement_choice_capacity / 4) * sizeof(Word));
-constexpr std::size_t trigger_fact_words = 8;
+constexpr std::size_t trigger_fact_words = 9;
 static_assert(sizeof(TriggerFacts) == trigger_fact_words * sizeof(Word));
 constexpr std::size_t layer_change_words = 15;
 static_assert(sizeof(BoundLayerChange) == layer_change_words * sizeof(Word));
-static_assert(sizeof(PositionImage) == (63 + spell_binding_capacity + trigger_fact_words + layer_change_capacity * layer_change_words
-                  + event_code_capacity * event_instruction_words
+constexpr std::size_t delayed_batch_words = 7 + delayed_member_capacity;
+static_assert(sizeof(DelayedBatchRow) == delayed_batch_words * sizeof(Word));
+constexpr std::size_t semantic_words = 15 + semantic_local_capacity + trigger_fact_words;
+static_assert(sizeof(SemanticContinuation) == semantic_words * sizeof(Word));
+static_assert(sizeof(PositionImage) == (73 + semantic_words + spell_binding_capacity + trigger_fact_words + layer_change_capacity * layer_change_words
+                  + event_code_capacity * event_instruction_words + delayed_batch_capacity * delayed_batch_words
                   + (42 + 2 * trigger_fact_words + block_count) * cards_capacity) * sizeof(Word)
               + zone_replacement_capacity * sizeof(ZoneReplacement)
               + player_replacement_capacity * sizeof(PlayerEventReplacement) + sizeof(ReplacementFrame));
@@ -129,6 +133,61 @@ constexpr std::size_t replacement_options = replacement_frame + offsetof(Replace
 constexpr std::size_t replacement_choices = replacement_frame + offsetof(ReplacementFrame, choices) / sizeof(Word);
 enum class ReplacementOrigin : Word { action = 1, move, control };
 constexpr std::size_t resolving_facts = offsetof(PositionImage, resolving_facts) / sizeof(Word);
+constexpr std::size_t semantic_frame = offsetof(PositionImage, semantic) / sizeof(Word);
+enum class SemanticRole : Word { spell=1, trigger, activation };
+// Only complete owning bodies may suspend. A legacy continuation or modal
+// wrapper has its own program counter and cannot nest an R1 continuation.
+inline const cards::r1::Program* semantic_spec(Word kind, Word role, Word ability) noexcept {
+    if (!cards::valid_definition(kind) || ability < 0) return nullptr;
+    const auto& def=cards::definition(kind);
+    const cards::Command* command=nullptr;
+    cards::TargetSpec target{},second{};
+    auto event=cards::EventBinding::none;
+    bool range=false;
+    if (role==static_cast<Word>(SemanticRole::spell) && ability==0 && def.effect==cards::Effect::command) {
+        command=&def.immediate; target=def.target;second=def.second_target;range=def.has_target_range();
+    }
+    if (role==static_cast<Word>(SemanticRole::trigger) && static_cast<std::size_t>(ability)<def.triggers.size()) {
+        const auto& a=def.triggers[ability];
+        if (!a.optional && a.continuation.empty()) {
+            command=&a.command; target=a.target; event=a.binding;
+        }
+    }
+    if (role==static_cast<Word>(SemanticRole::activation) && static_cast<std::size_t>(ability)<def.activations.size()) {
+        const auto& a=def.activations[ability];
+        if (a.continuation.empty()) {
+            command=&a.command; target=a.target;
+        }
+    }
+    if (!command || command->op!=cards::Op::semantic_program || !command->semantic
+            || command->condition || command->amount_expr || command->toughness_expr) return nullptr;
+    using B=cards::r1::Binding;
+    const auto* program=command->semantic;
+    if (program->event != (event==cards::EventBinding::player?B::player:event==cards::EventBinding::creature?B::object:B::none)) return nullptr;
+    if (program->reads_payment && role==static_cast<Word>(SemanticRole::trigger)) return nullptr;
+    if (range) {
+        if (target.type!=cards::Target::creature || program->target!=B::object_range || program->can_suspend
+                || program->second_target!=B::none) return nullptr;
+        return program;
+    }
+    const auto binding=[](cards::Target t) {
+        return t==cards::Target::none?B::none:t==cards::Target::player?B::player:
+            t==cards::Target::player_or_creature?B::damageable:t==cards::Target::spell?B::spell:B::object;
+    };
+    const auto first=binding(target.type);
+    if (target.optional && first!=B::object) return nullptr;
+    if (program->target!=(target.optional?B::optional_object:first)
+            || program->second_target!=binding(second.type)) return nullptr;
+    return program;
+}
+inline const cards::LibrarySearch* semantic_search_spec(const SemanticContinuation& frame) noexcept {
+    const auto* program=semantic_spec(frame.definition,frame.role,frame.ability);
+    if (!program || frame.pc<1 || static_cast<std::size_t>(frame.pc)>=program->code.size()) return nullptr;
+    const auto instruction=program->code[frame.pc-1];
+    if (instruction.op!=cards::r1::Opcode::choice || instruction.a!=static_cast<int>(cards::r1::Choice::library_search)
+            || instruction.b<0 || static_cast<std::size_t>(instruction.b)>=program->searches.size()) return nullptr;
+    return program->searches[instruction.b];
+}
 constexpr std::size_t layer_change_count = offsetof(PositionImage, layer_change_count) / sizeof(Word);
 constexpr std::size_t layer_changes = offsetof(PositionImage, layer_changes) / sizeof(Word);
 constexpr std::size_t type_layer_count = offsetof(PositionImage, type_layer_count) / sizeof(Word);
@@ -140,9 +199,16 @@ constexpr std::size_t draft_count = offsetof(PositionImage, draft_count) / sizeo
 constexpr std::size_t event_code_count = offsetof(PositionImage, event_code_count) / sizeof(Word);
 constexpr std::size_t pending_size = offsetof(PositionImage, pending_size) / sizeof(Word);
 constexpr std::size_t cast_resume_player = offsetof(PositionImage, cast_resume_player) / sizeof(Word);
-constexpr std::size_t life_lost_this_turn = offsetof(PositionImage, life_lost_this_turn) / sizeof(Word);
-constexpr int history_gain_shift=2, history_attack_shift=4, history_cast_shift=7, history_draw_shift=9;
-constexpr int history_died_bit=1<<6, history_draw_mask=1023, history_second_cast_shift=29, history_mask=0x7fffffff;
+constexpr std::size_t turn_history = offsetof(PositionImage, history) / sizeof(Word);
+constexpr std::size_t history_words = sizeof(TurnHistory) / sizeof(Word);
+static_assert(sizeof(TurnHistory) == 11 * sizeof(Word));
+constexpr std::size_t history_life_lost = turn_history + offsetof(TurnHistory, life_lost) / sizeof(Word);
+constexpr std::size_t history_life_gained = turn_history + offsetof(TurnHistory, life_gained) / sizeof(Word);
+constexpr std::size_t history_attack_groups = turn_history + offsetof(TurnHistory, attack_groups) / sizeof(Word);
+constexpr std::size_t history_spells_cast = turn_history + offsetof(TurnHistory, spells_cast) / sizeof(Word);
+constexpr std::size_t history_cards_drawn = turn_history + offsetof(TurnHistory, cards_drawn) / sizeof(Word);
+constexpr std::size_t history_creatures_died = turn_history + offsetof(TurnHistory, creatures_died) / sizeof(Word);
+constexpr Word history_limit = std::numeric_limits<Word>::max();
 constexpr Word pool_limit = 1000000;
 constexpr Word stat_limit = 1000000;
 constexpr Word max_scry_cards = 4;
@@ -260,6 +326,8 @@ constexpr bool matches_damage_amount(const DamageCondition& condition, Word amou
 struct DamageContext {
     DamageOrigin origin{};
     Word controller = no_target;
+    // Captured definition of an old incarnation, if any.
+    Word source_definition = 0;
 };
 constexpr bool matches_damage_context(const DamageCondition& condition, DamageContext source, Word affected) noexcept {
     if (condition.origin != DamageOrigin::any && condition.origin != source.origin) return false;
@@ -392,6 +460,7 @@ constexpr Word controller_code(Word owner, Word controller) { return owner == co
 inline const cards::LibrarySearch* library_search_spec_for_image(const PositionImage& image) noexcept {
     if (image.decision != code(Decision::library_search) || image.resolving_card < 1
             || image.resolving_card > image.card_count) return nullptr;
+    if (image.semantic.definition) return semantic_search_spec(image.semantic);
     const auto& source = image.cards[image.resolving_card - 1];
     const auto kind = image.resolving_facts.kind ? image.resolving_facts.kind : source.kind;
     return cards::valid_definition(kind) ? cards::library_search_spec(cards::definition(kind), image.program_counter) : nullptr;
@@ -448,6 +517,8 @@ struct LayoutFeatures {
     bool event_programs = false;
     bool keyword_triggers = false;
     bool trigger_limits = false;
+    bool delayed_batches = false;
+    bool semantic_source_facts = false;
 };
 
 // Field offsets stay fixed through play. Games with tokens reserve reusable slots after the deck cards.
@@ -464,7 +535,7 @@ struct Layout {
         : roster(cards), capacity(features.tokens ? cards_capacity : cards), token_storage(features.tokens),
           modifier_storage(features.keywords), toughness_storage(features.toughness), untap_storage(features.untap),
           attack_group_storage(features.attack_group), damage_sources(features.damage_sources),
-          keyword_trigger_storage(features.keyword_triggers),
+          keyword_trigger_storage(features.keyword_triggers), semantic_source_storage(features.semantic_source_facts),
           blocks((capacity + block_bits - 1) / block_bits), stack_slots(stack_slots_for(capacity)),
           extra_bindings(features.extra_bindings), draft_capacity(features.draft_capacity),
           damage(revisions + capacity), attached(damage + capacity), library_next(attached + capacity),
@@ -494,9 +565,11 @@ struct Layout {
           event_code(draft_bindings + draft_capacity),
           triggered_this_turn(event_code + (features.event_programs ? event_code_capacity * event_instruction_words : 0)),
           copies(triggered_this_turn + (features.trigger_limits ? capacity : 0)),
-          words(copies + (features.copies ? capacity : 0)) {}
+          delayed_batches(copies + (features.copies ? capacity : 0)),
+          words(delayed_batches + (features.delayed_batches ? delayed_batch_words * delayed_batch_capacity : 0)) {}
 
-    constexpr bool stores_copies() const noexcept { return copies != words; }
+    constexpr bool stores_copies() const noexcept { return copies != delayed_batches; }
+    constexpr bool stores_delayed_batches() const noexcept { return delayed_batches != words; }
     constexpr bool stores_event_programs() const noexcept { return event_code != triggered_this_turn; }
     constexpr bool stores_trigger_limits() const noexcept { return triggered_this_turn != copies; }
 
@@ -511,7 +584,7 @@ struct Layout {
     Word roster, capacity;
     bool token_storage, modifier_storage, toughness_storage, untap_storage, attack_group_storage;
     Word damage_sources;
-    bool keyword_trigger_storage;
+    bool keyword_trigger_storage, semantic_source_storage;
     int blocks, stack_slots, extra_bindings, draft_capacity;
     static constexpr std::size_t revisions = header_words;
     std::size_t damage, attached, library_next, controlled, blocking, assignment, counters, temporary;
@@ -519,11 +592,11 @@ struct Layout {
     std::size_t attackers, blocked, blockers, discarded, early_damage, bottom;
     std::size_t library_tail, token_meta, token_owners, pending, pending_revisions, pending_events;
     std::size_t temporary_keywords, temporary_toughness, skip_untap, declared_attackers, damage_history;
-    std::size_t stack_facts, pending_facts, stack_bindings, draft_bindings, event_code, triggered_this_turn, copies, words;
+    std::size_t stack_facts, pending_facts, stack_bindings, draft_bindings, event_code, triggered_this_turn, copies, delayed_batches, words;
     constexpr auto bindings(Word index) const noexcept { return stack_bindings + index * extra_bindings; }
 };
 static_assert(Layout(cards_capacity, cards_capacity / 2, {true, true, true, true, true, true, true, true, true, cards_capacity}).words
-              <= UINT16_MAX);
+              <= UINT32_MAX);
 
 constexpr std::uint64_t random_word(std::size_t field, Word content) noexcept {
     auto bits = (static_cast<std::uint64_t>(field) << 32) | static_cast<std::uint32_t>(content);
@@ -560,8 +633,9 @@ bool valid(const PositionImage& image);
  */
 struct Change {
     Word old_value;
-    std::uint16_t field;
+    std::uint32_t field;
 };
+// Wider indices use the former alignment padding, so journal entries stay 8 bytes.
 static_assert(sizeof(Change) == 8);
 }
 
@@ -1045,6 +1119,7 @@ struct PriorityPosition {
     Word actor() const noexcept {
         using namespace cards::detail;
         if (fields[replacement_decision]) return fields[replacement_actor];
+        if (fields[semantic_frame]) return fields[semantic_frame + 9];
         if (fields[phase] == code(Phase::pregame)) return fields[setup_actor];
         if (fields[decision] == code(Decision::trigger_order) || fields[decision] == code(Decision::trigger_target)) {
             return fields[trigger_player];
@@ -1120,8 +1195,9 @@ private:
             lose(1 << actor);
         } else if (action.kind == code(ActionKind::tap_mana)) {
             const auto slot = mana + 2 * static_cast<int>(definition(action.card).color) + actor;
-            set_bit(layout.tapped, action.card);
+            tap_permanent(action.card);
             write(slot, fields[slot] + 1);
+            if (fields[pending_size]) { write(cast_resume_player, actor + 1); finish_resolution(); return; }
         } else if (action.kind == code(ActionKind::play_land)) {
             move_card(action.card, Zone::hand, Zone::battlefield);
             write(lands_played + actor, 1);
@@ -1137,7 +1213,7 @@ private:
             const Word payment = cards::activation_payment(action.ability);
             pay_selected_cost(actor, cards::payment_cost(ability.cost, ability.payments, payment),
                 cards::payment_life(ability.payments, payment), ability.tap ? action.card : no_target, action.cost_card);
-            if (ability.tap) set_bit(layout.tapped, action.card);
+            if (ability.tap) tap_permanent(action.card);
             if (ability.mana) {
                 // Capture output before removing its source; the compiler allows
                 // only unconditional fixed output for a consumable source.
@@ -1315,6 +1391,7 @@ private:
         if (source != Zone::battlefield && destination != Zone::battlefield
                 && !(source == Zone::graveyard && has_graveyard_leave_observers)
                 && (!replace || !fields[zone_replacement_count] || !replaceable_zone(destination))) {
+            refresh_semantic_source(card);
             if (source == Zone::library || destination == Zone::library) {
                 commit_zone_move({card, source, destination, entry, attached_to});
             } else {
@@ -1340,8 +1417,30 @@ private:
     void place_trigger(Word card);
     bool open_trigger_target(Word who);
     void apply_trigger_target(Word target);
-    void resolve_targeted_trigger(Word source, Word revision, Word target, const cards::Trigger& ability, Word controller, TriggerFacts facts = {});
+    void resolve_targeted_trigger(Word source, Word revision, Word target, const cards::Trigger& ability, Word controller, TriggerFacts facts = {}, Word subject = no_target, Word subject_revision = 0);
     void resolve_player_command(cards::Command command, Word target, Word controller, Word source = no_target, Word source_keywords = 0);
+    struct SemanticHost;
+    void resolve_semantic_program(const cards::r1::Program&, Word who, Word source, Word revision, Word target = no_target,
+                                  Word kind = 0, Word role = 0, Word ability = 0, TriggerFacts facts = {},
+                                  Word subject = no_target, Word subject_revision = 0, Word second = no_target, Word payment = 0,
+                                  std::span<const Word> selected = {});
+    void resume_semantic_program();
+    void execute_semantic(const cards::r1::Program&, Word source, SemanticContinuation, std::span<const Word> selected = {});
+    TriggerFacts semantic_source_facts(Word card) const noexcept;
+    void refresh_semantic_source(Word card);
+    TriggerFacts* executing_source_facts = nullptr;
+    Word executing_source = no_target, executing_revision = 0;
+    void fight_creatures(Word source, Word target);
+    void counter_spell(Word target);
+    SemanticContinuation semantic_state() const {
+        std::array<Word, cards::detail::semantic_words> words{};
+        std::copy_n(fields.begin()+cards::detail::semantic_frame, words.size(), words.begin());
+        return std::bit_cast<SemanticContinuation>(words);
+    }
+    void write_semantic(SemanticContinuation frame) {
+        auto words=std::bit_cast<std::array<Word,cards::detail::semantic_words>>(frame);
+        for (std::size_t i=0;i<words.size();++i) write(cards::detail::semantic_frame+i, words[i]);
+    }
     using ScalarFrame = std::array<Word,8>;
     void resolve_command(Word source, Word revision, cards::Command command, Word subject, Word subject_revision, Word controller, TriggerFacts facts = {}, ScalarFrame* frame = nullptr);
     void resolve_creature_group(Word source, Word subject, const cards::Command& command, Word controller);
@@ -1350,6 +1449,7 @@ private:
     Mask matching_creatures(Word owner, int block, cards::CreatureFilter filter) const noexcept;
     const cards::LibrarySearch* current_library_search() const noexcept {
         using namespace cards::detail;
+        if (fields[semantic_frame]) return semantic_search_spec(semantic_state());
         const Word source = fields[resolving_card] - 1;
         const Word saved = fields[resolving_facts];
         const Word kind = saved ? saved : physical_definition_id(source);
@@ -1394,7 +1494,7 @@ private:
     void apply_scry(PriorityAction action);
     void apply_optional_effect(PriorityAction action);
     const cards::Command* current_counter_choice() const noexcept {
-        if (fields[cards::detail::decision] != cards::detail::code(Decision::optional_effect)) return nullptr;
+        if (fields[cards::detail::decision] != cards::detail::code(Decision::optional_effect) || fields[cards::detail::semantic_frame]) return nullptr;
         return trigger_rule(fields[cards::detail::resolving_card]-1,
             fields[cards::detail::program_counter]-1, fields[cards::detail::resolving_facts]).counter_choice();
     }
@@ -1444,17 +1544,25 @@ private:
     void resolve_modes(const cards::Definition& def, Word choice, Word card, Word who,
                        Word first, Word second, bool first_valid, bool second_valid, std::span<const Word> extra);
     void resolve_spell_command(Word source, Word target, cards::Command command, Word controller, Word second_target = no_target, ScalarFrame* frame = nullptr);
-    void create_tokens(Word owner, cards::Command command, Word count, Word defender = no_target);
+    struct DelayOrigin { Word source, revision, kind; };
+    void create_tokens(Word owner, cards::Command command, Word count, Word defender = no_target,
+                       DelayOrigin origin = {no_target,0,0});
     Word next_token_slot(Word first) const noexcept;
-    void create_tokens_with_replacements(Word owner, cards::Command command, Word count, Word defender);
+    void create_tokens_with_replacements(Word owner, cards::Command command, Word count, Word defender, DelayOrigin origin);
     void commit_token_batch(Word owner, cards::Command command, Word count, Word defender,
-                            std::span<const BattlefieldEntry> entries = {});
+                            std::span<const BattlefieldEntry> entries = {}, DelayOrigin origin = {no_target,0,0});
+    DelayedBatchRow delayed_batch(Word index) const noexcept;
+    void write_delayed_batch(Word index, const DelayedBatchRow& row);
+    void schedule_delayed_batch(Word who, DelayedAction action, DelayOrigin origin, const Masks& members);
+    void capture_delayed_batches();
+    void resolve_delayed_batch(Word index);
     TriggerRow pending_trigger(Word index) const noexcept;
     Word trigger_controller(TriggerRow trigger) const noexcept {
         return cards::granted_ability(trigger.ability) ? trigger.ability & 1
             : cards::detail::override_controller(owner_of(trigger.card), trigger.controller_override);
     }
     const cards::Trigger& trigger_rule(Word source, Word ability, Word saved_kind = 0) const noexcept {
+        if (ability == cards::delayed_batch_ability) return cards::delayed_batch_trigger;
         if (const auto* grant = cards::granted_ability(ability)) return *grant;
         if (const auto* keyword = cards::keyword_ability(ability)) return keyword->trigger;
         return cards::definition(saved_kind ? saved_kind : physical_definition_id(source)).triggers[ability];
@@ -1469,11 +1577,12 @@ private:
     void remember_suspended_definition(TriggerFacts facts);
     cards::Command sourced_command(Word source, Word revision, cards::Command command, TriggerFacts facts) const noexcept;
     void capture_triggers(Word source, cards::Event event, Word subject = no_target,
-                          Word subject_revision = 0, Word event_power = 0, Word event_keywords = 0, Word event_actor = no_target, bool deferred = false);
+                          Word subject_revision = 0, Word event_power = 0, Word event_keywords = 0, Word event_actor = no_target, bool deferred = false, Word observed_card = no_target);
     void capture_targeted(Word target, Word actor, bool deferred = false);
     void capture_object_event(Word object, Word actor, cards::Event event, const Masks& subscribers, Word occurrence=0);
     void capture_declared_attacker(Word attacker);
-    void capture_player_event(Word actor, cards::Event event, const Masks& definitions);
+    void capture_player_event(Word actor, cards::Event event, const Masks& definitions, Word event_count = 0);
+    void tap_permanent(Word card);
     void capture_keyword_triggers(Word actor, cards::Event event);
     bool trigger_condition(Word controller, const cards::Trigger& ability, Word source) const noexcept;
     template<class Consumer> void enumerate_setup(Consumer consume) const;
@@ -1548,9 +1657,17 @@ private:
      * @brief Record the previous word and replace its contribution to the incremental key.
      * Equal values leave both the journal and the key untouched.
      */
+    Word add_history(std::size_t field, std::int64_t amount) {
+        using namespace cards::detail;
+        assert(field >= turn_history && field < turn_history + history_words && amount >= 0);
+        const auto next = static_cast<Word>(std::min<std::int64_t>(
+            history_limit, static_cast<std::int64_t>(fields[field]) + amount));
+        write(field, next);
+        return next;
+    }
     void write(std::size_t field, Word next) {
         if (fields[field] == next) return;
-        changes.push_back({fields[field], static_cast<std::uint16_t>(field)});
+        changes.push_back({fields[field], static_cast<std::uint32_t>(field)});
         key ^= cards::detail::zobrist(field, fields[field]) ^ cards::detail::zobrist(field, next);
         fields[field] = next;
     }
@@ -1892,7 +2009,7 @@ private:
                 // All reusable producers operate before consumable sources leave.
                 // Settle the fixed payment atomically; death/move triggers are
                 // captured here and admitted by the enclosing cast/activation.
-                for (Word index = 0; index < result.size; ++index) set_bit(layout.tapped, result.sources[index]);
+                for (Word index = 0; index < result.size; ++index) tap_permanent(result.sources[index]);
                 for (Word index = 0; index < result.size; ++index)
                     if (result.sacrifices[index]) sacrifice_permanent(result.sources[index]);
                 for (int c = 0; c < color_count; ++c) write(mana + 2 * c + actor, result.pool[c]);
@@ -1911,7 +2028,10 @@ private:
                     paid |= bit(std::countr_zero(lands));
                     --specific[c];
                 }
-                if (paid) write(tap, std::bit_cast<Word>(mask(tap) | paid));
+                if (paid) {
+                    if (!has_tap_observers) write(tap, std::bit_cast<Word>(mask(tap) | paid));
+                    else for (Mask slots=paid; slots; slots &= slots-1) tap_permanent(b*block_bits+std::countr_zero(slots));
+                }
             }
             assert(!specific[c]);
         }
@@ -1924,7 +2044,10 @@ private:
                 paid |= bit(std::countr_zero(available));
                 --generic;
             }
-            if (paid) write(tap, std::bit_cast<Word>(mask(tap) | paid));
+            if (paid) {
+                    if (!has_tap_observers) write(tap, std::bit_cast<Word>(mask(tap) | paid));
+                    else for (Mask slots=paid; slots; slots &= slots-1) tap_permanent(b*block_bits+std::countr_zero(slots));
+                }
         }
         assert(!generic);
     }
@@ -2302,7 +2425,7 @@ private:
     std::array<Masks, color_count> land_masks{};
     Masks creature_masks{}, noncreature_tokens{}, aura_masks{}, artifact_masks{}, enchantment_masks{}, aura_grant_masks{};
     Masks enter_masks{}, life_trigger_masks{}, life_changed_sources{}, graveyard_leave_sources{}, attack_observers{}, activation_masks{};
-    bool has_target_observers = false, has_life_changed_observers = false, has_graveyard_leave_observers = false, has_counter_observers = false;
+    bool has_target_observers = false, has_life_changed_observers = false, has_graveyard_leave_observers = false, has_counter_observers = false, has_tap_observers = false;
     std::array<Masks, cards::detail::code(Zone::exile) + 1> zone_activations{}, zone_casts{};
     bool has_nonbattlefield_activations = false, has_alternative_cast_zones = false;
     Masks death_observers{}, upkeep_sources{}, end_sources{}, cast_sources{}, attack_group_sources{}, land_enter_sources{}, combat_start_sources{}, spell_cast_sources{};

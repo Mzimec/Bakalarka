@@ -1,0 +1,134 @@
+{
+  "schema_version": 10,
+  "abilities": [
+    {
+      "id": "sequence",
+      "program": [
+        {"let": "before", "value": {"op": "life", "args": [{"ref": "controller"}]}},
+        {"let": "counted", "value": {"op": "count", "select": {
+          "zone": "BATTLEFIELD", "bind": "candidate", "where": {"op": "and", "args": [
+            {"op": "has_type", "object": {"ref": "candidate"}, "type": "CREATURE"},
+            {"op": "and", "args": [
+              {"op": "eq", "args": [{"op": "controller_of", "args": [{"ref": "candidate"}]}, {"ref": "controller"}]},
+              {"op": "or", "args": [
+                {"op": "ge", "args": [{"op": "power", "args": [{"ref": "candidate"}]}, 2]},
+                {"op": "has_subtype", "object": {"ref": "candidate"}, "subtype": "CAT"}
+              ]}
+            ]}
+          ]}
+        }}},
+        {"let": "total_power", "value": {"op": "sum", "select": {
+          "zone": "BATTLEFIELD", "bind": "member", "where": {"op": "and", "args": [
+            {"op": "has_type", "object": {"ref": "member"}, "type": "CREATURE"},
+            {"op": "eq", "args": [{"op": "controller_of", "args": [{"ref": "member"}]}, {"ref": "controller"}]}
+          ]}
+        }, "value": {"op": "power", "args": [{"ref": "member"}]}}},
+        {"do": "gain_life", "player": {"ref": "controller"}, "amount": {"op": "add", "args": [{"ref": "counted"}, 1]}},
+        {"if": {"op": "eq", "args": [
+          {"op": "life", "args": [{"ref": "controller"}]},
+          {"op": "add", "args": [{"ref": "before"}, {"op": "add", "args": [{"ref": "counted"}, 1]}]}
+        ]}, "then": [
+          {"do": "lose_life", "player": {"op": "opponent", "args": [{"ref": "controller"}]}, "amount": {"op": "max", "args": [0, {"op": "sub", "args": [{"ref": "total_power"}, {"ref": "counted"}]}]}}
+        ], "else": [
+          {"do": "lose_life", "player": {"op": "opponent", "args": [{"ref": "controller"}]}, "amount": 1}
+        ]},
+        {"do": "mill", "player": {"op": "opponent", "args": [{"ref": "controller"}]}, "amount": {"op":"min","args":[2,{"ref":"counted"}]}},
+        {"do": "draw", "player": {"ref": "controller"}, "amount": {"op": "if", "args": [
+          {"op": "ge", "args": [{"op": "spells_cast", "args": [{"ref": "controller"}]}, 1]}, 1, 0
+        ]}},
+        {"do": "gain_life", "player": {"ref": "controller"}, "amount": {"op": "cards_drawn", "args": [{"ref": "controller"}]}}
+      ]
+    },
+    {
+      "id": "entry",
+      "program": [
+        {"let": "others", "value": {"op": "count", "select": {
+          "zone": "BATTLEFIELD", "bind": "other", "where": {"op": "and", "args": [
+            {"op": "has_type", "object": {"ref": "other"}, "type": "CREATURE"},
+            {"op": "and", "args": [
+              {"op": "eq", "args": [{"op": "controller_of", "args": [{"ref": "other"}]}, {"ref": "controller"}]},
+              {"op": "ne", "args": [{"ref": "other"}, {"ref": "source"}]}
+            ]}
+          ]}
+        }}},
+        {"do": "gain_life", "player": {"ref":"controller"}, "amount": {"op": "add", "args": [
+          {"ref":"others"}, {"op": "if", "args": [{"op": "exists", "args": [{"ref": "source"}]}, 1, 0]}
+        ]}}
+      ]
+    },
+    {
+      "id": "targeted",
+      "target": "object",
+      "program": [
+        {"let":"before","value":{"op":"if_live","object":{"ref":"target"},"zone":"BATTLEFIELD","bind":"live","then":{"op":"power","args":[{"ref":"live"}]},"else":0}},
+        {"do":"tap","object":{"ref":"target"},"zone":"BATTLEFIELD"},
+        {"do":"add_counters","object":{"ref":"target"},"zone":"BATTLEFIELD","amount":1},
+        {"do":"gain_life","player":{"ref":"controller"},"amount":{"op":"if_live","object":{"ref":"target"},"zone":"BATTLEFIELD","bind":"live","then":{"op":"power","args":[{"ref":"live"}]},"else":0}},
+        {"do":"exile","object":{"ref":"target"},"zone":"BATTLEFIELD"},
+        {"do":"return_hand","object":{"ref":"target"},"zone":"EXILE"},
+        {"do":"gain_life","player":{"ref":"controller"},"amount":{"op":"if","args":[{"op":"exists","args":[{"ref":"target"}]},100,{"ref":"before"}]}}
+      ]
+    },
+    {
+      "id": "batch",
+      "program": [
+        {"do":"create_tokens","player":{"ref":"controller"},"token":"goblin_token","amount":2},
+        {"do":"add_counters","select":{"zone":"BATTLEFIELD","bind":"c","where":{"op":"and","args":[{"op":"and","args":[{"op":"has_type","object":{"ref":"c"},"type":"CREATURE"},{"op":"eq","args":[{"op":"controller_of","args":[{"ref":"c"}]},{"ref":"controller"}]}]},{"op":"eq","args":[{"op":"count","select":{"zone":"BATTLEFIELD","bind":"inner","where":{"op":"and","args":[{"op":"has_type","object":{"ref":"inner"},"type":"CREATURE"},{"op":"gt","args":[{"op":"power","args":[{"ref":"inner"}]},4]}]}}},0]}]}},"amount":4},
+        {"do":"modify_until_cleanup","select":{"zone":"BATTLEFIELD","bind":"c","where":{"op":"and","args":[{"op":"has_type","object":{"ref":"c"},"type":"CREATURE"},{"op":"eq","args":[{"op":"controller_of","args":[{"ref":"c"}]},{"ref":"controller"}]}]}},"power":1,"toughness":2,"grant_keywords":["flying"]},
+        {"do":"tap","select":{"zone":"BATTLEFIELD","bind":"c","where":{"op":"and","args":[{"op":"and","args":[{"op":"has_type","object":{"ref":"c"},"type":"CREATURE"},{"op":"eq","args":[{"op":"controller_of","args":[{"ref":"c"}]},{"ref":"controller"}]}]},{"op":"has_keyword","object":{"ref":"c"},"keyword":"flying"}]}}},
+        {"do":"destroy","select":{"zone":"BATTLEFIELD","bind":"c","where":{"op":"and","args":[{"op":"has_type","object":{"ref":"c"},"type":"CREATURE"},{"op":"not","args":[{"op":"eq","args":[{"op":"controller_of","args":[{"ref":"c"}]},{"ref":"controller"}]}]}]}}},
+        {"do":"gain_life","player":{"ref":"controller"},"amount":{"op":"creatures_died","args":[]}}
+      ]
+    },
+    {
+      "id": "player_targeted",
+      "target": "player",
+      "program": [
+        {"do":"lose_life","player":{"ref":"target"},"amount":3},
+        {"do":"gain_life","player":{"ref":"controller"},"amount":1}
+      ]
+    },
+    {
+      "id": "targeted_trigger",
+      "target": "object",
+      "program": [
+        {"do":"tap","object":{"ref":"target"},"zone":"BATTLEFIELD"},
+        {"do":"gain_life","player":{"ref":"controller"},"amount":{"op":"if","args":[{"op":"exists","args":[{"ref":"source"}]},10,2]}}
+      ]
+    },
+    {
+      "id": "targeted_activation",
+      "target": "object",
+      "program": [
+        {"do":"untap","object":{"ref":"target"},"zone":"BATTLEFIELD"},
+        {"do":"gain_life","player":{"ref":"controller"},"amount":{"op":"if","args":[{"op":"exists","args":[{"ref":"source"}]},10,2]}}
+      ]
+    },
+    {"id":"choices","program":[{"let":"before","value":{"op":"life","args":[{"ref":"controller"}]}},{"do":"gain_life","player":{"ref":"controller"},"amount":2},{"do":"scry","player":{"ref":"controller"},"amount":1},{"do":"draw","player":{"ref":"controller"},"amount":1},{"do":"discard","player":{"ref":"controller"},"amount":1},{"do":"surveil","player":{"ref":"controller"},"amount":1},{"do":"gain_life","player":{"ref":"controller"},"amount":{"op":"sub","args":[{"ref":"before"},19]}}]},
+    {"id":"choice_trigger","program":[{"do":"gain_life","player":{"ref":"controller"},"amount":2},{"do":"scry","player":{"ref":"controller"},"amount":1},{"do":"gain_life","player":{"ref":"controller"},"amount":3}]},
+    {"id":"choice_activation","program":[{"do":"surveil","player":{"op":"opponent","args":[{"ref":"controller"}]},"amount":1},{"do":"gain_life","player":{"ref":"controller"},"amount":3}]},
+    {"id":"search","program":[{"do":"gain_life","player":{"ref":"controller"},"amount":2},{"do":"search_library","player":{"ref":"controller"},"selection":{"kinds":["LAND"],"maximum":2,"destination":"HAND","reveal":true}},{"do":"search_library","player":{"op":"opponent","args":[{"ref":"controller"}]},"selection":{"kinds":["LAND"],"look_count":2,"destination":"HAND","remaining_destination":"GRAVEYARD"}},{"do":"gain_life","player":{"ref":"controller"},"amount":3}]},
+    {"id":"damage","target":"damageable","program":[{"do":"damage","recipient":{"ref":"target"},"amount":3}]},
+    {"id":"damage_batch","program":[{"do":"damage","select":{"zone":"BATTLEFIELD","bind":"c","where":{"op":"and","args":[{"op":"has_type","object":{"ref":"c"},"type":"CREATURE"},{"op":"ne","args":[{"op":"controller_of","args":[{"ref":"c"}]},{"ref":"controller"}]}]}},"amount":4}]},
+    {"id":"counter","target":"spell","program":[{"do":"counter_spell","spell":{"ref":"target"}}]},
+    {"id":"event_player","event":"player","program":[{"do":"damage","recipient":{"ref":"event_subject"},"amount":{"op":"source_power_lki","args":[]}}]},
+    {"id":"event_object","event":"object","program":[{"do":"modify_until_cleanup","object":{"ref":"event_subject"},"zone":"BATTLEFIELD","power":2,"toughness":0,"grant_keywords":["haste"]}]},
+    {"id":"lki","program":[{"do":"damage","recipient":{"op":"opponent","args":[{"ref":"controller"}]},"amount":{"op":"source_power_lki","args":[]}}]},
+    {"id":"fight","target":"object","program":[{"do":"fight","first":{"ref":"source"},"second":{"ref":"target"}}]},
+    {"id":"damage_activation","target":"object","program":[{"do":"damage","recipient":{"ref":"target"},"amount":{"op":"source_power_lki","args":[]}}]},
+    {"id":"binary","program":[{"do":"gain_life","player":{"ref":"controller"},"amount":2},{"if":{"op":"in_zone","object":{"ref":"source"},"zone":"BATTLEFIELD"},"then":[{"choose":"accept","player":{"ref":"controller"}},{"if":{"ref":"accept"},"then":[{"do":"add_counters","object":{"ref":"source"},"zone":"BATTLEFIELD","amount":2}],"else":[{"do":"create_tokens","player":{"ref":"controller"},"amount":1,"token":"goblin_token"}]}],"else":[{"do":"create_tokens","player":{"ref":"controller"},"amount":1,"token":"goblin_token"}]}]},
+    {"id":"sacrifice","program":[{"do":"force_sacrifice","player":{"ref":"event_subject"},"amount":1},{"do":"force_sacrifice","player":{"ref":"controller"},"amount":1},{"do":"damage","recipient":{"ref":"event_subject"},"amount":{"op":"source_power_lki","args":[]}}],"event":"player"},
+    {"id":"delayed","program":[{"do":"create_tokens","player":{"ref":"controller"},"amount":2,"token":"goblin_token","attacking":{"ref":"event_subject"},"delay":"SACRIFICE"}],"event":"player"},
+    {"id":"return","program":[{"do":"return_hand","object":{"op":"moved_to","object":{"ref":"source"},"zone":"GRAVEYARD"},"zone":"GRAVEYARD"}]},
+    {"id":"reanimate","program":[{"do":"return_battlefield_tapped","select":{"zone":"GRAVEYARD","bind":"obj","where":{"op":"and","args":[{"op":"eq","args":[{"op":"owner","args":[{"ref":"obj"}]},{"ref":"controller"}]},{"op":"has_type","object":{"ref":"obj"},"type":"LAND"}]}}},{"do":"tap_skip_untap","select":{"zone":"BATTLEFIELD","bind":"obj","where":{"op":"eq","args":[{"op":"controller_of","args":[{"ref":"obj"}]},{"op":"opponent","args":[{"ref":"controller"}]}]}}}]},
+    {"id":"optional","program":[{"do":"gain_life","player":{"ref":"controller"},"amount":2},{"do":"tap","object":{"ref":"target"},"zone":"BATTLEFIELD"}],"target":"optional_object"},
+    {"id":"pair","program":[{"do":"gain_life","player":{"ref":"controller"},"amount":1},{"do":"damage","recipient":{"ref":"second_target"},"from":{"ref":"target"},"amount":{"op":"if_live","object":{"ref":"target"},"zone":"BATTLEFIELD","bind":"live","then":{"op":"power","args":[{"ref":"live"}]},"else":0}}],"target":"object","second_target":"object"},
+    {"id":"range","program":[{"do":"gain_life","player":{"ref":"controller"},"amount":2},{"do":"modify_until_cleanup","select":{"zone":"TARGETS","bind":"obj","where":true},"power":2,"toughness":1}],"target":"object_range"},
+    {"id":"layers","program":[{"do":"apply_layers","duration":"UNTIL_CLEANUP","object":{"ref":"target"},"changes":[{"layer":"SET_PT","power":6,"toughness":7},{"layer":"ADD_PT","power":1,"toughness":0},{"layer":"KEYWORD","grant":["lifelink"],"remove":["flying"]}]}],"target":"object"},
+    {"id":"dynamic","program":[{"do":"apply_layers","duration":"UNTIL_CLEANUP","selector":{"required":["LAND"],"excluded":[],"controller":"OWN"},"changes":[{"layer":"TYPE","add_types":["ARTIFACT"]}]}]},
+    {"id":"payment","program":[{"do":"gain_life","player":{"ref":"controller"},"amount":{"op":"payment_x","args":[]}},{"choose":"accept","player":{"ref":"controller"}},{"if":{"ref":"accept"},"then":[{"do":"damage","recipient":{"ref":"target"},"amount":{"op":"payment_x","args":[]}}]}],"target":"damageable"},
+    {"id":"distinct","program":[{"do":"gain_life","player":{"ref":"controller"},"amount":{"op":"distinct_count","select":{"zone":"BATTLEFIELD","bind":"c","where":{"op":"has_type","object":{"ref":"c"},"type":"CREATURE"}},"value":{"op":"mana_value","args":[{"ref":"c"}]}}}]},
+    {"id":"bonus","target":"damageable","program":[{"do":"damage","recipient":{"ref":"target"},"amount":{"op":"add","args":[1,{"op":"payment_bonus","args":[]}]}}]},
+    {"id":"lands","program":[{"do":"gain_life","player":{"ref":"controller"},"amount":{"op":"land_count_by_source_color","args":[{"ref":"controller"}]}}]}
+]
+}

@@ -201,9 +201,9 @@ void c52_primitives(PooledModel* semantic, PooledModel* contextual) {
     require(read(p.get())->stack_size==1&&read(p.get())->life[0]==20,"C52 second draw exactly one trigger");
     verify(p.get());predict(contextual,p.get());resolve(p.get());
     require(read(p.get())->life[0]==23&&facts(p.get(),5).power==4,"C52 life history updates on resolution");
-    require((read(p.get())->life_lost_this_turn&(1<<7))!=0,"C52 cast history recorded");
+    require(read(p.get())->history.spells_cast[0] != 0,"C52 cast history recorded");
     require(cards_priority_move_card(p.get(),4,Zone::graveyard),"C52 move creature to graveyard");
-    require((read(p.get())->life_lost_this_turn&(1<<6))!=0,"C52 death recorded even without death observers");
+    require(read(p.get())->history.creatures_died != 0,"C52 death recorded even without death observers");
     verify(p.get());require(cards_priority_undo(p.get(),mark)&&cards_priority_hash(p.get())==hash,"C52 history undo");
 
     img=fixture(CardKind::c52_probe_history);
@@ -212,10 +212,10 @@ void c52_primitives(PooledModel* semantic, PooledModel* contextual) {
     resolve(p.get());resolve(p.get());
     require(read(p.get())->decision==static_cast<int>(Decision::attackers),"C52 attacker declaration");
     act(p.get(),ActionKind::attack,0);
-    require((read(p.get())->life_lost_this_turn&(1<<4))!=0,"C52 attack history recorded");
+    require(read(p.get())->history.attack_groups[0] != 0,"C52 attack history recorded");
     verify(p.get());
     for(int n=0;n<32&&read(p.get())->turn==2;++n)act(p.get(),ActionKind::pass);
-    require(read(p.get())->turn>2&&(read(p.get())->life_lost_this_turn&(1<<4))==0,"C52 history reset next turn");
+    require(read(p.get())->turn>2&&read(p.get())->history.attack_groups[0] == 0,"C52 history reset next turn");
     verify(p.get());require(cards_priority_undo(p.get(),mark)&&cards_priority_hash(p.get())==hash,"C52 turn history undo");
 
     img=c51_fixture(CardKind::c52_probe_activate,true);
@@ -289,7 +289,7 @@ void c53_primitives(PooledModel* semantic, PooledModel* contextual) {
 
     img=fixture(CardKind::c53_probe_entry);
     for(int condition=0;condition<2;++condition) {
-        img->life_lost_this_turn=condition ? 2 : 0;
+        img->history.life_lost[1]=condition ? 1 : 0;
         p=load(*img);mark=cards_priority_mark(p.get());hash=cards_priority_hash(p.get());
         act(p.get(),ActionKind::cast,0);resolve(p.get());
         auto after=read(p.get());
@@ -664,7 +664,7 @@ void c58_primitives(PooledModel* semantic, PooledModel* contextual) {
     }
     for (int died=0;died<2;++died) {
         auto img=fixture(CardKind::c58_probe_stats);img->library_top[0]=2;
-        img->life_lost_this_turn=died?(1<<6):0;
+        img->history.creatures_died=died?1:0;
         img->cards[1]={static_cast<int>(CardKind::sworn_guardian),0,battlefield,0,1,0,no_target,no_target};
         auto p=load(*img);auto mark=cards_priority_mark(p.get());auto hash=cards_priority_hash(p.get());
         c51_action(p.get(),ActionKind::cast,0,1);resolve(p.get());
@@ -1073,6 +1073,134 @@ void c63_primitives(PooledModel* semantic, PooledModel* contextual) {
 
 
 
+
+void c65_primitives(PooledModel* semantic, PooledModel* contextual) {
+    constexpr int battlefield=static_cast<int>(Zone::battlefield), absent=static_cast<int>(Zone::absent);
+    constexpr int endstep=static_cast<int>(Phase::end_step);
+    const auto count=[](const PositionImage& img,int state) {
+        return std::count_if(std::begin(img.delayed_batches),std::end(img.delayed_batches),
+            [&](auto d){return d.state==state;});
+    };
+    const auto step_to_end=[&](PriorityPosition* p) {
+        for(int i=0;i<40 && read(p)->phase!=endstep;++i) {
+            require(read(p)->decision==static_cast<int>(Decision::priority),"C65 unexpected decision on empty combat");
+            act(p,ActionKind::pass);
+        }
+        require(read(p)->phase==endstep,"C65 reaches next end step");
+    };
+    auto img=fixture(CardKind::c65_probe_attack);
+    img->cards[0].zone=battlefield;
+    img->cards[1].zone=static_cast<int>(Zone::hand);
+    img->cards[1].kind=static_cast<int>(CardKind::c65_probe_make);
+    img->cards[1].next_in_library=no_target;
+    img->library_top[0]=2;
+    auto p=load(*img);
+    auto baseline_mark=cards_priority_mark(p.get());auto baseline_hash=cards_priority_hash(p.get());
+    resolve(p.get());resolve(p.get());
+    act(p.get(),ActionKind::attack,0);
+    require(read(p.get())->stack_size==1,"C65 attack has normal trigger");
+    resolve(p.get());
+    auto middle=read(p.get());
+    require(middle->card_count==6&&middle->cards[4].tapped&&middle->cards[5].tapped
+        &&(middle->cards[4].combat_flags&CombatFlag::attacking)
+        &&(middle->cards[5].combat_flags&CombatFlag::attacking)
+        &&!(middle->cards[4].combat_flags&CombatFlag::declared_attacker)
+        &&count(*middle,1)==1&&middle->delayed_batches[0].count==2,"C65 one delayed batch, tapped attacking tokens");
+    verify(p.get());predict(semantic,p.get());predict(contextual,p.get());
+    auto corrupt=read(p.get());corrupt->delayed_batches[0].members[0]=0;
+    Handle bad(cards_priority_create(corrupt.get()),cards_priority_destroy);
+    require(!bad,"C65 malformed delayed incarnation rejected");
+    require(cards_priority_move_card(p.get(),0,Zone::graveyard),"C65 source leaves");
+    require(cards_priority_move_card(p.get(),4,Zone::graveyard),"C65 token leaves");
+    require(cards_priority_change_control(p.get(),5,1),"C65 second token changes controller");
+    act(p.get(),ActionKind::cast,1);resolve(p.get());resolve(p.get());
+    auto reused=read(p.get());
+    require(reused->cards[4].zone==battlefield&&reused->cards[4].revision!=middle->cards[4].revision,
+            "C65 unrelated token reuses old slot");
+    step_to_end(p.get());
+    auto waiting=read(p.get());
+    require(waiting->stack_size==1&&waiting->stack[0].ability==cards::delayed_batch_ability
+            &&count(*waiting,2)==1&&waiting->cards[4].zone==battlefield&&waiting->cards[5].zone==battlefield,
+            "C65 one independent trigger on stack, not cleanup deletion");
+    verify(p.get());predict(semantic,p.get());predict(contextual,p.get());
+    SampledSearchConfig search{};search.seed=65;search.worlds=2;search.iterations=16;search.depth=4;
+    search.selection=SearchSelection::neural_puct;search.model=semantic;
+    InformationSearchResult result{};
+    auto mark=cards_priority_mark(p.get());auto hash=cards_priority_hash(p.get());
+    require(cards_priority_information_search(p.get(),&search,&result)&&cards_priority_hash(p.get())==hash,
+            "C65 information search preserves scheduled state");
+    resolve(p.get());
+    auto end=read(p.get());
+    require(count(*end,1)==0&&count(*end,2)==0&&end->cards[4].zone==battlefield&&end->cards[5].zone==battlefield,
+            "C65 stale object and opposing-controlled token not sacrificed");
+    verify(p.get());
+    require(cards_priority_undo(p.get(),mark)&&cards_priority_hash(p.get())==hash,"C65 delayed resolution undo");
+    require(cards_priority_undo(p.get(),baseline_mark)&&cards_priority_hash(p.get())==baseline_hash,"C65 full attack and delay undo");
+
+    // Live members are sacrificed as one batch even if the creator is gone.
+    img=fixture(CardKind::c65_probe_attack);img->cards[0].zone=battlefield;
+    p=load(*img);resolve(p.get());resolve(p.get());act(p.get(),ActionKind::attack,0);resolve(p.get());
+    require(cards_priority_move_card(p.get(),0,Zone::graveyard),"C65 source removal before delay");
+    step_to_end(p.get());resolve(p.get());
+    end=read(p.get());
+    require(end->cards[4].zone==absent&&end->cards[5].zone==absent&&count(*end,2)==0,
+            "C65 both live members sacrificed on trigger resolution");
+    verify(p.get());
+
+    // Two batches retain separate stack identities and are ordered normally.
+    img=fixture(CardKind::c65_probe_attack);img->cards[0].zone=battlefield;
+    img->cards[1].zone=battlefield;img->cards[1].kind=static_cast<int>(CardKind::c65_probe_attack);
+    img->cards[1].next_in_library=no_target;img->library_top[0]=2;
+    p=load(*img);resolve(p.get());resolve(p.get());act(p.get(),ActionKind::attack,0);act(p.get(),ActionKind::attack,1);
+    require(read(p.get())->decision==static_cast<int>(Decision::trigger_order),"C65 order ordinary attack triggers");
+    act(p.get(),ActionKind::order_trigger,0);resolve(p.get());resolve(p.get());
+    require(count(*read(p.get()),1)==2&&read(p.get())->card_count==8,"C65 two independently scheduled batches");
+    step_to_end(p.get());
+    require(read(p.get())->decision==static_cast<int>(Decision::trigger_order)&&count(*read(p.get()),2)==2,
+            "C65 delayed triggers enter ordinary ordering decision");
+    verify(p.get());predict(semantic,p.get());predict(contextual,p.get());
+    act(p.get(),ActionKind::order_trigger,0);
+    require(read(p.get())->stack_size==2,"C65 both delayed triggers placed on stack");
+    verify(p.get());resolve(p.get());
+    require(count(*read(p.get()),2)==1,"C65 one stack item resolves only its own batch");
+    resolve(p.get());require(count(*read(p.get()),2)==0,"C65 second batch resolves");
+    verify(p.get());
+
+    // Death partition covers the source and another friendly creature exactly once each.
+    img=fixture(CardKind::c65_probe_death);img->cards[0].zone=battlefield;
+    img->cards[1].zone=battlefield;img->cards[1].kind=static_cast<int>(CardKind::sworn_guardian);
+    img->cards[1].next_in_library=no_target;img->library_top[0]=2;
+    p=load(*img);
+    require(cards_priority_move_card(p.get(),1,Zone::graveyard),"C65 other friendly death");
+    resolve(p.get());require(read(p.get())->life[0]==21,"C65 other death once");
+    require(cards_priority_move_card(p.get(),0,Zone::graveyard),"C65 source death");
+    resolve(p.get());require(read(p.get())->life[0]==22,"C65 self death once");
+    verify(p.get());
+
+    // A delay created during the end step waits for the following end step.
+    img=fixture(CardKind::c65_probe_exile);img->phase=endstep;img->main_phase=0;
+    p=load(*img);act(p.get(),ActionKind::cast,0);resolve(p.get());resolve(p.get());
+    require(read(p.get())->cards[4].zone==battlefield&&count(*read(p.get()),1)==1,
+            "C65 delay created after beginning of end step waits");
+    resolve(p.get());require(read(p.get())->turn==3&&read(p.get())->cards[4].zone==battlefield,
+            "C65 token survives cleanup");
+    // No attacker is declared in the opponent's next combat.
+    for(int i=0;i<40&&read(p.get())->phase!=endstep;++i) {
+        auto image=read(p.get());
+        if(image->decision==static_cast<int>(Decision::attackers)||image->decision==static_cast<int>(Decision::blockers)) {
+            std::vector<PriorityAction> acts(cards_priority_actions(p.get(),nullptr,0));
+            cards_priority_actions(p.get(),acts.data(),acts.size());
+            auto skip=std::find_if(acts.begin(),acts.end(),[](auto a){return a.kind==static_cast<int>(ActionKind::skip_combat_card);});
+            require(skip!=acts.end()&&cards_priority_apply(p.get(),*skip),"C65 skip combat");
+        } else act(p.get(),ActionKind::pass);
+    }
+    require(read(p.get())->phase==endstep&&count(*read(p.get()),2)==1,"C65 following end step queues exile");
+    verify(p.get());resolve(p.get());
+    require(read(p.get())->cards[4].zone==absent,"C65 exile branch resolves");
+    verify(p.get());
+    std::cout<<"C65 delayed batch creation, stack timing, source removal, slot reuse, control, next-step exile, search, inference and undo passed\n";
+}
+
 void c64_primitives(PooledModel* semantic, PooledModel* contextual) {
     constexpr auto battle = static_cast<int>(Zone::battlefield);
     constexpr auto grave = static_cast<int>(Zone::graveyard);
@@ -1241,6 +1369,7 @@ int main() {
     c62_primitives(semantic.get(),contextual.get());
     c63_primitives(semantic.get(),contextual.get());
     c64_primitives(semantic.get(),contextual.get());
+    c65_primitives(semantic.get(),contextual.get());
     predict(semantic.get(),p.get());
     predict(contextual.get(),p.get());
     act(p.get(),ActionKind::cast,0);

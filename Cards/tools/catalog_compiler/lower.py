@@ -549,14 +549,12 @@ NATIVE_EXTENSION_OPS=set().union(*NATIVE_ROLE_OPS.values())
 def program_literals(program, output, name, *, reads_source_facts=False, role="spell"):
     if program is None or not program.commands:
         raise ValueError("missing spell or ability program")
-    from .ir import validate_scalar_frame
-    validate_scalar_frame(program.commands,program.target,role)
+    from .ir import validate_scalar_program
+    validate_scalar_program(program, role)
     if any(c.op is Op.SEARCH_LIBRARY for c in program.commands):
         if (role=="mode" or program.target is not None or len(program.commands)!=1 or program.commands[0].search is None
                 or program.second_target or program.target_range is not None):
             raise ValueError("library search requires standalone untargeted fixed selection")
-    if any(c.op is Op.STORE_SCALAR for c in program.commands) and (program.target_optional or program.second_target or program.target_range is not None or program.target_maximum_is_x):
-        raise ValueError("stored scalars require a fixed ordinary binding")
     if program.target_optional:
         from .program_projection import consumes_target
         bound={Op.DAMAGE,Op.DESTROY,Op.EXILE,Op.RETURN_TO_HAND,Op.RETURN_CREATURE_TO_BATTLEFIELD,Op.PLUS_COUNTER,Op.ADJUST_STATS,Op.TAP,Op.UNTAP,Op.DRAW,Op.GAIN_LIFE,Op.MILL,Op.LOSE_LIFE}
@@ -590,6 +588,10 @@ def program_literals(program, output, name, *, reads_source_facts=False, role="s
         result = []
         for index, command in enumerate(program.commands):
             key = f"{name}_{index}"
+            # Collect annotations before rendering the initializer. Wrapping a
+            # previously rendered lambda as if it were aggregate braces would
+            # produce invalid C++ when two independent annotations compose.
+            assignments = []
             if command.source_amount and (not reads_source_facts or command.op is not Op.GAIN_LIFE or command.amount):
                 raise ValueError("reading a source amount requires an untargeted death trigger and no constant amount")
             if command.grant_keywords and command.op not in (Op.ADJUST_STATS, Op.MODIFY_GROUP,Op.MODIFY_EVENT_CREATURE):
@@ -628,17 +630,23 @@ def program_literals(program, output, name, *, reads_source_facts=False, role="s
                 # bind the immutable expression; the actual value is evaluated at resolution.
                 literal = command_literal(replace(command,amount=1 if command.amount_expr else command.amount,
                     toughness=1 if command.toughness_expr else command.toughness), program.target)
-                assignments=[]
                 for field,native_field in (("amount","amount"),("toughness","toughness_delta")):
                     expr=getattr(command,field+"_expr")
                     if expr:
                         pointer=scalar_literal(expr,key+"_"+field,output,allow_target=program.target is not None)
                         assignments.append(f"step.{native_field} = 0; step.{field}_expr = {pointer};")
-                if assignments:literal=f"[] {{ Command step{literal}; {' '.join(assignments)} return step; }}()"
+            if command.delay:
+                if (role!="trigger" or program.target is not None or command.op not in (Op.CREATE_TOKENS,Op.CREATE_ATTACKING_TOKENS)
+                        or command.delay not in ("SACRIFICE","EXILE") or not 1<=command.amount<=8
+                        or command.amount_expr or command.condition or command.adds_x or not command.token):
+                    raise ValueError("invalid bounded delayed token batch")
+                assignments.append(f"step.delay = DelayedAction::{command.delay.lower()};")
             if command.condition:
                 condition = predicate_literal(command.condition, f"{key}_condition", output,
                                               allow_target=program.target is not None)
-                literal = f"[] {{ Command step{literal}; step.condition = {condition}; return step; }}()"
+                assignments.append(f"step.condition = {condition};")
+            if assignments:
+                literal = f"[] {{ Command step = {literal}; {' '.join(assignments)} return step; }}()"
             result.append(literal)
         return tuple(result)
     except ValueError as error:
@@ -664,8 +672,16 @@ def trigger_filter_literal(f, event):
         if not isinstance(f,TriggerFilter) or f != TriggerFilter(controller=f.controller) or not isinstance(f.controller,RecipientController):
             raise ValueError("phase event filter supports the active player's relation only")
         return "{}" if f.controller is RecipientController.OWN else braces([f".controller = Relation::{f.controller.name.lower()}"])
-    if not isinstance(f,TriggerFilter) or event not in (Event.SPELL_CAST,Event.LAND_ENTERS,Event.OTHER_CREATURE_ENTERS,Event.CARD_DRAWN,Event.SELF_TARGETED):
-        raise ValueError("object filter requires a captured cast or entry event")
+    if event is Event.OWN_ATTACK_GROUP:
+        if not isinstance(f,TriggerFilter) or f != TriggerFilter(minimum_count=f.minimum_count) or not 1<=f.minimum_count<=65535:
+            raise ValueError("attack group requires a positive declared count")
+        return braces([f".minimum_count = {f.minimum_count}"])
+    observed={Event.SELF_DIES,Event.OTHER_OWN_CREATURE_DIES,Event.OTHER_CREATURE_DIES,Event.OPPOSING_CREATURE_DIES,
+              Event.DAMAGED_CREATURE_DIES,Event.ATTACKS,Event.OWN_CREATURE_ATTACKS,Event.ANY_CREATURE_ATTACKS}
+    if not isinstance(f,TriggerFilter) or (event not in (Event.SPELL_CAST,Event.LAND_ENTERS,Event.OTHER_CREATURE_ENTERS,Event.CARD_DRAWN,Event.SELF_TARGETED) and event not in observed):
+        raise ValueError("object filter requires a captured object event")
+    if f.minimum_count or event in observed and (f.controller is not RecipientController.OWN or f.active_player is not RecipientController.ANY):
+        raise ValueError("invalid event scope or count")
     if not isinstance(f.controller,RecipientController) or not isinstance(f.active_player,RecipientController):
         raise ValueError("invalid event actor filter")
     parts=[]
@@ -673,7 +689,7 @@ def trigger_filter_literal(f, event):
     if f.active_player is not RecipientController.ANY:parts.append(f".active_player = Relation::{f.active_player.name.lower()}")
     if event in (Event.CARD_DRAWN,Event.SELF_TARGETED):
         if event is Event.SELF_TARGETED and f.occurrence:raise ValueError("targeting occurrence requires ability frequency")
-        if f.kinds or f.excluded_kinds or f.subtype or f.excluded_subtype or f.minimum_power!=-1 or f.nontoken or not 0<=f.occurrence<=1022:
+        if f.kinds or f.excluded_kinds or f.subtype or f.excluded_subtype or f.minimum_power!=-1 or f.nontoken or f.any_colors or not 0<=f.occurrence<=1022:
             raise ValueError("invalid draw event filter")
         if f.occurrence:parts.append(f".occurrence = {f.occurrence}")
         return braces(parts)
@@ -686,13 +702,17 @@ def trigger_filter_literal(f, event):
     for key,value in (("subtype",f.subtype),("excluded_subtype",f.excluded_subtype)):
         if value is not None:parts.append(f".{key} = Subtype::{subtype_identifier(value)}")
     if f.minimum_power!=-1:
-        if event is not Event.OTHER_CREATURE_ENTERS or not 0<=f.minimum_power<=32767:
+        if (event is not Event.OTHER_CREATURE_ENTERS and event not in observed) or not 0<=f.minimum_power<=32767:
             raise ValueError("event power filter requires creature entry")
         parts.append(f".minimum_power = {f.minimum_power}")
     if f.nontoken:
         if event is Event.SPELL_CAST:raise ValueError("nontoken filter requires entry")
         parts.append(".nontoken = true")
     if f.occurrence:parts.append(f".occurrence = {f.occurrence}")
+    if f.any_colors:
+        if not set(f.any_colors)<=set(COLORS) or len(set(f.any_colors))!=len(f.any_colors):
+            raise ValueError("invalid observed color filter")
+        parts.append(f".any_colors = {sum(1<<COLORS.index(c) for c in f.any_colors)}")
     return braces(parts)
 
 
@@ -1061,11 +1081,11 @@ def _compile_card(rule):
                 if step.op is Op.TAP_ATTACHED and (not rule.aura or trigger.event is not Event.SELF_ENTERS):raise ValueError("tap attached requires aura entry")
 
             if trigger.maximum_event_power!=-1:
-                if trigger.event not in (Event.OTHER_CREATURE_ENTERS,Event.OWN_CREATURE_ATTACKS) or not 0<=trigger.maximum_event_power<=32767:
+                if trigger.event not in (Event.OTHER_CREATURE_ENTERS,Event.OWN_CREATURE_ATTACKS,Event.ATTACKS,Event.ANY_CREATURE_ATTACKS,Event.SELF_DIES,Event.OTHER_OWN_CREATURE_DIES,Event.OTHER_CREATURE_DIES,Event.OPPOSING_CREATURE_DIES,Event.DAMAGED_CREATURE_DIES) or not 0<=trigger.maximum_event_power<=32767:
                     raise ValueError("trigger event power filter requires a captured power")
                 parts.append(f".maximum_event_power = {trigger.maximum_event_power}")
             if trigger.required_event_keywords:
-                if trigger.event not in (Event.OTHER_CREATURE_ENTERS,Event.ANY_CREATURE_ATTACKS):
+                if trigger.event not in (Event.OTHER_CREATURE_ENTERS,Event.ANY_CREATURE_ATTACKS,Event.OWN_CREATURE_ATTACKS,Event.ATTACKS,Event.SELF_DIES,Event.OTHER_OWN_CREATURE_DIES,Event.OTHER_CREATURE_DIES,Event.OPPOSING_CREATURE_DIES,Event.DAMAGED_CREATURE_DIES):
                     raise ValueError("event keyword filter requires captured keywords")
                 parts.append(".required_event_keywords = "+" | ".join(KEYWORDS[k] for k in trigger.required_event_keywords))
             if trigger.allow_own_entry:

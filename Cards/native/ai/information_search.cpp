@@ -181,7 +181,7 @@ struct InformationView {
         const bool reuse = [&] {
             P57_SCOPE(observe_journal);
             const auto& layout = position.layout;
-            return layout_ready && position.current_decision() != Decision::scry
+            return layout_ready && (position.current_decision() != Decision::scry && position.current_decision() != Decision::surveil)
                 && std::none_of(position.changes.begin() + mark, position.changes.end(), [&](const Change& change) {
                     const auto f = change.field;
                     return f == card_count || (f >= layout.zones && f < layout.tapped)
@@ -291,7 +291,7 @@ private:
         }
         // Scry temporarily assigns synthetic library addresses. A later
         // observation must clear them even if the zones themselves are unchanged.
-        layout_ready = position.current_decision() != Decision::scry;
+        layout_ready = (position.current_decision() != Decision::scry && position.current_decision() != Decision::surveil);
 
         const auto choice = position.current_decision();
         {
@@ -305,10 +305,11 @@ private:
             }
             // Include rule state needed to distinguish current public transitions.
             for (const auto offset : {active, priority, passes, phase, turn, decision, decision_remaining, had_attackers,
-                                      trigger_player, cast_resume_player, life_lost_this_turn, failed_draw_players,
+                                      trigger_player, cast_resume_player, failed_draw_players,
                                       damage_source, program_counter, skip_first_draw, resolving_controller_override}) {
                 visible.add(offset == damage_source ? public_ref(f[offset] - 1) : f[offset]);
             }
+            for (std::size_t i = 0; i < history_words; ++i) visible.add(f[turn_history + i]);
             visible.add(public_ref(f[resolving_card] - 1));
             visible.add(public_ref(f[resolving_target] - 1));
             if (f[layer_change_count]) {
@@ -331,6 +332,19 @@ private:
                 visible.add(layer.required_types);
                 visible.add(layer.excluded_types);
                 visible.add(layer.selector_controller);
+            }
+            if (f[semantic_frame]) {
+                const auto frame=position.semantic_state();
+                visible.add(-3);
+                visible.add(frame.definition); visible.add(frame.role); visible.add(frame.ability); visible.add(frame.pc);
+                visible.add(frame.actor); visible.add(frame.chooser); visible.add(frame.amount);
+                visible.add(bound_ref(position,f[resolving_card]-1,frame.source_revision));
+                visible.add(bound_ref(position,frame.target,frame.target_revision));
+                visible.add(bound_ref(position,frame.subject,frame.subject_revision));
+                visible.add(bound_ref(position,frame.second_target,frame.second_revision));
+                visible.add(frame.payment);
+                for (auto v:std::bit_cast<std::array<Word,trigger_fact_words>>(frame.source_facts)) visible.add(v);
+                for (auto v:frame.locals) visible.add(v);
             }
             if (f[resolving_facts]) {
                 visible.add(-2);
@@ -486,6 +500,16 @@ private:
             visible.add(public_count);
             for (Word i = 0; i < public_count; ++i) append_card(visible, position, public_slots[i], public_slots, public_count);
             append_stack(visible, position);
+            if (position.layout.stores_delayed_batches()) {
+                for (Word i=0;i<delayed_batch_capacity;++i) {
+                    const auto d=position.delayed_batch(i);
+                    if(!d.state) continue;
+                    visible.add(-3);visible.add(i);visible.add(d.state);visible.add(d.controller);
+                    visible.add(d.source_kind);visible.add(static_cast<Word>(d.action));visible.add(d.count);
+                    for(Word n=0;n<d.count;++n)
+                        visible.add(bound_ref(position,event_subject(d.members[n]),event_revision(d.members[n])));
+                }
+            }
             public_history.observe(visible);
 
         }
@@ -511,7 +535,7 @@ private:
             library_count[owner] = size;
 
             auto personal = hand_digests[owner];
-            const bool scrying = choice == Decision::scry && position.actor() == owner;
+            const bool scrying = (choice == Decision::scry || choice == Decision::surveil) && position.actor() == owner;
             const Word seen_top = scrying ? std::max(top, f[decision_remaining]) : top;
             const Word seen_bottom = std::min(bottom, size - seen_top);
             personal.add(seen_top);
@@ -584,7 +608,8 @@ public:
         if (kind == ActionKind::keep || kind == ActionKind::mulligan || kind == ActionKind::concede) return {move.kind};
         if (kind == ActionKind::order_trigger) {
             const auto row = position.pending_trigger(move.target);
-            return {move.kind, public_ref(row.card), row.ability, bound_ref(position, row.event_subject, row.event_revision),
+            return {move.kind, public_ref(row.card), row.ability,
+                    row.ability==cards::delayed_batch_ability ? row.event_subject+1 : bound_ref(position, row.event_subject, row.event_revision),
                     position.fields[position.layout.revisions + row.card] - row.source_revision,
                     position.trigger_controller(row)};
         }
@@ -601,7 +626,7 @@ public:
             const Word reference = ref(move.card);
             return {move.kind, reference ? reference : player_address - cards_capacity + move.card};
         }
-        const bool scalar_target = kind == ActionKind::assign_damage || kind == ActionKind::scry_order;
+        const bool scalar_target = kind == ActionKind::assign_damage || kind == ActionKind::scry_order || kind == ActionKind::surveil_order;
         return {move.kind, ref(move.card), scalar_target ? move.target : ref(move.target),
                 move.ability, ref(move.second_target), ref(move.cost_card)};
     }
@@ -665,15 +690,16 @@ public:
             }
             return;
         }
-        if (position.current_decision() != Decision::scry) return;
+        if ((position.current_decision() != Decision::scry && position.current_decision() != Decision::surveil)) return;
         const auto type = static_cast<ActionKind>(move.kind);
         const Word viewed = position.fields[decision_remaining];
-        const Word kept = type == ActionKind::scry_order ? move.target % (viewed + 1)
-            : static_cast<Word>(type == ActionKind::scry_keep);
+        const bool surveil=position.current_decision()==Decision::surveil;
+        const Word kept = (type == ActionKind::scry_order || type==ActionKind::surveil_order) ? move.target % (viewed + 1)
+            : static_cast<Word>(type == ActionKind::scry_keep || type==ActionKind::surveil_keep);
         auto& top = known.library_top[actor];
         auto& bottom = known.library_bottom[actor];
         top = std::max(0, top - viewed) + kept;
-        bottom = std::min(bottom, library_count[actor] - viewed) + viewed - kept;
+        bottom = std::min(bottom, library_count[actor] - viewed) + (surveil ? 0 : viewed - kept);
     }
 
     /*!
@@ -818,7 +844,8 @@ private:
             }
             if (kind == StackKind::triggered) {
                 const Word event = f[l.stack_events + i];
-                visible.add(bound_ref(p, event_subject(event), event_revision(event)));
+                visible.add(stack_ability(row)==cards::delayed_batch_ability ? event_subject(event)+1
+                    : bound_ref(p, event_subject(event), event_revision(event)));
                 if (l.stores_trigger_facts()) {
                     const auto base = l.stack_facts + i * trigger_fact_words;
                     if (f[base]) {
@@ -833,7 +860,8 @@ private:
         std::array<std::array<Word, 6 + trigger_fact_words>, cards_capacity> pending;
         for (Word i = 0; i < f[pending_size]; ++i) {
             const auto row = p.pending_trigger(i);
-            pending[i] = {public_ref(row.card), row.ability, bound_ref(p, row.event_subject, row.event_revision),
+            pending[i] = {public_ref(row.card), row.ability,
+                          row.ability==cards::delayed_batch_ability ? row.event_subject+1 : bound_ref(p, row.event_subject, row.event_revision),
                           f[l.revisions + row.card] - row.source_revision, p.trigger_controller(row), row.deferred};
             if (l.stores_trigger_facts()) {
                 const auto facts = std::bit_cast<std::array<Word, trigger_fact_words>>(row.source_facts);

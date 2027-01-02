@@ -107,6 +107,8 @@ struct CardRow {
  */
 struct TriggerFacts {
     std::int32_t kind = 0, power = 0, toughness = 0, keywords = 0, counters = 0, damage = 0, tapped = 0, types = 0;
+    // Nonzero for semantic source snapshots (controller + 1).
+    std::int32_t controller = 0;
     auto operator<=>(const TriggerFacts&) const = default;
 };
 
@@ -310,6 +312,35 @@ inline constexpr std::int32_t layer_change_capacity = 16;
  * Carries rules state at a decision boundary for import and export. The engine converts
  * these public records to its own flat layout when loading the image.
  */
+// End-step commands over exact object incarnations. A single record is one
+// delayed trigger, regardless of the number of members. State 1 waits for
+// the next end step, state 2 has been captured by the normal trigger queue.
+enum class DelayedAction : std::int32_t { none, sacrifice, exile };
+inline constexpr std::int32_t delayed_batch_capacity = 64;
+inline constexpr std::int32_t delayed_member_capacity = 8;
+struct DelayedBatchRow {
+    std::int32_t state, controller, source, source_revision, source_kind;
+    DelayedAction action;
+    std::int32_t count;
+    std::int32_t members[delayed_member_capacity]; // Packed slot + revision
+};
+// Public turn history, independent of the legacy life-loss flag layout.
+struct TurnHistory {
+    std::int32_t life_lost[2], life_gained[2];
+    std::int32_t attack_groups[2], spells_cast[2], cards_drawn[2];
+    std::int32_t creatures_died;
+};
+
+// Owns no pointers. A choice is a committed VM boundary; ordinary native
+// replacement replay still journals each action independently.
+inline constexpr int semantic_local_capacity = 32;
+struct SemanticContinuation {
+    std::int32_t definition, role, ability, pc, actor, source_revision, target, target_revision, amount, chooser;
+    std::int32_t locals[semantic_local_capacity];
+    std::int32_t subject, subject_revision;
+    TriggerFacts source_facts;
+    std::int32_t second_target, second_revision, payment;
+};
 struct PositionImage {
     std::int32_t life[2], mana[color_count][2];
     std::int32_t active, priority, passes, closed, card_count, stack_size; // card_count includes vacated token slots.
@@ -327,11 +358,7 @@ struct PositionImage {
     std::int32_t resolving_card, program_counter, resolving_target;
     std::int32_t pending_size;
     std::int32_t cast_resume_player;
-    // Packed turn history: bits 0..1 life lost, 2..3 gained, 4..5 attacked,
-    // bit 6 any creature died, 7..8 first cast, 9..18 and 19..28 draw counts,
-    // 29..30 second cast (saturates after two; exact first/second event only).
-    // The historic low-two-bit life-loss representation is unchanged.
-    std::int32_t life_lost_this_turn;
+    TurnHistory history;
     std::int32_t resolving_source_revision, resolving_target_revision;
     std::int32_t failed_draw_players;
     std::int32_t resolving_controller_override;
@@ -341,6 +368,7 @@ struct PositionImage {
     PlayerEventReplacement player_replacements[player_replacement_capacity];
     ReplacementFrame replacement;
     TriggerFacts resolving_facts;
+    SemanticContinuation semantic;
     std::int32_t layer_change_count, type_layer_count, dynamic_type_count;
     BoundLayerChange layer_changes[layer_change_capacity];
     std::int32_t copy_entries; // Reserve storage for optional definition overrides.
@@ -357,6 +385,7 @@ struct PositionImage {
     std::uint32_t damage_history[cards_capacity][cards_capacity / 32];
     EventInstruction event_code[event_code_capacity];
     std::int32_t draft_bindings[spell_binding_capacity];
+    DelayedBatchRow delayed_batches[delayed_batch_capacity];
 };
 
 /*!

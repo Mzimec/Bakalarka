@@ -1,0 +1,128 @@
+// Reuse the public snapshot and menu helpers of the differential probe.
+#define main r1_differential_main
+#include "native_linked_probe.cpp"
+#undef main
+
+namespace {
+void require(bool ok,const char* msg) {
+    if(!ok){std::cerr<<"R1J failure: "<<msg<<'\n';std::exit(1);}
+}
+void apply(PriorityPosition* p,ActionKind kind,int card=-2,int ability=-2,int target=-2) {
+    auto choices=menu(p);
+    auto it=std::find_if(choices.begin(),choices.end(),[&](auto a){
+        return a.kind==static_cast<int>(kind)&&(card==-2||a.card==card)
+            &&(ability==-2||a.ability==ability)&&(target==-2||a.target==target);
+    });
+    require(it!=choices.end(),"action exists");
+    require(cards_priority_apply(p,*it),"action applies");
+    require(snapshot_ok(p),"snapshot and hash after action");
+}
+void settle(PriorityPosition* p) {
+    int steps=0;
+    require(drain(p,steps)=="ok","drain");
+}
+void restore(PriorityPosition* p,std::size_t mark,std::uint64_t hash) {
+    require(cards_priority_undo(p,mark)&&cards_priority_hash(p)==hash&&snapshot_ok(p),"undo");
+}
+void death() {
+    auto x=board(static_cast<int>(CardKind::midnight_reaper),Zone::battlefield);
+    auto p=load(*x);require(bool(p),"death setup");
+    const auto mark=cards_priority_mark(p.get()), hash=cards_priority_hash(p.get());
+    require(cards_priority_move_card(p.get(),3,Zone::graveyard),"opponent death");
+    settle(p.get());require(image(p.get())->life[0]==20,"opposing death excluded");
+    require(cards_priority_move_card(p.get(),1,Zone::graveyard),"friendly death");
+    settle(p.get());auto after=image(p.get());
+    require(after->life[0]==19&&after->library_top[0]==x->library_top[0]+1,"friendly death damage and draw");
+    require(cards_priority_move_card(p.get(),0,Zone::graveyard),"source death");
+    settle(p.get());after=image(p.get());
+    require(after->life[0]==18&&after->library_top[0]==x->library_top[0]+2,"self death damage and draw");
+    restore(p.get(),mark,hash);
+    x->cards[13].zone=static_cast<int>(Zone::hand);x->cards[13].controlled_since=0;
+    p=load(*x);require(bool(p),"token producer setup");
+    apply(p.get(),ActionKind::cast,13);settle(p.get());
+    after=image(p.get());
+    int token=-1;
+    for(int i=0;i<after->card_count;++i)
+        if(after->cards[i].zone==static_cast<int>(Zone::battlefield)
+            &&cards::definition(after->cards[i].kind).token){token=i;break;}
+    require(token>=0,"producer created token");
+    require(cards_priority_move_card(p.get(),token,Zone::graveyard),"token death");
+    settle(p.get());require(image(p.get())->life[0]==20,"token death excluded");
+}
+void damaged_death() {
+    auto x=board(static_cast<int>(CardKind::predator_ooze),Zone::battlefield);
+    x->phase=static_cast<int>(Phase::begin_combat);x->main_phase=0;
+    auto p=load(*x);require(bool(p),"damage setup");
+    const auto mark=cards_priority_mark(p.get()),hash=cards_priority_hash(p.get());
+    apply(p.get(),ActionKind::pass);apply(p.get(),ActionKind::pass);
+    for(int n=0;n<20&&image(p.get())->decision==static_cast<int>(Decision::attackers);++n) {
+        int card=image(p.get())->decision_card-1;
+        apply(p.get(),card==0?ActionKind::attack:ActionKind::skip_combat_card,card);
+    }
+    settle(p.get());
+    require(image(p.get())->cards[0].plus_counters==1,"attack counter");
+    apply(p.get(),ActionKind::pass);apply(p.get(),ActionKind::pass);
+    for(int n=0;n<20&&image(p.get())->decision==static_cast<int>(Decision::blockers);++n) {
+        int card=image(p.get())->decision_card-1;
+        apply(p.get(),card==3?ActionKind::block:ActionKind::skip_combat_card,card,-2,card==3?0:-2);
+    }
+    settle(p.get());apply(p.get(),ActionKind::pass);apply(p.get(),ActionKind::pass);
+    settle(p.get());
+    require(image(p.get())->cards[3].damage>0,"source dealt actual combat damage");
+    require(cards_priority_move_card(p.get(),4,Zone::graveyard),"unrelated death");
+    settle(p.get());require(image(p.get())->cards[0].plus_counters==1,"undamaged victim excluded");
+    require(cards_priority_move_card(p.get(),3,Zone::graveyard),"damaged victim death");
+    settle(p.get());require(image(p.get())->cards[0].plus_counters==2,"damage history trigger");
+    restore(p.get(),mark,hash);
+}
+void attack_group(int count) {
+    auto x=board(static_cast<int>(CardKind::armasaur_guide),Zone::battlefield);
+    x->phase=static_cast<int>(Phase::begin_combat);x->main_phase=0;
+    x->cards[2].kind=static_cast<int>(CardKind::linden_the_steadfast_queen);
+    auto p=load(*x);require(bool(p),"attack setup");
+    const auto mark=cards_priority_mark(p.get()), hash=cards_priority_hash(p.get());
+    apply(p.get(),ActionKind::pass);apply(p.get(),ActionKind::pass);
+    for(int steps=0;steps<20&&image(p.get())->decision==static_cast<int>(Decision::attackers);++steps) {
+        auto choices=menu(p.get());
+        // Consume exactly the current candidate, including explicit skips.
+        auto skip=std::find_if(choices.begin(),choices.end(),[](auto a){return a.kind==static_cast<int>(ActionKind::skip_combat_card);});
+        require(skip!=choices.end(),"skip candidate");
+        int card=skip->card;
+        apply(p.get(),card<count?ActionKind::attack:ActionKind::skip_combat_card,card);
+    }
+    settle(p.get());
+    auto after=image(p.get());
+    require(after->life[0]==20+(count==3?2:1),"white attackers only");
+    int counters=0;for(int i=0;i<after->card_count;++i)counters+=after->cards[i].plus_counters;
+    require(counters==(count==3?1:0),"attack count threshold");
+    restore(p.get(),mark,hash);
+}
+void tap() {
+    auto x=board(static_cast<int>(CardKind::r1j_tap_witness),Zone::hand);
+    x->cards[10].kind=static_cast<int>(CardKind::r1j_tap_spell);
+    x->cards[11].kind=static_cast<int>(CardKind::r1j_tap_spell);
+    auto p=load(*x);require(bool(p),"tap setup");
+    auto mark=cards_priority_mark(p.get()), hash=cards_priority_hash(p.get());
+    apply(p.get(),ActionKind::cast,0);settle(p.get());
+    require(image(p.get())->cards[0].tapped&&image(p.get())->life[0]==20,"entry tapped is not a transition");
+    apply(p.get(),ActionKind::cast,10,-2,0);settle(p.get());
+    require(image(p.get())->life[0]==20,"already tapped is not a transition");
+    apply(p.get(),ActionKind::activate,0,1);settle(p.get());
+    require(!image(p.get())->cards[0].tapped,"untap activation");
+    apply(p.get(),ActionKind::cast,11,-2,0);settle(p.get());
+    require(image(p.get())->cards[0].tapped&&image(p.get())->life[0]==21,"targeted tap delivers trigger");
+    restore(p.get(),mark,hash);
+    // A mature creature can tap to pay an activation cost.
+    x->cards[0].zone=static_cast<int>(Zone::battlefield);
+    x->cards[0].controlled_since=1;
+    p=load(*x);require(bool(p),"tap activation setup");
+    mark=cards_priority_mark(p.get());hash=cards_priority_hash(p.get());
+    apply(p.get(),ActionKind::activate,0,0);settle(p.get());
+    require(image(p.get())->cards[0].tapped&&image(p.get())->life[0]==23,"tap cost and activated effect");
+    restore(p.get(),mark,hash);
+}
+}
+int main() {
+    death();damaged_death();attack_group(2);attack_group(3);tap();
+    std::cout<<"R1J event regression passed: death, attack count/color, tap transitions, undo and snapshots\n";
+}

@@ -1,0 +1,7 @@
+{"schema_version":9,"cards":[
+{"id":"c65_probe_attack","name":"C65 Planned Attack","kind":"CREATURE","mana":"{0}","power":1,"toughness":4,"triggers":[{"event":"ATTACKS","binding":"PLAYER","program":{"commands":[{"op":"CREATE_ATTACKING_TOKENS","amount":2,"token":"c65_probe_token","delay":{"event":"NEXT_END_STEP","op":"SACRIFICE"}}]}}]},
+{"id":"c65_probe_exile","name":"C65 Planned Exile","kind":"CREATURE","mana":"{0}","power":1,"toughness":2,"keywords":["flash"],"triggers":[{"event":"SELF_ENTERS","program":{"commands":[{"op":"CREATE_TOKENS","amount":1,"token":"c65_probe_token","delay":{"event":"NEXT_END_STEP","op":"EXILE"}}]}}]},
+{"id":"c65_probe_token","name":"C65 Temporary Token","kind":"CREATURE","mana":"{0}","token":true,"token_color":"RED","power":1,"toughness":1,"subtypes":["WARRIOR"]},
+{"id":"c65_probe_make","name":"C65 Ordinary Token","kind":"CREATURE","mana":"{0}","power":1,"toughness":2,"keywords":["flash"],"triggers":[{"event":"SELF_ENTERS","program":{"commands":[{"op":"CREATE_TOKENS","amount":1,"token":"c65_probe_token"}]}}]},
+{"id":"c65_probe_death","name":"C65 Death Observer","kind":"CREATURE","mana":"{0}","power":1,"toughness":2,"triggers":[{"event":"CONTROLLER_CREATURE_DIES","program":{"commands":[{"op":"GAIN_LIFE","amount":1}]}}]}
+]}

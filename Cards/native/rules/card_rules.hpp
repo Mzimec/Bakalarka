@@ -10,6 +10,7 @@
 #pragma once
 
 #include "priority.hpp"
+#include "semantic_vm.hpp"
 
 #include <algorithm>
 #include <array>
@@ -73,7 +74,7 @@ enum class Event : std::uint8_t {
     self_dies, opposing_creature_dies, upkeep, end_step, noncreature_cast, own_attack_group, any_creature_attacks,
     combat_damage_player, damaged_creature_dies, other_own_creature_dies, other_creature_dies,
     spell_cast, land_enters, begin_combat, card_drawn,
-    life_changed, self_targeted, graveyard_leaves, self_counters_added
+    life_changed, self_targeted, graveyard_leaves, self_counters_added, self_tapped
 };
 // Keep the original values stable; the remaining names mirror the reference
 // vocabulary without changing its independent neural feature column order.
@@ -223,7 +224,7 @@ enum class Op : std::uint8_t {
     destroy_group, damage_group, damage_event_subject, modify_event_creature, modify_target, modify_target_by_graveyard_count,
     tap_attached, tap_group, counter_group, modify_self_by_land_count, return_dead_source, creature_deals_damage,
     mill, return_lands, damage_by_land_count, fight_target, force_discard, force_sacrifice, both_lose_life, destroy_permanent,
-    change_control, apply_layers, plus_counter_target, lose_life, tap, untap, untap_group, surveil, discard_cards, shuffle_library, return_battlefield_source, sacrifice_source, store_scalar, search_library, counter_or_token
+    change_control, apply_layers, plus_counter_target, lose_life, tap, untap, untap_group, surveil, discard_cards, shuffle_library, return_battlefield_source, sacrifice_source, store_scalar, search_library, counter_or_token, semantic_program
 };
 
 constexpr bool reads_library(Op op) { return op == Op::draw || op == Op::scry || op == Op::mill || op == Op::surveil || op == Op::shuffle_library || op == Op::search_library; }
@@ -408,8 +409,17 @@ struct Command {
     const ScalarExpr* toughness_expr = nullptr;
     std::int32_t result_slot = -1;
     const LibrarySearch* search = nullptr;
+    DelayedAction delay = DelayedAction::none;
+    const r1::Program* semantic = nullptr; // Experimental R1 semantic body.
 
-    constexpr bool creates_tokens() const { return token != CardKind{}; }
+    constexpr bool creates_tokens() const { return token != CardKind{} || (semantic && semantic->creates_tokens); }
+    template<class Visitor>
+    constexpr void for_each_created_token(Visitor visitor) const {
+        if (token != CardKind{}) visitor(static_cast<int>(token));
+        if (semantic && semantic->creates_tokens)
+            for (const auto& instruction : semantic->code)
+                if (instruction.op == r1::Opcode::create_tokens) visitor(instruction.a);
+    }
     // Only the synchronous operations admitted by the optional-target compiler
     // may use this helper. Automatic draw with a player target binds to it.
     constexpr bool independent_of_target(Target type) const noexcept {
@@ -456,6 +466,8 @@ struct TriggerFilter {
     std::int16_t minimum_power = -1;
     bool nontoken = false;
     std::uint16_t occurrence = 0; // 0: every event, otherwise exact draw number or first/second cast in turn
+    std::uint8_t any_colors = 0; // printed color bits, zero means unrestricted
+    std::uint16_t minimum_count = 0; // attack declaration size, zero means unrestricted
 };
 
 struct Trigger {
@@ -479,7 +491,13 @@ struct Trigger {
         const auto& last = continuation.empty() ? command : continuation.back();
         return last.op == Op::counter_or_token ? &last : nullptr;
     }
+    constexpr bool reads_semantic_source() const noexcept {
+        if (command.semantic && command.semantic->reads_source_facts) return true;
+        for (const auto& step : continuation) if (step.semantic && step.semantic->reads_source_facts) return true;
+        return false;
+    }
     constexpr bool reads_source_facts() const noexcept {
+        if (reads_semantic_source()) return true;
         auto reads = [](const Command& step) {
             return step.source_amount != SourceCharacteristic::none
                 || (step.op == Op::damage && step.player != PlayerSelector::automatic);
@@ -508,7 +526,9 @@ inline constexpr std::array keyword_triggers{
         {.op = Op::modify_self, .amount = 1, .toughness_delta = 1}}},
 };
 static_assert(first_granted_ability + 2 * granted_triggers.size() <= first_keyword_ability);
-static_assert(first_keyword_ability + keyword_triggers.size() <= 32);
+inline constexpr int delayed_batch_ability = 31;
+inline constexpr Trigger delayed_batch_trigger{Event::end_step, {}};
+static_assert(first_keyword_ability + keyword_triggers.size() <= delayed_batch_ability);
 constexpr const KeywordTrigger* keyword_ability(int index) noexcept {
     const int offset = index - first_keyword_ability;
     return offset >= 0 && offset < static_cast<int>(keyword_triggers.size())
@@ -930,16 +950,16 @@ struct Definition {
     }
     constexpr ManaCost cost() const { return {color, colored_cost, generic_cost, extra_mana}; }
     constexpr bool requires_library() const {
-        return any_command([](Command cmd) { return reads_library(cmd.op); });
+        return any_command([](Command cmd) { return reads_library(cmd.op) || (cmd.semantic && cmd.semantic->reads_library); });
     }
     constexpr bool creates_tokens() const {
         return any_command([](Command cmd) { return cmd.creates_tokens(); });
     }
     constexpr bool can_grant_keywords() const {
-        return any_command([](Command cmd) { return cmd.granted_keywords != 0; });
+        return any_command([](Command cmd) { return cmd.granted_keywords != 0 || (cmd.semantic && cmd.semantic->grants_keywords); });
     }
     constexpr bool can_modify_toughness() const {
-        return any_command([](Command cmd) { return cmd.toughness_delta != 0 || cmd.toughness_expr; });
+        return any_command([](Command cmd) { return cmd.toughness_delta != 0 || cmd.toughness_expr || (cmd.semantic && cmd.semantic->modifies_toughness); });
     }
 };
 
@@ -1086,7 +1106,7 @@ constexpr const Definition& definition(int id);
 
 #include "generated/rule_definitions.inc"
 
-inline constexpr auto catalog = [] {
+inline constexpr auto unlinked_catalog = [] {
     std::array<Definition, static_cast<int>(CardKind::count) - 1> rows{{
     {Color::red},                                                   // Mountain
     {Color::blue},                                                  // Island
@@ -1351,6 +1371,18 @@ inline constexpr auto catalog = [] {
     add(CardKind::sengir_vampire, Subtype::vampire);
     return rows;
 }();
+
+// Opt-in only. A complete staged R1 catalog must supply the compiled
+// program module and typed wrapper substitutions. The default engine retains
+// the exact original generated table. No runtime dispatch or extra allocation
+// is required to select the catalog.
+#ifdef CARDS_R1_LINKED_CATALOG
+#include "rules/semantic_catalog.hpp"
+#include "generated/r1_linked_catalog.inc"
+inline constexpr auto catalog = r1_linked::make_catalog();
+#else
+inline constexpr const auto& catalog = unlinked_catalog;
+#endif
 
 constexpr const Definition& definition(int id) { return catalog[id - 1]; }
 constexpr bool matches_library_search(const LibrarySearch& query, int id) noexcept {

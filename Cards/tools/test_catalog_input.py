@@ -87,7 +87,7 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(card.program.commands[0].op.name, "DAMAGE")
 
     def test_probe_batch(self):
-        path = Path(__file__).parent / "catalog_examples/probe.json"
+        path = Path(__file__).parent / "catalog_examples/legacy_decoder_probe.json"
         cards = loader.load_cards((path,), self.rules, ENUMS)
         self.assertEqual(len(cards), 2)
         self.assertEqual(cards[0].activations[0].program.commands[0].toughness, 2)
@@ -172,7 +172,7 @@ class DecodeTests(unittest.TestCase):
         control = SimpleNamespace(RULE_CARDS=self.rules.RULE_CARDS, _static_control_catalog=cache)
         modules = {"game.cards.rule_catalog": self.rules, "game.enums": ENUMS,
                    "game.cards.control_cards": control}
-        path = Path(__file__).parent / "catalog_examples/probe.json"
+        path = Path(__file__).parent / "catalog_examples/legacy_decoder_probe.json"
         with patch.object(loader.importlib, "import_module", side_effect=modules.__getitem__):
             entries = loader.install((path,))
         self.assertEqual(len(entries), 2)

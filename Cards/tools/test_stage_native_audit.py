@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from audit_native_catalog import audit, inspect_row, summarize
+from audit_native_catalog import audit, candidate_readiness, inspect_row, summarize
 from catalog_compiler.vocabulary import native_enums
 
 NATIVE = Path(__file__).resolve().parents[1] / 'native'
@@ -78,6 +78,8 @@ class CorpusAuditTests(unittest.TestCase):
             self.assertIn(2,[r['index'] for r in missing['records']])
             self.assertTrue((base/'output'/'missing_decodings.csv').read_text().startswith('set,index,id,name'))
             self.assertEqual(report['record_count'],4)
+            self.assertIn('candidate_readiness',report)
+            self.assertEqual(report['candidate_readiness']['candidate_records'],0)
             self.assertEqual(sum(report['strict_outcomes'].values()),4)
             self.assertEqual(result[0]['identity_status'],'same_set_duplicate')
             self.assertEqual(result[1]['identity_status'],'same_set_duplicate')
@@ -87,6 +89,28 @@ class CorpusAuditTests(unittest.TestCase):
             self.assertFalse((base/'output'/'generated').exists())
             self.assertEqual(source.read_bytes(),before)
             with self.assertRaises(ValueError):audit(NATIVE,{'test':source},base/'output')
+
+    def test_candidate_readiness_excludes_existing_duplicates_and_auxiliary(self):
+        def row(source, key, *, identity='uninstalled_identity',
+                strict='classification_passed', auxiliary=False):
+            return dict(set=source, id=key, identity_status=identity,
+                        strict_stage=strict, auxiliary=auxiliary)
+        rows = [
+            row('alpha', 'a'), row('beta', 'a'), row('beta', 'b'),
+            row('alpha', 'installed', identity='matches_installed_identity'),
+            row('alpha', 'duplicate', identity='same_set_duplicate'),
+            row('beta', 'reserved', identity='reserved_or_identity_collision'),
+            row('beta', 'aux', auxiliary=True),
+            row('beta', 'blocked', strict='rules_blocked'),
+        ]
+        report = candidate_readiness(rows)
+        self.assertEqual(report['candidate_records'], 3)
+        self.assertEqual(report['distinct_candidate_ids'], 2)
+        self.assertEqual(report['by_source']['alpha'],
+                         {'records': 3, 'classification_passed': 3, 'candidate_records': 1})
+        self.assertEqual(report['by_source']['beta'],
+                         {'records': 5, 'classification_passed': 4, 'candidate_records': 2})
+        self.assertFalse(report['installable'])
 
     def test_blocker_occurrences_and_affected_record_counts(self):
         card=creature('audit_many', triggers=[

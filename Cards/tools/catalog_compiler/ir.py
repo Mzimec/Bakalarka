@@ -8,6 +8,10 @@ from itertools import product
 
 from .vocabulary import CardSubtype, CardType, ManaType, ZoneType
 
+# Native lowering does not yet retain damage-source LKI after source-removal
+# costs. Apply that runtime gate even to older authored schema versions.
+REQUIRE_DAMAGE_SOURCE_LKI = True
+
 
 class Target(Enum):
     ANY_DAMAGEABLE = auto()
@@ -133,6 +137,7 @@ class Event(Enum):
     SELF_TARGETED = auto()
     GRAVEYARD_LEAVES = auto()
     SELF_COUNTERS_ADDED = auto()
+    SELF_TAPPED = auto()
 
 
 class Duration(Enum):
@@ -423,6 +428,7 @@ class Command:
     toughness_expr: ScalarExpr | None = None
     result_slot: int = -1
     search: LibrarySearch | None = None
+    delay: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -518,6 +524,8 @@ class TriggerFilter:
     minimum_power: int = -1
     nontoken: bool = False
     occurrence: int = 0
+    any_colors: tuple[ManaType, ...] = ()
+    minimum_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -620,33 +628,136 @@ SCALAR_FRAME_OPS = frozenset({
 })
 
 
+# Shape rules are independent of the runtime's local storage. Both backends
+# must reject irrelevant operands rather than silently dropping their metadata.
+SCALAR_KINDS = frozenset({
+    "count", "distinct_mana_values", "source_power", "target_power",
+    "source_counters", "conditional", "result",
+})
+SCALAR_OPERAND_OPS = frozenset({
+    Op.STORE_SCALAR, Op.DRAW, Op.GAIN_LIFE, Op.MILL, Op.LOSE_LIFE, Op.DAMAGE,
+    Op.PLUS_COUNTER, Op.CREATE_TOKENS, Op.COUNTER_GROUP, Op.DAMAGE_GROUP,
+    Op.ADJUST_STATS, Op.MODIFY_GROUP,
+})
+SCALAR_STAT_OPS = frozenset({Op.ADJUST_STATS, Op.MODIFY_GROUP})
+
+
+@dataclass(frozen=True, slots=True)
+class ScalarUse:
+    command_index: int
+    operand: str
+
+
+@dataclass(frozen=True, slots=True)
+class ScalarBinding:
+    slot: int
+    producer_index: int
+    readers: tuple[ScalarUse, ...]
+
+
+def validate_scalar_expr(expr):
+    """Validate the tagged scalar union before either code generator uses it."""
+    if not isinstance(expr, ScalarExpr) or type(expr.kind) is not str or expr.kind not in SCALAR_KINDS:
+        raise ValueError("unsupported scalar kind")
+    if type(expr.multiplier) is not int or not 1 <= expr.multiplier <= 16:
+        raise ValueError("scalar multiplier must be an integer in [1, 16]")
+    if type(expr.minimum_zero) is not bool:
+        raise ValueError("scalar minimum_zero must be boolean")
+    if expr.kind in ("count", "distinct_mana_values"):
+        if not isinstance(expr.count, CountSelector):
+            raise ValueError("scalar count selector is required")
+    elif expr.count is not None:
+        raise ValueError("unexpected scalar count selector")
+    if expr.kind == "conditional":
+        if not isinstance(expr.condition, Predicate):
+            raise ValueError("scalar condition is required")
+        if any(type(v) is not int or not -127 <= v <= 127 for v in (expr.when_true, expr.when_false)):
+            raise ValueError("conditional payload must contain bounded integers")
+    elif (expr.condition is not None or any(type(v) is not int or v != 0
+                                            for v in (expr.when_true, expr.when_false))):
+        raise ValueError("unexpected conditional scalar condition or branch payload")
+    if type(expr.slot) is not int:
+        raise ValueError("invalid scalar result slot type")
+    if expr.kind == "result":
+        if not 0 <= expr.slot < SCALAR_FRAME_CAPACITY:
+            raise ValueError("invalid scalar result slot")
+    elif expr.slot != -1:
+        raise ValueError("unexpected scalar result slot")
+
+
 def validate_scalar_frame(commands, target, role):
-    """Check dominance and synchronous lifetime at both input and lowering."""
-    if not any(c.op is Op.STORE_SCALAR or any(e and e.kind == "result" for e in
-               (c.amount_expr, c.toughness_expr)) for c in commands):
-        return
+    """Validate scalar operands and return an immutable dependency plan.
+
+    Every local has exactly one unconditional producer, at least one later read,
+    and a synchronous lifetime. Even a program WITHOUT locals has its operand
+    shapes checked; malformed direct IR must not go unnoticed by either backend.
+    """
+    commands = tuple(commands)
+    has_frame = False
+    for index, c in enumerate(commands):
+        at = f"command[{index}]"
+        if type(c.result_slot) is not int:
+            raise ValueError(f"{at}: invalid result slot type")
+        if c.op is not Op.STORE_SCALAR and c.result_slot != -1:
+            raise ValueError(f"{at}: result slot requires STORE_SCALAR")
+        has_frame |= c.op is Op.STORE_SCALAR
+        for operand, constant in (("amount_expr", c.amount), ("toughness_expr", c.toughness)):
+            expr = getattr(c, operand)
+            if expr is None:
+                continue
+            try:
+                validate_scalar_expr(expr)
+            except ValueError as exc:
+                raise ValueError(f"{at}.{operand}: {exc}") from exc
+            has_frame |= expr.kind == "result"
+            if c.op not in SCALAR_OPERAND_OPS or (operand == "toughness_expr" and c.op not in SCALAR_STAT_OPS):
+                raise ValueError(f"{at}.{operand}: dynamic scalar unsupported for operation")
+            if constant != 0 or c.adds_x or c.source_amount is not None:
+                raise ValueError(f"{at}.{operand}: conflicting constant or other amount source")
+            if expr.kind == "target_power" and getattr(target, "name", target) != "CREATURE":
+                raise ValueError(f"{at}.{operand}: target stat requires creature binding")
+            if (expr.kind == "conditional" and c.op not in SCALAR_STAT_OPS
+                    and min(expr.when_true, expr.when_false) < 0):
+                raise ValueError(f"{at}.{operand}: negative nonstat scalar")
+    if not has_frame:
+        return ()
     if role not in ("spell", "trigger", "activation"):
         raise ValueError("stored scalars require a synchronous nonmodal program")
-    defined = set()
-    used = set()
-    for c in commands:
+
+    producers = {}
+    readers = {}
+    for index, c in enumerate(commands):
+        at = f"command[{index}]"
         if c.op not in SCALAR_FRAME_OPS or c.adds_x or c.source_amount or (c.group and c.group.bound_player):
-            raise ValueError("stored scalars cannot cross a choice or use a dynamic binding")
-        for expr in (c.amount_expr, c.toughness_expr):
-            if expr and expr.kind == "result":
-                if type(expr.slot) is not int or expr.slot not in defined:
-                    raise ValueError("scalar result read before store")
-                used.add(expr.slot)
+            raise ValueError(f"{at}: stored scalars cannot cross a choice or use a dynamic binding")
+        for operand in ("amount_expr", "toughness_expr"):
+            expr = getattr(c, operand)
+            if expr is not None and expr.kind == "result":
+                if expr.slot not in producers:
+                    raise ValueError(f"{at}.{operand}: scalar result read before store (slot {expr.slot})")
+                readers[expr.slot].append(ScalarUse(index, operand))
         if c.op is Op.STORE_SCALAR:
-            if (type(c.result_slot) is not int or not 0 <= c.result_slot < SCALAR_FRAME_CAPACITY
-                    or c.result_slot in defined or c.condition or not c.amount_expr
+            if (not 0 <= c.result_slot < SCALAR_FRAME_CAPACITY
+                    or c.result_slot in producers or c.condition or not c.amount_expr
                     or c.amount_expr.kind not in ("count", "distinct_mana_values", "conditional")
-                    or (c.amount_expr.kind=="conditional" and min(c.amount_expr.when_true,c.amount_expr.when_false)<0)
                     or c.toughness_expr or c.amount or c.toughness or c.player or c.group or c.token
-                    or c.duration or c.layers or c.type_selector or c.grant_keywords):
-                raise ValueError("invalid or duplicate scalar store")
-            defined.add(c.result_slot)
-        elif c.result_slot != -1:
-            raise ValueError("result slot requires STORE_SCALAR")
-    if used != defined:
-        raise ValueError("unused stored scalar")
+                    or c.duration or c.layers or c.type_selector or c.grant_keywords or c.search is not None
+                    or c.delay is not None):
+                raise ValueError(f"{at}: invalid or duplicate scalar store (slot {c.result_slot})")
+            producers[c.result_slot] = index
+            readers[c.result_slot] = []
+
+    for slot, i in producers.items():
+        if not readers[slot]:
+            raise ValueError(f"command[{i}]: unused stored scalar (slot {slot})")
+    return tuple(ScalarBinding(slot, producers[slot], tuple(readers[slot])) for slot in sorted(producers))
+
+
+def validate_scalar_program(program, role):
+    """Match the decoder's fixed-binding contract for directly supplied IR."""
+    bindings = validate_scalar_frame(program.commands, program.target, role)
+    if any(c.amount_expr is not None or c.toughness_expr is not None for c in program.commands):
+        if (role == "mode" or program.target_optional or program.second_target is not None
+                or program.target_range is not None or program.target_maximum_is_x):
+            raise ValueError("scalar program requires ordinary fixed bindings")
+    return bindings

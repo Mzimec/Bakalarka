@@ -296,6 +296,43 @@ def summarize(records):
     }
 
 
+
+def candidate_readiness(records):
+    """Report the intersection of technical classification and identity status.
+
+    Counts are draft records, not validated playable cards. Distinct IDs may
+    represent divergent drafts across sources; this is not merge admission.
+    Auxiliary declarations are excluded from the candidate count.
+    """
+    by_source = defaultdict(list)
+    for row in records:
+        by_source[row['set']].append(row)
+
+    def candidates(rows):
+        return [r for r in rows if r['strict_stage'] == 'classification_passed'
+                and r['identity_status'] == 'uninstalled_identity'
+                and not r.get('auxiliary')]
+
+    selected = candidates(records)
+    return {
+        'candidate_records': len(selected),
+        'distinct_candidate_ids': len({r['id'] for r in selected}),
+        'by_source': {
+            source: {
+                'records': len(rows),
+                'classification_passed': sum(r['strict_stage'] == 'classification_passed'
+                                              for r in rows),
+                'candidate_records': len(candidates(rows)),
+            }
+            for source, rows in sorted(by_source.items())
+        },
+        'meaning': ('Individual classification and uninstalled identity only; '
+                    'cross-source identity agreement, all-table generation, '
+                    'native build and runtime semantics are not established.'),
+        'installable': False,
+    }
+
+
 def audit(native, sets, output):
     native, output = fresh(native, output)
     enums = native_enums(native)
@@ -336,6 +373,7 @@ def audit(native, sets, output):
     report = {'status':'passed', 'mode':'all_card_diagnostics', 'record_count':len(records),
               'source_sets':sources, 'identity_outcomes':dict(Counter(r['identity_status'] for r in records)),
               **summarize(records),
+              'candidate_readiness':candidate_readiness(records),
               'meaning':'Fragment checks are independent diagnostics, not acceptance. Strict classification is not full neural generation, identity admission, runtime behavior or official mechanics validation.',
               'source_changed':False, 'runtime_semantics':'not_validated', 'installable':False}
     missing = missing_report(report, records)

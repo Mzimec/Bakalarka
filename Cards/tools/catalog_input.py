@@ -828,6 +828,15 @@ def decode_command(raw: Any, where: str, target: str | None, rules, *, enums=Non
         raw=dict(raw)
         condition=decode_predicate(raw.pop("condition"),where+".condition",rules,enums=enums)
     raw=normalize_instruction(raw,where,target,version)
+    if version>=9 and isinstance(raw,dict) and "delay" in raw:
+        f=obj(raw,where,required=("op","amount","token","delay"))
+        if f["op"] not in ("CREATE_TOKENS","CREATE_ATTACKING_TOKENS") or target is not None or not hasattr(rules.Command,"delay"):
+            fail(where,"delayed batch requires untargeted fixed token creation")
+        d=obj(f["delay"],where+".delay",required=("event","op"))
+        if d["event"]!="NEXT_END_STEP" or d["op"] not in ("SACRIFICE","EXILE") or condition is not None:
+            fail(where,"unsupported delayed batch event or operation")
+        return rules.Command(rules.Op[f["op"]],amount=int_range(f["amount"],where,1,8),
+            token=decode_token_reference(f["token"],where,rules,version),delay=d["op"])
     # Endure is a fixed counter-or-token choice over the resolving source.
     # The token identity is a declared catalog dependency, not synthesized.
     if version>=9 and isinstance(raw,dict) and raw.get("op")=="ENDURE":
@@ -1323,7 +1332,7 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
         if c.op.name in ("DRAW","GAIN_LIFE","MILL","LOSE_LIFE") or c.op.name=="DAMAGE" and receiver is not None:
             return receiver.name=="BOUND_PLAYER" if receiver is not None else c.op.name=="DRAW" and target=="PLAYER"
         if c.op.name in ("COUNTER_GROUP","TAP_GROUP","UNTAP_GROUP","DAMAGE_GROUP"):
-            return bool(c.group and c.group.bound_player)
+            return bool(getattr(getattr(c, "group", None), "bound_player", False))
         return c.op.name not in ("SCRY","SURVEIL","DISCARD","SHUFFLE_LIBRARY","CREATE_TOKENS","STORE_SCALAR")
     if target is not None and not any(consumes_binding(c) for c in commands):
         fail(where, "target is not consumed by any operation")
@@ -1352,12 +1361,14 @@ def decode_program(raw: Any, where: str, key: str, rules, *, role: str, allow_x=
     }[role]
     if any(op in NATIVE_EXTENSION_OPS and op not in allowed_native for op in op_names):
         fail(where,"operation is not supported in this program role")
+    if any(getattr(c,"delay",None) for c in commands) and (role!="trigger" or target is not None):
+        fail(where,"delayed token batch requires an untargeted trigger")
     if "COUNTER_OR_TOKEN" in op_names and (role!="trigger" or target is not None or op_names[-1]!="COUNTER_OR_TOKEN"
             or any(op not in ("DRAW","GAIN_LIFE","LOSE_LIFE","MILL") for op in op_names[:-1])):
         fail(where,"counter-or-token requires a terminal untargeted trigger with synchronous player operations")
     if "SEARCH_LIBRARY" in op_names and (role=="mode" or target is not None or op_names!=("SEARCH_LIBRARY",)):
         fail(where,"search must be a standalone untargeted fixed program")
-    if role!="trigger" and target!="PLAYER" and any(getattr(c,"group",None) and c.group.bound_player for c in commands):
+    if role!="trigger" and target!="PLAYER" and any(getattr(getattr(c, "group", None), "bound_player", False) for c in commands):
         fail(where,"bound group requires a selected player")
     if any(c.op.name=="APPLY_LAYERS" for c in commands) and role not in ("spell","mode"):
         fail(where,"layer command currently requires a spell")
@@ -1658,6 +1669,23 @@ def normalize_trigger_syntax(row):
     filter=row.get("filter")
     if event=="CONTROLLER_ATTACKS" and "filter" not in row:
         result["event"]="OWN_ATTACK_GROUP"
+    if event=="CONTROLLER_LAND_ENTERS" and "filter" not in row:
+        result["event"]="LAND_ENTERS"
+    if event=="CONTROLLER_OTHER_CREATURE_DIES":
+        result["event"]="OTHER_OWN_CREATURE_DIES"
+    if event=="CONTROLLER_OTHER_NONTOKEN_CREATURE_DIES" and "filter" not in row:
+        result.update(event="OTHER_OWN_CREATURE_DIES",filter={"token":False})
+    if event=="CREATURE_DIES" and filter=={"damaged_by_source_this_turn":True}:
+        result["event"]="DAMAGED_CREATURE_DIES"
+        result.pop("filter")
+    if event=="SELF_BECOMES_TAPPED" and "filter" not in row:
+        result["event"]="SELF_TAPPED"
+    # Controller-scoped subscriptions are equivalent to fixed own scopes.
+    if event=="CONTROLLER_CREATURE_ATTACKS" and (filter is None or
+            isinstance(filter,dict) and filter.get("controller","OWN")=="OWN"):
+        result["event"]="OWN_CREATURE_ATTACKS"
+    if event=="CONTROLLER_ATTACKS" and isinstance(filter,dict) and set(filter)=={"minimum_count"}:
+        result["event"]="OWN_ATTACK_GROUP"
     # An event-bound receiver can be reduced to the fixed player when the
     # event itself guarantees that player in the two-player engine.
     receiver=None
@@ -1824,12 +1852,24 @@ def normalize_card_syntax(raw, version=9):
         if modes!=result["modes"]:
             result["modes"]=modes
             changes.append("unnamed mode program syntax")
+    if (result.get("kind")=="CREATURE" and type(result.get("mobilize")) is int
+            and 1<=result["mobilize"]<=8 and isinstance(result.get("triggers",[]),list)):
+        count=result.pop("mobilize")
+        result["triggers"]=[*result.get("triggers",[]),{"event":"ATTACKS","binding":"PLAYER",
+            "program":{"commands":[{"op":"CREATE_ATTACKING_TOKENS","amount":count,
+                "token":"token_red_warrior_1_1","delay":{"event":"NEXT_END_STEP","op":"SACRIFICE"}}]}}]
+        changes.append("fixed mobilize as timed attacking token creation")
     if isinstance(result.get("triggers"),list):
         triggers=[]
         for r in result["triggers"]:
             if isinstance(r,dict) and r.get("event") in ("SELF_ENTERS_OR_DIES","SELF_ENTERS_OR_ATTACKS") and set(r)=={"event","program"}:
                 other="SELF_DIES" if r["event"]=="SELF_ENTERS_OR_DIES" else "ATTACKS"
                 triggers.extend(normalize_trigger_syntax({**r,"event":e}) for e in ("SELF_ENTERS",other))
+            elif (isinstance(r,dict) and r.get("event") in ("CONTROLLER_CREATURE_DIES","OWN_CREATURE_DIES")
+                  and result.get("kind")=="CREATURE" and set(r)<={"event","program","filter"}):
+                # Partition friendly deaths, including the source. Never split
+                # a shared once-per-turn limiter, or a separately bound event.
+                triggers.extend(normalize_trigger_syntax({**r,"event":e}) for e in ("SELF_DIES","OTHER_OWN_CREATURE_DIES"))
             else:triggers.append(normalize_trigger_syntax(r))
         if triggers!=result["triggers"]:
             result["triggers"]=triggers
@@ -1840,7 +1880,7 @@ def normalize_card_syntax(raw, version=9):
 def accepted_trigger_events(version):
     events = (DEATH_TRIGGER_EVENTS if version >= 6 else TOKEN_TRIGGER_EVENTS if version >= 5 else
               EXTENDED_TRIGGER_EVENTS if version >= 4 else BASE_TRIGGER_EVENTS)
-    return (*events, "NONCREATURE_CAST", "DAMAGED_CREATURE_DIES", "COMBAT_DAMAGE_PLAYER", "SPELL_CAST", "LAND_ENTERS", "BEGIN_COMBAT", "CARD_DRAWN", "LIFE_CHANGED", "SELF_TARGETED", "GRAVEYARD_LEAVES", "SELF_COUNTERS_ADDED") if version >= 9 else events
+    return (*events, "NONCREATURE_CAST", "DAMAGED_CREATURE_DIES", "COMBAT_DAMAGE_PLAYER", "SPELL_CAST", "LAND_ENTERS", "BEGIN_COMBAT", "CARD_DRAWN", "LIFE_CHANGED", "SELF_TARGETED", "GRAVEYARD_LEAVES", "SELF_COUNTERS_ADDED", "SELF_TAPPED") if version >= 9 else events
 
 
 def trigger_fields(raw, where, version, *, land=False):
@@ -1864,11 +1904,29 @@ def decode_trigger_filter(raw, where, event, rules, enums):
                 out[key]=enum_value(rules.RecipientController,{"FRIENDLY":"OWN","OPPONENT":"OPPOSING"}.get(f[key],f[key]),where)
         if "occurrence_this_turn" in f:out["occurrence"]=int_range(f["occurrence_this_turn"],where,1,1022)
         return rules.TriggerFilter(**out)
-    if event not in ("SPELL_CAST","OTHER_CREATURE_ENTERS","LAND_ENTERS"):
-        fail(where,"object filter requires a captured cast or entry event")
+    if event=="OWN_ATTACK_GROUP":
+        f=obj(raw,where,required=("minimum_count",))
+        return rules.TriggerFilter(minimum_count=int_range(f["minimum_count"],where,1,65535))
+    # Death/attack event scopes are fixed by the subscription. Its observed
+    # permanent is distinct from a rule's resolution binding (e.g. defender).
+    observed={"SELF_DIES","OTHER_OWN_CREATURE_DIES","OTHER_CREATURE_DIES","OPPOSING_CREATURE_DIES",
+              "DAMAGED_CREATURE_DIES","ATTACKS","OWN_CREATURE_ATTACKS","ANY_CREATURE_ATTACKS"}
+    if event not in ("SPELL_CAST","OTHER_CREATURE_ENTERS","LAND_ENTERS") and event not in observed:
+        fail(where,"object filter requires a captured object event")
     f=obj(raw,where,optional=("controller","active_player","kind","kinds","excluded_kinds",
-                              "subtype","subtypes","excluded_subtypes","minimum_power","token","occurrence_this_turn"))
+                              "subtype","subtypes","excluded_subtype","excluded_subtypes","minimum_power","token","occurrence_this_turn",
+                              "colors","nontoken"))
+    if event in observed and ("active_player" in f or "controller" in f and
+            not (event in ("SELF_DIES","OTHER_OWN_CREATURE_DIES","ATTACKS","OWN_CREATURE_ATTACKS") and f["controller"] in ("OWN","FRIENDLY"))):
+        fail(where,"death/attack subscription has fixed actor scope")
     out={}
+    if "colors" in f:
+        names=unique_strings(f["colors"],where+".colors",normalize=lambda c:COLOR_NAMES.get(c.upper(),c.upper()))
+        if not names or not set(names)<=set(COLOR_NAMES.values()):fail(where,"requires nonempty printed color filter")
+        out["any_colors"]=tuple(enum_value(enums.ManaType,n,where) for n in names)
+    if "nontoken" in f:
+        if "token" in f or not boolean(f["nontoken"],where):fail(where,"choose explicit nontoken filter")
+        f={**f,"token":False}
     for key in ("controller","active_player"):
         if key in f:
             value=string(f[key],where+"."+key).upper()
@@ -1887,7 +1945,7 @@ def decode_trigger_filter(raw, where, event, rules, enums):
         if event!="SPELL_CAST" and not set(names)<={"CREATURE","ARTIFACT","ENCHANTMENT","LAND"}:
             fail(where,"entry filter requires permanent kinds")
         out[key]=tuple(enum_value(enums.CardType,name,where) for name in names)
-    if "subtype" in f and "subtypes" in f:fail(where,"choose one subtype spelling")
+    if "subtype" in f and "subtypes" in f or "excluded_subtype" in f and "excluded_subtypes" in f:fail(where,"choose one subtype spelling")
     for key,alias in (("subtype","subtypes"),("excluded_subtype","excluded_subtypes")):
         seq=[f[key]] if key in f else f.get(alias)
         if seq is not None:
@@ -1895,10 +1953,10 @@ def decode_trigger_filter(raw, where, event, rules, enums):
             if len(names)!=1:fail(where,"currently one event subtype per inclusion/exclusion")
             out[key]=enum_value(enums.CardSubtype,names[0],where)
     if "minimum_power" in f:
-        if event!="OTHER_CREATURE_ENTERS":fail(where,"power requires creature entry")
+        if event!="OTHER_CREATURE_ENTERS" and event not in observed:fail(where,"power requires a creature object event")
         out["minimum_power"]=int_range(f["minimum_power"],where,0,32767)
     if "token" in f:
-        if boolean(f["token"],where) or event=="SPELL_CAST":fail(where,"only nontoken entry filter supported")
+        if boolean(f["token"],where) or event=="SPELL_CAST":fail(where,"only nontoken permanent filter supported")
         out["nontoken"]=True
     return rules.TriggerFilter(**out)
 
@@ -2099,6 +2157,8 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
             fail(where,"zero printed toughness requires characteristic-defining static modifier")
         activations = sequence(fields.get("activations", []), where + ".activations")
         triggers = sequence(fields.get("triggers", []), where + ".triggers")
+        if version < 9 and len(activations) > 1:
+            fail(where, "at most one activation before schema 9")
         if len(activations) > (8 if version>=9 else 1) or len(triggers) > (4 if version >= 6 else 1):
             fail(where, "activation or trigger count exceeds schema capacity")
         if "mana_abilities" in fields:
@@ -2134,7 +2194,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                                        location + ".sacrifice_subtype")
             sacrifice_kind = None
             if "sacrifice" in row:
-                if sacrifice is not None or (tap and row["sacrifice"]!="SELF"):
+                if sacrifice is not None or (tap and (version < 9 or row["sacrifice"]!="SELF")):
                     fail(location, "combined tap or subtype sacrifice costs are not supported")
                 name = string(row["sacrifice"], location + ".sacrifice").upper()
                 if name not in SACRIFICE_KINDS:
@@ -2161,7 +2221,11 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                 zone_options["active_zones"]=(enums.ZoneType.GRAVEYARD,)
             elif exile_self or any(c.op.name=="RETURN_SELF" for c in program.commands):
                 fail(where,"RETURN_SELF requires active_zones GRAVEYARD")
-            if (sacrifice is not None or sacrifice_kind is not None or exile_self) and any(c.op.name=="DAMAGE" for c in program.commands):
+            # Historical Python schemas allowed these programs. Native
+            # lowering still requires LKI, irrespective of authored schema.
+            if (version >= 9 or getattr(rules, "REQUIRE_DAMAGE_SOURCE_LKI", False)) and (
+                    sacrifice is not None or sacrifice_kind is not None or exile_self) and any(
+                    c.op.name == "DAMAGE" for c in program.commands):
                 fail(where,"damage with a source-removal cost requires source last-known information")
             if (exile_self or getattr(sacrifice_kind,"name",None)=="SELF") and program.target is None and any(c.op.name in ("ADJUST_STATS","PLUS_COUNTER","TAP","UNTAP") for c in program.commands):
                 fail(where,"self modification after source-removal cost requires a live source")
@@ -2202,11 +2266,11 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                 if "filter" in row:
                     options["filter"]=decode_trigger_filter(row["filter"],location+".filter",event,rules,enums)
                 if "maximum_event_power" in row:
-                    if event not in ("OTHER_CREATURE_ENTERS","OWN_CREATURE_ATTACKS"):
+                    if event not in ("OTHER_CREATURE_ENTERS","OWN_CREATURE_ATTACKS","ATTACKS","ANY_CREATURE_ATTACKS","SELF_DIES","OTHER_OWN_CREATURE_DIES","OTHER_CREATURE_DIES","OPPOSING_CREATURE_DIES","DAMAGED_CREATURE_DIES"):
                         fail(location,"event power filter requires a captured creature power")
                     options["maximum_event_power"]=int_range(row["maximum_event_power"],location,0,32767)
                 if "required_event_keywords" in row:
-                    if event not in ("OTHER_CREATURE_ENTERS","ANY_CREATURE_ATTACKS"):
+                    if event not in ("OTHER_CREATURE_ENTERS","ANY_CREATURE_ATTACKS","ATTACKS","OWN_CREATURE_ATTACKS","SELF_DIES","OTHER_OWN_CREATURE_DIES","OTHER_CREATURE_DIES","OPPOSING_CREATURE_DIES","DAMAGED_CREATURE_DIES"):
                         fail(location,"event keyword filter requires captured creature keywords")
                     options["required_event_keywords"]=filter_keywords(row["required_event_keywords"],location)
                 if "allow_own_entry" in row:
@@ -2243,7 +2307,7 @@ def decode_card(raw: Any, where: str, rules, enums, *, version=1):
                     fail(location,"optional event-bound resolution is unsupported")
                 for c in program.commands:
                     if (c.op.name in ("CREATE_ATTACKING_TOKENS","DAMAGE_EVENT_SUBJECT","FORCE_SACRIFICE") or
-                        (c.group and getattr(c.group,"bound_player",False))) and binding!="PLAYER":
+                        getattr(getattr(c, "group", None), "bound_player", False)) and binding!="PLAYER":
                         fail(location,"operation needs captured player")
                     if c.op.name=="MODIFY_EVENT_CREATURE" and binding!="CREATURE":fail(location,"operation needs captured creature")
                     if c.op.name=="TAP_ATTACHED" and ("aura" not in fields or event!="SELF_ENTERS"):fail(location,"tap attached requires aura entry")

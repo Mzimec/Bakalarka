@@ -20,7 +20,7 @@ class CoreLabTests(unittest.TestCase):
     def test_source_amount(self):
         for value in loader.SOURCE_AMOUNTS:
             with self.subTest(value=value):
-                command = self.decode(value).triggers[0].program.commands[0]
+                command = self.decode(value, version=9 if value == "COUNTERS" else 3).triggers[0].program.commands[0]
                 self.assertEqual(command.source_amount.name, value)
 
     def test_reject_unsupported_context_and_operands(self):

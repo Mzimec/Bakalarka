@@ -364,7 +364,7 @@ double PriorityPosition::material_value(Word perspective) const noexcept {
 }
 
 extern "C" {
-int cards_priority_abi_version() noexcept { return 36; }
+int cards_priority_abi_version() noexcept { return 40; }
 
 PriorityPosition* cards_priority_create(const PositionImage* image) noexcept {
     if (!image || !valid(*image)) return nullptr;
